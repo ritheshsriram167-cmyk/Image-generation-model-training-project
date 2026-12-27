@@ -1,0 +1,92 @@
+"""Hardware monitor: GPU %, GPU mem, CPU %, disk free, and Kaggle session countdown."""
+import os
+import subprocess
+import time
+from pathlib import Path
+
+from src.config import cpu_count, free_disk_gb
+
+
+class HardwareMonitor:
+    def __init__(self, scratch_dir: Path, max_hours: float = 11.0, stop_margin_minutes: float = 30.0):
+        self.scratch_dir = scratch_dir
+        self.started_at = time.monotonic()
+        self.max_seconds = max(0.0, max_hours * 3600.0)
+        self.margin_seconds = max(0.0, stop_margin_minutes * 60.0)
+        self._last_poll = 0.0
+        self._gpu_util: list[int] | None = None
+        self._gpu_mem: list[float] = [0.0, 0.0]
+        self._cpu_pct: float = 0.0
+        self._prev_cpu: tuple[int, int] | None = None
+
+    def _sample_gpu(self) -> None:
+        try:
+            raw = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
+                timeout=2,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            utils, mems = [], []
+            for line in raw.strip().splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 2:
+                    utils.append(int(float(parts[0])))
+                    mems.append(round(float(parts[1]) / 1024.0, 2))
+            if utils:
+                self._gpu_util = utils
+                self._gpu_mem = mems
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self._gpu_util = None
+
+    def _sample_cpu(self) -> None:
+        stat_file = Path("/proc/stat")
+        if stat_file.is_file():
+            try:
+                first = stat_file.read_text(encoding="utf8").splitlines()[0].split()[1:]
+                nums = [int(v) for v in first[:8]]
+                idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+                total = sum(nums)
+                if self._prev_cpu is not None:
+                    d_total = total - self._prev_cpu[0]
+                    d_idle = idle - self._prev_cpu[1]
+                    if d_total > 0:
+                        self._cpu_pct = round(100.0 * (d_total - d_idle) / d_total, 1)
+                self._prev_cpu = (total, idle)
+                return
+            except (OSError, ValueError, IndexError):
+                pass
+        try:
+            load = os.getloadavg()[0]
+            self._cpu_pct = round(min(100.0, 100.0 * load / max(1, cpu_count())), 1)
+        except (AttributeError, OSError):
+            self._cpu_pct = 0.0
+
+    def snapshot(self) -> dict:
+        now = time.monotonic()
+        if now - self._last_poll >= 3.0 or self._last_poll == 0.0:
+            self._sample_gpu()
+            self._sample_cpu()
+            self._last_poll = now
+        elapsed = now - self.started_at
+        remaining = max(0.0, self.max_seconds - self.margin_seconds - elapsed) if self.max_seconds > 0 else None
+        free_gb = round(free_disk_gb(self.scratch_dir), 2)
+        return {
+            "gpu": self._gpu_util,
+            "gpu_mem": self._gpu_mem,
+            "cpu_pct": self._cpu_pct,
+            "free_gb": free_gb,
+            "session_elapsed_s": round(elapsed),
+            "session_remaining_s": round(remaining) if remaining is not None else None,
+            "session_ending": (remaining is not None and remaining <= 0),
+        }
+
+    @staticmethod
+    def bottleneck(gpu: list[int] | None, data_wait_pct: float, cpu_pct: float, free_gb: float, stage: str) -> str:
+        if free_gb < 2.0:
+            return "low disk (<2 GiB)"
+        if stage in ("processing", "training") and data_wait_pct >= 15.0:
+            return "data loading / CPU I/O"
+        if stage in ("processing", "training") and gpu and min(gpu) < 50:
+            return "GPU under-utilized" if cpu_pct < 80 else "CPU-bound preprocessing"
+        return ""

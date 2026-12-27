@@ -1,0 +1,392 @@
+"""Configuration loading, validation, runtime paths, and Kaggle environment setup."""
+import math
+import time
+import copy
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CONFIG = ROOT / "configs/default.yaml"
+
+
+def is_kaggle() -> bool:
+    return os.name == "posix" and Path("/kaggle/input").is_dir() and Path("/kaggle/working").is_dir()
+
+
+def cpu_count() -> int:
+    """Respect Linux affinity and cgroup quotas even when the host exposes more cores."""
+    count = os.cpu_count() or 1
+    try:
+        count = min(count, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    root = Path("/sys/fs/cgroup")
+    try:
+        quota, period = (root / "cpu.max").read_text().split()
+    except (OSError, ValueError):
+        try:
+            quota, period = (
+                (root / "cpu" / f"cpu.cfs_{k}_us").read_text()
+                for k in ("quota", "period")
+            )
+        except OSError:
+            return max(1, count)
+    if quota.strip().isdigit() and int(period) > 0:
+        count = min(count, (int(quota) + int(period) - 1) // int(period))
+    return max(1, count)
+
+
+def digest(value: Any, length: int = 20) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf8")).hexdigest()[:length]
+
+
+def read_json(path: Path, default: Any = None) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(obj, allow_nan=False, indent=None), encoding="utf8")
+        for attempt in range(8):
+            try:
+                tmp.replace(path)
+                break
+            except PermissionError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32) or attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def apply_tiny_profile(c: dict) -> dict:
+    """Configure small CPU-friendly settings for offline end-to-end verification."""
+    c = copy.deepcopy(c)
+    c["tiny"] = True
+    c["data"].update(
+        image_size=32,
+        caption_image_size=64,
+        min_short_side=32,
+        max_aspect_ratio=2.5,
+        work_unit_images=25,
+        val_fraction=0.1,
+        min_free_gb=0.0,
+    )
+    c["caption"].update(batch_size=8, max_new_tokens=24, num_beams=1)
+    c["vae"].update(batch_size=8)
+    c["text"].update(max_tokens=24)
+    c["model"].update(patch=2, width=32, depth=2, heads=4, text_dim=32, latent=4)
+    c["score"].update(val_images=8, kid_images=8, prompt_accuracy_images=8)
+    c.setdefault("dino", {}).update(dim=32, image_size=32, batch_size=8)
+    c["train"].update(
+        cycles=None,
+        eval_every_cycles=1,
+        patience=2,
+        total_steps=50,
+        batch_per_gpu=4,
+        grad_accum=1,
+        lr=1.0e-3,
+        final_lr=1.0e-4,
+        warmup_steps=5,
+        log_every=10,
+        checkpoint_every=25,
+        checkpoint_minutes=20,
+        eval_every=25,
+        score_every=25,
+        kid_every=50,
+        keep_checkpoints=3,
+    )
+    c["model"].update(repa_dim=32, repa_block=1)
+    c["sample"].update(steps=4, guidance=2.0)
+    if c["storage"]["backup"] == "auto":
+        c["storage"]["backup"] = "none"
+    return c
+
+
+def load_config(path: Path | None = None, *, tiny: bool = False, overrides: dict | None = None) -> dict:
+    cfg_path = Path(path) if path else DEFAULT_CONFIG
+    c = yaml.safe_load(cfg_path.read_text(encoding="utf8"))
+    if overrides:
+        c = _deep_merge(c, overrides)
+    c.setdefault("tiny", False)
+    if tiny:
+        c = apply_tiny_profile(c)
+    validate_config(c)
+    return c
+
+
+def validate_config(c: dict) -> None:
+    d, m, t = c["data"], c["model"], c["train"]
+    def positive(v, key, *, zero=False, integer=True):
+        if (type(v) not in ((int,) if integer else (int, float)) or not math.isfinite(v)
+                or v < 0 or (not zero and v == 0)):
+            raise ValueError(f"Invalid {key}: {v}")
+    for section, keys in {
+        "data": "image_size caption_image_size min_short_side max_file_mb max_pixels work_unit_images prefetch_batches",
+        "model": "latent heads width patch depth text_dim", "text": "max_tokens",
+        "train": "total_steps grad_accum log_every checkpoint_every eval_every score_every keep_checkpoints prefetch_factor",
+        "sample": "steps", "score": "val_images kid_images validation_batch", "caption": "num_beams max_new_tokens",
+        "server": "request_timeout heartbeat_timeout_seconds queue_limit poll_seconds heartbeat_seconds startup_timeout shutdown_grace",
+    }.items():
+        for key in keys.split():
+            positive(c[section].get(key, 1), key)
+    if c["data"].get("scan_workers", "auto") != "auto":
+        positive(c["data"]["scan_workers"], "scan_workers")
+    for key in ("warmup_steps", "kid_every", "preview_every", "first_save", "preview_steps"):
+        positive(t.get(key, 0), key, zero=True)
+    for key in ("lr", "final_lr", "checkpoint_minutes"):
+        positive(t[key], key, integer=False)
+    if t.get("grad_clip") is not None:
+        positive(t["grad_clip"], "grad_clip", zero=True, integer=False)
+    if t.get("cycles") is not None and t.get("cycles") != "max":
+        positive(t["cycles"], "cycles")
+    positive(t.get("eval_every_cycles", 1), "eval_every_cycles")
+    positive(t.get("patience", 6), "patience")
+    if t.get("optimizer", "adamw") not in ("adamw", "muon"):
+        raise ValueError("train.optimizer must be adamw or muon")
+    positive(t.get("muon_lr", 1e-4), "muon_lr", integer=False)
+    if not (0 <= float(t.get("muon_momentum", 0.95)) < 1):
+        raise ValueError("train.muon_momentum must be in [0, 1)")
+    for key in ("direction_loss_weight", "repa_weight", "perceptual_weight"):
+        positive(t.get(key, 0.0), key, zero=True, integer=False)
+    if not (0 <= float(t.get("repa_off_after", 0.8)) <= 1 and 0 <= float(t.get("perceptual_start_frac", 0.9)) <= 1):
+        raise ValueError("repa_off_after and perceptual_start_frac must be in [0, 1]")
+    if not (0 <= float(t.get("autoguidance_frac", 0.125)) <= 1):
+        raise ValueError("autoguidance_frac must be in [0, 1]")
+    if not (0 <= float(t.get("ema_decay_fast", 0.999)) <= 1):
+        raise ValueError("ema_decay_fast must be in [0, 1]")
+    positive(d.get("min_sharpness", 0.0), "min_sharpness", zero=True, integer=False)
+    positive(c["score"].get("prompt_accuracy_images", 100), "prompt_accuracy_images")
+    if c["sample"].get("sampler", "euler") not in ("euler", "heun"):
+        raise ValueError("sample.sampler must be euler or heun")
+    iv = c["sample"].get("guidance_interval", [0.0, 1.0])
+    if not isinstance(iv, (list, tuple)) or len(iv) != 2 or not (0.0 <= float(iv[0]) <= float(iv[1]) <= 1.0):
+        raise ValueError("sample.guidance_interval must be [low, high] inside [0, 1]")
+    positive(c["sample"].get("autoguidance_weight", 0.0), "autoguidance_weight", zero=True, integer=False)
+    positive(c["sample"].get("best_of", 1), "best_of")
+    positive(m.get("text_adapter_layers", 0), "text_adapter_layers", zero=True)
+    positive(m.get("repa_block", 4), "repa_block")
+    positive(m.get("repa_dim", 768), "repa_dim")
+    if m.get("rope_2d") and (m["width"] // m["heads"]) % 4 != 0:
+        raise ValueError("rope_2d requires head_dim divisible by 4")
+    if "dino" in c:
+        positive(c["dino"].get("dim", 768), "dino.dim")
+        positive(c["dino"].get("image_size", 224), "dino.image_size")
+        if c["dino"].get("batch_size", "auto") != "auto":
+            positive(c["dino"]["batch_size"], "dino.batch_size")
+        if not (-1.0 <= float(c["dino"].get("copy_threshold", 0.92)) <= 1.0):
+            raise ValueError("dino.copy_threshold must be in [-1, 1]")
+    for section, key in (("caption","batch_size"), ("vae","batch_size"), ("train","batch_per_gpu")):
+        if c[section][key] != "auto":
+            positive(c[section][key], key)
+    positive(c["server"]["max_worker_restarts"], "max_worker_restarts", zero=True)
+    positive(c["storage"].get("remote_gb",32),"remote_gb",integer=False)
+    positive(t.get("kid_reserve_seconds",0),"kid_reserve_seconds",zero=True)
+    session = c["session"]
+    if session.get("remaining_seconds") is not None:
+        positive(session["remaining_seconds"],"remaining_seconds",zero=True,integer=False)
+    for k in ("max_hours", "stop_margin_minutes"):
+        positive(session[k], k, zero=True, integer=False)
+    if session["max_hours"] and session["stop_margin_minutes"] >= session["max_hours"] * 60:
+        raise ValueError("Session margin must leave time to work")
+    if t.get("lr_schedule", "hold_cosine") not in ("hold_cosine", "cosine"):
+        raise ValueError("Invalid LR schedule")
+    for k in ("spool_gb", "upload_timeout", "max_pending"):
+        positive(c["storage"].get(k, 1), k, integer=(k != "spool_gb"))
+    positive(c["storage"].get("backup_minutes",0), "backup_minutes", zero=True, integer=False)
+    if not c["score"]["prompts"] or not 0 <= d["near_bits"] <= 3:
+        raise ValueError("Need score prompts and near_bits between 0 and 3")
+    if d["image_size"] != m["latent"] * 8:
+        raise ValueError("data.image_size must equal model.latent * 8")
+    if m["latent"] % m["patch"] != 0 or m["width"] % m["heads"] != 0 or m["width"] % 4 != 0:
+        raise ValueError("Check model latent/patch/width/heads divisibility")
+    if not (0 < d["val_fraction"] < 1):
+        raise ValueError("data.val_fraction must be between 0 and 1")
+    if d["max_aspect_ratio"] < 1 or d["work_unit_images"] < 1 or d["min_short_side"] < 1:
+        raise ValueError("Check data image size and work_unit_images")
+    if t["total_steps"] < 1 or t["grad_accum"] < 1 or t["lr"] <= 0 or t["final_lr"] <= 0:
+        raise ValueError("Check train step count, grad_accum, lr, and final_lr")
+    if c["storage"]["backup"] not in ("auto", "hf", "kaggle", "working", "none"):
+        raise ValueError("storage.backup must be one of auto, hf, kaggle, working, none")
+    if not (0 <= t["caption_dropout"] <= 1 and 0 <= t["short_caption_ratio"] <= 1 and 0 <= t["ema_decay"] <= 1):
+        raise ValueError("Probabilities and ema_decay must be in [0, 1]")
+
+
+def resolve_scratch(c: dict) -> Path:
+    raw = c["storage"].get("scratch_dir", "auto")
+    if raw and raw != "auto":
+        return Path(raw).resolve()
+    if is_kaggle():
+        return Path("/kaggle/temp/image-lab-v2")
+    return ROOT / ".lab_scratch"
+
+
+def resolve_input_root(c: dict) -> Path:
+    custom = c["data"].get("input_root")
+    if custom:
+        return Path(custom).resolve()
+    if is_kaggle():
+        return Path("/kaggle/input")
+    return resolve_scratch(c) / "inputs"
+
+
+def resolve_output_dir(c: dict) -> Path:
+    custom = c["storage"].get("output_dir")
+    if custom:
+        return Path(custom).resolve()
+    if is_kaggle():
+        return Path("/kaggle/working")
+    return resolve_scratch(c) / "output"
+
+
+def run_id(c: dict, dataset_ids: list[str], subset: dict | None = None) -> str:
+    payload = {
+        "schema": 2,
+        "inventory": c.get("inventory"),
+        "datasets": sorted(set(dataset_ids)),
+        "subset": subset["id"] if subset else None,
+        "data": {k: v for k, v in c["data"].items() if k not in ("min_free_gb", "input_root", "sources")},
+        "caption": {k: v for k, v in c["caption"].items() if k != "batch_size"},
+        "text": c["text"],
+        "vae": {k: v for k, v in c["vae"].items() if k != "batch_size"},
+        "dino": ({k: v for k, v in c["dino"].items() if k not in ("batch_size", "copy_threshold")}
+                 if c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0 else None),
+        "tiny": bool(c.get("tiny")),
+    }
+    return digest(payload, 16)
+
+
+def train_run_id(c: dict, data_run_id: str) -> str:
+    payload = {
+        "data_run": data_run_id,
+        "model": c["model"],
+        "tiny": bool(c.get("tiny")),
+        "seed": c["train"]["seed"],
+        "lr": c["train"]["lr"],
+        "final_lr": c["train"]["final_lr"],
+        "warmup": c["train"]["warmup_steps"],
+        "optimizer": c["train"].get("optimizer", "adamw"),
+        "direction_loss_weight": c["train"].get("direction_loss_weight", 0.0),
+        "repa_weight": c["train"].get("repa_weight", 0.0),
+        "flips": c["data"]["flips"],
+    }
+    return digest(payload, 16)
+
+
+def free_disk_gb(path: Path) -> float:
+    target = path
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    return shutil.disk_usage(target).free / (2**30)
+
+
+def check_disk(c: dict, path: Path, extra_gb: float = 0.0) -> float:
+    free = free_disk_gb(path)
+    minimum = float(c["data"].get("min_free_gb", 2.0)) + extra_gb
+    if free < minimum:
+        raise OSError(f"Low scratch disk: {free:.2f} GiB free (need at least {minimum:.2f} GiB).")
+    return free
+
+
+def record_timing(root, phase, seconds):
+    path = root / f"{phase}_times.json"
+    write_json(path, read_json(path, [])[-63:] + [seconds])
+
+
+def session_budget(c: dict) -> dict:
+    """The supervisor computes these monotonic deadlines once for all local children."""
+    if "budget" in c:
+        return c["budget"]
+    session = c["session"]
+    now = time.monotonic()
+    seconds = float(session["max_hours"]) * 3600
+    if session.get("remaining_seconds") is not None:
+        remaining = float(session["remaining_seconds"])
+        if not math.isfinite(remaining) or remaining < 0:
+            raise ValueError("Invalid remaining_seconds")
+        seconds = min(seconds, remaining) if seconds else remaining
+    elif not seconds:
+        c["budget"] = dict(start=now, end=None, stop=None)
+        return c["budget"]
+    def p95(phase):
+        values = sorted(read_json(resolve_scratch(c)/f"{phase}_times.json", []))
+        return values[math.ceil(.95*len(values))-1] if values else 0.
+    # Prior observations only ever increase the operator's reserve.
+    recovery = p95("save") + (2*p95("upload") if c["storage"]["backup"]!="none" else 0.)
+    reserve = max(float(session["stop_margin_minutes"]) * 60, 1.25*recovery)
+    c["budget"] = dict(start=now, end=now + seconds, stop=now + max(0, seconds - reserve))
+    return c["budget"]
+
+
+def setup_runtime(c: dict) -> dict:
+    """Create scratch caches, set thread limits, and pull optional Kaggle secrets into env."""
+    session_budget(c)
+    scratch = resolve_scratch(c)
+    scratch.mkdir(parents=True, exist_ok=True)
+    if is_kaggle():
+        for var, sub in {
+            "HF_HOME": "hf",
+            "HF_HUB_CACHE": "hf/hub",
+            "HF_DATASETS_CACHE": "hf/datasets",
+            "TORCH_HOME": "torch",
+            "XDG_CACHE_HOME": "cache",
+            "TMPDIR": "tmp",
+            "CUDA_CACHE_PATH": "cuda",
+            "TRITON_CACHE_DIR": "triton",
+            "TORCHINDUCTOR_CACHE_DIR": "inductor",
+        }.items():
+            sub_dir = scratch / sub
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            os.environ[var] = str(sub_dir)
+        tempfile.tempdir = str(scratch / "tmp")
+        if not c.get("offline_benchmark") and not os.getenv("HF_TOKEN"):
+            try:
+                from kaggle_secrets import UserSecretsClient
+                token = UserSecretsClient().get_secret("HF_TOKEN")
+                if isinstance(token, str) and token.strip():
+                    os.environ["HF_TOKEN"] = token.strip()
+            except Exception:
+                pass
+    gpus = 1
+    try:
+        import torch
+        gpus = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
+    except Exception:
+        pass
+    threads = str(max(1, cpu_count() // gpus))
+    os.environ.setdefault("OMP_NUM_THREADS", threads)
+    os.environ.setdefault("MKL_NUM_THREADS", threads)
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    os.environ.setdefault("PYTHONUNBUFFERED", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+    os.environ.setdefault("NCCL_ASYNC_ERROR_HANDLING", "1")
+    c["runtime"] = {"scratch": str(scratch), "input_root": str(resolve_input_root(c)), "output_dir": str(resolve_output_dir(c))}
+    return c

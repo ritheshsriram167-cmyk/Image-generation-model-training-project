@@ -1,1 +1,1 @@
-"""Image Training Lab."""
+"""Image Training Lab v2."""

@@ -1,0 +1,134 @@
+"""Content validation shared by preflight, initial publication and restore."""
+import hashlib
+import math
+from pathlib import Path
+
+import torch
+from PIL import Image
+from safetensors import safe_open
+
+from src.config import digest, read_json, run_id, write_json
+
+
+def checksum(path):
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def tensors_ok(c, path, n):
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        side = c["model"]["latent"]
+        dim = c["model"]["text_dim"]
+        latent = ["mean","logvar"] + (["flip_mean","flip_logvar"] if c["data"]["flips"] else [])
+        want_dino = bool(c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0)
+        dino_keys = ["dino_patch", "dino_cls"] if want_dino else []
+        if set(f.keys()) != set(latent + dino_keys + ["flip_ok","det_emb","det_off","short_emb","short_off"]):
+            raise ValueError("Invalid shard keys")
+        for k in latent:
+            x = f.get_tensor(k)
+            if x.shape != (n,4,side,side) or x.dtype != torch.float16 or not torch.isfinite(x).all():
+                raise ValueError(f"Invalid {k}")
+        if want_dino:
+            dino_dim = int(c.get("dino", {}).get("dim", 768))
+            dp = f.get_tensor("dino_patch")
+            dc = f.get_tensor("dino_cls")
+            grid = side // int(c["model"]["patch"])
+            if dp.ndim != 3 or dp.shape[0] != n or dp.shape[1] != grid * grid or dp.shape[2] != dino_dim or dp.dtype != torch.float16 or not torch.isfinite(dp).all():
+                raise ValueError("Invalid dino_patch")
+            if dc.shape != (n, dino_dim) or dc.dtype != torch.float16 or not torch.isfinite(dc).all():
+                raise ValueError("Invalid dino_cls")
+        flips = f.get_tensor("flip_ok")
+        if flips.shape != (n,) or flips.dtype != torch.bool:
+            raise ValueError("Invalid flips")
+        for k in ("det", "short"):
+            off, emb = f.get_tensor(k+"_off"), f.get_tensor(k+"_emb")
+            if (off.dtype != torch.long or off.shape != (n+1,) or off[0] != 0 or off[-1] != len(emb)
+                    or (off.diff() <= 0).any() or (off.diff() > c["text"]["max_tokens"]).any()
+                    or emb.shape != (len(emb),dim) or emb.dtype != torch.float16 or not torch.isfinite(emb).all()):
+                raise ValueError(f"Invalid {k} embedding or offsets")
+        return flips.tolist()
+
+
+def reconcile(c, root, coord, existing=None, progress=None):
+    units = root / "units"
+    expected = coord.get("ledger", {})
+    binding = read_json(root / "binding.json", {})
+    if not binding or binding.get("id") != coord.get("binding") or coord.get("schema") != 2:
+        raise ValueError("Invalid preparation schema or binding")
+    subset = {"id": coord["subset_id"]} if coord.get("subset_id") else None
+    if run_id(dict(c,inventory=binding["inventory"]),coord["datasets"],subset) != binding["id"]:
+        raise ValueError("Data configuration changed")
+    if c.get("inventory") and c["inventory"] != binding["inventory"]:
+        raise ValueError("Source version changed")
+    if (any((units / "pending").glob("*.json")) or any((units / "claimed").glob("*.json"))
+            or len(expected) != coord["units"]
+            or set(expected) != {f.stem for f in (units / "done").glob("*.done")}
+            or set(expected) != {f.stem for f in (units / "expected").glob("*.json")}):
+        raise ValueError("Incomplete, extra or outstanding work units")
+    hashes = {}
+    seen = set()
+    required = set()
+    for i,(uid, fingerprint) in enumerate(sorted(expected.items())):
+        if progress:
+            progress(i)
+        rows = read_json(units / "expected" / (uid+".json"))["items"]
+        marker = read_json(units / "done" / (uid+".done"))
+        ids = [(r["id"], r["sha256"]) for r in rows]
+        if (not ids or digest(ids,64) != fingerprint or marker["unit_id"] != uid
+                or marker["sha256s"] != [h for _,h in ids] or marker["meta"] != uid+".meta.json"):
+            raise ValueError(f"Invalid unit {uid}")
+        meta = root / "shards" / marker["meta"]
+        required.add(meta.name)
+        hashes[meta.name] = checksum(meta)
+        results = read_json(meta)
+        if sorted(ids) != sorted((r["id"],r["sha256"]) for r in results):
+            raise ValueError("Unit rows do not match inventory")
+        seen.update(h for _,h in ids)
+        kept = [r for r in results if r["kept"]]
+        n = len(kept)
+        if (n != marker["kept"] or n+marker["rejected"] != len(rows)
+                or [r["row"] for r in kept] != list(range(n))
+                or marker["shard"] != (uid+".safetensors" if n else None)):
+            raise ValueError("Inconsistent shard rows")
+        if n:
+            path = root / "shards" / marker["shard"]
+            required.add(path.name)
+            hashes[path.name] = checksum(path)
+            if not existing or existing.get("checksums",{}).get(path.name) != hashes[path.name]:
+                if tensors_ok(c,path,n) != [r["flip_ok"] for r in kept]:
+                    raise ValueError("Flip flags disagree")
+    if len(seen) != coord["accepted"] or len(seen) != sum(len(read_json(p)["items"]) for p in (units/"expected").glob("*.json")):
+        raise ValueError("Accepted inputs missing or duplicated")
+    if required != {p.name for p in (root/"shards").iterdir() if p.suffix in (".safetensors",".json")}:
+        raise ValueError("Orphaned or missing shard")
+    for name in ("empty_text.safetensors","scaling_factor.json","coordinator.json"):
+        hashes[name] = checksum(root/name)
+    sf = read_json(root/"scaling_factor.json")["scaling_factor"]
+    if not math.isfinite(sf) or sf <= 0:
+        raise ValueError("Invalid VAE scale")
+    with safe_open(str(root/"empty_text.safetensors"),framework="pt",device="cpu") as f:
+        x = f.get_tensor("emb")
+        if (x.ndim != 2 or x.shape[1] != c["model"]["text_dim"] or x.dtype != torch.float16
+                or not 0 < len(x) <= c["text"]["max_tokens"] or not torch.isfinite(x).all()):
+            raise ValueError("Invalid null embedding")
+    if existing and hashes != existing.get("checksums"):
+        raise ValueError("Prepared file checksum mismatch")
+    return hashes
+
+
+def seal(root, m, hashes, c):
+    images = {}
+    for item in m["val_items"]:
+        name = item["id"] + ".png"
+        p = root / "val_images" / name
+        if p.parent != root / "val_images" or not p.is_file():
+            raise ValueError("Missing validation image")
+        images[name] = checksum(p)
+        with Image.open(p) as im:
+            if im.size != (c["data"]["image_size"],)*2:
+                raise ValueError("Invalid validation image shape")
+            im.verify()
+    doc = dict(m, schema=2, checksums=hashes, validation_hashes=images)
+    doc.pop("manifest_hash",None)
+    doc["manifest_hash"] = digest(doc,64)
+    return doc

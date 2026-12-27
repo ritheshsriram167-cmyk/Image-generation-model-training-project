@@ -1,0 +1,149 @@
+data:
+  sources: []
+  image_size: 256
+  caption_image_size: 768
+  min_short_side: 256
+  max_aspect_ratio: 2.0
+  work_unit_images: 1000
+  prefetch_batches: 6       # decoded batches queued ahead per GPU worker
+  scan_workers: auto        # auto uses all CPU cores (2x for I/O overlap, capped at 16)
+  val_fraction: 0.02        # chosen by file hash; at least 100 images when dataset allows
+  flips: false
+  sample_seed: 42
+  hf_split: train
+  hf_column: image
+  max_file_mb: 64
+  max_pixels: 40000000
+  min_sharpness: 0.0        # variance of Laplacian filter; 0 reports sharpness without dropping
+  near_bits: 3
+  min_free_gb: 2.0
+  revision: 1
+caption:
+  model: florence-community/Florence-2-base
+  task: "<DETAILED_CAPTION>"
+  max_new_tokens: 128
+  num_beams: 1
+  batch_size: auto
+text:
+  model: google-t5/t5-small
+  max_tokens: 128
+  length_buckets: false
+vae:
+  model: stabilityai/sd-vae-ft-mse
+  batch_size: auto
+score:
+  model: google/siglip-base-patch16-224
+  prompts:
+    - A mountain lake at sunset with pine trees
+    - A small red house beside a green meadow
+    - A watercolor painting of yellow flowers
+    - A black cat sitting by a window
+  seed: 1701
+  validation_batch: 1
+  cache_features: false
+  val_images: 64
+  kid_images: 100
+  prompt_accuracy_images: 100
+dino:
+  model: facebook/dinov2-base
+  dim: 768
+  image_size: 224
+  batch_size: auto
+  cache_features: false
+  copy_threshold: 0.92
+model:
+  patch: 2
+  width: 384
+  depth: 12
+  heads: 6
+  text_dim: 512
+  latent: 32
+  swiglu: false
+  rmsnorm: false
+  rope_2d: false
+  qk_norm: false
+  text_adapter_layers: 0
+  long_skip: false
+  dual_stream: false
+  repa: false
+  repa_block: 4
+  repa_dim: 768
+train:
+  seed: 42
+  cycles: 1000              # full passes over training images, or "max" (null uses total_steps)
+  eval_every_cycles: 25     # aim for ~1 quality check per 2,000 steps
+  patience: 6               # "max" only: checks without gain before halving LR (twice max)
+  show_results_after_training: true
+  total_steps: 100000
+  batch_per_gpu: auto
+  grad_accum: 1
+  prefetch_factor: 4        # DataLoader batches queued per worker during training
+  optimizer: adamw          # adamw | muon
+  optimizer_cpu: false      # v1 offload option: keep AdamW masters & states in CPU RAM
+  muon_lr: 1.0e-4
+  muon_momentum: 0.95
+  lr: 1.0e-4
+  final_lr: 1.0e-5
+  warmup_steps: 1000
+  weight_decay: 0.01
+  grad_clip: 1.0            # 0 or null disables clipping
+  direction_loss_weight: 0.0  # E1 test: 1.0 adds (1 - cosine(pred, target))
+  repa_weight: 0.0          # E2 test: 0.5 aligns block 4 with clean DINOv2 features
+  repa_off_after: 0.8
+  perceptual_weight: 0.0    # last-phase experiment only (requires VAE decode)
+  perceptual_start_frac: 0.9
+  caption_dropout: 0.1
+  short_caption_ratio: 0.5
+  ema_decay: 0.9999
+  ema_decay_fast: 0.999
+  ema_cpu: false            # v1 offload option: keep EMA in CPU RAM via pinned staging
+  dual_ema: false           # true tracks both 0.999 and 0.9999 and picks whichever evaluates best
+  autoguidance_frac: 0.125  # save early autoguidance checkpoint at ~1/8 of training
+  log_every: 50
+  checkpoint_every: 1000
+  checkpoint_minutes: 20
+  eval_every: 1000
+  score_every: 5000
+  kid_every: 25000
+  keep_checkpoints: 3
+  grad_checkpointing: false
+  compile: false
+  group_shard_reads: false
+  kid_reserve_seconds: 0  # optional minimum time before session cutoff
+  # Optional experiment: first_save 50, preview_every 2500, preview_steps 20
+  first_save: 0           # zero disables the extra early save
+  preview_every: 0        # zero follows eval_every
+  preview_steps: 0        # zero follows sample.steps
+  lr_schedule: hold_cosine  # optional cosine after warmup
+sample:
+  steps: 40
+  guidance: 5.0
+  sampler: euler            # euler | heun
+  guidance_interval: [0.0, 1.0]  # limited-interval CFG: e.g. [0.2, 0.8] (t=1 noise, t=0 data)
+  autoguidance_weight: 0.0  # 0 disables; test 1.5 to 3.0 with early checkpoint
+  best_of: 1                # 1 disables; 4 picks highest SigLIP-ranked image
+session:
+  remaining_seconds: null   # set to the actual budget remaining at launch
+  max_hours: 11             # Kaggle max is 12h; leave 1h total cushion
+  stop_margin_minutes: 30
+storage:
+  scratch_dir: auto
+  backup: auto              # auto (hf -> kaggle -> working) | hf | kaggle | working | none
+  backup_minutes: 0      # every checkpoint, try 30 for the experiment
+  spool_gb: 8
+  remote_gb: 32  # maximum submitted payload per run in this scratch, then pause
+  max_pending: 8192
+  upload_timeout: 300
+  restore_run_id: ""      # explicit data run ID on empty scratch
+  hf_data_repo: ""
+  hf_model_repo: ""
+server:
+  port: 8000
+  request_timeout: 600
+  queue_limit: 4
+  heartbeat_seconds: 8
+  poll_seconds: 15
+  startup_timeout: 900
+  shutdown_grace: 90
+  heartbeat_timeout_seconds: 600
+  max_worker_restarts: 3

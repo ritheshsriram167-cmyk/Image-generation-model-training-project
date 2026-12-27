@@ -1,0 +1,403 @@
+"""Full training checkpoints (keep 3), atomic async saving, weights_only=True RNG serialization."""
+import copy
+import math
+import zipfile
+import os
+import random
+import threading
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import torch
+
+from src.config import check_disk, digest
+
+
+def checkpoints_dir(train_dir: Path) -> Path:
+    d = train_dir / "checkpoints"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def list_checkpoints(train_dir: Path) -> list[Path]:
+    return sorted(checkpoints_dir(train_dir).glob("step-*.pt"), reverse=True)
+
+
+def unwrap_model(net):
+    """Unwrap torch.compile (_orig_mod) or DDP (.module) so state_dict keys are always canonical."""
+    cur = net
+    for _ in range(3):
+        if hasattr(cur, "_orig_mod"):
+            cur = cur._orig_mod
+        elif hasattr(cur, "module"):
+            cur = cur.module
+        else:
+            break
+    return cur
+
+
+def _canonical_state_dict(state_dict: dict[str, Any]) -> dict[str, Any]:
+    out = {}
+    for k, v in state_dict.items():
+        clean_k = k.removeprefix("_orig_mod.").removeprefix("module.").removeprefix("_orig_mod.")
+        out[clean_k] = v.detach().to("cpu", copy=True) if torch.is_tensor(v) else v
+    return out
+
+
+def _cpu_clone(obj: Any) -> Any:
+    if torch.is_tensor(obj):
+        return obj.detach().to("cpu", copy=True)
+    if isinstance(obj, dict):
+        return {k: _cpu_clone(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_cpu_clone(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_cpu_clone(v) for v in obj)
+    return obj
+
+
+def _serialize_py_rng(state: tuple) -> dict[str, Any]:
+    # random.getstate() returns (version, internal_tuple, gauss_next)
+    version, internal, gauss = state
+    return {"version": int(version), "internal": [int(x) for x in internal], "gauss": None if gauss is None else float(gauss)}
+
+
+def _deserialize_py_rng(data: dict[str, Any]) -> tuple:
+    return (int(data["version"]), tuple(int(x) for x in data["internal"]), data.get("gauss"))
+
+
+def _serialize_np_rng(state: tuple) -> dict[str, Any]:
+    # np.random.get_state() returns (algo, uint32_ndarray, pos, has_gauss, cached_gaussian)
+    algo, keys, pos, has_gauss, cached = state
+    return {
+        "algo": str(algo),
+        "keys": torch.from_numpy(np.array(keys, dtype=np.uint32, copy=True)),
+        "pos": int(pos),
+        "has_gauss": int(has_gauss),
+        "cached": float(cached),
+    }
+
+
+def _deserialize_np_rng(data: dict[str, Any]) -> tuple:
+    keys = data["keys"].cpu().numpy().astype(np.uint32, copy=True)
+    return (str(data["algo"]), keys, int(data["pos"]), int(data["has_gauss"]), float(data["cached"]))
+
+
+def capture_rng_states(gen: torch.Generator | None = None) -> dict[str, Any]:
+    """Capture RNG states using pure tensors and JSON primitives for weights_only=True safety."""
+    state: dict[str, Any] = {
+        "python": _serialize_py_rng(random.getstate()),
+        "numpy": _serialize_np_rng(np.random.get_state()),
+        "torch": torch.get_rng_state().cpu().clone(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = [s.cpu().clone() for s in torch.cuda.get_rng_state_all()]
+    if gen is not None:
+        state["gen"] = gen.get_state().cpu().clone()
+    return state
+
+
+def restore_rng_states(state: dict[str, Any] | None, gen: torch.Generator | None = None) -> None:
+    if not state:
+        return
+    try:
+        if "python" in state and isinstance(state["python"], dict):
+            random.setstate(_deserialize_py_rng(state["python"]))
+        elif "python" in state and isinstance(state["python"], tuple):
+            random.setstate(state["python"])
+        if "numpy" in state and isinstance(state["numpy"], dict):
+            np.random.set_state(_deserialize_np_rng(state["numpy"]))
+        elif "numpy" in state and isinstance(state["numpy"], tuple):
+            np.random.set_state(state["numpy"])
+        if "torch" in state:
+            torch.set_rng_state(state["torch"].cpu())
+        if "cuda" in state and torch.cuda.is_available():
+            cuda_states = state["cuda"]
+            if len(cuda_states) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all([s.cpu() for s in cuda_states])
+        if gen is not None and "gen" in state and torch.is_tensor(state["gen"]):
+            gen.set_state(state["gen"].cpu())
+    except Exception as exc:
+        raise ValueError("Invalid RNG state") from exc
+
+
+def snapshot_checkpoint(
+    c: dict,
+    net,
+    ema,
+    optimizer,
+    scaler,
+    scheduler_state: dict,
+    *,
+    step: int,
+    data_pos: int,
+    manifest_hash: str,
+    lr_factor: float = 1.0,
+    gen: torch.Generator | None = None,
+    ema_fast=None,
+) -> dict:
+    base_net = unwrap_model(net)
+    base_ema = unwrap_model(ema)
+    snap = {
+        "model": _canonical_state_dict(base_net.state_dict()),
+        "ema": _canonical_state_dict(base_ema.state_dict()),
+        "optimizer": _cpu_clone(optimizer.state_dict()),
+        "scaler": _cpu_clone(scaler.state_dict()),
+        "schema": 2, "attempts": scheduler_state.get("attempts", step),
+        "scheduler": dict(scheduler_state),
+        "step": int(step),
+        "data_pos": int(data_pos),
+        "rng": capture_rng_states(gen),
+        "model_config_hash": digest(c["model"], 20),
+        "manifest_hash": manifest_hash,
+        "lr_factor": float(lr_factor),
+    }
+    if ema_fast is not None:
+        snap["ema_fast"] = _canonical_state_dict(unwrap_model(ema_fast).state_dict())
+    return snap
+
+
+def write_named_checkpoint(train_dir: Path, name: str, src_path_or_state: Path | dict) -> Path:
+    """Atomically publish last.pt, best.pt, or autoguidance.pt (exempt from step-*.pt pruning)."""
+    import shutil
+    if name not in ("last", "best", "autoguidance"):
+        raise ValueError(f"Unsupported named checkpoint: {name}")
+    ckpt_dir = checkpoints_dir(train_dir)
+    dest = ckpt_dir / f"{name}.pt"
+    tmp = dest.with_suffix(f".{os.getpid()}.{threading.get_ident()}.part")
+    try:
+        if isinstance(src_path_or_state, Path):
+            shutil.copyfile(src_path_or_state, tmp)
+        else:
+            torch.save(src_path_or_state, tmp)
+        with zipfile.ZipFile(tmp) as archive:
+            if archive.testzip() is not None:
+                raise ValueError(f"Corrupted {name}.pt write")
+        with tmp.open("r+b") as stream:
+            os.fsync(stream.fileno())
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return dest
+
+
+def write_checkpoint(
+    c: dict,
+    train_dir: Path,
+    state: dict,
+    backup_cb=None,
+    is_pending_upload: Callable[[Path], bool] | None = None,
+) -> Path:
+    step = int(state["step"])
+    ckpt_dir = checkpoints_dir(train_dir)
+    est_bytes = sum(t.numel() * t.element_size() for t in state["model"].values()) * 5
+    check_disk(c, ckpt_dir, extra_gb=est_bytes / 2**30)
+    dest = ckpt_dir / f"step-{step:09d}.pt"
+    tmp = dest.with_suffix(f".{os.getpid()}.{threading.get_ident()}.part")
+    try:
+        torch.save(state, tmp)
+        with zipfile.ZipFile(tmp) as archive:
+            if archive.testzip() is not None:
+                raise ValueError("Corrupted checkpoint write")
+        # Prove the file can be read by the restricted loader before publish/prune.
+        loaded = torch.load(tmp, weights_only=True, map_location="cpu", mmap=True)
+        if loaded["step"] != step or loaded["manifest_hash"] != state["manifest_hash"]:
+            raise ValueError("Checkpoint readback mismatch")
+        del loaded
+        with tmp.open("r+b") as stream:
+            os.fsync(stream.fileno())
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    if backup_cb:
+        backup_cb(dest, step)
+    keep = max(1, int(c["train"]["keep_checkpoints"]))
+    current = []
+    for candidate in list_checkpoints(train_dir):
+        if candidate == dest:
+            current.append(candidate)
+            continue
+        try:
+            prior = torch.load(candidate, weights_only=True, map_location="cpu", mmap=True)
+            if (prior.get("manifest_hash") == state["manifest_hash"]
+                    and prior.get("model_config_hash") == state["model_config_hash"]
+                    and prior.get("scheduler",{}).get("topology") == state["scheduler"].get("topology")
+                    and 0 <= prior["step"] < step and candidate.stem == f"step-{prior['step']:09d}"):
+                current.append(candidate)
+            del prior
+        except Exception as exc:
+            print(f"Preserving unrecognized checkpoint {candidate.name}: {exc}",flush=True)
+    for old in current[keep:]:
+        if is_pending_upload is not None and is_pending_upload(old):
+            continue
+        old.unlink(missing_ok=True)
+    write_named_checkpoint(train_dir, "last", dest)
+    print(f"Checkpoint saved: {dest.name}", flush=True)
+    return dest
+
+
+def _validate_adamw_opt(opt: dict, params: list, state: dict, optimizer=None) -> None:
+    ids = [i for g in opt["param_groups"] for i in g["params"]]
+    if len(ids) != len(params) or len(set(ids)) != len(ids) or not set(opt["state"]).issubset(ids):
+        raise ValueError("Invalid optimizer layout")
+    if state["step"] and state["scheduler"].get("topology") and set(ids) != set(opt["state"]):
+        raise ValueError("Missing optimizer moments")
+    if optimizer is not None and [len(g["params"]) for g in opt["param_groups"]] != [len(g["params"]) for g in optimizer.param_groups]:
+        raise ValueError("Optimizer groups changed")
+    for g in opt["param_groups"]:
+        if not (0 < g["lr"] < math.inf and 0 < g["eps"] < math.inf and len(g["betas"]) == 2
+                and all(0 <= b < 1 for b in g["betas"]) and 0 <= g["weight_decay"] < math.inf):
+            raise ValueError("Invalid optimizer hyperparameters")
+    for idx, p in zip(ids, params):
+        if idx in opt["state"]:
+            moments = opt["state"][idx]
+            for name in ("exp_avg", "exp_avg_sq"):
+                if moments[name].shape != p.shape or not torch.isfinite(moments[name]).all():
+                    raise ValueError("Invalid optimizer moments")
+            if not 0 <= float(moments["step"]) < math.inf or (moments["exp_avg_sq"] < 0).any():
+                raise ValueError("Invalid optimizer step")
+
+
+def _validate_state(state, net, optimizer, scaler):
+    if not isinstance(state, dict) or state.get("schema",1) not in (1,2):
+        raise ValueError("Unknown checkpoint schema")
+    if not {"model","ema","optimizer","scaler","step","data_pos","rng","manifest_hash","model_config_hash","scheduler"} <= state.keys():
+        raise ValueError("Missing checkpoint fields")
+    for k in ("step","data_pos","attempts"):
+        v = state.get(k,state["step"])
+        if type(v) is not int or v < 0:
+            raise ValueError("Invalid progress")
+    if state.get("attempts",state["step"]) < state["step"] or not isinstance(state["scheduler"],dict):
+        raise ValueError("Invalid schedule")
+    if not 0 < float(state.get("lr_factor",1)) < math.inf:
+        raise ValueError("Invalid learning rate")
+    scheduler = state["scheduler"]
+    if scheduler.get("topology") is not None:
+        topo = scheduler["topology"]
+        if (scheduler.get("noise_schema") != 1 or state.get("attempts") != scheduler.get("attempts")
+                or type(scheduler.get("horizon")) is not int or scheduler["horizon"] < state["step"]
+                or any(type(topo.get(k)) is not int or topo[k] < 1 for k in ("world","batch","accum"))
+                or topo.get("effective") != topo["world"] * topo["batch"] * topo["accum"]):
+            raise ValueError("Inconsistent resume metadata")
+    expected = net.state_dict()
+    for part in ("model", "ema") + (("ema_fast",) if "ema_fast" in state else ()):
+        weights = _canonical_state_dict(state[part])
+        if weights.keys() != expected.keys() or len(weights) != len(state[part]):
+            raise ValueError("State keys mismatch")
+        for k,v in weights.items():
+            if v.shape != expected[k].shape or v.dtype != expected[k].dtype or not torch.isfinite(v).all():
+                raise ValueError(f"Invalid tensor {part}.{k}")
+        state[part] = weights
+    opt = state["optimizer"]
+    if isinstance(opt, dict) and opt.get("kind") == "combined_muon_adamw":
+        if optimizer is not None and not hasattr(optimizer, "muon"):
+            raise ValueError("Checkpoint uses Muon+AdamW; switch train.optimizer to muon.")
+        if optimizer is not None:
+            _validate_adamw_opt(opt["adamw"], list(optimizer.adamw.param_groups[0]["params"]), state, optimizer.adamw)
+            muon_opt = opt["muon"]
+            muon_params = [p for g in optimizer.muon.param_groups for p in g["params"]]
+            ids = [i for g in muon_opt["param_groups"] for i in g["params"]]
+            if len(ids) != len(muon_params):
+                raise ValueError("Invalid Muon optimizer layout")
+            for idx, p in zip(ids, muon_params):
+                if idx in muon_opt["state"] and "momentum_buffer" in muon_opt["state"][idx]:
+                    buf = muon_opt["state"][idx]["momentum_buffer"]
+                    if buf.shape != p.shape or not torch.isfinite(buf).all():
+                        raise ValueError("Invalid Muon momentum buffer")
+    else:
+        if optimizer is not None and hasattr(optimizer, "muon"):
+            raise ValueError("Checkpoint uses AdamW; switch train.optimizer to adamw.")
+        _validate_adamw_opt(opt, list(net.parameters()), state, optimizer)
+    if scaler is not None:
+        copy.deepcopy(scaler).load_state_dict(state["scaler"])
+    rng = state["rng"]
+    random.Random().setstate(_deserialize_py_rng(rng["python"]))
+    np.random.RandomState().set_state(_deserialize_np_rng(rng["numpy"]))
+    torch.Generator().set_state(rng["torch"])
+    if "gen" in rng and not state["scheduler"].get("noise_schema"):
+        torch.Generator(device=next(net.parameters()).device).set_state(rng["gen"])
+
+
+def load_checkpoint(
+    c: dict,
+    train_dir: Path,
+    net,
+    ema,
+    optimizer,
+    scaler,
+    manifest_hash: str,
+    *,
+    force: bool = False,
+    path: Path | None = None,
+    gen: torch.Generator | None = None,
+    topology: dict | None = None,
+    ema_fast=None,
+    allow_extend_horizon: bool = False,
+) -> dict:
+    failures = []
+    candidates = [path] if path is not None else list_checkpoints(train_dir)
+    if path is None and not candidates:
+        last_pt = checkpoints_dir(train_dir) / "last.pt"
+        if last_pt.is_file():
+            candidates = [last_pt]
+    expected_model_hash = digest(c["model"], 20)
+    base_net = unwrap_model(net)
+    base_ema = unwrap_model(ema) if ema is not None else None
+    base_ema_fast = unwrap_model(ema_fast) if ema_fast is not None else None
+    for file in candidates:
+        if file is None or not file.is_file():
+            continue
+        try:
+            with zipfile.ZipFile(file) as archive:
+                if archive.testzip() is not None:
+                    raise ValueError("Checkpoint checksum error")
+            state = torch.load(file, weights_only=True, map_location="cpu")
+            if path is None and file.name.startswith("step-") and file.stem != f"step-{state['step']:09d}":
+                raise ValueError("Checkpoint filename and saved step disagree")
+            if state["model_config_hash"] != expected_model_hash:
+                raise ValueError("Model config changed since the last checkpoint")
+            if not force and state["manifest_hash"] != manifest_hash:
+                raise ValueError("Dataset manifest changed since the last checkpoint")
+            _validate_state(state,base_net,optimizer,scaler)
+            if topology:
+                old = state["scheduler"].get("topology")
+                if old and any(old.get(k) != topology[k] for k in ("world","accum","recipe")):
+                    raise ValueError("Training topology or recipe changed. Start a new run.")
+                if old and old["batch"] != topology["batch"] and not (
+                        topology.get("oom") and topology["batch"] < old["batch"]):
+                    raise ValueError("Effective batch changed. Restore the original batch.")
+                if not old and topology["world"] > 1:
+                    raise ValueError("Cannot exactly resume legacy distributed RNG")
+                if not allow_extend_horizon and old and state["scheduler"].get("horizon",state["step"]) > c["train"]["total_steps"]:
+                    raise ValueError("Refusing to shorten the saved training horizon")
+                if not allow_extend_horizon and state["step"] > c["train"]["total_steps"]:
+                    raise ValueError("Checkpoint beyond requested horizon")
+        except Exception as exc:
+            failures.append(f"{file.name}: {exc}")
+            print(f"Skipping invalid checkpoint {failures[-1]}", flush=True)
+            continue
+        base_net.load_state_dict(state["model"])
+        if base_ema is not None:
+            base_ema.load_state_dict(state["ema"])
+        if base_ema_fast is not None and "ema_fast" in state:
+            base_ema_fast.load_state_dict(state["ema_fast"])
+        if optimizer is not None:
+            optimizer.load_state_dict(state["optimizer"])
+        if scaler is not None:
+            scaler.load_state_dict(state["scaler"])
+        if optimizer is not None or gen is not None:
+            restore_rng_states(state.get("rng"), gen=None if state["scheduler"].get("noise_schema") else gen)
+        return {
+            "attempts": state.get("attempts",state["step"]),
+            "step": int(state.get("step", 0)),
+            "data_pos": int(state.get("data_pos", 0)),
+            "lr_factor": float(state.get("lr_factor", 1.0)),
+            "scheduler": state.get("scheduler", {}),
+            "path": file,
+        }
+    if candidates:
+        raise ValueError("No valid compatible checkpoint. " + " | ".join(failures))
+    return {"attempts": 0, "step": 0, "data_pos": 0, "lr_factor": 1.0, "scheduler": {}, "path": None}

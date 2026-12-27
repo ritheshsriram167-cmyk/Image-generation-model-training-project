@@ -1,0 +1,215 @@
+"""Atomic work-unit queue and memory-mapped packed safetensors shards."""
+import os
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+
+from src.config import read_json, write_json
+
+
+def unit_dirs(run_dir: Path) -> tuple[Path, Path, Path, Path]:
+    base = run_dir / "units"
+    pending, claimed, done = base / "pending", base / "claimed", base / "done"
+    shards = run_dir / "shards"
+    for p in (pending, claimed, done, shards):
+        p.mkdir(parents=True, exist_ok=True)
+    return pending, claimed, done, shards
+
+
+def write_work_unit(run_dir: Path, unit_id: str, items: list[dict], *, is_hf_temp: bool = False) -> Path:
+    pending, _, _, _ = unit_dirs(run_dir)
+    payload = {"unit_id": unit_id, "items": items, "hf_temp": is_hf_temp, "created_at": time.time()}
+    path = pending / f"{unit_id}.json"
+    # The ledger survives claiming and completion, including a lost .done marker.
+    write_json(run_dir / "units" / "expected" / path.name, payload)
+    write_json(path, payload)
+    return path
+
+
+def claim_work_unit(run_dir: Path, worker_id: str) -> dict | None:
+    """Atomically move one pending unit into claimed/ so no two workers process the same unit."""
+    pending, claimed, done, _ = unit_dirs(run_dir)
+    for src in sorted(pending.glob("*.json")):
+        unit_id = src.stem
+        if (done / f"{unit_id}.done").is_file():
+            src.unlink(missing_ok=True)
+            continue
+        dst = claimed / src.name
+        try:
+            src.rename(dst)
+        except FileNotFoundError:
+            continue
+        data = read_json(dst)
+        if not isinstance(data, dict):
+            raise ValueError(f"Unreadable work unit {unit_id}")
+        data["worker_id"] = worker_id
+        data["attempt"] = os.getenv("LAB_WORKER_ATTEMPT")
+        data["claimed_at"] = time.time()
+        data["pid"] = os.getpid()
+        write_json(dst, data)
+        return data
+    return None
+
+
+def release_incomplete_claims(run_dir: Path) -> int:
+    """Return claimed units without a .done marker back to pending/ for crash recovery."""
+    pending, claimed, done, _ = unit_dirs(run_dir)
+    requeued = 0
+    for file in sorted(claimed.glob("*.json")):
+        unit_id = file.stem
+        if (done / f"{unit_id}.done").is_file():
+            file.unlink(missing_ok=True)
+            continue
+        target = pending / file.name
+        try:
+            file.rename(target)
+            requeued += 1
+        except FileNotFoundError:
+            if not target.exists() and not (done / f"{unit_id}.done").is_file():
+                raise
+    return requeued
+
+
+def mark_unit_done(run_dir: Path, unit_id: str, summary: dict) -> Path:
+    _, claimed, done, _ = unit_dirs(run_dir)
+    marker = done / f"{unit_id}.done"
+    write_json(marker, summary)
+    (claimed / f"{unit_id}.json").unlink(missing_ok=True)
+    return marker
+
+
+def pack_embeddings(seqs: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack variable-length real-token embeddings into contiguous FP16 tensor + int64 offsets."""
+    if not seqs:
+        return torch.empty((0, 0), dtype=torch.float16), torch.zeros((1,), dtype=torch.int64)
+    dim = seqs[0].shape[-1]
+    offsets = [0]
+    packed_parts = []
+    for s in seqs:
+        if not torch.isfinite(s).all():
+            raise ValueError("Non-finite text embedding detected before packing.")
+        t = s.detach().cpu().to(torch.float16).contiguous()
+        if t.ndim != 2 or t.shape[1] != dim or t.shape[0] < 1:
+            raise ValueError(f"Invalid text embedding shape: {tuple(t.shape)}")
+        packed_parts.append(t)
+        offsets.append(offsets[-1] + t.shape[0])
+    return torch.cat(packed_parts, dim=0).contiguous(), torch.tensor(offsets, dtype=torch.int64)
+
+
+def save_shard(
+    run_dir: Path,
+    unit_id: str,
+    tensors: dict[str, torch.Tensor],
+    meta_rows: list[dict],
+) -> tuple[Path, Path]:
+    """Atomically write shard tensors (.safetensors) and metadata (.meta.json)."""
+    _, _, _, shards = unit_dirs(run_dir)
+    shard_path = shards / f"{unit_id}.safetensors"
+    meta_path = shards / f"{unit_id}.meta.json"
+    if tensors:
+        for key in ("mean", "logvar", "flip_mean", "flip_logvar", "dino_patch", "dino_cls"):
+            if key in tensors and not torch.isfinite(tensors[key]).all():
+                raise ValueError(f"Non-finite values in shard tensor '{key}'")
+        tmp_tensor = shard_path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.part")
+        try:
+            save_file({k: v.contiguous() for k, v in tensors.items()}, tmp_tensor)
+            tmp_tensor.replace(shard_path)
+        except BaseException:
+            tmp_tensor.unlink(missing_ok=True)
+            raise
+    write_json(meta_path, meta_rows)
+    return shard_path, meta_path
+
+
+def save_empty_embedding(run_dir: Path, emb: torch.Tensor) -> Path:
+    dest = run_dir / "empty_text.safetensors"
+    if dest.is_file():
+        return dest
+    if not torch.isfinite(emb).all():
+        raise ValueError("Non-finite empty caption embedding.")
+    tmp = dest.with_suffix(f".{os.getpid()}.{threading.get_ident()}.part")
+    try:
+        save_file({"emb": emb.detach().cpu().to(torch.float16).contiguous()}, tmp)
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return dest
+
+
+def load_empty_embedding(run_dir: Path) -> torch.Tensor:
+    return load_file(run_dir / "empty_text.safetensors")["emb"]
+
+
+class ShardStore:
+    """Memory-mapped read-only accessor across verified shards with true LRU handle/offset caches."""
+
+    def __init__(self, run_dir: Path, manifest: dict, *, max_open: int = 64):
+        self.run_dir = run_dir
+        self.manifest = manifest
+        self.shard_files = {name: run_dir / "shards" / name for name in manifest["shards"]}
+        self.empty_emb = load_empty_embedding(run_dir)
+        self._handles: OrderedDict[str, Any] = OrderedDict()
+        self._offset_cache: OrderedDict[str, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
+        self._max_open = max(1, max_open)
+
+    def _open(self, shard_name: str):
+        handle = self._handles.get(shard_name)
+        if handle is not None:
+            self._handles.move_to_end(shard_name)
+            return handle
+        handle = safe_open(str(self.shard_files[shard_name]), framework="pt", device="cpu")
+        self._handles[shard_name] = handle
+        while len(self._handles) > self._max_open:
+            self._handles.popitem(last=False)
+        return handle
+
+    def _offsets(self, shard_name: str) -> tuple[torch.Tensor, torch.Tensor]:
+        cached = self._offset_cache.get(shard_name)
+        if cached is not None:
+            self._offset_cache.move_to_end(shard_name)
+            return cached
+        f = self._open(shard_name)
+        pair = (f.get_tensor("det_off"), f.get_tensor("short_off"))
+        self._offset_cache[shard_name] = pair
+        while len(self._offset_cache) > 256:
+            self._offset_cache.popitem(last=False)
+        return pair
+
+    def has_flips(self, shard_name: str) -> bool:
+        return "flip_mean" in self._open(shard_name).keys()
+
+    def has_dino(self, shard_name: str) -> bool:
+        return "dino_patch" in self._open(shard_name).keys()
+
+    def get_item(self, shard_name: str, row: int, *, use_short: bool = False, flipped: bool = False, with_dino: bool = False) -> dict:
+        f = self._open(shard_name)
+        det_off, short_off = self._offsets(shard_name)
+        if flipped and "flip_mean" in f.keys():
+            mean = f.get_slice("flip_mean")[row]
+            logvar = f.get_slice("flip_logvar")[row]
+        else:
+            mean = f.get_slice("mean")[row]
+            logvar = f.get_slice("logvar")[row]
+        if use_short:
+            s0, s1 = int(short_off[row]), int(short_off[row + 1])
+            emb = f.get_slice("short_emb")[s0:s1]
+        else:
+            s0, s1 = int(det_off[row]), int(det_off[row + 1])
+            emb = f.get_slice("det_emb")[s0:s1]
+        out = {"mean": mean, "logvar": logvar, "emb": emb}
+        if with_dino and "dino_patch" in f.keys():
+            out["dino_patch"] = f.get_slice("dino_patch")[row]
+            if "dino_cls" in f.keys():
+                out["dino_cls"] = f.get_slice("dino_cls")[row]
+        return out
+
+    def close(self) -> None:
+        self._handles.clear()
+        self._offset_cache.clear()

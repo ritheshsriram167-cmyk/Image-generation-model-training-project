@@ -1,153 +1,144 @@
-"""Kaggle entry point. Heavy imports happen after environment setup."""
+"""Single entry point for Image Training Lab v2 (--tiny, --headless, --tunnel, --compare-beams, --bench-ngram)."""
 import argparse
-import shutil
+import os
+from filelock import FileLock
+from src.config import read_json
+import threading
 from pathlib import Path
 
-from src.core import config, read, run_dir, setup, temp, workspace
+import uvicorn
 
-
-def preflight(c: dict) -> None:
-    import torch
-    import torchvision
-    from diffusers import AutoencoderKL
-    from transformers import Florence2ForConditionalGeneration, T5EncoderModel, SiglipModel
-    print("PyTorch", torch.__version__, "torchvision", torchvision.__version__, "CUDA", torch.version.cuda)
-    for i in range(torch.cuda.device_count()):
-        props = torch.cuda.get_device_properties(i)
-        print(f"GPU {i}: {props.name}, {props.total_memory/2**30:.1f} GiB")
-    for folder in (temp(c), Path(c["paths"]["output"])):
-        print(f"{folder} has {shutil.disk_usage(folder).free/2**30:.1f} GiB free")
-    if torch.cuda.device_count() < c["train"]["gpus"] or not torch.distributed.is_nccl_available():
-        raise SystemExit("Select GPU T4 x2 and restart the Kaggle session.")
-    if tuple(int(s) for s in torch.__version__.split(".")[:2]) < (2, 6):
-        raise SystemExit("Use a current Kaggle GPU notebook image with PyTorch >= 2.6.")
-
-
-def worker(c: dict, action: str) -> None:
-    job = read(temp(c) / "worker-selection.json")
-    ids = job["ids"]
-    if job.get("subset"):
-        c["data"]["subset"] = job["subset"]
-    if action == "prepare":
-        from src.data.prepare import prepare
-        prepare(c, ids)
-    elif action == "train":
-        from src.train.engine import launch
-        launch(c, ids)
-    elif action == "backup":
-        from src.train.backup import retry
-        if not c["backup"].get("active"):
-            raise RuntimeError("Kaggle backup is disabled.")
-        retry(run_dir(c, ids))
-    elif action == "generate":
-        import torch
-        from src.model.dit import DiT
-        from src.train.batches import Text
-        from src.train.evaluate import Evaluation
-        from src.train.storage import checkpoints
-        run = run_dir(c, ids)
-        files = checkpoints(run)
-        if not files:
-            raise RuntimeError("No checkpoint found for generation. Train and save a checkpoint first.")
-        net = DiT(**c["network"])
-        loaded = False
-        for ckpt in files:
-            try:
-                net.load_state_dict(torch.load(ckpt, weights_only=True, map_location="cpu")["ema"])
-                loaded = True
-                break
-            except Exception as exc:
-                print(f"Skipping unreadable checkpoint {ckpt.name}: {exc}", flush=True)
-        if not loaded:
-            raise RuntimeError("No readable checkpoint found for generation.")
-        torch.backends.cuda.enable_flash_sdp(False)
-        Evaluation(c, Text(c, torch.device("cuda"))).serve(net.eval().requires_grad_(False).cuda(), run)
+from src.config import load_config, resolve_scratch, setup_runtime
+from src.control.controller import Controller
+from src.server.api import create_app
+from src.server.auth import make_access_token, start_tunnel
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("command", nargs="?", default="ui",
-                   choices=["ui", "list", "check", "all", "prepare", "train", "sample", "_worker"])
-    p.add_argument("--dataset", action="append", default=[], help="Repeat for multiple input paths or HF IDs")
-    p.add_argument("--profile", default="full", choices=["full", "lean", "smoke", "overfit"])
-    p.add_argument("--tunnel", action="store_true", help="Opt in to a temporary Cloudflare link")
-    p.add_argument("--action", help=argparse.SUPPRESS)
-    p.add_argument("--weights", type=Path)
-    p.add_argument("--prompt")
-    p.add_argument("--seed", type=int)
-    p.add_argument("--guidance", type=float)
-    p.add_argument("--steps", type=int)
-    a = p.parse_args()
-    c = config(a.profile)
-    setup(c)
-    from filelock import FileLock, Timeout
-    from src.data.sources import discover, source
-    from src.server.jobs import foreground
-    root = Path(c["paths"]["input"])
-    if a.command == "_worker":
-        import os
-        from contextlib import nullcontext
-        lock = FileLock(str(temp(c) / "worker.lock"), timeout=0) if int(os.getenv("LOCAL_RANK", "0")) == 0 else nullcontext()
-        with lock:
-            worker(c, a.action)
+    p = argparse.ArgumentParser(description="Image Training Lab v2")
+    p.add_argument("command", nargs="?", default="serve", choices=["serve", "_train_worker", "_prep_worker"])
+    p.add_argument("--config", type=Path, default=None, help="Path to YAML config file")
+    p.add_argument("--tiny", action="store_true", help="Run with tiny CPU stand-in models")
+    p.add_argument("--headless", action="store_true", help="Prepare and train without starting web UI")
+    p.add_argument("--tunnel", action="store_true", help="Open an authenticated Cloudflare Quick Tunnel")
+    p.add_argument("--dataset", action="append", default=[], help="Dataset folder, ZIP, or HF ID (repeatable)")
+    p.add_argument("--port", type=int, default=None, help="Server port (default from config)")
+    p.add_argument("--force", action="store_true", help="Allow only a dataset manifest mismatch on explicit resume")
+    p.add_argument("--compare-beams", action="store_true", help="Compare greedy vs beam captioning on 200 images")
+    p.add_argument("--bench-ngram", action="store_true", help="Also compare no_repeat_ngram_size=4 vs 0")
+    p.add_argument("--diagnose", action="store_true", help="Run QUALITY_PROMPT.md §1 diagnostics and save image grids")
+    p.add_argument("--cycles", default=None, help="Training cycles (positive int or 'max')")
+    p.add_argument("--out-dir", type=Path, default=None, help="Output folder for --diagnose images/report")
+    p.add_argument("--data-dir", type=Path, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--train-dir", type=Path, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--gpu", type=int, default=None, help=argparse.SUPPRESS)
+    args = p.parse_args()
+
+    overrides = {}
+    if args.dataset:
+        overrides.setdefault("data", {})["sources"] = args.dataset
+    if args.port is not None:
+        overrides.setdefault("server", {})["port"] = args.port
+    if args.cycles is not None:
+        overrides.setdefault("train", {})["cycles"] = "max" if args.cycles == "max" else int(args.cycles)
+    c = load_config(args.config, tiny=args.tiny, overrides=overrides or None)
+    setup_runtime(c)
+
+    if args.command in ("_prep_worker","_train_worker"):
+        scratch = resolve_scratch(c)
+        ident = f"{args.command}-{args.gpu}-{os.environ.get('LOCAL_RANK',0)}"
+        with FileLock(str(scratch/f"child-{ident}.lock"),timeout=0):
+            if c.get("supervised") and read_json(scratch/"owner.json",{}).get("attempt") != c["attempt"]:
+                raise SystemExit("Worker belongs to a stale attempt")
+            if c.get("supervised"):
+                os.environ["LAB_WORKER_ATTEMPT"] = c["attempt"]
+            if args.command == "_prep_worker":
+                from src.data.worker import run_worker
+                run_worker(c,args.data_dir,gpu_index=args.gpu)
+            else:
+                from src.train.train import launch_ddp
+                launch_ddp(c,args.data_dir,args.train_dir,force=args.force)
         return
-    if a.command == "list":
-        print(*discover(root), sep="\n")
+
+    if args.diagnose:
+        from src.train.diagnose import format_table, run_diagnosis
+        ctrl = Controller(c)
+        st = ctrl.state.get()
+        data_dir = args.data_dir or ctrl._data_dir(st)
+        train_dir = args.train_dir or ctrl._train_dir(st)
+        if not data_dir:
+            raise SystemExit("No prepared dataset found to diagnose.")
+        out_dir = args.out_dir or (resolve_scratch(c) / "diagnosis")
+        rep = run_diagnosis(c, data_dir, train_dir, out_dir, overfit_steps=20 if c.get("tiny") else 80)
+        print(format_table(rep), flush=True)
+        print(f"Saved diagnostic images & JSON to: {out_dir}", flush=True)
         return
+
+    if args.compare_beams or args.bench_ngram:
+        from src.data.worker import compare_beams
+        ctrl = Controller(c)
+        data_dir = args.data_dir or ctrl._data_dir()
+        if not data_dir:
+            raise SystemExit("No prepared dataset found to compare beams.")
+        print(compare_beams(c, data_dir, limit=200, bench_ngram=bool(args.bench_ngram)), flush=True)
+        return
+
+    if args.headless:
+        c["requested_force"] = args.force
+        c["requested_sources"] = sorted(set(args.dataset or c["data"]["sources"]))
+        ctrl = Controller(c)
+        try:
+            ctrl.start_background_services()
+            st = ctrl.state.get()
+            datasets = c["requested_sources"] or st.get("datasets")
+            if not datasets:
+                raise SystemExit("Provide at least one --dataset in --headless mode.")
+            stage = st.get("stage", "not_started")
+            # Respect auto-resumed jobs and skip straight to training when data manifest is already ready.
+            data_dir = ctrl._data_dir(st)
+            has_manifest = bool(data_dir and (data_dir / "manifest.json").is_file())
+            if not ctrl.is_busy() and not getattr(ctrl,"resumed_on_startup",False):
+                same = sorted(set(st.get("datasets",[]))) == sorted(set(datasets))
+                if not same:
+                    ctrl.start_prepare(datasets,train_when_ready=True,force=args.force)
+                elif stage in ("ready","finished") or (stage in ("stopped","failed") and has_manifest):
+                    ctrl.start_train(datasets, force=args.force)
+                elif stage in ("not_started", "stopped", "failed"):
+                    ctrl.start_prepare(datasets, train_when_ready=True, selection=st.get("subset_id"), force=args.force)
+            while True:
+                st = ctrl.state.get()
+                if st["stage"] in ("finished", "failed", "stopped") and not ctrl.is_busy():
+                    if st["stage"] == "finished" and sorted(set(st.get("datasets",[]))) != sorted(set(datasets)):
+                        raise RuntimeError("Completed run differs from requested dataset")
+                    print(f"Headless run ended with stage={st['stage']} error={st.get('error')}", flush=True)
+                    raise SystemExit(0 if st["stage"] == "finished" else 1)
+                if st["stage"] == "ready" and not ctrl.is_busy() and ctrl.state.get()["stage"] == "ready":
+                    raise RuntimeError("Preparation ended without starting training. Check the stop request and session budget.")
+                threading.Event().wait(.25)
+        finally:
+            ctrl.shutdown()
+
+    token = make_access_token()
+    port = int(c["server"]["port"])
+    url = f"http://127.0.0.1:{port}"
+    app = create_app(c, token, secure=args.tunnel)
+    stop_event = threading.Event()
+    tunnel_thread = None
+    if args.tunnel:
+        tunnel_thread = threading.Thread(
+            target=start_tunnel,
+            args=(resolve_scratch(c), url, token, stop_event),
+            daemon=True,
+        )
+        tunnel_thread.start()
+    else:
+        print(f"Local lab link: {url}/?token={token}", flush=True)
     try:
-        lock = FileLock(str(temp(c) / "controller.lock"), timeout=0)
-        lock.acquire()
-    except Timeout:
-        p.error("Another controller is running. Stop it before starting a second job.")
-    try:
-        preflight(c)
-        if a.command == "check":
-            return
-        if a.command == "ui":
-            from src.server.serve import serve
-            for name in a.dataset:
-                source(name, root)
-            c["server"]["inputs"] = sorted(set(a.dataset))
-            serve(c, a.tunnel)
-        elif a.command == "sample":
-            if not a.weights or not a.prompt:
-                p.error("sample requires --weights and --prompt")
-            import torch
-            from src.train.storage import load_export
-            from src.train.batches import Text
-            from src.train.evaluate import Evaluation
-            torch.backends.cuda.enable_flash_sdp(False)
-            model = load_export(c, a.weights).cuda()
-            evaluator = Evaluation(c, Text(c, torch.device("cuda")))
-            e = c["eval"]
-            image = evaluator.generate(model, [a.prompt], e["seed"] if a.seed is None else a.seed,
-                                       a.steps or e["steps"], e["guidance"] if a.guidance is None else a.guidance)
-            dest = temp(c) / "sample.png"
-            image[0].save(dest)
-            print(dest)
-        else:
-            ids = sorted(set(a.dataset))
-            if not ids:
-                p.error("Use list, then supply --dataset for each selected source.")
-            for name in ids:
-                source(name, root)
-            for phase in (["prepare", "train"] if a.command == "all" else [a.command]):
-                foreground(c, ids, phase)
-                if phase == "prepare":
-                    state = read(workspace(c, ids) / "status.json")
-                    print("Prepared", state["counts"], flush=True)
-                elif a.profile == "smoke":
-                    run = run_dir(c, ids)
-                    stats = read(run / "stats.json")
-                    sample = read(run / "samples.json", {})
-                    if stats["step"] == c["train"]["steps"]:
-                        if (not sample.get("samples") or sample["step"] != stats["step"]
-                                or not list(run.glob("step-*.pt"))
-                                or not (Path(c["paths"]["output"]) / "image-lab.safetensors").is_file()):
-                            raise RuntimeError("Smoke test incomplete. Check the sample and checkpoint logs.")
-                        print("Smoke run verified. Checkpoint, EMA export and samples found.")
+        uvicorn.run(app, host="127.0.0.1", port=port, access_log=False)
     finally:
-        lock.release()
+        stop_event.set()
+        if tunnel_thread is not None:
+            tunnel_thread.join(timeout=8)
 
 
 if __name__ == "__main__":

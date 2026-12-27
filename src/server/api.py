@@ -1,0 +1,233 @@
+"""JSON-only FastAPI backend implementing MASTER_PROMPT (2).md §10 plus seeded subset confirmation."""
+import asyncio
+import copy
+from contextlib import asynccontextmanager
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from src.config import ROOT, read_json, resolve_input_root
+from src.control.backup import scrub
+from src.control.controller import Controller
+from src.data.catalog import discover_inputs
+from src.server.auth import SESSION_COOKIE, install_auth_middleware
+
+
+class AddDatasetBody(BaseModel):
+    id: str = Field(min_length=1, max_length=1024)
+
+
+class ConfirmBody(BaseModel):
+    datasets: list[str] = Field(min_length=1, max_length=100)
+    mode: Literal["count", "percent", "all"]
+    value: int = Field(ge=1, strict=True)
+    versions: dict[str, str]
+
+
+class PrepareStartBody(BaseModel):
+    datasets: list[str] = Field(min_length=1, max_length=100)
+    train_when_ready: bool = False
+    selection: str | None = None
+
+
+class TrainStartBody(BaseModel):
+    datasets: list[str] = Field(min_length=1, max_length=100)
+    force: bool = False
+    selection: str | None = None
+    cycles: int | Literal["max"] | None = None
+    add_cycles: int | None = Field(default=None, ge=1)
+
+
+class GenerateBody(BaseModel):
+    request_id: str | None = Field(default=None,pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    prompt: str = Field(min_length=1, max_length=1000)
+    steps: int = Field(default=40, ge=1, le=100)
+    cfg: float = Field(default=5.0, ge=0.0, le=20.0, allow_inf_nan=False)
+    seed: int = Field(default=42, ge=0, le=2**53 - 1)
+    sampler: Literal["euler", "heun"] | None = None
+    guidance_interval: list[float] | None = None
+    autoguidance_weight: float | None = Field(default=None, ge=0.0, le=10.0, allow_inf_nan=False)
+    best_of: int = Field(default=1, ge=1, le=8)
+
+
+def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
+    cfg = copy.deepcopy(c)
+    ctrl = Controller(cfg)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            await asyncio.to_thread(ctrl.start_background_services)
+            yield
+        finally:
+            await asyncio.to_thread(ctrl.shutdown)
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    install_auth_middleware(app, token, secure=secure)
+
+    # Guarantee every error response carries both "error" (v2) and "detail" (v1 UI) with secrets scrubbed.
+    @app.exception_handler(HTTPException)
+    async def _http_err(_req: Request, exc: HTTPException):
+        msg = scrub(str(exc.detail))
+        return JSONResponse({"error": msg, "detail": msg}, status_code=exc.status_code)
+
+    @app.exception_handler(RequestValidationError)
+    async def _val_err(_req: Request, exc: RequestValidationError):
+        msg = f"Invalid request: {scrub(str(exc.errors()[0].get('msg', 'bad input')))}"
+        return JSONResponse({"error": msg, "detail": msg}, status_code=422)
+
+    @app.exception_handler(Exception)
+    async def _unhandled(_req: Request, exc: Exception):
+        msg = f"{type(exc).__name__}: {scrub(str(exc))}"
+        return JSONResponse({"error": msg, "detail": msg}, status_code=500)
+
+    def _sid(req: Request) -> str:
+        return req.cookies.get(SESSION_COOKIE, "default")
+
+    def _discover():
+        return discover_inputs(resolve_input_root(cfg))
+
+    @app.get("/")
+    async def home():
+        return FileResponse(ROOT / "web/index.html")
+
+    @app.get("/api/status")
+    async def status(req: Request, cursor: int | None = None, seen: str | None = None, charts: str | None = None):
+        return await asyncio.to_thread(ctrl.status, _sid(req), cursor=cursor, seen=seen, charts=charts)
+
+    @app.get("/api/history")
+    async def history(after: int = -1):
+        st = ctrl.state.get()
+        tr = st.get("train_run_id")
+        if not tr:
+            return {"step": [], "loss": [], "clip": [], "val": [], "kid": []}
+        path = ctrl.scratch / "runs" / tr / "eval" / "history.json"
+        data = await asyncio.to_thread(ctrl._cached,path)
+        if not data:
+            return {"step":[],"loss":[],"clip":[],"val":[],"kid":[]}
+        start = next((i for i,s in enumerate(data["step"]) if s>after),len(data["step"]))
+        return {k:v[start:] for k,v in data.items()}
+
+    @app.get("/api/datasets")
+    async def datasets():
+        return await asyncio.to_thread(lambda: ctrl.catalog.schedule(ctrl.dataset_names(discover_fn=_discover)))
+
+    @app.post("/api/datasets/refresh")
+    async def refresh_datasets():
+        if ctrl.is_busy():
+            raise HTTPException(409, "Stop the active job before rescanning inputs.")
+        return await asyncio.to_thread(lambda: ctrl.catalog.schedule(ctrl.dataset_names(discover_fn=_discover), refresh=True))
+
+    @app.post("/api/datasets")
+    async def add_dataset(body: AddDatasetBody):
+        if ctrl.is_busy():
+            raise HTTPException(409, "Stop the active job before adding datasets.")
+        try:
+            return await asyncio.to_thread(ctrl.add_dataset,body.id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/datasets/confirm")
+    async def confirm_dataset(body: ConfirmBody):
+        try:
+            return await asyncio.to_thread(ctrl.confirm_selection, body.datasets, body.mode, body.value, body.versions)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/pairs")
+    @app.get("/api/preview")
+    async def pairs():
+        data_dir = ctrl._data_dir()
+        if not data_dir:
+            return []
+        return await asyncio.to_thread(read_json,data_dir / "pairs" / "pairs.json", [])
+
+    @app.get("/api/pairs/{image_id}")
+    @app.get("/api/preview/{image_id}")
+    async def pair_image(image_id: str):
+        # Reject null bytes, traversal segments, and invalid IDs before touching filesystem state.
+        if not image_id or "\x00" in image_id or "/" in image_id or "\\" in image_id or ".." in image_id:
+            raise HTTPException(400, "Invalid image ID.")
+        data_dir = ctrl._data_dir()
+        if not data_dir:
+            raise HTTPException(404, "No prepared dataset yet.")
+        pairs_root = (data_dir / "pairs").resolve()
+        path = (pairs_root / f"{image_id}.png").resolve()
+        if not path.is_relative_to(pairs_root):
+            raise HTTPException(400, "Invalid image ID.")
+        if not path.is_file():
+            raise HTTPException(404, "Review image not found.")
+        return FileResponse(path)
+
+    @app.post("/api/prepare/start")
+    async def prepare_start(body: PrepareStartBody):
+        if any(not d or not d.strip() or "\x00" in d for d in body.datasets):
+            raise HTTPException(400, "Invalid dataset identifier.")
+        try:
+            return await asyncio.to_thread(ctrl.start_prepare,body.datasets, train_when_ready=body.train_when_ready, selection=body.selection)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/prepare/stop")
+    async def prepare_stop(attempt: str | None = None):
+        await asyncio.to_thread(ctrl.stop,"prepare",attempt)
+        return {}
+
+    @app.get("/api/results")
+    async def results():
+        st = ctrl.state.get()
+        tr = st.get("train_run_id")
+        if not tr:
+            return {}
+        return await asyncio.to_thread(ctrl._cached, ctrl.scratch / "runs" / tr / "eval" / "results.json")
+
+    @app.post("/api/train/start")
+    async def train_start(body: TrainStartBody):
+        if any(not d or not d.strip() or "\x00" in d for d in body.datasets):
+            raise HTTPException(400, "Invalid dataset identifier.")
+        try:
+            return await asyncio.to_thread(
+                ctrl.start_train, body.datasets, force=body.force, selection=body.selection,
+                cycles=body.cycles, add_cycles=body.add_cycles,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/train/stop")
+    async def train_stop(attempt: str | None = None):
+        await asyncio.to_thread(ctrl.stop,"train",attempt)
+        return {}
+
+    @app.post("/api/generate")
+    async def generate(body: GenerateBody):
+        try:
+            if body.guidance_interval is not None and (
+                len(body.guidance_interval) != 2 or not (0.0 <= body.guidance_interval[0] <= body.guidance_interval[1] <= 1.0)
+            ):
+                raise HTTPException(422, "guidance_interval must be [low, high] within [0, 1].")
+            image = await asyncio.to_thread(
+                ctrl.generate, body.prompt, body.steps, body.cfg, body.seed, body.request_id,
+                sampler=body.sampler, guidance_interval=body.guidance_interval,
+                autoguidance_weight=body.autoguidance_weight, best_of=body.best_of,
+            )
+            return {"image": image}
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/generate/{token}/cancel")
+    async def cancel(token: str):
+        return {"cancelled":ctrl.cancel_generation(token)}
+
+    @app.post("/api/backup/retry")
+    async def retry_backup():
+        retried = 0
+        for bk in (ctrl._data_backup, ctrl._train_backup):
+            if bk is not None:
+                retried += await asyncio.to_thread(bk.retry_pending)
+        return {"retried": retried}
+
+    app.state.controller = ctrl
+    return app

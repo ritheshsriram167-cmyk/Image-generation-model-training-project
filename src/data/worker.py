@@ -1,0 +1,834 @@
+"""GPU worker: persistent CPU decode/preprocess pool, Florence-2, SD-VAE (encode+decode), T5 FP32->FP16."""
+import gc
+import io
+import os
+import struct
+import threading
+import time
+import zlib
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from PIL import Image, ImageOps
+
+from src.config import check_disk, cpu_count, read_json, write_json
+from src.data.coordinator import clear_zip_cache, read_raw_bytes
+from src.data.shards import claim_work_unit, mark_unit_done, pack_embeddings, save_empty_embedding, save_shard
+from src.model.dino import RealDINOv2, TinyDINOv2, laplacian_variance
+from src.tiny import TinyCaptioner, TinyTextEncoder, TinyVAE
+import re
+
+
+def normalize_caption(text: str) -> str:
+    text = re.sub(r"<(?:/?s|pad|loc_\d+|[^<>]*CAPTION)>", "", text)
+    text = " ".join(text.split())
+    return re.sub(
+        r"^(?:the|this)\s+(?:image|picture|photo|photograph)\s+(?:shows|depicts|features|captures)\s+",
+        "",
+        text,
+        flags=re.I,
+    ).strip()
+
+
+def short_caption(text: str) -> str:
+    first = re.split(r"[.!?]\s+", text.strip())[0].strip()
+    return first or text.strip()
+
+
+def caption_ok(text: str) -> bool:
+    words = re.findall(r"\w+", text.lower())
+    if len(words) < 3 or len(set(words)) < 3 or "\ufffd" in text:
+        return False
+    if re.search(r"\b(\w+)(?:\W+\1){2,}\b", text, re.I):
+        return False
+    trigrams = Counter(zip(words, words[1:], words[2:]))
+    if max(trigrams.values(), default=0) >= 4:
+        return False
+    return (len(set(words)) / len(words)) >= 0.24
+
+
+def flippable(text: str) -> bool:
+    return not re.search(
+        r"""\b(left|right|letters?|words?|text|signs?|writing|written|logos?|labels?|numbers?|reads?|says?|clock|printed|watermark|typography|font|headlines?|banners?|license plate|jersey)\b|["“”0-9]""",
+        text,
+        re.I,
+    )
+
+
+def dhash64(im: Image.Image) -> str:
+    small = im.convert("L").resize((9, 8), Image.Resampling.LANCZOS).tobytes()
+    bits = sum((small[i] > small[i + 1]) << (i - i // 9) for i in range(72) if i % 9 != 8)
+    return f"{bits:016x}"
+
+
+def color_thumb_hex(im: Image.Image) -> str:
+    return im.convert("RGB").resize((4, 4), Image.Resampling.BOX).tobytes().hex()
+
+
+def to_rgb_white(im: Image.Image) -> Image.Image:
+    if im.mode == "RGB" and "transparency" not in im.info:
+        return im
+    if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(bg, rgba).convert("RGB")
+    return im.convert("RGB")
+
+
+def _encode_png(im: Image.Image) -> bytes:
+    im.info.clear()
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", compress_level=1, optimize=False)
+    return buf.getvalue()
+
+
+def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb: int) -> dict:
+    """Decode once, fix EXIF, composite alpha onto white, take one center square crop at <=768 and 256.
+    PNG encoding is deferred to the writer thread and performed ONLY for kept images."""
+    data, err = read_raw_bytes(item["path"], int(item.get("member", -1)), int(max_file_mb) * 2**20)
+    if data is not None and item.get("sha256"):
+        import hashlib
+        if hashlib.sha256(data).hexdigest() != item["sha256"]:
+            raise ValueError("Source changed after inventory. Refresh and prepare again.")
+    if err is not None or data is None:
+        return {"ok": False, "reason": err or "unreadable", "item": item}
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            im.load()
+            try:
+                ImageOps.exif_transpose(im, in_place=True)
+            except (OSError, ValueError, SyntaxError, EOFError, TypeError, KeyError, AttributeError, IndexError, struct.error):
+                pass
+            rgb = to_rgb_white(im)
+            w, h = rgb.size
+            side = min(w, h)
+            left = (w - side) // 2
+            top = (h - side) // 2
+            square = rgb.crop((left, top, left + side, top + side))
+            cap_side = min(caption_size, side)
+            cap_im = square.resize((cap_side, cap_side), Image.Resampling.LANCZOS) if side != cap_side else square.copy()
+            vae_im = square.resize((image_size, image_size), Image.Resampling.LANCZOS) if side != image_size else square.copy()
+            cap_im.info.clear()
+            vae_im.info.clear()
+            arr = np.asarray(vae_im, dtype=np.uint8).copy()
+            return {
+                "ok": True,
+                "item": item,
+                "cap_im": cap_im,
+                "vae_arr": arr,
+                "sharpness": round(laplacian_variance(arr), 2),
+                "dhash": dhash64(vae_im),
+                "thumb": color_thumb_hex(vae_im),
+            }
+    except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError, Image.DecompressionBombError, struct.error, OverflowError):
+        return {"ok": False, "reason": "corrupt", "item": item}
+
+
+def _is_oom(exc: BaseException) -> bool:
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return "out of memory" in msg or "cublas_status_alloc_failed" in msg
+    return False
+
+
+class RealCaptioner:
+    def __init__(self, c: dict, device: torch.device):
+        from transformers import AutoProcessor, Florence2ForConditionalGeneration
+        name = c["caption"]["model"]
+        revision = c["caption"].get("revision")
+        self.device = device
+        self.task = c["caption"]["task"]
+        self.max_new_tokens = int(c["caption"]["max_new_tokens"])
+        try:
+            self.processor = AutoProcessor.from_pretrained(name, revision=revision, use_fast=True)
+        except Exception:
+            self.processor = AutoProcessor.from_pretrained(name, revision=revision)
+        net = None
+        for attn in ("sdpa", "eager"):
+            for dtype_kw in ({"dtype": torch.float16}, {"torch_dtype": torch.float16}):
+                try:
+                    net = Florence2ForConditionalGeneration.from_pretrained(name, revision=revision, attn_implementation=attn, **dtype_kw)
+                    break
+                except (TypeError, ValueError, AttributeError, NotImplementedError):
+                    continue
+            if net is not None:
+                break
+        if net is None:
+            net = Florence2ForConditionalGeneration.from_pretrained(name, revision=revision, torch_dtype=torch.float16, attn_implementation="eager")
+        self.net = net.eval().requires_grad_(False).to(device)
+        self.batch_size = self._auto_batch(c)
+
+    def _auto_batch(self, c: dict) -> int:
+        raw = c["caption"]["batch_size"]
+        if str(raw).isdigit():
+            return max(1, int(raw))
+        if self.device.type != "cuda":
+            return 8
+        total_gb = torch.cuda.get_device_properties(self.device).total_memory / 2**30
+        if total_gb >= 20:
+            return 48
+        return 32 if total_gb >= 12 else 16
+
+    def preprocess(self, images: list[Image.Image]) -> dict:
+        inputs = self.processor(text=[self.task] * len(images), images=images, padding=True, return_tensors="pt")
+        if self.device.type == "cuda":
+            out = {}
+            with torch.cuda.device(self.device):
+                for k, v in inputs.items():
+                    if torch.is_tensor(v):
+                        t = v.to(torch.float16) if v.is_floating_point() else v
+                        out[k] = t.pin_memory()
+                    else:
+                        out[k] = v
+            return out
+        return dict(inputs)
+
+    @torch.inference_mode()
+    def caption_inputs(self, inputs: dict, *, num_beams: int = 1, no_repeat_ngram_size: int = 4) -> list[str]:
+        moved = {
+            k: (v.to(self.device, dtype=torch.float16 if v.is_floating_point() else v.dtype, non_blocking=True)
+                if torch.is_tensor(v) else v)
+            for k, v in inputs.items()
+        }
+        out = self.net.generate(
+            **moved,
+            max_new_tokens=self.max_new_tokens,
+            num_beams=num_beams,
+            do_sample=False,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            use_cache=True,
+        )
+        return self.processor.batch_decode(out.cpu(), skip_special_tokens=True)
+
+    @torch.inference_mode()
+    def caption_batch(self, images: list[Image.Image], *, num_beams: int = 1, no_repeat_ngram_size: int = 4) -> list[str]:
+        return self.caption_inputs(self.preprocess(images), num_beams=num_beams, no_repeat_ngram_size=no_repeat_ngram_size)
+
+
+class RealTextEncoder:
+    """Runs T5-small in FP32 with length-sorted batching to avoid padding waste."""
+
+    def __init__(self, c: dict, device: torch.device):
+        from transformers import AutoTokenizer, T5EncoderModel
+        name = c["text"]["model"]
+        self.device = device
+        self.max_tokens = int(c["text"]["max_tokens"])
+        revision = c["text"].get("revision")
+        self.tok = AutoTokenizer.from_pretrained(name, revision=revision)
+        self.encoder = T5EncoderModel.from_pretrained(name, revision=revision, use_safetensors=True).eval().requires_grad_(False).to(device)
+
+    def to_device(self, device: torch.device) -> None:
+        self.device = device
+        self.encoder.to(device)
+
+    def to_cpu(self) -> None:
+        self.encoder.cpu()
+        self.device = torch.device("cpu")
+
+    @torch.inference_mode()
+    def encode(self, texts: list[str]) -> list[torch.Tensor]:
+        if not texts:
+            return []
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+        sorted_texts = [texts[i] for i in order]
+        batch = self.tok(sorted_texts, max_length=self.max_tokens, truncation=True, padding=True, return_tensors="pt")
+        ids = batch["input_ids"].to(self.device, dtype=torch.long, non_blocking=True)
+        mask = batch["attention_mask"].to(self.device, dtype=torch.long, non_blocking=True)
+        hidden = self.encoder(input_ids=ids, attention_mask=mask).last_hidden_state.float().cpu()
+        lengths = batch["attention_mask"].sum(dim=1).clamp_min(1).tolist()
+        out: list[torch.Tensor | None] = [None] * len(texts)
+        for pos, orig_idx in enumerate(order):
+            out[orig_idx] = hidden[pos, : int(lengths[pos])].contiguous()
+        return out  # type: ignore[return-value]
+
+    @torch.inference_mode()
+    def encode_padded(self, texts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
+        seqs = self.encode(texts)
+        max_len = max(s.shape[0] for s in seqs)
+        dim = seqs[0].shape[-1]
+        hidden = torch.zeros((len(seqs), max_len, dim), dtype=torch.float32, device=self.device)
+        mask = torch.zeros((len(seqs), max_len), dtype=torch.bool, device=self.device)
+        for i, seq in enumerate(seqs):
+            n = seq.shape[0]
+            hidden[i, :n] = seq.to(self.device)
+            mask[i, :n] = True
+        return hidden, mask
+
+
+class RealVAE:
+    """SD-VAE wrapper with both FP16-autocast encode (FP32 retry) and FP32 decode."""
+
+    def __init__(self, c: dict, device: torch.device):
+        from diffusers import AutoencoderKL
+        self.device = device
+        self.vae = AutoencoderKL.from_pretrained(c["vae"]["model"], revision=c["vae"].get("revision"), use_safetensors=True).eval().requires_grad_(False).to(device)
+        self.config = self.vae.config
+        self.batch_size = self._auto_batch(c)
+
+    def _auto_batch(self, c: dict) -> int:
+        raw = c["vae"]["batch_size"]
+        if str(raw).isdigit():
+            return max(1, int(raw))
+        if self.device.type != "cuda":
+            return 8
+        total_gb = torch.cuda.get_device_properties(self.device).total_memory / 2**30
+        return 64 if total_gb >= 12 else 16
+
+    def to_device(self, device: torch.device) -> None:
+        self.device = device
+        self.vae.to(device)
+
+    def to_cpu(self) -> None:
+        self.vae.cpu()
+        self.device = torch.device("cpu")
+
+    @torch.inference_mode()
+    def encode(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = x.to(self.device, non_blocking=True).float() / 127.5 - 1.0
+        if self.device.type == "cuda":
+            with torch.autocast("cuda", dtype=torch.float16):
+                dist = self.vae.encode(x).latent_dist
+                mean, logvar = dist.mean.float(), dist.logvar.float()
+            if torch.isfinite(mean).all() and torch.isfinite(logvar).all():
+                return mean.cpu(), logvar.cpu()
+        dist = self.vae.encode(x).latent_dist
+        return dist.mean.float().cpu(), dist.logvar.float().cpu()
+
+    @torch.inference_mode()
+    def decode(self, z: torch.Tensor) -> torch.Tensor:
+        """Decode latents (already divided by scaling_factor) strictly in FP32 to prevent T4 FP16 NaNs."""
+        with torch.autocast("cuda", enabled=False):
+            return self.vae.decode(z.to(self.device, dtype=torch.float32)).sample
+
+
+def _shrink_batch(size: int) -> int:
+    return max(1, int(size * 0.75)) if size > 1 else 1
+
+
+def _run_adaptive(items: list, batch_size: int, fn, label: str) -> tuple[list, int]:
+    results = []
+    pos = 0
+    while pos < len(items):
+        chunk = items[pos : pos + batch_size]
+        try:
+            out = fn(chunk)
+            results.extend(out)
+            pos += len(chunk)
+        except Exception as exc:
+            if _is_oom(exc) and len(chunk) > 1:
+                batch_size = _shrink_batch(len(chunk))
+                if torch.cuda.is_available():
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                print(f"{label} reduced batch to {batch_size} after CUDA OOM", flush=True)
+                continue
+            raise
+    return results, batch_size
+
+
+def _write_heartbeat(run_dir: Path, worker_id: str, unit_id: str, done: int, total: int, stage: str) -> None:
+    hb_dir = run_dir / "heartbeats"
+    hb_dir.mkdir(parents=True, exist_ok=True)
+    write_json(hb_dir / f"{worker_id}.json", {
+        "attempt": os.getenv("LAB_WORKER_ATTEMPT"),
+        "pid": os.getpid(),
+        "worker_id": worker_id,
+        "unit_id": unit_id,
+        "done": done,
+        "total": total,
+        "stage": stage,
+        "ts": time.time(),
+    })
+
+
+def _should_abort(run_dir: Path, stop_event: threading.Event | None) -> bool:
+    if stop_event and stop_event.is_set():
+        return True
+    if (run_dir / "stop").exists():
+        return True
+    coord = read_json(run_dir / "coordinator.json", {})
+    return bool(coord.get("failed"))
+
+
+def process_unit(
+    c: dict,
+    run_dir: Path,
+    unit: dict,
+    captioner,
+    vae,
+    text_enc,
+    decode_pool: ThreadPoolExecutor,
+    writer_pool: ThreadPoolExecutor,
+    *,
+    worker_id: str,
+    stop_event: threading.Event | None = None,
+    backup_cb=None,
+    encode_pool: ThreadPoolExecutor | None = None,
+    dino=None,
+) -> dict:
+    if not (run_dir / "scaling_factor.json").exists():
+        write_json(run_dir / "scaling_factor.json", {"scaling_factor": float(vae.config.scaling_factor)})
+    unit_id = unit["unit_id"]
+    items = unit["items"]
+    img_sz = int(c["data"]["image_size"])
+    cap_sz = int(c["data"]["caption_image_size"])
+    max_mb = int(c["data"]["max_file_mb"])
+    flips = bool(c["data"]["flips"])
+    beams = int(c["caption"]["num_beams"])
+    cap_bs = max(1, getattr(captioner, "batch_size", 8))
+    vae_bs = max(1, getattr(vae, "batch_size", 8))
+    chunk_sz = max(cap_bs, vae_bs, 8)
+    prefetch_batches = max(2, int(c["data"].get("prefetch_batches", 6)))
+
+    def _submit_batch(slice_items: list[dict]) -> list:
+        return [decode_pool.submit(decode_and_crop, it, img_sz, cap_sz, max_mb) for it in slice_items]
+
+    # Queue up to `prefetch_batches` (default 6) batches concurrently with per-image futures so every CPU core stays busy.
+    pending_batches = [
+        _submit_batch(items[i : i + chunk_sz])
+        for i in range(0, min(len(items), chunk_sz * prefetch_batches), chunk_sz)
+    ]
+    next_offset = len(pending_batches) * chunk_sz
+
+    kept_means, kept_logvars = [], []
+    kept_fmeans, kept_flogvars = [], []
+    kept_dino_patch, kept_dino_cls = [], []
+    kept_flip_ok = []
+    det_seqs, short_seqs = [], []
+    min_sharp = float(c["data"].get("min_sharpness", 0.0))
+    kept_png_jobs: list[tuple[str, np.ndarray]] = []
+    meta_rows = []
+    preview_dir = run_dir / "candidates"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    processed = kept_count = rejected_count = 0
+    item_timeout = c["server"]["heartbeat_timeout_seconds"]
+
+    while pending_batches:
+        if _should_abort(run_dir, stop_event):
+            raise InterruptedError("Worker aborted cleanly.")
+        loaded_batch = [fut.result(timeout=item_timeout) for fut in pending_batches.pop(0)]
+        if next_offset < len(items):
+            pending_batches.append(_submit_batch(items[next_offset : next_offset + chunk_sz]))
+            next_offset += chunk_sz
+
+        good = []
+        for entry in loaded_batch:
+            processed += 1
+            if not entry["ok"]:
+                rejected_count += 1
+                meta_rows.append({
+                    "id": entry["item"].get("id", ""),
+                    "sha256": entry["item"].get("sha256", ""),
+                    "source": entry["item"].get("source", ""),
+                    "license": entry["item"].get("license", "unknown"),
+                    "kept": False,
+                    "reason": entry["reason"],
+                })
+            elif min_sharp > 0.0 and float(entry.get("sharpness", 0.0)) < min_sharp:
+                rejected_count += 1
+                meta_rows.append({
+                    "id": entry["item"].get("id", ""),
+                    "sha256": entry["item"].get("sha256", ""),
+                    "source": entry["item"].get("source", ""),
+                    "license": entry["item"].get("license", "unknown"),
+                    "sharpness": entry.get("sharpness", 0.0),
+                    "kept": False,
+                    "reason": "blurry",
+                })
+            else:
+                good.append(entry)
+
+        if good:
+            raw_caps, cap_bs = _run_adaptive(
+                [g["cap_im"] for g in good],
+                cap_bs,
+                lambda imgs: captioner.caption_batch(imgs, num_beams=beams),
+                "Captioner",
+            )
+            captioner.batch_size = cap_bs
+
+            valid_entries = []
+            for entry, raw in zip(good, raw_caps, strict=True):
+                norm = normalize_caption(raw)
+                if not caption_ok(norm):
+                    rejected_count += 1
+                    meta_rows.append({
+                        "id": entry["item"]["id"],
+                        "sha256": entry["item"]["sha256"],
+                        "source": entry["item"]["source"],
+                        "license": entry["item"]["license"],
+                        "kept": False,
+                        "reason": "bad_caption",
+                    })
+                else:
+                    valid_entries.append((entry, norm, short_caption(norm), flippable(norm)))
+
+            if valid_entries:
+                arr = np.stack([e["vae_arr"] for e, _, _, _ in valid_entries])
+                x = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
+                vae_out, vae_bs = _run_adaptive(
+                    list(range(len(valid_entries))),
+                    vae_bs,
+                    lambda idxs: list(zip(*vae.encode(x[idxs]))),
+                    "VAE",
+                )
+                vae.batch_size = vae_bs
+                means = [m.to(torch.float16) for m, _ in vae_out]
+                logvars = [lv.to(torch.float16) for _, lv in vae_out]
+
+                # Encode flipped latents ONLY for flip_ok rows (aligned per index).
+                flip_map: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                if flips:
+                    flip_indices = [i for i, (_, _, _, f_ok) in enumerate(valid_entries) if f_ok]
+                    if flip_indices:
+                        fx = x[flip_indices].flip(-1)
+                        f_out, vae_bs = _run_adaptive(
+                            list(range(len(flip_indices))),
+                            vae_bs,
+                            lambda idxs: list(zip(*vae.encode(fx[idxs]))),
+                            "VAE-flip",
+                        )
+                        vae.batch_size = vae_bs
+                        for local_k, orig_k in enumerate(flip_indices):
+                            fm, flv = f_out[local_k]
+                            flip_map[orig_k] = (fm.to(torch.float16), flv.to(torch.float16))
+
+                # Adaptive length-sorted T5 encoding (both detailed and short together).
+                all_texts = [norm for _, norm, _, _ in valid_entries] + [short for _, _, short, _ in valid_entries]
+                t5_bs = getattr(text_enc, "safe_batch", max(16, cap_bs * 2))
+                order = list(range(len(all_texts)))
+                if c["text"].get("length_buckets"):
+                    order.sort(key=lambda i: len(all_texts[i]))
+                packed, text_enc.safe_batch = _run_adaptive([all_texts[i] for i in order], t5_bs, text_enc.encode, "T5")
+                enc_out = [None] * len(order)
+                for i, emb in zip(order, packed, strict=True):
+                    enc_out[i] = emb
+                half = len(valid_entries)
+                det_embs = enc_out[:half]
+                short_embs = enc_out[half:]
+
+                dino_patches = dino_clss = None
+                if dino is not None:
+                    d_bs = int(c.get("dino", {}).get("batch_size", 16)) if str(c.get("dino", {}).get("batch_size", "auto")).isdigit() else 16
+                    d_out, _ = _run_adaptive(
+                        list(range(len(valid_entries))),
+                        max(1, d_bs),
+                        lambda idxs: list(zip(*dino.extract(x[idxs]))),
+                        "DINOv2",
+                    )
+                    dino_patches = [p.to(torch.float16).cpu() for p, _ in d_out]
+                    dino_clss = [cls.to(torch.float16).cpu() for _, cls in d_out]
+
+                for idx, (entry, norm, short, f_ok) in enumerate(valid_entries):
+                    m, lv = means[idx], logvars[idx]
+                    de, se = det_embs[idx], short_embs[idx]
+                    if not (torch.isfinite(m).all() and torch.isfinite(lv).all()):
+                        rejected_count += 1
+                        meta_rows.append({
+                            "id": entry["item"]["id"], "sha256": entry["item"]["sha256"],
+                            "source": entry["item"]["source"], "license": entry["item"]["license"],
+                            "kept": False, "reason": "non_finite_latent",
+                        })
+                        continue
+                    de16 = de.to(torch.float16)
+                    se16 = se.to(torch.float16)
+                    if not (torch.isfinite(de16).all() and torch.isfinite(se16).all()):
+                        rejected_count += 1
+                        meta_rows.append({
+                            "id": entry["item"]["id"], "sha256": entry["item"]["sha256"],
+                            "source": entry["item"]["source"], "license": entry["item"]["license"],
+                            "kept": False, "reason": "non_finite_text",
+                        })
+                        continue
+                    fm, flv = m, lv
+                    if flips and idx in flip_map:
+                        cand_fm, cand_flv = flip_map[idx]
+                        if torch.isfinite(cand_fm).all() and torch.isfinite(cand_flv).all():
+                            fm, flv = cand_fm, cand_flv
+                        else:
+                            f_ok = False
+                    kept_means.append(m)
+                    kept_logvars.append(lv)
+                    if flips:
+                        kept_fmeans.append(fm)
+                        kept_flogvars.append(flv)
+                    if dino is not None and dino_patches is not None and dino_clss is not None:
+                        kept_dino_patch.append(dino_patches[idx])
+                        kept_dino_cls.append(dino_clss[idx])
+                    kept_flip_ok.append(f_ok)
+                    det_seqs.append(de16)
+                    short_seqs.append(se16)
+                    img_id = entry["item"]["id"]
+                    kept_png_jobs.append((img_id, entry["vae_arr"]))
+                    meta_rows.append({
+                        "id": img_id,
+                        "sha256": entry["item"]["sha256"],
+                        "source": entry["item"]["source"],
+                        "license": entry["item"]["license"],
+                        "dhash": entry["dhash"],
+                        "thumb": entry["thumb"],
+                        "sharpness": entry.get("sharpness", 0.0),
+                        "caption": norm,
+                        "short": short,
+                        "flip_ok": f_ok,
+                        "kept": True,
+                        "row": kept_count,
+                    })
+                    kept_count += 1
+
+        _write_heartbeat(run_dir, worker_id, unit_id, processed, len(items), "processing")
+
+    tensors: dict[str, torch.Tensor] = {}
+    if kept_count > 0:
+        det_emb, det_off = pack_embeddings(det_seqs)
+        short_emb, short_off = pack_embeddings(short_seqs)
+        tensors = {
+            "mean": torch.stack(kept_means, dim=0).contiguous(),
+            "logvar": torch.stack(kept_logvars, dim=0).contiguous(),
+            "flip_ok": torch.tensor(kept_flip_ok, dtype=torch.bool),
+            "det_emb": det_emb,
+            "det_off": det_off,
+            "short_emb": short_emb,
+            "short_off": short_off,
+        }
+        if flips and len(kept_fmeans) == len(kept_means):
+            tensors["flip_mean"] = torch.stack(kept_fmeans, dim=0).contiguous()
+            tensors["flip_logvar"] = torch.stack(kept_flogvars, dim=0).contiguous()
+        if dino is not None and kept_dino_patch:
+            tensors["dino_patch"] = torch.stack(kept_dino_patch, dim=0).contiguous()
+            tensors["dino_cls"] = torch.stack(kept_dino_cls, dim=0).contiguous()
+
+    def _write_one_png(job: tuple[str, np.ndarray]) -> None:
+        img_id, arr_uint8 = job
+        png_bytes = _encode_png(Image.fromarray(arr_uint8))
+        tmp = preview_dir / f"{img_id}.{os.getpid()}.{threading.get_ident()}.part"
+        tmp.write_bytes(png_bytes)
+        tmp.replace(preview_dir / f"{img_id}.png")
+
+    def _finish_write():
+        # Defer PNG compression exclusively to kept images, parallelized across encode_pool when supplied.
+        writer_id = "writer-"+unit_id
+        if encode_pool is not None and len(kept_png_jobs) > 1:
+            futs = [encode_pool.submit(_write_one_png, job) for job in kept_png_jobs]
+            for index, fut in enumerate(futs):
+                fut.result(timeout=item_timeout)
+                if index % 32 == 0:
+                    _write_heartbeat(run_dir, writer_id, unit_id, index, len(kept_png_jobs), "writing")
+        else:
+            for index, job in enumerate(kept_png_jobs):
+                if index % 32 == 0:
+                    _write_heartbeat(run_dir, writer_id, unit_id, index, len(kept_png_jobs), "writing")
+                _write_one_png(job)
+        shard_path, meta_path = save_shard(run_dir, unit_id, tensors, meta_rows)
+        summary = {
+            "unit_id": unit_id,
+            "kept": kept_count,
+            "rejected": rejected_count,
+            "shard": shard_path.name if tensors else None,
+            "meta": meta_path.name,
+            "sha256s": [it.get("sha256", "") for it in items if it.get("sha256")],
+            "completed_at": time.time(),
+        }
+        summary["worker_id"] = worker_id
+        mark_unit_done(run_dir, unit_id, summary)
+        hb_path = run_dir / "heartbeats" / f"{writer_id}.json"
+        _write_heartbeat(run_dir, writer_id, unit_id, len(kept_png_jobs), len(kept_png_jobs), "finished")
+        try:
+            hb_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        for item in items:
+            if item.get("hf_temp"):
+                raw = Path(item["path"]).resolve()
+                if raw.is_relative_to((run_dir / "hf_raw").resolve()):
+                    raw.unlink(missing_ok=True)
+        if backup_cb:
+            backup_cb(shard_path, meta_path)
+        return summary
+
+    future = writer_pool.submit(_finish_write)
+    return {"future": future, "unit_id": unit_id, "kept": kept_count, "rejected": rejected_count}
+
+
+def run_worker(
+    c: dict,
+    run_dir: Path,
+    *,
+    gpu_index: int | None = None,
+    stop_event: threading.Event | None = None,
+    backup_cb=None,
+) -> dict:
+    """Continuously drain shared work units with persistent decode & writer thread pools."""
+    use_tiny = bool(c.get("tiny"))
+    if gpu_index is not None and torch.cuda.is_available() and not use_tiny:
+        torch.cuda.set_device(gpu_index)
+        device = torch.device("cuda", gpu_index)
+        worker_id = f"gpu{gpu_index}"
+    else:
+        device = torch.device("cpu")
+        worker_id = "cpu0"
+
+    _write_heartbeat(run_dir, worker_id, "", 0, 0, "initializing")
+    want_dino = bool(c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0)
+    dino = None
+    gpus = 1
+    if use_tiny:
+        captioner = TinyCaptioner(c, device)
+        vae = TinyVAE(c, device)
+        text_enc = TinyTextEncoder(c, device)
+        if want_dino:
+            dino = TinyDINOv2(c, device)
+        num_loaders = 2
+        num_encoders = 2
+    else:
+        captioner = RealCaptioner(c, device)
+        vae = RealVAE(c, device)
+        text_enc = RealTextEncoder(c, device)
+        if want_dino:
+            dino = RealDINOv2(c, device)
+        gpus = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
+        num_loaders = max(2, cpu_count() // gpus)
+        num_encoders = 1 if (gpus >= 2 and cpu_count() <= 4) else max(2, cpu_count() // gpus)
+    # Persist VAE scaling_factor once so DDP rank 1 never needs to load SD-VAE during normal training.
+    sf_path = run_dir / "scaling_factor.json"
+    if not sf_path.is_file():
+        write_json(sf_path, {"scaling_factor": float(vae.config.scaling_factor)})
+
+    empty_path = run_dir / "empty_text.safetensors"
+    if not empty_path.is_file():
+        save_empty_embedding(run_dir, text_enc.encode([""])[0])
+
+    next_idle_heartbeat = 0.0
+    pending_writes = []
+    totals = {"worker_id": worker_id, "units": 0, "kept": 0, "rejected": 0}
+    try:
+        with ThreadPoolExecutor(num_loaders) as decode_pool, ThreadPoolExecutor(num_encoders) as encode_pool, ThreadPoolExecutor(1) as writer_pool:
+            while True:
+                if _should_abort(run_dir, stop_event):
+                    break
+                try:
+                    check_disk(c, run_dir)
+                except OSError:
+                    # Pause cleanly instead of triggering generic crash retries.
+                    (run_dir / "disk_full").touch()
+                    raise
+                unit = claim_work_unit(run_dir, worker_id)
+                if unit is None:
+                    coord = read_json(run_dir / "coordinator.json", {})
+                    if coord.get("failed"):
+                        raise RuntimeError(f"Coordinator failed: {coord.get('error', 'unknown')}")
+                    if coord.get("complete"):
+                        # Re-check once after observing complete=True to close TOCTOU window on final unit.
+                        unit = claim_work_unit(run_dir, worker_id)
+                        if unit is None:
+                            break
+                    else:
+                        if time.monotonic() >= next_idle_heartbeat:
+                            _write_heartbeat(run_dir, worker_id, "", 0, 0, "waiting_for_unit")
+                            next_idle_heartbeat = time.monotonic() + c["server"].get("heartbeat_seconds",8)
+                        time.sleep(0.25)
+                        continue
+                next_idle_heartbeat = 0.0
+                _write_heartbeat(run_dir, worker_id, unit["unit_id"], 0, len(unit["items"]), "processing")
+                res = process_unit(
+                    c, run_dir, unit, captioner, vae, text_enc, decode_pool, writer_pool,
+                    worker_id=worker_id, stop_event=stop_event, backup_cb=backup_cb, encode_pool=encode_pool,
+                    dino=dino,
+                )
+                pending_writes.append(res["future"])
+                totals["units"] += 1
+                totals["kept"] += res["kept"]
+                totals["rejected"] += res["rejected"]
+                # Surface completed writer errors eagerly without stalling on in-flight writes.
+                still_pending = []
+                for fut in pending_writes:
+                    if fut.done():
+                        fut.result(timeout=c["server"]["heartbeat_timeout_seconds"])
+                    else:
+                        still_pending.append(fut)
+                pending_writes = still_pending
+                while len(pending_writes) >= 4:
+                    pending_writes.pop(0).result(timeout=c["server"]["heartbeat_timeout_seconds"])
+            for fut in pending_writes:
+                fut.result(timeout=c["server"]["heartbeat_timeout_seconds"])
+        _write_heartbeat(run_dir,worker_id,"",0,0,"finished")
+        return totals
+    finally:
+        clear_zip_cache()
+        del captioner, vae, text_enc, dino
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def compare_beams(c: dict, run_dir: Path, limit: int = 200, *, bench_ngram: bool = False) -> dict:
+    """Chunked comparison of greedy vs beam search (and optional no_repeat_ngram_size 4 vs 0)."""
+    import random
+    seed = c["data"]["sample_seed"]
+    settings = c["data"]
+    # Reuse exactly the same distinct items across modes. Avoid retaining source pixels in backups.
+    manifest = read_json(run_dir/"manifest.json",{})
+    ids = {item["id"] for split in ("train_items","val_items") for item in manifest.get(split,[])}
+    rows = [r for p in sorted((run_dir/"units/expected").glob("*.json"))
+            for r in read_json(p)["items"] if r["id"] in ids and not r.get("hf_temp")]
+    random.Random(seed).shuffle(rows)
+    images = []
+    try:
+        for item in rows:
+            if len(images) >= limit:
+                break
+            rec = decode_and_crop(item, settings["image_size"], settings["caption_image_size"], settings["max_file_mb"])
+            if rec["ok"]:
+                images.append(rec["cap_im"])
+    finally:
+        clear_zip_cache()
+    source = "original_crops"
+    if not images:
+        source = "preview_fallback"
+        pool = [p for folder in ("candidates","val_images","pairs") for p in (run_dir/folder).glob("*.png")]
+        candidates = sorted({p.stem:p for p in pool}.values())
+        random.Random(seed).shuffle(candidates)
+        for p in candidates[:limit]:
+            with Image.open(p) as im:
+                images.append(im.convert("RGB").copy())
+    if not images:
+        raise ValueError("No images available for beam comparison.")
+    device = torch.device("cuda", 0) if torch.cuda.is_available() and not c.get("tiny") else torch.device("cpu")
+    cap = TinyCaptioner(c, device) if c.get("tiny") else RealCaptioner(c, device)
+    bs = max(1, getattr(cap, "batch_size", 8))
+
+    def _run_mode(beams: int, ngram: int) -> dict:
+        t0 = time.monotonic()
+        texts = []
+        for pos in range(0, len(images), max(1, bs // max(1, beams))):
+            chunk = images[pos : pos + max(1, bs // max(1, beams))]
+            try:
+                raw = cap.caption_batch(chunk, num_beams=beams, no_repeat_ngram_size=ngram)
+            except TypeError:
+                raw = cap.caption_batch(chunk, num_beams=beams)
+            texts.extend(normalize_caption(s) for s in raw)
+        elapsed = time.monotonic() - t0
+        ok = sum(1 for s in texts if caption_ok(s))
+        avg_words = sum(len(s.split()) for s in texts) / max(1, len(texts))
+        return {
+            "images": len(texts), "source": source, "seed":seed,
+            "seconds": round(elapsed, 3),
+            "images_per_sec": round(len(texts) / max(elapsed, 1e-6), 2),
+            "valid_captions": ok,
+            "avg_words": round(avg_words, 2),
+            "samples": texts[:5],
+        }
+
+    report = {
+        "beams_1_ngram_4": _run_mode(1, 4),
+        "beams_3_ngram_4": _run_mode(3, 4),
+    }
+    if bench_ngram:
+        report["beams_1_ngram_0"] = _run_mode(1, 0)
+    return report

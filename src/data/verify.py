@@ -1,0 +1,217 @@
+"""Idempotent verification: near-dup dHash+thumb, counts, scaling_factor, val split, 50 pairs, manifest."""
+import hashlib
+import random
+import shutil
+from pathlib import Path
+
+from safetensors import safe_open
+
+from src.config import read_json, write_json
+from src.data.integrity import reconcile, seal
+
+
+class _Dedup:
+    def __init__(self, threshold: int = 3):
+        self.threshold = threshold
+        self.bands: list[dict[int, list[tuple[int, bytes]]]] = [{} for _ in range(4)]
+
+    def is_duplicate(self, hex_hash: str, thumb_hex: str = "") -> bool:
+        bits = int(hex_hash, 16)
+        rgb = bytes.fromhex(thumb_hex) if thumb_hex else b""
+        buckets = [tbl.setdefault((bits >> (i * 16)) & 0xFFFF, []) for i, tbl in enumerate(self.bands)]
+        for bucket in buckets:
+            for other, other_rgb in bucket:
+                if (bits ^ other).bit_count() <= self.threshold:
+                    if not rgb or not other_rgb:
+                        return True
+                    if sum(abs(a - b) for a, b in zip(rgb, other_rgb)) <= 6 * len(rgb):
+                        return True
+        rec = (bits, rgb)
+        for bucket in buckets:
+            bucket.append(rec)
+        return False
+
+
+def verify_run(c: dict, run_dir: Path, *, force: bool = False, progress=None) -> dict:
+    try:
+        return _verify(c, run_dir, force, progress)
+    except InterruptedError:
+        raise
+    except (KeyError, OSError, TypeError, IndexError, RuntimeError, SyntaxError) as exc:
+        raise ValueError(f"Invalid prepared data: {exc}") from exc
+    except Exception as exc:
+        from safetensors import SafetensorError
+        if isinstance(exc, SafetensorError):
+            raise ValueError(f"Invalid shard: {exc}") from exc
+        raise
+
+
+def _verify(c, run_dir, force, progress):
+    manifest_path = run_dir / "manifest.json"
+    existing = read_json(manifest_path)
+    if manifest_path.exists() and not existing:
+        raise ValueError("Damaged manifest")
+    coord = read_json(run_dir / "coordinator.json")
+    if not coord or not coord.get("complete") or coord.get("failed"):
+        raise ValueError(f"Coordinator did not complete cleanly: {(coord or {}).get('error', 'incomplete')}")
+    if not (run_dir / "empty_text.safetensors").is_file():
+        raise ValueError("Missing empty_text.safetensors embedding.")
+
+    hashes = reconcile(c, run_dir, coord, existing, progress)
+    if existing:
+        if seal(run_dir,existing,hashes,c) != existing:
+            raise ValueError("Invalid manifest or validation checksum")
+        if not force:
+            return existing
+    done_markers = sorted((run_dir / "units" / "done").glob("*.done"))
+    if not done_markers:
+        raise ValueError("No completed work units found.")
+
+    shards_dir = run_dir / "shards"
+    cand_dir = run_dir / "candidates"
+    val_dir = run_dir / "val_images"
+    pairs_dir = run_dir / "pairs"
+    val_dir.mkdir(parents=True, exist_ok=True)
+    pairs_dir.mkdir(parents=True, exist_ok=True)
+
+    dedup = _Dedup(int(c["data"].get("near_bits", 3)))
+    reasons = dict(coord.get("reasons", {}))
+    kept_entries: list[dict] = []
+    shard_info: dict[str, dict] = {}
+    captioned = encoded = 0
+    has_dino_flag = False
+
+    for marker_file in done_markers:
+        marker = read_json(marker_file, {})
+        meta_file = shards_dir / marker["meta"]
+        meta_rows = read_json(meta_file, [])
+        shard_name = marker.get("shard")
+        shard_rows = 0
+        if shard_name:
+            shard_path = shards_dir / shard_name
+            if not shard_path.is_file():
+                raise ValueError(f"Missing shard file: {shard_name}")
+            with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+                keys = set(f.keys())
+                req = {"mean", "logvar", "flip_ok", "det_emb", "det_off", "short_emb", "short_off"}
+                if not req.issubset(keys):
+                    raise ValueError(f"Shard {shard_name} missing required tensors: {sorted(req - keys)}")
+                shard_rows = f.get_slice("mean").get_shape()[0]
+                if "dino_patch" in keys:
+                    has_dino_flag = True
+                if f.get_slice("logvar").get_shape()[0] != shard_rows:
+                    raise ValueError(f"Shard {shard_name} mean/logvar count mismatch.")
+                if f.get_slice("det_off").get_shape()[0] != shard_rows + 1:
+                    raise ValueError(f"Shard {shard_name} det_off mismatch.")
+                if f.get_slice("short_off").get_shape()[0] != shard_rows + 1:
+                    raise ValueError(f"Shard {shard_name} short_off mismatch.")
+            shard_info[shard_name] = {
+                "rows": shard_rows,
+                "bytes": shard_path.stat().st_size,
+            }
+
+        unit_kept = 0
+        for row in meta_rows:
+            if not row.get("kept"):
+                r = row.get("reason", "unknown")
+                reasons[r] = reasons.get(r, 0) + 1
+                continue
+            unit_kept += 1
+            captioned += 1
+            encoded += 1
+            if dedup.is_duplicate(row["dhash"], row.get("thumb", "")):
+                reasons["near_duplicate"] = reasons.get("near_duplicate", 0) + 1
+                continue
+            kept_entries.append({
+                "id": row["id"],
+                "sha256": row["sha256"],
+                "source": row["source"],
+                "license": row["license"],
+                "caption": row["caption"],
+                "short": row["short"],
+                "flip_ok": bool(row.get("flip_ok", False)),
+                "sharpness": float(row.get("sharpness", 0.0)) if "sharpness" in row else None,
+                "shard": shard_name,
+                "row": int(row["row"]),
+            })
+        if unit_kept != shard_rows:
+            raise ValueError(f"Count mismatch in {marker['unit_id']}: meta={unit_kept}, shard={shard_rows}")
+
+    if len(kept_entries) < 2:
+        raise ValueError(f"Need at least 2 usable images after verification (got {len(kept_entries)}).")
+
+    # Deterministic hash-based validation split; apply 100-min only when N >= 200 (never starve train).
+    val_frac = float(c["data"]["val_fraction"])
+    n_kept = len(kept_entries)
+    if n_kept >= 200:
+        target_val = min(n_kept // 2, max(100, round(n_kept * val_frac)))
+    else:
+        target_val = min(n_kept - 1, max(1, round(n_kept * val_frac)))
+    scored = sorted(kept_entries, key=lambda e: hashlib.sha256(e["sha256"].encode("utf8")).hexdigest())
+    val_ids = {e["id"] for e in scored[:target_val]}
+    train_items = [e for e in kept_entries if e["id"] not in val_ids]
+    val_items = [e for e in kept_entries if e["id"] in val_ids]
+
+    for e in val_items:
+        src_png = cand_dir / f"{e['id']}.png"
+        dst_png = val_dir / f"{e['id']}.png"
+        if src_png.is_file():
+            shutil.copyfile(src_png, dst_png)
+
+    sample_pairs = random.Random(42).sample(kept_entries, min(50, len(kept_entries)))
+    pairs_json = []
+    for e in sample_pairs:
+        src_png = cand_dir / f"{e['id']}.png"
+        dst_png = pairs_dir / f"{e['id']}.png"
+        if src_png.is_file():
+            shutil.copyfile(src_png, dst_png)
+        if dst_png.is_file():
+            pairs_json.append([e["id"], e["caption"], e["source"]])
+    write_json(pairs_dir / "pairs.json", pairs_json)
+
+    sf_doc = read_json(run_dir / "scaling_factor.json", {})
+    scaling_factor = float(sf_doc.get("scaling_factor", 0.5 if c.get("tiny") else 0.18215))
+
+    sharp_vals = sorted(e["sharpness"] for e in kept_entries if e.get("sharpness") is not None)
+    sharp_stats = None
+    if sharp_vals:
+        n_s = len(sharp_vals)
+        sharp_stats = {
+            "median": round(sharp_vals[n_s // 2], 2),
+            "p10": round(sharp_vals[max(0, int(0.1 * (n_s - 1)))], 2),
+            "p90": round(sharp_vals[min(n_s - 1, int(0.9 * (n_s - 1)))], 2),
+        }
+
+    manifest = {
+        "datasets": sorted(coord["datasets"]),
+        "sources": coord.get("sources", {}),
+        "subset_id": coord.get("subset_id"),
+        "scaling_factor": scaling_factor,
+        "has_dino": has_dino_flag,
+        "sharpness": sharp_stats,
+        "counts": {
+            "found": int(coord["found"]),
+            "rejected": max(0, int(coord["found"]) - len(kept_entries)),
+            "cleaned": int(coord["accepted"]),
+            "captioned": captioned,
+            "encoded": encoded,
+            "kept": len(kept_entries),
+            "train": len(train_items),
+            "validation": len(val_items),
+        },
+        "reasons": reasons,
+        "shards": shard_info,
+        "train_items": [{"id": e["id"], "shard": e["shard"], "row": e["row"], "flip_ok": e["flip_ok"]} for e in train_items],
+        "val_items": [{"id": e["id"], "shard": e["shard"], "row": e["row"], "caption": e["caption"]} for e in val_items],
+        "flips": bool(c["data"]["flips"]),
+    }
+    manifest = seal(run_dir,manifest,hashes,c)
+    if existing and manifest != existing:
+        raise ValueError("Rebuilt manifest differs")
+    write_json(run_dir / "summary.json", {k:manifest[k] for k in ("counts","manifest_hash","reasons","datasets","subset_id")})
+    write_json(manifest_path, manifest)
+
+    # Delete raw candidate PNGs ONLY after manifest.json is atomically committed.
+    if cand_dir.exists():
+        shutil.rmtree(cand_dir)
+    return manifest

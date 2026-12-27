@@ -1,0 +1,1501 @@
+"""Single controller owning job serialization, isolated worker procs, backup restore, watchdog & generate queue."""
+import gc
+import shutil
+import tempfile
+from filelock import FileLock, Timeout
+from src.config import session_budget
+from src.data.catalog import inventory_versions
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from src.config import ROOT, read_json, resolve_scratch, run_id, train_run_id, write_json
+from src.control.backup import BackupManager
+from src.control.monitor import HardwareMonitor
+from src.control.state import StateStore
+from src.data.catalog import Catalog, allowed_roots, make_plan, validate_source
+from src.data.coordinator import coordinate
+from src.data.shards import release_incomplete_claims
+from src.data.verify import verify_run
+from src.model.dit import build_dit
+from src.model.sample import generate_images, image_to_data_url
+from src.train.evaluate import Evaluator
+from src.tiny import TinyTextEncoder, TinyVAE
+from src.train.checkpoint import list_checkpoints, load_checkpoint
+
+
+def _terminate_proc(proc: subprocess.Popen | None, grace_s: float = 10.0) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    use_pg = os.name == "posix"
+    try:
+        if use_pg:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        try:
+            if use_pg:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5.0)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            if proc.poll() is None:
+                raise RuntimeError("Child is still alive. Cannot release its claims.") from exc
+
+
+class Controller:
+    """Only one heavy GPU job runs at a time; state.json persists every transition."""
+
+    def __init__(self, c: dict):
+        self.c = c
+        self.scratch = resolve_scratch(c)
+        self.scratch.mkdir(parents=True, exist_ok=True)
+        self.log_file = self.scratch / "lab.log"
+        self.state = StateStore(self.scratch / "state.json")
+        self.catalog = Catalog(c)
+        self.monitor = HardwareMonitor(
+            self.scratch,
+            max_hours=float(c["session"]["max_hours"]),
+            stop_margin_minutes=float(c["session"]["stop_margin_minutes"]),
+        )
+        self.confirmation_file = self.scratch / "confirmed.json"
+        self.plan: dict | None = read_json(self.confirmation_file)
+        self.budget = session_budget(c)
+        self.monitor.started_at = self.budget["start"]
+        if self.budget["stop"] is not None:
+            self.monitor.max_seconds = max(.001,self.budget["stop"]-self.monitor.started_at)
+            self.monitor.margin_seconds = 0
+        self._lock = threading.RLock()
+        self._lease = FileLock(str(self.scratch/"controller.lock"),thread_local=False)
+        self._owner = secrets.token_hex(12)
+        self._closing = False
+        self._confirming = False
+        self._attempt = None
+        self._job_started = time.time()
+        self._status_cache = {}
+        self._backup_managers = {}
+        self._prompt_lock = threading.Lock()
+        self._pending_requests = {}
+        self._prep_progress = {}
+        self._stage_proc = None
+        self._coord_thread = None
+        self._stop_event = threading.Event()
+        self._active_thread: threading.Thread | None = None
+        self._active_proc: subprocess.Popen | None = None
+        self._prep_procs: list[subprocess.Popen] = []
+        self._active_kind: str | None = None
+        self._generating = False
+        self._data_backup: BackupManager | None = None
+        self._train_backup: BackupManager | None = None
+        self._presets: list[str] = list(c["data"].get("sources", []))
+        self._added_file = self.scratch / "added.json"
+        self._added: list[str] = read_json(self._added_file, [])
+        self._log_sessions: dict[str, tuple[int,int]] = {}
+        self._sample_sessions: dict[str, str] = {}
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+        self._last_stall_hb: float | None = None
+        self._watchdog_restart_train = False
+        self.resumed_on_startup = False
+        self._prep_started_at: float | None = None
+        self._prep_rate_hist: dict[str, tuple[float, int]] = {}
+
+    def _claim(self):
+        if self._closing:
+            raise RuntimeError("Controller is shutting down")
+        if self._lease.is_locked:
+            return
+        try:
+            self._lease.acquire(timeout=0)
+            write_json(self.scratch/"owner.json",{"owner":self._owner,"attempt":None})
+            for f in self.scratch.glob("child-*.lock"):
+                with FileLock(str(f),timeout=0):
+                    pass
+        except BaseException as exc:
+            if self._lease.is_locked:
+                self._lease.release()
+            if not isinstance(exc,Timeout):
+                raise
+            raise RuntimeError("Another controller or worker owns this scratch directory") from exc
+        self.state = StateStore(self.scratch/"state.json")
+        self.plan = read_json(self.confirmation_file)
+
+    def _new_attempt(self):
+        if self.expired() or self._closing or self._stop_event.is_set():
+            raise InterruptedError("Cancelled or session budget exhausted")
+        self._job_started = time.time()
+        self._attempt = secrets.token_hex(12)
+        self.c["attempt"] = self._attempt
+        self.c["supervised"] = True
+        self._last_stall_hb = None
+        write_json(self.scratch/"owner.json",{"owner":self._owner,"attempt":self._attempt})
+        self.state.update(attempt=self._attempt, last_heartbeat=self._job_started)
+
+    def expired(self):
+        return self.budget["stop"] is not None and time.monotonic() >= self.budget["stop"]
+
+    def start_background_services(self) -> None:
+        self._claim()
+        if self._watchdog_thread is not None:
+            return
+        explicit = self.c.get("requested_sources")
+        initial = self.state.get()
+        if explicit and initial.get("datasets") and sorted(set(explicit)) != sorted(set(initial["datasets"])):
+            if initial["stage"] in ("listing","processing","verifying","training") or self.plan:
+                raise RuntimeError("Explicit dataset conflicts with interrupted or confirmed selection")
+        elif not self.expired():
+            self._try_startup_restore()
+        for field,kind in (("data_run_id","data"),("train_run_id","model")):
+            key = self.state.get().get(field)
+            if key and any((self.scratch/".backup_spool"/key).glob("job-*.json")):
+                self._ensure_backup(key,kind=kind)
+        if self._watchdog_thread is None:
+            self._watchdog_thread = threading.Thread(target=self._watchdog, daemon=True)
+            self._watchdog_thread.start()
+        st = self.state.get()
+        explicit = self.c.get("requested_sources")
+        if explicit and st.get("datasets") and sorted(set(explicit)) != sorted(set(st["datasets"])):
+            if st.get("stage") in ("listing","processing","verifying","training") or self.plan:
+                raise RuntimeError("Explicit dataset conflicts with interrupted or confirmed selection")
+            return
+        if st.get("stop_requested") or self.expired():
+            if st["stage"] in ("training","processing","verifying","listing"):
+                self.state.update(stage="stopped")
+            return
+        force = bool(self.c.get("requested_force") or st.get("force"))
+        if st["stage"] == "ready" and st.get("train_when_ready") and st["datasets"]:
+            self.start_train(st["datasets"],force=force)
+            self.resumed_on_startup = True
+        elif st.get("stage") in ("listing", "processing", "verifying") and st.get("datasets"):
+            self.log("Resuming interrupted preparation from state.json…")
+            try:
+                self.start_prepare(st["datasets"], train_when_ready=bool(st.get("train_when_ready") or
+                                   "requested_sources" in self.c), selection=st.get("subset_id"),
+                                   force=force, _recover=True)
+                self.resumed_on_startup = True
+            except Exception as exc:
+                self.state.update(stage="stopped", error=str(exc))
+                self.state.update_prep(stage="stopped", error=str(exc))
+                self.log(f"Auto-resume paused: {exc}")
+                if "requested_sources" in self.c:
+                    raise
+        elif st.get("stage") == "training" and st.get("datasets"):
+            self.log("Resuming interrupted training from state.json…")
+            try:
+                self.start_train(st["datasets"], force=force, _recover=True)
+                self.resumed_on_startup = True
+            except Exception as exc:
+                self.state.update(stage="stopped", error=str(exc))
+                self.log(f"Auto-resume paused: {exc}")
+                if "requested_sources" in self.c:
+                    raise
+
+    def _try_startup_restore(self) -> None:
+        """Restore persisted data/checkpoints from remote backup when local scratch lacks them."""
+        if self.c["storage"].get("backup","auto")=="none" or (self.c.get("tiny") and self.c["storage"]["backup"]!="working"):
+            return
+        st = self.state.get()
+        dr = st.get("data_run_id")
+        tr = st.get("train_run_id")
+        # In a fresh session with empty state.json, derive data_run_id from configured preset sources if any.
+        if not dr and self.c["storage"].get("restore_run_id"):
+            dr = self.c["storage"]["restore_run_id"]
+            tr = train_run_id(self.c,dr)
+        if not dr and self._presets:
+            cand_dr = run_id(dict(self.c,inventory=inventory_versions(self.c,self._presets)),self._presets)
+            dr = cand_dr
+            tr = train_run_id(self.c, cand_dr)
+        if dr:
+            data_dir = self.scratch / "runs" / dr
+            if not dr.isalnum():
+                raise ValueError("Invalid restore ID")
+            need_restore = not (data_dir / "manifest.json").is_file()
+            if not need_restore:
+                try:
+                    verify_run(self.c,data_dir)
+                except ValueError:
+                    need_restore = True
+            if need_restore:
+                try:
+                    bk = self._ensure_backup(dr, kind="data")
+                    with tempfile.TemporaryDirectory(dir=self.scratch) as tmp:
+                        restored = Path(tmp)/"restore"
+                        n = bk.restore(restored,kind="data",prefix=f"{dr}/")
+                        if n:
+                            if read_json(restored/"manifest.json",{}).get("schema")==2:
+                                manifest = verify_run(self.c,restored)
+                                snapshot = read_json(restored/"state.json",{})
+                                selected = read_json(restored/"confirmed.json",{})
+                                if (snapshot.get("data_run_id") != dr or snapshot.get("subset_id") != selected.get("id")
+                                    or sorted(snapshot.get("datasets",[])) != sorted(manifest["datasets"])
+                                    or (self.plan and self.plan.get("id") != selected.get("id"))
+                                    or (self.c.get("requested_sources") and sorted(snapshot["datasets"]) != self.c["requested_sources"])
+                                    or read_json(restored/"binding.json")["id"] != dr):
+                                    raise ValueError("Wrong backup selection")
+                            elif not st.get("data_run_id"):
+                                raise ValueError("Legacy data must be prepared again")
+                            data_dir.parent.mkdir(exist_ok=True)
+                            if data_dir.exists():
+                                data_dir.rename(data_dir.with_name(dr+".previous-"+secrets.token_hex(5)))
+                            restored.rename(data_dir)
+                    if n:
+                        self.log(f"Restored {n} dataset backup files for run {dr}.")
+                        restored_state = data_dir / "state.json"
+                        if restored_state.is_file() and not (self.scratch / "state.json").is_file():
+                            self.scratch.mkdir(parents=True, exist_ok=True)
+                            self.scratch.joinpath("state.json").write_bytes(restored_state.read_bytes())
+                            self.state = StateStore(self.scratch / "state.json")
+                            st = self.state.get()
+                            tr = st.get("train_run_id") or tr
+                        restored_plan = data_dir / "confirmed.json"
+                        if restored_plan.is_file() and not self.confirmation_file.is_file():
+                            self.confirmation_file.write_bytes(restored_plan.read_bytes())
+                            self.plan = read_json(self.confirmation_file)
+                except Exception as exc:
+                    raise RuntimeError(f"Dataset restore failed: {exc}") from exc
+        if tr:
+            if not dr or not tr.isalnum():
+                raise ValueError("Invalid training restore ID")
+            train_dir = self.scratch / "runs" / tr
+            if not list_checkpoints(train_dir):
+                try:
+                    bk = self._ensure_backup(tr, kind="model")
+                    with tempfile.TemporaryDirectory(dir=self.scratch) as tmp:
+                        restored = Path(tmp)/"model"
+                        n = bk.restore(restored, kind="model", prefix=f"{tr}/")
+                        if n:
+                            manifest = read_json(self.scratch/"runs"/dr/"manifest.json",{})
+                            m = self.c["model"]
+                            net = build_dit(m, repa=bool(m.get("repa") or float(self.c["train"].get("repa_weight", 0.0)) > 0.0))
+                            model = load_checkpoint(self.c,restored,net,None,None,None,manifest["manifest_hash"])
+                            if not model["path"]:
+                                raise RuntimeError("No model in restored generation")
+                            if train_dir.exists():
+                                train_dir.rename(train_dir.with_name(tr+".previous-"+secrets.token_hex(5)))
+                            restored.rename(train_dir)
+                    if n:
+                        self.log(f"Restored {n} checkpoint/training files for run {tr}.")
+                except Exception as exc:
+                    raise RuntimeError(f"Training restore failed: {exc}") from exc
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closing = True
+            self._watchdog_stop.set()
+            if self._active_kind:
+                self.stop()
+            th = self._active_thread
+        grace = self.c["server"].get("shutdown_grace",90)
+        if self.budget["end"] is not None:
+            grace = min(grace,max(0.,self.budget["end"]-time.monotonic()))
+        if th:
+            th.join(timeout=grace)
+            if th.is_alive():
+                for proc in (self._active_proc,self._stage_proc,*self._prep_procs):
+                    _terminate_proc(proc,grace_s=3)
+                th.join(timeout=10)
+                if th.is_alive():
+                    raise RuntimeError("Shutdown incomplete. Worker still owns the run.")
+        if (self._active_kind or self._generating or self._confirming
+                or (self._coord_thread is not None and self._coord_thread.is_alive())
+                or any(p is not None and p.poll() is None for p in
+                       (self._active_proc,self._stage_proc,*self._prep_procs))):
+            raise RuntimeError("Shutdown incomplete. The active operation still owns the scratch directory.")
+        if self._watchdog_thread:
+            self._watchdog_thread.join(timeout=5)
+        for bk in self._backup_managers.values():
+            bk.close(wait=True)
+            if bk._future is not None and not bk._future.done():
+                raise RuntimeError("Backup worker is still active. Retaining controller lease.")
+        if self._lease.is_locked:
+            self._lease.release()
+
+    def _get_active_kind(self) -> str | None:
+        with self._lock:
+            return self._active_kind
+
+    def _watchdog(self) -> None:
+        timeout_s = float(self.c["server"]["heartbeat_timeout_seconds"])
+        max_restarts = int(self.c["server"]["max_worker_restarts"])
+        while not self._watchdog_stop.wait(self.c["server"].get("poll_seconds",15)):
+            with self._lock:
+                kind = self._active_kind
+                proc = self._active_proc
+                preps = list(self._prep_procs)
+            if kind is None:
+                self._last_stall_hb = None
+                continue
+            st = self.state.get()
+            if self.expired():
+                self.stop()
+                continue
+            active_dir = self._train_dir(st) if kind == "train" else self._data_dir(st)
+            heartbeat = st.get("last_heartbeat") or st["updated_at"]
+            stamps = []
+            active_ids = set()
+            if active_dir:
+                for hf in (active_dir/"heartbeats").glob("*.json"):
+                    rec = read_json(hf,{})
+                    if rec.get("attempt") and rec["attempt"] != self._attempt:
+                        continue
+                    if kind == "prepare" and rec.get("pid") and rec["pid"] not in {p.pid for p in preps}:
+                        continue
+                    if rec.get("stage") == "waiting_for_unit" or rec.get("stage") == "finished":
+                        continue
+                    if kind == "prepare" and st["stage"] == "verifying" and hf.stem != "verify":
+                        continue
+                    if kind == "train" and hf.stem != "train-rank0":
+                        continue
+                    if rec.get("ts") and (not self._attempt or rec["ts"] >= self._job_started):
+                        stamp = rec.get("progress_ts",rec["ts"])
+                        if rec.get("stage") == "initializing":
+                            stamp += self.c["server"].get("startup_timeout",900) - timeout_s
+                        stamps.append(stamp)
+                        active_ids.add(hf.stem)
+                if kind == "prepare" and not (active_dir/"coordinator.json").exists():
+                    stamps.append(heartbeat)
+                if kind == "prepare":
+                    for claim in (active_dir/"units/claimed").glob("*.json"):
+                        row = read_json(claim,{})
+                        if row.get("worker_id") not in active_ids and f"writer-{claim.stem}" not in active_ids:
+                            stamps.append(row.get("claimed_at",heartbeat))
+            hb_ts = min(stamps,default=heartbeat)
+            grace = timeout_s if stamps or not self._attempt else self.c["server"].get("startup_timeout",900)
+            if time.time()-hb_ts <= grace:
+                self._last_stall_hb = None
+                continue
+            with self._lock:
+                if self._active_kind != kind or st.get("attempt") != self._attempt or self._stop_event.is_set():
+                    continue
+            # Do not count the exact same stalled heartbeat multiple times every 30s.
+            if self._last_stall_hb is not None and abs(self._last_stall_hb - hb_ts) < 1e-3:
+                continue
+            self._last_stall_hb = hb_ts
+            restarts = int(st.get("restarts", 0)) + 1
+            self.log(f"Worker heartbeat stale for >{int(timeout_s)}s (restart {restarts}/{max_restarts}).")
+            with self._lock:
+                if self._attempt != st.get("attempt") or self._active_kind != kind or self._stop_event.is_set():
+                    continue
+                self.state.update(restarts=restarts)
+                if restarts > max_restarts:
+                    self.state.update(stage="failed", error="Worker retry budget exhausted")
+                    self._stop_event.set()
+                if kind == "train":
+                    self._watchdog_restart_train = restarts <= max_restarts
+                    if active_dir:
+                        (active_dir/"cancel").touch()
+                elif active_dir:
+                    (active_dir/"worker_abort").touch()
+            if kind == "train" and proc is not None and not self._watchdog_stop.wait(15):
+                if self._active_proc is proc and self._attempt == st.get("attempt"):
+                    _terminate_proc(proc,grace_s=5)
+            # The stage supervisor enforces its own independent progress deadline.
+
+    def log(self, msg: str) -> None:
+        line = f"{time.strftime('%H:%M:%S')}  {msg}\n"
+        with self._lock:
+            self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_file.open("a", encoding="utf8") as f:
+                f.write(line)
+        print(line, end="", flush=True)
+
+    def read_logs(self, session_id: str) -> list[str]:
+        if not self.log_file.is_file():
+            return []
+        with self._lock, self.log_file.open("rb") as fh:
+            stat = os.fstat(fh.fileno())
+            seen = self._log_sessions.get(session_id)
+            initial = not seen or seen[0] != stat.st_ino or seen[1] > stat.st_size
+            if initial:
+                fh.seek(max(0,stat.st_size-65536))
+                lines = fh.read(65536).decode("utf8",errors="replace").splitlines()[-100:]
+            else:
+                fh.seek(seen[1])
+                lines = []
+                while len(lines)<200 and fh.tell()-seen[1]<65536:
+                    line = fh.readline(8192)
+                    if not line:
+                        break
+                    lines.append(line.decode("utf8",errors="replace").rstrip())
+            self._log_sessions[session_id] = (stat.st_ino,fh.tell())
+            if len(self._log_sessions)>128:
+                key = next(iter(self._log_sessions))
+                self._log_sessions.pop(key)
+                self._sample_sessions.pop(key,None)
+            return lines
+
+    def dataset_names(self, *, discover_fn=None) -> list[str]:
+        found = list(self._presets)
+        if discover_fn is not None:
+            found.extend(discover_fn())
+        found.extend(self._added)
+        found.extend(self.state.get().get("datasets", []))
+        return list(dict.fromkeys(x for x in found if x))
+
+    def add_dataset(self, name: str) -> dict:
+        cleaned = name.strip()
+        if cleaned != "/":
+            cleaned = cleaned.rstrip("/")
+        validate_source(cleaned, allowed_roots(self.c))
+        if cleaned not in self._added:
+            self._added.append(cleaned)
+            write_json(self._added_file, sorted(set(self._added)))
+        return self.catalog.schedule([cleaned])[0]
+
+    def confirm_selection(self, dataset_ids: list[str], mode: str, value: int, versions: dict[str, str]) -> dict:
+        with self._lock:
+            self._claim()
+            if self.is_busy() or self._confirming:
+                raise RuntimeError("A job or confirmation is active.")
+            self._confirming = True
+        try:
+            ids = sorted(set(dataset_ids))
+            rows = self.catalog.selected(ids)
+            if versions != {r["id"]:r["version"] for r in rows}:
+                raise RuntimeError("Scan changed. Confirm again.")
+            plan = make_plan(self.c,rows,mode,value)
+            inventory_versions(self.c, ids, plan)
+            with self._lock:
+                if self._closing or self._active_kind or self.catalog.selected(ids) != rows:
+                    raise RuntimeError("Selection changed during confirmation")
+                if self.plan and self.plan["id"] == plan["id"]:
+                    return self.plan
+                write_json(self.confirmation_file,plan)
+                self.plan = plan
+                self.state.invalidate_selection(ids,plan["id"])
+        finally:
+            with self._lock:
+                self._confirming = False
+        self.log(f"Confirmed selection: {plan['count']:,} of {plan['total']:,} images ({plan['mode']}={plan['value']})")
+        return plan
+
+    def _data_dir(self, st: dict | None = None) -> Path | None:
+        st = st or self.state.get()
+        dr = st.get("data_run_id")
+        return (self.scratch / "runs" / dr) if dr else None
+
+    def _train_dir(self, st: dict | None = None) -> Path | None:
+        st = st or self.state.get()
+        tr = st.get("train_run_id")
+        return (self.scratch / "runs" / tr) if tr else None
+
+    def _ensure_backup(self, key: str, *, kind: str = "data") -> BackupManager:
+        attr = "_train_backup" if kind == "model" else "_data_backup"
+        status_file = "backup_train_status.json" if kind == "model" else "backup_data_status.json"
+        with self._lock:
+            cur: BackupManager | None = getattr(self, attr)
+            if cur is None or cur.run_key != key:
+                cur = self._backup_managers.get((kind,key))
+                if cur is None:
+                    cur = BackupManager(self.c, key, self.scratch / status_file,kind=kind)
+                    self._backup_managers[kind,key] = cur
+                setattr(self, attr, cur)
+            return cur
+
+    @property
+    def _backup(self) -> BackupManager | None:
+        return self._train_backup or self._data_backup
+
+    def is_busy(self) -> bool:
+        with self._lock:
+            return self._active_kind is not None or self._generating or self._confirming
+
+    def _backup_data_tree(self, backup: BackupManager, data_dir: Path) -> None:
+        items: list[tuple[Path, str]] = []
+        for single in (
+            self.scratch / "state.json",
+            self.confirmation_file,
+            data_dir / "coordinator.json",
+            data_dir / "binding.json",
+            data_dir / "summary.json",
+            data_dir / "manifest.json",
+            data_dir / "scaling_factor.json",
+            data_dir / "empty_text.safetensors",
+        ):
+            if single.is_file():
+                rel = single.name if single.parent == self.scratch else single.relative_to(data_dir).as_posix()
+                items.append((single, rel))
+        for sub in ("units/done", "units/expected", "shards", "val_images", "pairs"):
+            sub_dir = data_dir / sub
+            if sub_dir.is_dir():
+                for fp in sorted(sub_dir.iterdir()):
+                    if fp.is_file():
+                        items.append((fp, fp.relative_to(data_dir).as_posix()))
+        if items:
+            backup.queue_files_batch(items,kind="data",publish=True)
+
+    def start_prepare(self, dataset_ids: list[str], *, train_when_ready: bool = False, selection: str | None = None, force: bool = False, _recover=False) -> dict:
+        with self._lock:
+            self._claim()
+            if self.is_busy():
+                raise RuntimeError("Another GPU job is already active.")
+            ids = sorted(set(dataset_ids))
+            subset = None
+            if selection:
+                if not self.plan or self.plan.get("id") != selection:
+                    raise RuntimeError("Confirm this exact dataset selection first.")
+                if sorted(r["id"] for r in self.plan["sources"]) != ids:
+                    raise RuntimeError("Selected datasets do not match the confirmed plan.")
+                subset = self.plan
+            elif self.plan is not None:
+                # Never silently fall back to a stale plan when caller omitted selection.
+                raise RuntimeError("Confirm the current dataset selection before preparing.")
+            previous = self.state.get()
+            retries = int(previous.get("restarts",0))+1 if _recover else 0
+            if retries > self.c["server"]["max_worker_restarts"]:
+                raise RuntimeError("Preparation recovery budget exhausted")
+            self._confirming = True
+        try:
+            fresh_inventory = inventory_versions(self.c, ids, subset)
+        except BaseException:
+            with self._lock:
+                self._confirming = False
+            raise
+        with self._lock:
+            self._confirming = False
+            if self._closing or self._active_kind is not None:
+                raise RuntimeError("Controller state changed during inventory scan.")
+            self.c["inventory"] = fresh_inventory
+            dr = run_id(self.c, ids, subset)
+            if _recover and previous.get("data_run_id") != dr:
+                raise RuntimeError("Preparation inputs or configuration changed. Confirm the new selection.")
+            data_dir = self.scratch / "runs" / dr
+            if _recover and (previous.get("stop_requested") or (data_dir/"user_stop").exists()):
+                raise RuntimeError("Previous owner requested stop")
+            data_dir.mkdir(parents=True, exist_ok=True)
+            for marker in ("stop", "user_stop", "worker_abort", "cancel", "disk_full"):
+                (data_dir / marker).unlink(missing_ok=True)
+            self._stop_event.clear()
+            self._new_attempt()
+            self._prep_started_at = time.monotonic()
+            self._prep_rate_hist.clear()
+            self._prep_progress.clear()
+            self.state.update(
+                stage="listing", force=force, stop_requested=False,
+                datasets=ids,
+                subset_id=subset["id"] if subset else None,
+                data_run_id=dr,
+                train_run_id=train_run_id(self.c, dr),
+                train_when_ready=bool(train_when_ready),
+                error=None,
+                restarts=retries,
+            )
+            self.state.touch_heartbeat()
+            self._active_kind = "prepare"
+            self._active_thread = threading.Thread(
+                target=self._run_prepare_job, args=(ids, subset, data_dir, train_when_ready), daemon=True
+            )
+            try:
+                self._active_thread.start()
+            except BaseException:
+                self._active_kind = self._active_thread = None
+                self.state.update(stage="failed",error="Cannot start preparation thread")
+                raise
+            return {"ok": True, "data_run_id": dr}
+
+    def _spawn_prep_workers(self, data_dir: Path, gpu_count: int) -> list[subprocess.Popen]:
+        cfg_file = data_dir / f"worker-{self._attempt}.yaml"
+        cfg_file.write_text(yaml.safe_dump(self.c, sort_keys=False), encoding="utf8")
+        targets = list(range(gpu_count)) if gpu_count >= 1 else [None]
+        procs: list[subprocess.Popen] = []
+        pg_kw = {"start_new_session": True} if os.name == "posix" else {}
+        with self.log_file.open("ab") as lf:
+            for gi in targets:
+                cmd = [
+                    sys.executable, "-u", str(ROOT / "run.py"), "_prep_worker",
+                    "--config", str(cfg_file),
+                    "--data-dir", str(data_dir),
+                ]
+                if gi is not None:
+                    cmd.extend(["--gpu", str(gi)])
+                try:
+                    proc = subprocess.Popen(cmd, cwd=ROOT, stdout=lf, stderr=subprocess.STDOUT, **pg_kw)
+                    procs.append(proc)
+                    with self._lock:
+                        self._prep_procs = list(procs)
+                except BaseException:
+                    for sibling in procs:
+                        _terminate_proc(sibling)
+                    raise
+        with self._lock:
+            self._prep_procs = procs
+        return procs
+
+    def _wait_prep_workers(
+        self,
+        procs: list[subprocess.Popen],
+        data_dir: Path,
+        coord_err: list[BaseException],
+        *,
+        backup: BackupManager | None = None,
+        backed_units: set[str] | None = None,
+    ) -> None:
+        done_dir = data_dir / "units" / "done"
+        expected_dir = data_dir / "units" / "expected"
+        shards_dir = data_dir / "shards"
+        seen = backed_units if backed_units is not None else set()
+        while True:
+            if backup is not None and backup.backend is not None and done_dir.is_dir():
+                new_batch: list[tuple[Path, str]] = []
+                for df in sorted(done_dir.glob("*.done")):
+                    if df.stem in seen:
+                        continue
+                    seen.add(df.stem)
+                    new_batch.append((df, df.relative_to(data_dir).as_posix()))
+                    exp_file = expected_dir / f"{df.stem}.json"
+                    if exp_file.is_file():
+                        new_batch.append((exp_file, exp_file.relative_to(data_dir).as_posix()))
+                    meta = read_json(df, {})
+                    if meta.get("shard") and (shards_dir / meta["shard"]).is_file():
+                        new_batch.append((shards_dir / meta["shard"], f"shards/{meta['shard']}"))
+                    if meta.get("meta") and (shards_dir / meta["meta"]).is_file():
+                        new_batch.append((shards_dir / meta["meta"], f"shards/{meta['meta']}"))
+                if new_batch:
+                    try:
+                        backup.queue_files_batch(new_batch, kind="data")
+                    except Exception as exc:
+                        self.log(f"Incremental unit backup warning: {exc}")
+            if self.expired():
+                self.stop()
+            if (data_dir / "disk_full").exists():
+                for p in procs:
+                    _terminate_proc(p, grace_s=5.0)
+                raise InterruptedError("Low scratch disk (<2 GiB free); preparation paused safely.")
+            if (data_dir / "worker_abort").exists():
+                for p in procs:
+                    _terminate_proc(p, grace_s=5.0)
+                raise RuntimeError("Prep worker stalled; restarting from incomplete claims.")
+            if coord_err or self._stop_event.is_set() or (data_dir / "stop").exists():
+                for p in procs:
+                    _terminate_proc(p, grace_s=5.0)
+                return
+            statuses = [p.poll() for p in procs]
+            failed = [(i, rc) for i, rc in enumerate(statuses) if rc is not None and rc != 0]
+            if failed:
+                idx, rc = failed[0]
+                # Terminate siblings directly WITHOUT touching data_dir/stop so coordinate() keeps listing.
+                for p in procs:
+                    if p.poll() is None:
+                        _terminate_proc(p, grace_s=5.0)
+                raise RuntimeError(f"Prep worker {idx} exited with code {rc}.")
+            if all(rc == 0 for rc in statuses):
+                return
+            time.sleep(0.25)
+
+    def _stage(self,stage,data,ids,subset,gpus,callback,verified_inventory=None):
+        path = data/f"{stage}-{self._attempt}.json"
+        write_json(path,dict(config=self.c,stage=stage,inputs=ids,subset=subset,gpus=max(1,gpus),
+                             verified_inventory=verified_inventory))
+        with self.log_file.open("ab") as lf:
+            proc = subprocess.Popen([sys.executable,"-u","-m","src.control.stage",str(path)],
+                                    cwd=ROOT,stdout=lf,stderr=subprocess.STDOUT,start_new_session=os.name=="posix")
+            self._stage_proc = proc
+            last = None
+            deadline = time.monotonic()+self.c["server"].get("startup_timeout",900)
+            try:
+                while proc.poll() is None:
+                    if self._stop_event.is_set() or self.expired():
+                        raise InterruptedError("Preparation cancelled")
+                    rec = read_json(data/"heartbeats"/f"{stage}.json",{})
+                    if rec.get("attempt")==self._attempt and rec.get("progress") is not None and rec["ts"]!=last:
+                        last=rec["ts"]
+                        callback(rec["progress"])
+                        deadline=time.monotonic()+self.c["server"]["heartbeat_timeout_seconds"]
+                    if time.monotonic()>deadline:
+                        raise TimeoutError(f"{stage} progress timed out")
+                    self._stop_event.wait(.2)
+                if proc.returncode:
+                    raise RuntimeError(f"{stage} exited with code {proc.returncode}. See logs.")
+                return read_json(data/("manifest.json" if stage=="verify" else "coordinator.json"))
+            finally:
+                _terminate_proc(proc,grace_s=3)
+                self._stage_proc=None
+
+    def _run_prepare_job(self, ids: list[str], subset: dict | None, data_dir: Path, train_when_ready: bool) -> None:
+        max_restarts = int(self.c["server"]["max_worker_restarts"])
+        coord_thread = None
+        try:
+            backup = self._ensure_backup(data_dir.name,kind="data")
+            if backup.info()["state"]=="error" and backup.backend is None:
+                raise RuntimeError(backup.info()["error"])
+            import torch
+            gpu_count = 0 if self.c.get("tiny") else (torch.cuda.device_count() if torch.cuda.is_available() else 0)
+            self.log(f"Listing datasets: {', '.join(ids)}")
+
+            def _coord_cb(info):
+                self.state.touch_heartbeat()
+                self.state.update_prep(
+                    stage="listing" if not info.get("complete") else "processing",
+                    datasets=ids,
+                    total=info.get("accepted", 0),
+                    counts={
+                        "found": info.get("found", 0),
+                        "rejected": info.get("rejected", 0),
+                        "cleaned": info.get("accepted", 0),
+                        "captioned": 0,
+                        "encoded": 0,
+                    },
+                    reasons=info.get("reasons", {}),
+                )
+
+            coord_err: list[BaseException] = []
+            def listing():
+                if not self.c.get("tiny"):
+                    doc=self._stage("coordinate",data_dir,ids,subset,gpu_count,_coord_cb,
+                                    verified_inventory=self.c.get("inventory"))
+                    _coord_cb(doc)
+                else:
+                    coordinate(self.c,ids,data_dir,subset=subset,stop_event=self._stop_event,
+                               progress_cb=_coord_cb,gpu_count=max(1,gpu_count),
+                               verified_inventory=self.c.get("inventory"))
+            coord_thread = threading.Thread(target=self._capture_error,args=(coord_err,listing),daemon=True)
+            self._coord_thread = coord_thread
+            recovering = (data_dir/"coordinator.json").exists() or (data_dir/"binding.json").exists()
+            coord_thread.start()
+            # An old completion marker must not end a worker before repair requeues its unit.
+            if recovering:
+                while coord_thread.is_alive():
+                    coord_thread.join(timeout=.25)
+                    if self.expired():
+                        self.stop()
+                    if self._stop_event.is_set():
+                        break
+            self.state.update(stage="processing")
+
+            backed_units: set[str] = set()
+            while True:
+                if coord_err:
+                    (data_dir / "stop").touch()
+                    release_incomplete_claims(data_dir)
+                    raise coord_err[0]
+                if self._stop_event.is_set() or (data_dir / "user_stop").exists() or self.state.get().get("stage") == "failed":
+                    coord_thread.join(timeout=10)
+                    if coord_err:
+                        raise coord_err[0]
+                    if self.state.get().get("stage") != "failed":
+                        self.state.update(stage="stopped")
+                        self.state.update_prep(stage="stopped", error=None)
+                        self.log("Preparation stopped cleanly.")
+                    return
+                try:
+                    release_incomplete_claims(data_dir)
+                    procs = self._spawn_prep_workers(data_dir, gpu_count)
+                    try:
+                        self._wait_prep_workers(procs, data_dir, coord_err, backup=backup, backed_units=backed_units)
+                    finally:
+                        for proc in procs:
+                            _terminate_proc(proc)
+                    if coord_err:
+                        release_incomplete_claims(data_dir)
+                        raise coord_err[0]
+                    break
+                except InterruptedError:
+                    release_incomplete_claims(data_dir)
+                    raise
+                except Exception as exc:
+                    if any(p.poll() is None for p in self._prep_procs):
+                        self._closing = True
+                        raise RuntimeError("Cannot retry while previous workers are alive") from exc
+                    if coord_err:
+                        release_incomplete_claims(data_dir)
+                        raise coord_err[0]
+                    if self._stop_event.is_set() or (data_dir / "user_stop").exists() or self.state.get().get("stage") == "failed":
+                        break
+                    release_incomplete_claims(data_dir)
+                    was_watchdog = (data_dir / "worker_abort").exists()
+                    with self._lock:
+                        cur_restarts = int(self.state.get().get("restarts", 0))
+                        attempt = cur_restarts + (0 if was_watchdog else 1)
+                        self.state.update(restarts=attempt)
+                    if attempt > max_restarts:
+                        raise RuntimeError(f"Worker failed after {max_restarts} restarts: {exc}") from exc
+                    self.log(f"Worker error ({attempt}/{max_restarts}), retrying: {exc}")
+                    (data_dir / "worker_abort").unlink(missing_ok=True)
+                    (data_dir / "stop").unlink(missing_ok=True)
+                    self._stop_event.wait(2 * attempt)
+                finally:
+                    with self._lock:
+                        self._prep_procs = [p for p in self._prep_procs if p.poll() is None]
+
+            coord_thread.join(timeout=15)
+            if coord_err:
+                raise coord_err[0]
+            if self._stop_event.is_set() or (data_dir / "user_stop").exists():
+                if self.state.get().get("stage") != "failed":
+                    self.state.update(stage="stopped")
+                    self.state.update_prep(stage="stopped", error=None)
+                return
+
+            if coord_thread.is_alive():
+                raise RuntimeError("Coordinator has not stopped")
+            self.state.update(stage="verifying")
+            self.state.update_prep(stage="verifying")
+            self.log("Verifying shards, near-duplicates, counts, and validation split…")
+            if self.c.get("tiny"):
+                manifest = verify_run(self.c,data_dir,progress=lambda _:self.state.touch_heartbeat())
+            else:
+                manifest = self._stage("verify",data_dir,ids,subset,gpu_count,lambda _:self.state.touch_heartbeat())
+            if self._stop_event.is_set() or self.expired():
+                raise InterruptedError("Stopped during verification")
+            if inventory_versions(self.c,ids,subset) != self.c["inventory"]:
+                raise RuntimeError("Inputs changed during preparation. Refresh the selection.")
+            if self._stop_event.is_set() or self.expired():
+                raise InterruptedError("Stopped during final inventory check")
+            # Commit ready state BEFORE backing up state.json so remote backup never persists stale 'verifying'.
+            self.state.update(stage="ready", error=None)
+            self.state.update_prep(
+                stage="ready",
+                datasets=manifest["datasets"],
+                total=manifest["counts"]["kept"],
+                eta=None,
+                error=None,
+                counts=manifest["counts"],
+                reasons=manifest["reasons"],
+            )
+            if backup.backend is not None:
+                self._backup_data_tree(backup, data_dir)
+            self.log(f"Dataset ready: {manifest['counts']['kept']:,} kept ({manifest['counts']['train']:,} train / {manifest['counts']['validation']:,} val).")
+        except InterruptedError as exc:
+            if self.state.get().get("stage") != "failed":
+                self.state.update(stage="stopped", error=None)
+                self.state.update_prep(stage="stopped", error=str(exc))
+            self.log(str(exc))
+        except Exception as exc:
+            self.state.update(stage="failed", error=str(exc))
+            self.state.update_prep(stage="failed", error=str(exc))
+            self.log(f"Preparation failed: {exc}")
+        finally:
+            if coord_thread and coord_thread.is_alive():
+                self._stop_event.set()
+                coord_thread.join(timeout=15)
+                if coord_thread.is_alive():
+                    self.state.update(stage="failed",error="Coordinator still running, controller fenced.")
+                    self._closing = True
+                    self._active_kind = self._active_thread = None
+                    return
+            try:
+                for p in self._prep_procs:
+                    _terminate_proc(p)
+                if self._stage_proc is not None and self._stage_proc.poll() is None:
+                    raise RuntimeError("Preparation stage is still running")
+                release_incomplete_claims(data_dir)
+            except Exception as exc:
+                self._closing = True
+                self.state.update(stage="failed",error=f"Preparation cleanup incomplete: {exc}")
+                self._active_kind = self._active_thread = None
+                return
+            with self._lock:
+                self._prep_procs = []
+                self._active_kind = None
+                self._active_thread = None
+                st = self.state.get()
+                if (train_when_ready and st["stage"]=="ready" and not self._closing
+                        and not self._stop_event.is_set() and not self.expired()):
+                    try:
+                        self.start_train(ids,force=bool(st.get("force")),_verified_inventory=self.c.get("inventory"))
+                    except Exception as exc:
+                        self.state.update(stage="failed",error=str(exc))
+                        self.log(f"Auto-start training failed: {exc}")
+
+    @staticmethod
+    def _capture_error(bucket: list[BaseException], fn) -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            bucket.append(exc)
+
+    def start_train(self,dataset_ids,*,force=False,_recover=False,selection=None,_verified_inventory=None,cycles=None,add_cycles=None):
+        with self._lock:
+            self._claim()
+            if self.is_busy():
+                raise RuntimeError("Another GPU job is already active.")
+            st = self.state.get()
+            allowed = ("training",) if _recover else ("ready","stopped","finished","failed")
+            if st["stage"] not in allowed:
+                raise RuntimeError("Prepare the selected dataset before starting training.")
+            ids = sorted(set(dataset_ids))
+            if ids != sorted(set(st["datasets"])):
+                raise RuntimeError("Dataset selection changed.")
+            if (selection and selection != st.get("subset_id")) or (st.get("subset_id") != (self.plan or {}).get("id")):
+                raise RuntimeError("Confirmed subset changed.")
+            data = self._data_dir(st)
+            if not data or not (data/"manifest.json").is_file():
+                raise RuntimeError("Dataset manifest missing.")
+            need_scan = _verified_inventory is None
+            if need_scan:
+                self._confirming = True
+        if need_scan:
+            try:
+                inv = inventory_versions(self.c, ids, self.plan)
+            finally:
+                with self._lock:
+                    self._confirming = False
+        else:
+            inv = _verified_inventory
+        with self._lock:
+            self._confirming = False
+            if self._closing or self._active_kind is not None or self._generating:
+                raise RuntimeError("Controller state changed during inventory check.")
+            self.c["inventory"] = inv
+            binding = read_json(data/"binding.json",{})
+            if run_id(self.c,ids,self.plan) != binding.get("id"):
+                raise RuntimeError("Dataset fingerprint changed. Prepare the new selection.")
+            tr = train_run_id(self.c,data.name)
+            if _recover and st.get("train_run_id") and tr != st["train_run_id"]:
+                raise RuntimeError("Recovery configuration changed")
+            train = self.scratch/"runs"/tr
+            train.mkdir(parents=True,exist_ok=True)
+            if add_cycles is not None:
+                prev_stats = read_json(train / "stats.json", {})
+                cur_cyc = int(prev_stats.get("cycle") or 0)
+                if cur_cyc == 0 and (train / "checkpoints" / "last.pt").is_file():
+                    import torch
+                    meta = torch.load(train / "checkpoints" / "last.pt", weights_only=True, map_location="cpu")
+                    cur_cyc = int(meta.get("scheduler", {}).get("cycle", 0))
+                    del meta
+                self.c["train"]["cycles"] = max(1, cur_cyc + int(add_cycles))
+            elif cycles is not None:
+                if cycles != "max" and (type(cycles) is not int or cycles < 1):
+                    raise ValueError("cycles must be a positive integer or 'max'")
+                self.c["train"]["cycles"] = cycles
+            if _recover and (st.get("stop_requested") or (train/"user_stop").exists()):
+                raise RuntimeError("Previous owner requested stop")
+            self._stop_event.clear()
+            for marker in ("stop","user_stop","sigterm","cancel"):
+                (train/marker).unlink(missing_ok=True)
+            count = st.get("restarts",0)+1 if _recover else 0
+            if count > self.c["server"]["max_worker_restarts"]:
+                raise RuntimeError("Recovery budget exhausted")
+            self._new_attempt()
+            self.state.update(stage="training",train_run_id=tr,error=None,stop_requested=False,
+                              force=force,restarts=count,train_when_ready=False)
+            self._active_kind = "train"
+            self._active_thread = threading.Thread(target=self._run_train_job,args=(data,train,force),daemon=True)
+            try:
+                self._active_thread.start()
+            except BaseException:
+                self._active_kind = self._active_thread = None
+                self.state.update(stage="failed",error="Cannot start training thread")
+                raise
+            return {"ok":True,"train_run_id":tr}
+
+    def _queue_model(self,backup,train,ckpt,final=False):
+        if not backup.backend:
+            return
+        info = backup.info()
+        interval = self.c["storage"].get("backup_minutes",0)*60
+        if not final and interval and (info.get("pending") or
+                                      info.get("verified_at") and time.time()-info["verified_at"] < interval):
+            return
+        paths = [ckpt,train/"stats.json",train/"eval/history.json",train/"events.json",train/"batch.json",train/"oom_batch.json"]
+        backup.queue_files_batch([(p,p.relative_to(train).as_posix()) for p in paths if p.is_file()],
+                                 kind="model",publish=True)
+
+    def _run_attempt(self,data,train,force,backup):
+        import torch
+        if self.c.get("tiny"):
+            from src.train.train import train_loop
+            return train_loop(self.c,data,train,force=force,session_deadline=self.budget["stop"],
+                              backup_cb=lambda p,s:self._queue_model(backup,train,p,s==self.c["train"]["total_steps"]
+                                                                    or self._stop_event.is_set()),
+                              is_pending_upload=backup.is_pending)
+        world = torch.cuda.device_count()
+        cfg = train/f"train-{self._attempt}.yaml"
+        cfg.write_text(yaml.safe_dump(self.c),encoding="utf8")
+        cmd = [sys.executable,"-u"]
+        if world > 1:
+            cmd += ["-m","torch.distributed.run","--standalone","--nproc-per-node",str(world)]
+        cmd += [str(ROOT/"run.py"),"_train_worker","--config",str(cfg),"--data-dir",str(data),"--train-dir",str(train)]
+        if force:
+            cmd.append("--force")
+        before = list_checkpoints(train)
+        last = before[0] if before else None
+        with self.log_file.open("ab") as out:
+            proc = subprocess.Popen(cmd,cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,start_new_session=os.name=="posix")
+            with self._lock:
+                self._active_proc = proc
+            try:
+                while proc.poll() is None:
+                    try:
+                        proc.wait(timeout=.5)
+                    except subprocess.TimeoutExpired:
+                        if self.expired():
+                            self.stop()
+                        if self._stop_event.is_set() and time.monotonic()-getattr(self,"_stop_at",0) > self.c["server"].get("shutdown_grace",90):
+                            raise TimeoutError("Stop grace expired. Last save may be incomplete.")
+                        if self.budget["end"] and time.monotonic()>=self.budget["end"]:
+                            raise TimeoutError("Session deadline exceeded")
+                        files = list_checkpoints(train)
+                        if (files and files[0]!=last and not self._stop_event.is_set()
+                                and files[0].stem != f"step-{self.c['train']['total_steps']:09d}"):
+                            last = files[0]
+                            self._queue_model(backup,train,last)
+                result = read_json(train/"exit_status.json",{})
+                cyc_mode = self.c["train"].get("cycles")
+                bad_total = (result.get("total") != self.c["train"]["total_steps"]) if cyc_mode is None else (result.get("total", 0) < 1)
+                bad_done = (result.get("status") == "finished" and cyc_mode != "max" and result.get("step") != result.get("total"))
+                if (proc.returncode or result.get("status") not in ("finished","stopped") or bad_total or bad_done):
+                    raise RuntimeError(f"Training exit {proc.returncode} without a clean result. See logs.")
+                ckpt = train/"checkpoints"/f"step-{result['step']:09d}.pt"
+                if not ckpt.is_file():
+                    ckpt = train/"checkpoints"/"last.pt"
+                if not ckpt.is_file():
+                    raise RuntimeError("No final recovery point")
+                self._queue_model(backup,train,ckpt,True)
+                return result
+            finally:
+                _terminate_proc(proc)
+                with self._lock:
+                    self._active_proc = None
+
+    def _run_train_job(self,data_dir,train_dir,force):
+        try:
+            backup = self._ensure_backup(train_dir.name,kind="model")
+            if backup.backend is None and backup.info()["error"]:
+                raise RuntimeError(backup.info()["error"])
+            while True:
+                self._watchdog_restart_train = False
+                (train_dir/"exit_status.json").unlink(missing_ok=True)
+                if self._stop_event.is_set() or self.expired():
+                    self.state.update(stage="stopped")
+                    return
+                result = None
+                failure = None
+                try:
+                    result = self._run_attempt(data_dir,train_dir,force,backup)
+                except Exception as exc:
+                    failure = exc
+                with self._lock:
+                    oom = read_json(train_dir/"oom_batch.json",{})
+                    if self._active_proc is not None and self._active_proc.poll() is None:
+                        self._closing = True
+                        raise RuntimeError("Prior trainer is still running. Recovery blocked.") from failure
+                    restart = self._watchdog_restart_train or (failure and oom.get("pending_restart"))
+                    if not restart or self._stop_event.is_set() or self._closing or self.expired():
+                        if failure:
+                            raise failure
+                        if self.state.get()["stage"]!="failed":
+                            self.state.update(stage=result["status"])
+                        self.log(f"Training {result['status']} at step {result['step']}/{result['total']}.")
+                        return
+                    attempts = self.state.get()["restarts"] + int(not self._watchdog_restart_train)
+                    if attempts > self.c["server"]["max_worker_restarts"]:
+                        raise RuntimeError("Training retry limit exceeded") from failure
+                    if oom.get("pending_restart"):
+                        write_json(train_dir/"oom_batch.json",dict(oom,pending_restart=False))
+                    (train_dir/"cancel").unlink(missing_ok=True)
+                    self._new_attempt()
+                    self.state.update(restarts=attempts)
+                    self.log(f"Training retry {attempts} from committed checkpoint")
+        except Exception as exc:
+            self.state.update(stage="failed",error=str(exc))
+            self.log(f"Training failed: {exc}")
+        finally:
+            with self._lock:
+                self._active_kind = self._active_thread = None
+                self._watchdog_restart_train = False
+
+    def stop(self,kind=None,attempt=None):
+        with self._lock:
+            if not self._active_kind or (kind and kind!=self._active_kind) or (attempt and attempt!=self._attempt):
+                return
+            if self._stop_event.is_set():
+                return
+            self._stop_event.set()
+            self._stop_at = time.monotonic()
+            st = self.state.update(stop_requested=True,train_when_ready=False)
+            folder = self._data_dir(st) if self._active_kind=="prepare" else self._train_dir(st)
+            if folder and folder.is_dir():
+                for name in ("user_stop","stop"):
+                    (folder/name).touch()
+            self.log("Stop requested. Waiting for a safe boundary.")
+
+    def cancel_generation(self, token):
+        with self._prompt_lock:
+            if token in self._pending_requests:
+                self._pending_requests[token][1].set()
+                return True
+            return False
+
+    def generate(self, prompt: str, steps: int, cfg: float, seed: int, request_id=None, *, sampler=None, guidance_interval=None, autoguidance_weight=None, best_of=1) -> str:
+        if self._closing or self.expired() or (self._active_kind and self._stop_event.is_set()):
+            raise RuntimeError("Not accepting generation during shutdown")
+        st = self.state.get()
+        if st.get("stage") in ("listing", "processing", "verifying"):
+            raise RuntimeError("GPUs are busy preparing data. Try again when ready.")
+        train_dir = self._train_dir(st)
+        if not train_dir or not (list_checkpoints(train_dir) or (train_dir / "checkpoints" / "last.pt").is_file() or (train_dir / "checkpoints" / "best.pt").is_file()):
+            raise RuntimeError("No checkpoint exists yet. Start training and wait for the first save.")
+
+        if self._get_active_kind() == "train":
+            req_dir = train_dir / "requests"
+            req_dir.mkdir(parents=True, exist_ok=True)
+            token = request_id or secrets.token_hex(12)
+            stamp = time.time_ns()
+            with self._prompt_lock:
+                if token in self._pending_requests or len(self._pending_requests) >= self.c["server"]["queue_limit"]:
+                    raise RuntimeError("Generation queue is full or request ID is already in use")
+                cancel = threading.Event()
+                self._pending_requests[token] = (stamp,cancel)
+            attempt = self._attempt
+            req_file = req_dir/f"request-{stamp:020d}-{token}.json"
+            reply_file = req_dir/f"reply-{stamp:020d}-{token}.json"
+            timeout = float(self.c["server"]["request_timeout"])
+            try:
+                write_json(req_file,dict(prompt=prompt,steps=steps,cfg=cfg,seed=seed,attempt=attempt,
+                                         sampler=sampler,guidance_interval=guidance_interval,
+                                         best_of=int(best_of),expires=time.time()+timeout))
+                deadline = time.monotonic()+timeout
+                while time.monotonic()<deadline:
+                    if cancel.is_set() or self._stop_event.is_set() or self._attempt!=attempt or self.expired():
+                        raise RuntimeError("Generation cancelled")
+                    if reply_file.is_file():
+                        rep = read_json(reply_file,{})
+                        if "error" in rep:
+                            raise RuntimeError(rep["error"])
+                        return rep["image"]
+                    if self._get_active_kind()!="train":
+                        raise RuntimeError("Training session ended")
+                    cancel.wait(.1)
+                raise RuntimeError("Generation request timed out.")
+            finally:
+                req_file.unlink(missing_ok=True)
+                reply_file.unlink(missing_ok=True)
+                with self._prompt_lock:
+                    self._pending_requests.pop(token,None)
+
+        with self._lock:
+            if self._generating or self._active_kind is not None or self._confirming or self._closing:
+                raise RuntimeError("GPUs are busy. Wait a moment and retry.")
+            self._generating = True
+        net = guide_net = text_enc = vae = ev = None
+        try:
+            import torch
+            from src.data.worker import RealTextEncoder, RealVAE
+            dev = torch.device("cuda", 0) if torch.cuda.is_available() and not self.c.get("tiny") else torch.device("cpu")
+            m = self.c["model"]
+            repa_flag = bool(m.get("repa") or float(self.c["train"].get("repa_weight", 0.0)) > 0.0)
+            net = build_dit(m, repa=repa_flag).to(dev)
+            manifest = read_json(self._data_dir(st)/"manifest.json",{})
+            if not manifest.get("manifest_hash"):
+                raise RuntimeError("Prepared manifest missing")
+            best_pt = train_dir / "checkpoints" / "best.pt"
+            loaded = load_checkpoint(self.c,train_dir,net,net,None,None,manifest["manifest_hash"],
+                                     path=best_pt if best_pt.is_file() else None)
+            if not loaded["path"]:
+                raise RuntimeError("No valid checkpoint")
+            net.eval()
+            ag_w = float(self.c["sample"].get("autoguidance_weight", 0.0) if autoguidance_weight is None else autoguidance_weight)
+            ag_pt = train_dir / "checkpoints" / "autoguidance.pt"
+            if ag_w > 0.0 and ag_pt.is_file():
+                guide_net = build_dit(m, repa=repa_flag).to(dev)
+                load_checkpoint(self.c, train_dir, guide_net, guide_net, None, None, manifest["manifest_hash"], path=ag_pt)
+                guide_net.eval()
+            text_enc = TinyTextEncoder(self.c, dev) if self.c.get("tiny") else RealTextEncoder(self.c, dev)
+            vae = TinyVAE(self.c, dev) if self.c.get("tiny") else RealVAE(self.c, dev)
+            rank_fn = None
+            if int(best_of) > 1:
+                ev = Evaluator(self.c, text_enc, vae, dev)
+                rank_fn = lambda ps, imgs: ev.siglip_logits(ps, imgs).diagonal().tolist()
+            imgs = generate_images(
+                self.c, net, text_enc, vae, [prompt],
+                seed=seed, steps=steps, guidance=cfg,
+                sampler=sampler, guidance_interval=tuple(guidance_interval) if guidance_interval else None,
+                guide_net=guide_net, autoguidance_weight=ag_w, best_of=int(best_of), rank_fn=rank_fn, device=dev,
+            )
+            return image_to_data_url(imgs[0])
+        finally:
+            del net, guide_net, text_enc, vae, ev
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            with self._lock:
+                self._generating = False
+
+    def _compute_prep_eta(self, done: int, total: int) -> str | None:
+        if total <= 0 or done <= 0 or done >= total or self._prep_started_at is None:
+            return None
+        elapsed = max(time.monotonic() - self._prep_started_at, 1.0)
+        eta_s = round(elapsed * (total - done) / done)
+        if eta_s >= 3600:
+            return f"{eta_s // 3600} h {(eta_s % 3600) // 60} min"
+        return f"{eta_s // 60} min {eta_s % 60} s"
+
+    def _cached(self,path):
+        try:
+            stamp = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            return {}
+        cached = self._status_cache.get(path)
+        if cached and cached[0] == stamp:
+            return cached[1]
+        doc = read_json(path,{})
+        if len(self._status_cache)>256:
+            self._status_cache.clear()
+        self._status_cache[path] = (stamp,doc)
+        return doc
+
+    def _read_logs_cursor(self, cursor: int) -> tuple[list[str], int]:
+        if not self.log_file.is_file():
+            return [], 0
+        with self.log_file.open("rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            start = cursor if 0 < cursor <= size else (size if cursor > size else max(0, size - 32000))
+            fh.seek(start)
+            raw = fh.read(64000)
+            if raw and not raw.endswith(b"\n") and self._get_active_kind() and len(raw) < 64000:
+                cut = raw.rfind(b"\n")
+                if cut >= 0:
+                    raw = raw[: cut + 1]
+            return raw.decode("utf8", errors="replace").splitlines(), start + len(raw)
+
+    def status(self, session_id: str, *, cursor: int | None = None, seen: str | None = None, charts: str | None = None) -> dict[str, Any]:
+        from src.config import cpu_count
+        st = self.state.get()
+        hw = self.monitor.snapshot()
+        train_dir = self._train_dir(st)
+        data_dir = self._data_dir(st)
+        active_kind = self._get_active_kind()
+        stats = read_json(train_dir / "stats.json", {}) if train_dir else {}
+        samples_doc = self._cached(train_dir / "eval" / "samples.json") if train_dir else {}
+        samples_tag = f"{train_dir.name}:{samples_doc.get('step', 0)}" if (train_dir and samples_doc.get("samples")) else ""
+        if seen is not None:
+            new_samples = samples_doc.get("samples") if (samples_tag and seen != samples_tag) else None
+        else:
+            with self._lock:
+                new_samples = None
+                if samples_tag and self._sample_sessions.get(session_id) != samples_tag:
+                    self._sample_sessions[session_id] = samples_tag
+                    new_samples = samples_doc.get("samples")
+        ckpts = list_checkpoints(train_dir) if train_dir else []
+        ckpt_dir = (train_dir / "checkpoints") if train_dir else None
+        results_doc = self._cached(train_dir / "eval" / "results.json") if train_dir else {}
+        prep = dict(st.get("prep", {}))
+        prep.setdefault("counts", {"found": 0, "rejected": 0, "cleaned": 0, "captioned": 0, "encoded": 0})
+        prep["cpus"] = cpu_count()
+        gpu_workers = max(1, len(hw["gpu"])) if hw.get("gpu") else 1
+        if data_dir and (data_dir / "manifest.json").is_file() and prep.get("stage") == "ready":
+            m = self._cached(data_dir / "summary.json")
+            counts = dict(m.get("counts", prep.get("counts")))
+            counts["reasons"] = m.get("reasons", prep.get("reasons", {}))
+            prep["counts"] = counts
+            prep["reasons"] = m.get("reasons", prep.get("reasons", {}))
+            found = int(counts.get("found", 0))
+            cleaned = int(counts.get("cleaned", 0))
+            kept = int(counts.get("kept", 0))
+            prep["done"] = kept
+            prep["total"] = found or cleaned or kept
+            prep["stages"] = {
+                "loading": {"done": found, "total": found, "workers": 1},
+                "cleaning": {"done": found, "total": found, "workers": cpu_count()},
+                "captioning": {"done": kept, "total": kept, "workers": gpu_workers},
+                "encoding": {"done": kept, "total": kept, "workers": gpu_workers},
+            }
+        elif data_dir and st.get("stage") in ("listing", "processing", "verifying"):
+            done_files = list((data_dir / "units" / "done").glob("*.done"))
+            done_unit_ids = {df.stem for df in done_files}
+            for df in done_files:
+                if df not in self._prep_progress:
+                    row = read_json(df,{})
+                    self._prep_progress[df] = (row.get("kept",0),row.get("rejected",0))
+            kept_so_far = sum(self._prep_progress[df][0] for df in done_files)
+            rej_so_far = sum(self._prep_progress[df][1] for df in done_files)
+            inflight_done = 0
+            hb_dir = data_dir / "heartbeats"
+            if hb_dir.is_dir():
+                for hf in hb_dir.glob("*.json"):
+                    rec = read_json(hf, {})
+                    if rec.get("unit_id") and rec.get("unit_id") not in done_unit_ids:
+                        inflight_done += int(rec.get("done", 0))
+            coord = read_json(data_dir / "coordinator.json", {})
+            counts = dict(prep.get("counts", {}))
+            found = int(coord.get("found", counts.get("found", 0)))
+            total_target = int(coord.get("accepted", counts.get("cleaned", 0)))
+            done_live = kept_so_far + rej_so_far + inflight_done
+            counts.update({
+                "found": found,
+                "cleaned": total_target,
+                "captioned": min(total_target, done_live) if total_target else done_live,
+                "encoded": kept_so_far,
+                "rejected": int(coord.get("rejected", 0)) + rej_so_far,
+                "train": int(counts.get("train", 0)),
+                "validation": int(counts.get("validation", 0)),
+                "reasons": coord.get("reasons", prep.get("reasons", {})),
+            })
+            prep["stage"] = st.get("stage")
+            prep["counts"] = counts
+            prep["done"] = done_live
+            if total_target:
+                prep["total"] = total_target
+            else:
+                prep.setdefault("total", 0)
+            prep["eta"] = self._compute_prep_eta(done_live, total_target)
+            prep["stages"] = {
+                "loading": {"done": found, "total": found, "workers": 1},
+                "cleaning": {"done": found, "total": found, "workers": cpu_count()},
+                "captioning": {"done": min(total_target, done_live) if total_target else done_live, "total": total_target, "workers": gpu_workers},
+                "encoding": {"done": kept_so_far, "total": total_target, "workers": gpu_workers},
+            }
+        else:
+            counts = dict(prep.get("counts", {}))
+            for k in ("found", "rejected", "cleaned", "captioned", "encoded", "kept", "train", "validation"):
+                counts.setdefault(k, 0)
+            counts.setdefault("reasons", {})
+            prep["counts"] = counts
+            prep["done"] = int(counts.get("kept", 0))
+            prep["total"] = int(prep.get("total", 0))
+            prep.setdefault("stages", {})
+
+        data_wait = float(stats.get("data_wait_pct", 0.0))
+        bn = self.monitor.bottleneck(hw["gpu"], data_wait, hw["cpu_pct"], hw["free_gb"], st.get("stage", ""))
+        disk_train = read_json(self.scratch / "backup_train_status.json", None)
+        disk_data = read_json(self.scratch / "backup_data_status.json", None)
+        if active_kind == "train" and self._train_backup is not None:
+            backup_info = self._train_backup.info()
+        elif active_kind == "prepare" and self._data_backup is not None:
+            backup_info = self._data_backup.info()
+        elif self._train_backup is not None:
+            backup_info = self._train_backup.info()
+        elif self._data_backup is not None:
+            backup_info = self._data_backup.info()
+        else:
+            backup_info = disk_train or disk_data or {"backend": self.c["storage"]["backup"], "state": "ready", "pending": 0}
+        # Normalize backup state labels for v1 web/index.html while preserving v2 fields.
+        bk_compat = dict(backup_info)
+        bk_backend = bk_compat.get("backend") or self.c["storage"]["backup"]
+        if bk_backend == "none":
+            bk_compat["state"] = "off"
+        elif bk_compat.get("state") in ("ready", "idle", None):
+            bk_compat["state"] = "verified" if bk_compat.get("verified_at") else "configured"
+        bk_compat.setdefault("step", int(stats.get("step", 0)))
+        if cursor is not None:
+            logs_out, next_cursor = self._read_logs_cursor(cursor)
+        else:
+            logs_out, next_cursor = self.read_logs(session_id), 0
+        # Optional incremental chart history payload for v1 web/index.html.
+        hist_path = (train_dir / "eval" / "history.json") if train_dir else None
+        hist_stamp = ""
+        history_rows = None
+        if hist_path and hist_path.is_file():
+            try:
+                hist_stamp = f"{train_dir.name}:{hist_path.stat().st_mtime_ns}"
+            except OSError:
+                hist_stamp = ""
+            if charts is not None and charts != hist_stamp:
+                raw_h = self._cached(hist_path)
+                steps_h = raw_h.get("step", [])
+                losses_h = raw_h.get("loss", [])
+                clips_h = raw_h.get("clip", [])
+                history_rows = [
+                    {
+                        "step": steps_h[i],
+                        "loss": losses_h[i] if i < len(losses_h) else None,
+                        "clip": clips_h[i] if i < len(clips_h) else None,
+                        "score_step": steps_h[i] if (i < len(clips_h) and clips_h[i] is not None) else None,
+                    }
+                    for i in range(len(steps_h))
+                ]
+        with self._prompt_lock:
+            pending = list(self._pending_requests.values())
+        ips_val = stats.get("images_per_sec", 0.0)
+        return {
+            "run_id": st.get("train_run_id"), "data_run_id": st.get("data_run_id"),
+            "attempt": self._attempt, "stop_requested": st.get("stop_requested",False),
+            "backups": {"data":self._data_backup.info() if self._data_backup else disk_data,
+                        "model":self._train_backup.info() if self._train_backup else disk_train},
+            "queue": {"pending":len(pending),
+                      "oldest_seconds":max([0]+[(time.time_ns()-ts)/1e9 for ts,_ in pending])},
+            "running": active_kind == "train",
+            "job": active_kind or ("generate" if self._generating else None),
+            "busy": self.is_busy(),
+            "resuming": False,
+            "stage": st.get("stage", "not_started"),
+            "step": int(stats.get("step", 0)),
+            "total": int(stats.get("total") or self.c["train"]["total_steps"]),
+            "cycle": int(stats.get("cycle", 0)),
+            "total_cycles": stats.get("total_cycles") if "total_cycles" in stats else (None if self.c["train"].get("cycles") == "max" else self.c["train"].get("cycles")),
+            "steps_per_cycle": stats.get("steps_per_cycle"),
+            "best_ema": stats.get("best_ema"),
+            "lr_scale": stats.get("lr_scale", 1.0),
+            "stale_checks": stats.get("stale_checks", 0),
+            "results": results_doc or stats.get("results"),
+            "checkpoints": {
+                "last": bool(ckpt_dir and (ckpt_dir / "last.pt").is_file()),
+                "best": bool(ckpt_dir and (ckpt_dir / "best.pt").is_file()),
+                "autoguidance": bool(ckpt_dir and (ckpt_dir / "autoguidance.pt").is_file()),
+            },
+            "image_size": int(self.c["data"]["image_size"]),
+            "default_cycles": self.c["train"].get("cycles"),
+            "default_steps": int(self.c["sample"]["steps"]),
+            "default_guidance": float(self.c["sample"]["guidance"]),
+            "default_sampler": self.c["sample"].get("sampler", "euler"),
+            "loss": stats.get("loss"),
+            "clip": stats.get("clip"),
+            "val": stats.get("val"),
+            "kid": stats.get("kid"),
+            "eta": stats.get("eta"),
+            "gpu": hw["gpu"],
+            "memory": hw["gpu_mem"],
+            "throughput": ips_val,
+            "free": hw["free_gb"],
+            "profile": "tiny" if self.c.get("tiny") else "full",
+            "overfit": 0,
+            "validation_fraction": float(self.c["data"]["val_fraction"]),
+            "limit": 10000,
+            "cursor": next_cursor,
+            "seen": samples_tag,
+            "charts": hist_stamp,
+            "history": history_rows,
+            "logs": logs_out,
+            "checkpoint": ckpts[0].stem if ckpts else None,
+            "samples": new_samples,
+            "prompts": samples_doc.get("prompts") if samples_doc else None,
+            "prep": prep,
+            "perf": {
+                "images_per_sec": ips_val,
+                "data_wait_pct": data_wait,
+                "gpu_mem": hw["gpu_mem"],
+                "cpu_pct": hw["cpu_pct"],
+                "bottleneck": bn,
+                "free_gb": hw["free_gb"],
+            },
+            "error": st.get("error"),
+            "backup": bk_compat,
+            "plan": self.plan,
+            "presets": self._presets,
+            "seed": self.c["data"]["sample_seed"],
+            "tiny": bool(self.c.get("tiny")),
+            "session": {
+                "elapsed_s": hw["session_elapsed_s"],
+                "remaining_s": hw["session_remaining_s"],
+                "ending": hw["session_ending"],
+            },
+        }
