@@ -318,3 +318,60 @@ def test_backup_retry_handles_missing_staged_file(tmp_path):
     st = read(run / "backup.json")
     assert st["state"] == "error" and "missing" in st["error"].lower()
 
+
+def test_kaggle_sync_handles_obfuscated_403_safely(monkeypatch):
+    class FakeHTTPError(Exception):
+        def __init__(self, code, msg, body=""):
+            super().__init__(msg)
+            self.response = SimpleNamespace(status_code=code, text=body)
+
+    class FakeReq:
+        owner_slug = ""
+        dataset_slug = ""
+
+    fake_mod = SimpleNamespace(ApiGetDatasetRequest=FakeReq)
+    monkeypatch.setitem(sys.modules, "kagglesdk", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "kagglesdk.datasets", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "kagglesdk.datasets.types", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "kagglesdk.datasets.types.dataset_api_service", fake_mod)
+
+    class FakeCtx:
+        def __enter__(self):
+            def get_dataset(req):
+                raise FakeHTTPError(403, "403 Client Error: Forbidden", '{"message":"Permission denied"}')
+            return SimpleNamespace(datasets=SimpleNamespace(dataset_api_client=SimpleNamespace(get_dataset=get_dataset)))
+
+        def __exit__(self, *args):
+            return False
+
+    # Case 1: dataset_list(mine=True) succeeds and slug is absent -> missing dataset (None).
+    api_missing = SimpleNamespace(
+        build_kaggle_client=lambda: FakeCtx(),
+        dataset_list=lambda mine=True, search=None, page=1, page_size=20: [SimpleNamespace(ref="alice/other")],
+    )
+    assert kaggle_sync.lookup(api_missing, "alice/image-lab-resume-abc") is None
+
+    # Case 2: dataset_list(mine=True) finds the dataset -> real permission failure (Unsafe).
+    api_existing = SimpleNamespace(
+        build_kaggle_client=lambda: FakeCtx(),
+        dataset_list=lambda mine=True, search=None, page=1, page_size=20: [SimpleNamespace(ref="alice/image-lab-resume-abc")],
+    )
+    with pytest.raises(kaggle_sync.Unsafe, match="existing backup dataset"):
+        kaggle_sync.lookup(api_existing, "alice/image-lab-resume-abc")
+
+    # Case 3: dataset_list(mine=True) itself returns 403 -> real token/auth failure (Unsafe).
+    def denied_list(mine=True, search=None, page=1, page_size=20):
+        raise FakeHTTPError(403, "403 Client Error: Forbidden", '{"message":"Invalid token"}')
+    api_denied = SimpleNamespace(build_kaggle_client=lambda: FakeCtx(), dataset_list=denied_list)
+    with pytest.raises(kaggle_sync.Unsafe, match="dataset_list"):
+        kaggle_sync.lookup(api_denied, "alice/image-lab-resume-abc")
+
+    # Case 4: dataset_list(mine=True) belongs to a different account -> username mismatch (Unsafe).
+    api_mismatch = SimpleNamespace(
+        build_kaggle_client=lambda: FakeCtx(),
+        dataset_list=lambda mine=True, search=None, page=1, page_size=20: [SimpleNamespace(ref="bob/something")],
+    )
+    with pytest.raises(kaggle_sync.Unsafe, match="username mismatch"):
+        kaggle_sync.lookup(api_mismatch, "alice/image-lab-resume-abc")
+
+

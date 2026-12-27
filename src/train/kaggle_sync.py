@@ -53,22 +53,126 @@ def normalize_status(value) -> str:
     return raw
 
 
+def _http_status(exc: BaseException) -> int | None:
+    for value in (
+        getattr(exc, "status_code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+        getattr(exc, "status", None),
+        getattr(exc, "code", None),
+    ):
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+    return None
+
+
 def is_not_found(exc: BaseException) -> bool:
     """Recognize HTTP 404 across kagglesdk, requests, and urllib exceptions without masking other errors."""
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(getattr(exc, "response", None), "status_code", None)
-    if status is None:
-        status = getattr(exc, "status", None)
-    if status is None:
-        status = getattr(exc, "code", None)
-    if status == 404 or str(status) == "404":
+    if _http_status(exc) == 404:
         return True
     name = type(exc).__name__.lower()
     msg = str(exc).lower()
     if any(tag in name for tag in ("http", "api", "notfound", "clienterror", "kaggle")):
         if "404" in msg or "not found" in msg:
             return True
+    return False
+
+
+def is_forbidden(exc: BaseException) -> bool:
+    """Recognize HTTP 403 across kagglesdk, requests, and urllib exceptions."""
+    if _http_status(exc) == 403:
+        return True
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    if any(tag in name for tag in ("http", "api", "forbidden", "clienterror", "kaggle")):
+        if "403" in msg or "forbidden" in msg:
+            return True
+    return False
+
+
+def error_detail(op: str, exc: BaseException, extra: tuple[str, ...] = ()) -> str:
+    """Return operation name, exception class, and scrubbed message/response body."""
+    parts = [f"[{op}] {type(exc).__name__}: {exc}"]
+    resp = getattr(exc, "response", None)
+    body = getattr(resp, "text", None)
+    if isinstance(body, str) and body.strip():
+        parts.append(body.strip()[:160])
+    return scrub(" | ".join(parts), extra)
+
+
+def _extract_datasets(resp) -> list:
+    if resp is None:
+        return []
+    if isinstance(resp, list):
+        return resp
+    items = getattr(resp, "datasets", None)
+    return list(items) if items is not None else []
+
+
+def _dataset_ref(item) -> str:
+    ref = getattr(item, "ref", None)
+    if isinstance(ref, str) and "/" in ref:
+        return ref.strip()
+    owner = getattr(item, "owner_name", None) or getattr(item, "owner_slug", None)
+    slug = getattr(item, "slug", None)
+    if isinstance(owner, str) and isinstance(slug, str) and owner and slug:
+        return f"{owner.strip()}/{slug.strip()}"
+    return ""
+
+
+def _list_mine(api, **kwargs) -> list:
+    fn = api.dataset_list
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    filtered = {k: v for k, v in kwargs.items() if not params or k in params}
+    return _extract_datasets(fn(mine=True, **filtered))
+
+
+def _dataset_exists_in_mine(api, ref: str, owner: str) -> bool:
+    """Safely distinguish Kaggle's obfuscated 403 for missing datasets from real auth failures."""
+    slug = ref.split("/", 1)[1]
+    target = ref.lower()
+    seen_owners = set()
+
+    def scan_items(items) -> bool:
+        for item in items:
+            item_ref = _dataset_ref(item)
+            if "/" in item_ref:
+                actual_owner = item_ref.split("/", 1)[0]
+                seen_owners.add(actual_owner)
+                if item_ref.lower() == target:
+                    return True
+        return False
+
+    try:
+        if scan_items(_list_mine(api, search=slug, page=1, page_size=20)):
+            return True
+        # Also scan recent owned datasets without search in case Kaggle's search index lags.
+        for page in range(1, 6):
+            batch = _list_mine(api, page=page, page_size=20)
+            if scan_items(batch):
+                return True
+            if len(batch) < 20:
+                break
+    except Exception as exc:
+        status = _http_status(exc)
+        if status in (401, 403) or is_forbidden(exc):
+            raise Unsafe(
+                "Kaggle rejected dataset access during backup check "
+                f"({error_detail('dataset_list', exc)}). Check your Kaggle API secret "
+                "(use KGAT_... for KAGGLE_API_TOKEN, or KAGGLE_USERNAME + KAGGLE_KEY)."
+            ) from None
+        raise
+
+    if seen_owners and all(o.lower() != owner.lower() for o in seen_owners):
+        actual = sorted(seen_owners)[0]
+        raise Unsafe(
+            f"Kaggle username mismatch: secret accesses '{actual}', not '{owner}'. "
+            "Fix or remove KAGGLE_USERNAME in Kaggle Secrets."
+        )
     return False
 
 
@@ -150,17 +254,13 @@ def _resolve_owner(api, auth: dict) -> str:
     dataset_list = getattr(api, "dataset_list", None)
     if callable(dataset_list):
         try:
-            items = dataset_list(mine=True, page_size=1)
+            items = _list_mine(api, page_size=1)
             if items:
-                first = items[0]
-                ref = getattr(first, "ref", "") or ""
+                ref = _dataset_ref(items[0])
                 if "/" in ref:
                     candidate = _valid_owner(ref.split("/", 1)[0])
                     if candidate:
                         return candidate
-                candidate = _valid_owner(getattr(first, "owner_name", None))
-                if candidate:
-                    return candidate
         except Exception:
             pass
     raise Unsafe(
@@ -196,13 +296,23 @@ def sha256(path):
 
 def lookup(api, ref):
     from kagglesdk.datasets.types.dataset_api_service import ApiGetDatasetRequest
+    owner, slug = ref.split("/", 1)
     req = ApiGetDatasetRequest()
-    req.owner_slug, req.dataset_slug = ref.split("/")
+    req.owner_slug, req.dataset_slug = owner, slug
     try:
         with api.build_kaggle_client() as client:
             return client.datasets.dataset_api_client.get_dataset(req)
     except Exception as e:
         if is_not_found(e):
+            return None
+        # Kaggle returns HTTP 403 for non-existent private/missing dataset slugs to prevent
+        # enumeration. Verify against dataset_list(mine=True) before treating 403 as missing.
+        if is_forbidden(e):
+            if _dataset_exists_in_mine(api, ref, owner):
+                raise Unsafe(
+                    "Kaggle denied access to your existing backup dataset "
+                    f"({error_detail('lookup', e)}). Check token permissions and phone verification."
+                ) from None
             return None
         raise
 
@@ -272,50 +382,62 @@ def transfer(api, owner, folder, request):
     ref = owner + "/" + (FINAL if model else "image-lab-resume-" + key)
     title = TITLE if model else "Image Lab Resume " + key
     name = "image-lab.safetensors" if model else "resume.pt"
-    version = current(api, ref)
-    old = metadata(api, ref, version, folder / "read", kind) if version else None
-    if old and not model and (old.get("run") != key or old.get("fingerprint") != request["fingerprint"]):
-        raise Unsafe("Checkpoint selection or content changed. Restore the original inputs or start a new experiment.")
-    if request["action"] == "restore":
-        if not old or old["step"] < request["step"]:
-            return dict(ref=ref, step=0)
-        local = Path(request["local"]) if request.get("local") else None
-        if old["step"] == request["step"] and local and local.is_file() and sha256(local) == old["sha256"]:
-            return dict(ref=ref, step=old["step"])
-        path = fetch(api, ref, version, name, folder / "read")
-        if sha256(path) != old["sha256"]:
-            raise Unsafe("Downloaded checkpoint checksum mismatch. Local progress was preserved.")
-        return dict(ref=ref, step=old["step"], downloaded=True)
-    path = folder / "upload" / name
-    if not path.is_file():
-        raise Unsafe("Upload file is missing from staging. Retry backup after saving.")
-    mark = dict(format="image-lab-v1", run=key, kind=kind, step=request["step"],
-                fingerprint=request["fingerprint"], sha256=sha256(path))
-    if old and old.get("run") == key:
-        if old == mark:
-            return dict(ref=ref, step=old["step"])
-        if old["step"] >= mark["step"]:
-            raise Unsafe("Kaggle already has a newer or conflicting checkpoint. No version was replaced.")
-    write(path.parent / MARKER, mark)
-    write(path.parent / "dataset-metadata.json",
-          dict(id=ref, title=title, licenses=[dict(name="other")],
-               description="Private Image Training Lab backup. No redistribution license is granted."))
-    if current(api, ref) != version:
-        raise Unsafe("The Kaggle version changed during upload staging. Retry after checking other sessions.")
-    if version:
-        response = api.dataset_create_version(str(path.parent), version_notes=f"Image Lab step {mark['step']}",
-                                              quiet=True, convert_to_csv=False, delete_old_versions=False)
-    else:
-        response = api.dataset_create_new(str(path.parent), public=False, quiet=True, convert_to_csv=False)
-    err = getattr(response, "error", None)
-    resp_status = normalize_status(getattr(response, "status", None))
-    if err or (resp_status and resp_status != "ok"):
-        detail = scrub(err or resp_status)
-        raise RuntimeError(f"Kaggle did not accept the upload ({detail})")
-    number = current(api, ref, previous=version or 0)
-    if metadata(api, ref, number, folder / "verify", kind) != mark:
-        raise Unsafe("Kaggle returned different version metadata. Check for another training session.")
-    return dict(ref=ref, step=mark["step"])
+    step = "lookup"
+    try:
+        version = current(api, ref)
+        step = "metadata"
+        old = metadata(api, ref, version, folder / "read", kind) if version else None
+        if old and not model and (old.get("run") != key or old.get("fingerprint") != request["fingerprint"]):
+            raise Unsafe("Checkpoint selection or content changed. Restore the original inputs or start a new experiment.")
+        if request["action"] == "restore":
+            if not old or old["step"] < request["step"]:
+                return dict(ref=ref, step=0)
+            local = Path(request["local"]) if request.get("local") else None
+            if old["step"] == request["step"] and local and local.is_file() and sha256(local) == old["sha256"]:
+                return dict(ref=ref, step=old["step"])
+            step = "fetch"
+            path = fetch(api, ref, version, name, folder / "read")
+            if sha256(path) != old["sha256"]:
+                raise Unsafe("Downloaded checkpoint checksum mismatch. Local progress was preserved.")
+            return dict(ref=ref, step=old["step"], downloaded=True)
+        path = folder / "upload" / name
+        if not path.is_file():
+            raise Unsafe("Upload file is missing from staging. Retry backup after saving.")
+        mark = dict(format="image-lab-v1", run=key, kind=kind, step=request["step"],
+                    fingerprint=request["fingerprint"], sha256=sha256(path))
+        if old and old.get("run") == key:
+            if old == mark:
+                return dict(ref=ref, step=old["step"])
+            if old["step"] >= mark["step"]:
+                raise Unsafe("Kaggle already has a newer or conflicting checkpoint. No version was replaced.")
+        write(path.parent / MARKER, mark)
+        write(path.parent / "dataset-metadata.json",
+              dict(id=ref, title=title, licenses=[dict(name="other")],
+                   description="Private Image Training Lab backup. No redistribution license is granted."))
+        step = "recheck"
+        if current(api, ref) != version:
+            raise Unsafe("The Kaggle version changed during upload staging. Retry after checking other sessions.")
+        if version:
+            step = "create_version"
+            response = api.dataset_create_version(str(path.parent), version_notes=f"Image Lab step {mark['step']}",
+                                                  quiet=True, convert_to_csv=False, delete_old_versions=False)
+        else:
+            step = "create_new"
+            response = api.dataset_create_new(str(path.parent), public=False, quiet=True, convert_to_csv=False)
+        err = getattr(response, "error", None)
+        resp_status = normalize_status(getattr(response, "status", None))
+        if err or (resp_status and resp_status != "ok"):
+            detail = scrub(err or resp_status)
+            raise RuntimeError(f"Kaggle did not accept the upload ({detail})")
+        step = "verify"
+        number = current(api, ref, previous=version or 0)
+        if metadata(api, ref, number, folder / "verify", kind) != mark:
+            raise Unsafe("Kaggle returned different version metadata. Check for another training session.")
+        return dict(ref=ref, step=mark["step"])
+    except Unsafe:
+        raise
+    except Exception as exc:
+        raise RuntimeError(error_detail(step, exc)) from None
 
 
 def main(folder):
@@ -333,7 +455,8 @@ def main(folder):
             except Exception as exc:
                 result = dict(
                     error="Kaggle sync failed. Check Internet, API access, private dataset and storage quota.",
-                    detail=scrub(f"{type(exc).__name__}: {exc}", secrets_seen),
+                    detail=scrub(str(exc) if isinstance(exc, RuntimeError) and str(exc).startswith("[")
+                                 else error_detail("transfer", exc, secrets_seen), secrets_seen),
                 )
                 if attempt < 2:
                     time.sleep(3 * (attempt + 1))
@@ -344,7 +467,7 @@ def main(folder):
     except (Exception, SystemExit) as exc:
         result = dict(
             error="Kaggle sync failed. Check Internet, API access, private dataset and storage quota.",
-            detail=scrub(f"{type(exc).__name__}: {exc}", secrets_seen),
+            detail=error_detail("connect", exc, secrets_seen),
         )
     write(folder / "result.json", result)
 
