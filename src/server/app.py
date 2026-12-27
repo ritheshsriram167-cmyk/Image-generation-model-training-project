@@ -11,6 +11,7 @@ from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from filelock import FileLock, Timeout
 from pydantic import BaseModel, Field
 
 from src.core import ROOT, read, run_dir, temp, workspace, write
@@ -54,7 +55,7 @@ class Jobs:
         self.ids = read(self.root / "selection.json", [])
         inputs = c["server"].get("inputs", [])
         if (self.plan and self.plan["seed"] == c["data"]["sample_seed"]
-                and (not inputs or inputs == [r["id"] for r in self.plan["sources"]])):
+                and (not inputs or set(r["id"] for r in self.plan["sources"]).issubset(inputs))):
             self.ids = [row["id"] for row in self.plan["sources"]]
             self.c["data"]["subset"] = self.plan
         else:
@@ -62,8 +63,13 @@ class Jobs:
             if inputs:
                 self.ids = inputs
         self.confirming = False
+        self.resuming = False
+        self.updating = False
+        self.intent = self.root / ("interrupted-" + c["profile"] + ".json")
         self.child, self.kind, self.error = None, None, None
         self.last_gpu, self.gpu = 0., None
+        self.gpu_task = None
+        self.ready_tag, self.ready_until = None, 0.
         self.generating = False
         if self.ids:
             for path in self.run.glob("request-*.json"):
@@ -77,16 +83,20 @@ class Jobs:
         if self.child is not None and self.child.poll() is not None:
             if self.child.returncode:
                 self.error = f"{self.kind} exited with code {self.child.returncode}. See logs."
+            elif self.kind in ("train", "prepare"):
+                self.intent.unlink(missing_ok=True)
             self.child, self.kind = None, None
 
-    def stop(self) -> None:
+    def stop(self, deliberate=False) -> None:
         if self.kind in ("train", "prepare"):
+            if deliberate:
+                self.intent.unlink(missing_ok=True)
             folder = workspace(self.c, self.ids) if self.kind == "prepare" else self.run
             (folder / "stop").touch()
 
     def require_idle(self) -> None:
         self.refresh()
-        if self.kind or self.generating or self.confirming:
+        if self.kind or self.generating or self.confirming or self.updating or self.resuming:
             raise HTTPException(409, "Another job is active.")
 
     def begin(self, kind: str, ids: list[str], selection: str, catalog: Catalog) -> None:
@@ -100,19 +110,68 @@ class Jobs:
             raise HTTPException(409, str(error)) from error
         if kind == "train" and status(self.c, ids)["stage"] != "ready":
             raise HTTPException(409, "Prepare the selected datasets first.")
+        write(self.intent, dict(run=self.run.name, kind=kind, selection=selection, steps=self.c["train"]["steps"]))
         self.child = start_job(self.c, ids, kind)
         self.ids, self.kind, self.error = ids, kind, None
+
+    def retry_backup(self):
+        self.require_idle()
+        if not self.c["backup"].get("active") or not (self.run / "pending-backup.json").exists():
+            raise HTTPException(409, "No pending Kaggle backup for this run.")
+        self.child = start_job(self.c, self.ids, "backup")
+        self.kind, self.error = "backup", None
+
+    async def resume(self, catalog):
+        try:
+            # A detached worker may still be finishing the previous controller's job.
+            while True:
+                try:
+                    with FileLock(str(self.root / "worker.lock"), timeout=0):
+                        break
+                except Timeout:
+                    await asyncio.sleep(2)
+            intent = read(self.intent, {})
+            if (self.plan and intent.get("run") == self.run.name
+                    and intent.get("selection") == self.plan["id"]
+                    and intent.get("steps") == self.c["train"]["steps"]
+                    and intent.get("kind") in ("train", "prepare")):
+                while any(row["state"] == "scanning" for row in catalog.schedule(self.ids)):
+                    await asyncio.sleep(.5)
+                self.resuming = False
+                self.begin(intent["kind"], self.ids, self.plan["id"], catalog)
+            elif self.c["backup"].get("active") and (self.run / "pending-backup.json").exists():
+                self.resuming = False
+                self.retry_backup()
+        except (ValueError, OSError, HTTPException):
+            self.error = "Automatic recovery paused. Check the mounted inputs and reconfirm the selection."
+        finally:
+            self.resuming = False
+
+    def preparation(self):
+        folder = workspace(self.c, self.ids)
+        file = folder / "status.json"
+        tag = (folder, file.stat().st_mtime_ns if file.exists() else None)
+        if tag == self.ready_tag and time.monotonic() < self.ready_until:
+            return self.ready_state
+        state = status(self.c, self.ids)
+        if state["stage"] == "ready":
+            self.ready_tag, self.ready_until = tag, time.monotonic() + 30
+            self.ready_state = state
+        return state
 
     def usage(self):
         if time.monotonic() - self.last_gpu > 5:
             self.last_gpu = time.monotonic()
-            try:
-                raw = subprocess.check_output(["nvidia-smi", "--query-gpu=utilization.gpu",
-                                               "--format=csv,noheader,nounits"], timeout=2)
-                self.gpu = [int(n) for n in raw.splitlines()]
-            except (OSError, ValueError, subprocess.SubprocessError):
-                self.gpu = None
+            self.gpu_task = asyncio.create_task(asyncio.to_thread(self.sample_gpu))
         return self.gpu
+
+    def sample_gpu(self):
+        try:
+            raw = subprocess.check_output(["nvidia-smi", "--query-gpu=utilization.gpu",
+                                           "--format=csv,noheader,nounits"], timeout=2)
+            self.gpu = [int(n) for n in raw.splitlines()]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.gpu = None
 
     def logs(self, cursor: int) -> tuple:
         file = self.root / "lab.log"
@@ -136,14 +195,27 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
     inputs = Path(c["paths"]["input"])
     catalog = Catalog(c)
     presets = c["server"].get("inputs", [])
+    mounted = None
+    additions = [] if presets else read(root / "added.json", [])
 
-    def names():
-        return sorted(set(discover(inputs) + presets + read(root / "added.json", []) + jobs.ids))
+    def names(refresh=False):
+        nonlocal mounted
+        if mounted is None or refresh:
+            mounted = list(presets)
+            if refresh or not presets:
+                mounted.extend(discover(inputs))
+        return list(dict.fromkeys(mounted + additions + jobs.ids))
 
     @asynccontextmanager
     async def lifespan(app):
-        catalog.schedule(names())
+        task = None
+        if jobs.intent.exists() or (jobs.run / "pending-backup.json").exists() or (root / "worker.lock").exists():
+            jobs.resuming = True
+            task = asyncio.create_task(jobs.resume(catalog))
         yield
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         jobs.stop()
         if jobs.child:
             await asyncio.to_thread(jobs.child.wait)
@@ -186,7 +258,7 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
     @app.post("/api/datasets/refresh")
     async def refresh():
         jobs.require_idle()
-        return catalog.schedule(names(), refresh=True)
+        return catalog.schedule(names(refresh=True), refresh=True)
 
     @app.post("/api/datasets")
     async def add(body: Dataset):
@@ -194,6 +266,7 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
         ids = checked([body.id])
         file = root / "added.json"
         write(file, sorted(set(read(file, []) + ids)))
+        additions.extend(i for i in ids if i not in additions)
         catalog.schedule(ids)
         return {"ok": True}
 
@@ -207,6 +280,7 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
             if body.versions != {r["id"]: r["version"] for r in rows}:
                 raise HTTPException(409, "The scan changed. Check the totals and confirm again.")
             plan = await asyncio.to_thread(make_plan, c, rows, body.mode, body.value)
+            jobs.intent.unlink(missing_ok=True)
             write(jobs.confirmation, plan)
             jobs.ids, jobs.plan, jobs.error = ids, plan, None
             c["data"]["subset"] = plan
@@ -231,14 +305,40 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
     async def stop(request: Request):
         jobs.refresh()
         if jobs.kind == request.url.path.split("/")[2]:
-            jobs.stop()
+            jobs.stop(deliberate=True)
+        return {"ok": True}
+
+    @app.post("/api/backup/retry")
+    async def retry_backup():
+        jobs.retry_backup()
+        return {"ok": True}
+
+    @app.post("/api/update/claim")
+    async def claim(request: Request):
+        if not hmac.compare_digest(request.headers.get("x-lab-update", "").encode(), token.encode()):
+            raise HTTPException(403, "Launcher only.")
+        jobs.require_idle()
+        if any(row["state"] == "scanning" for row in catalog.schedule(names())):
+            raise HTTPException(409, "Scan in progress.")
+        jobs.updating = True
         return {"ok": True}
 
     @app.get("/api/status")
-    async def current(cursor: int = 0, seen: str = ""):
+    async def current(cursor: int = 0, seen: str = "", compact: bool = False, charts: str = ""):
         jobs.refresh()
         run = jobs.run
-        prep = status(c, jobs.ids)
+        backup = read(run / "backup.json", {}) if c["backup"].get("active") else dict(state="off")
+        backup["pending"] = (run / "pending-backup.json").exists()
+        busy = jobs.confirming or jobs.generating or jobs.resuming or jobs.updating
+        if compact:
+            # Notebook polling shouldn't read sample images, logs, shard metadata or history.
+            prep_state = read(workspace(c, jobs.ids) / "status.json", {})
+            stats = read(run / "stats.json", {})
+            return dict(job=jobs.kind, busy=busy, backup=backup, resuming=jobs.resuming,
+                        error=jobs.error, step=stats.get("step", 0), total=c["train"]["steps"],
+                        prep=dict(stage=prep_state.get("stage", "not_started"),
+                                  done=prep_state.get("done", 0), total=prep_state.get("total", 0)))
+        prep = jobs.preparation()
         if jobs.kind != "prepare" and prep["stage"] not in ("ready", "failed", "not_started"):
             prep.update(stage="failed", error="Interrupted. Prepare again to resume.")
         stats = read(run / "stats.json", {})
@@ -247,7 +347,15 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
         sample_file = run / "samples.json"
         tag = f"{run.name}-{sample_file.stat().st_mtime_ns}" if sample_file.exists() else ""
         sample = read(sample_file, {}) if tag and tag != seen else {}
+        history_file = run / "history.json"
+        version = f"{run.name}-{history_file.stat().st_mtime_ns if history_file.exists() else 0}"
+        history = None
+        if charts != version:
+            history = read(history_file, [])[-1000:]
+            if charts:
+                history = [{k: row.get(k) for k in ("step", "loss", "clip", "score_step")} for row in history]
         return dict(running=jobs.kind == "train", job=jobs.kind, error=jobs.error, prep=prep,
+                    backup=backup, busy=busy, resuming=jobs.resuming,
                     plan=jobs.plan, presets=presets, limit=c["data"]["limit"], overfit=c["train"]["overfit"],
                     validation_fraction=c["train"]["validation_fraction"], seed=c["data"]["sample_seed"],
                     memory=stats.get("memory"), throughput=stats.get("throughput"),
@@ -255,7 +363,7 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
                     clip=stats.get("clip"), val=stats.get("val"), kid=stats.get("kid"),
                     eta=stats.get("eta") if jobs.kind == "train" else None, gpu=jobs.usage(),
                     logs=log, cursor=offset, checkpoint=files[0].stem if files else None,
-                    history=read(run / "history.json", [])[-1000:], seen=tag, samples=sample.get("samples"),
+                    history=history, charts=version, seen=tag, samples=sample.get("samples"),
                     prompts=sample.get("prompts"), profile=c["profile"],
                     free=round(shutil.disk_usage(root).free/2**30, 1))
 
@@ -274,7 +382,8 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
     async def generate(body: Prompt):
         jobs.refresh()
         run = jobs.run
-        if jobs.confirming or jobs.generating or jobs.kind in ("prepare", "generate") or not checkpoints(run):
+        if (jobs.confirming or jobs.generating or jobs.resuming or jobs.updating
+                or jobs.kind in ("prepare", "generate", "backup") or not checkpoints(run)):
             raise HTTPException(409, "Wait for an available checkpoint.")
         jobs.generating = True
         key = secrets.token_hex(12)

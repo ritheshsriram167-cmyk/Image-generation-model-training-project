@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -78,16 +79,33 @@ def load_export(c: dict, file: Path) -> DiT:
     return net.eval().requires_grad_(False)
 
 
-def save(c: dict, run: Path, net, ema, optimizer, scaler, step: int, attempt: int, fingerprint: str) -> None:
+def snapshot(source: Path, dest: Path):
+    partial = dest.with_suffix(".part")
+    partial.unlink(missing_ok=True)
+    try:
+        os.link(source, partial)
+    except OSError:
+        shutil.copyfile(source, partial)
+    partial.replace(dest)
+
+
+def save(c: dict, run: Path, net, ema, optimizer, scaler, step: int, attempt: int, fingerprint: str,
+         *, publish=True) -> Path:
     check_space(c, sum(p.numel() for p in net.parameters()) * 17)
     dest = run / f"step-{step:09}.pt"
     partial = dest.with_suffix(".part")
     torch.save(dict(model=net.state_dict(), ema=ema.state_dict(), optimizer=optimizer.state_dict(),
-                    scaler=scaler.state_dict(), step=step, attempt=attempt, config=c,
+                    scaler=scaler.state_dict(), step=step, attempt=attempt, run=run.name,
                     fingerprint=fingerprint), partial)
     partial.replace(dest)
+    if publish:
+        model = export(c, ema, step)
+        # Preserve the matching weights if another selection later takes over /kaggle/working.
+        if c["backup"].get("active") and step == c["train"]["steps"]:
+            snapshot(model, run / "final.safetensors")
     for file in checkpoints(run)[c["train"]["keep"]:]:
         file.unlink()
-    export(c, ema, step)
-    print(f"Saved {dest.name} and exported EMA", flush=True)
-    remote(c, run, dest)
+    print(f"Saved {dest.name}", flush=True)
+    if publish:
+        remote(c, run, dest)
+    return dest

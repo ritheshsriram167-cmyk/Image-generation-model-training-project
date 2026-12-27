@@ -19,7 +19,7 @@ def test_launcher_is_single_cell_and_forwards_inputs(monkeypatch, capsys):
     from types import SimpleNamespace
     from itertools import chain, repeat
     from io import BytesIO
-    display = SimpleNamespace(clear_output=Mock())
+    display = SimpleNamespace(clear_output=Mock(), HTML=lambda x: x, display=Mock())
     monkeypatch.setitem(sys.modules, "IPython.display", display)
     mod = {}
     exec(code.rsplit("\ntry:\n    launch_lab()", 1)[0], mod)
@@ -46,21 +46,47 @@ def test_launcher_is_single_cell_and_forwards_inputs(monkeypatch, capsys):
     mod["tempfile"] = Mock()
     mod["tempfile"].mkdtemp.return_value = str(ROOT)
     mod["time"] = Mock()
-    mod["time"].monotonic.side_effect = iter(range(0, 500, 11))
-    mod["time"].sleep.side_effect = [None, None, None, KeyboardInterrupt]
+    mod["time"].monotonic.return_value = 0
+    mod["time"].sleep.side_effect = [None, None, None, None, KeyboardInterrupt]
     mod["requests"] = Mock()
-    mod["requests"].get.return_value.json.side_effect = [
-        {"job":"train"}, {"job":None}, [{"state":"scanning"}], {"job":None}, [{"state":"ready"}]]
-    mod["threading"] = SimpleNamespace(Thread=lambda target, args, daemon: SimpleNamespace(start=lambda: target(*args)))
+    ready = [dict(id=name, images=500000, state="ready") for name in mod["DATASET_PATH"]]
+    scanning = [dict(item, state="scanning", images=8192) for item in ready]
+    client = mod["requests"].Session.return_value
+    client.post.return_value.status_code = 200
+    client.get.return_value.json.side_effect = [
+        {"job":None}, scanning,
+        {"job":"prepare", "prep":{"done":250,"total":10000,"stage":"captioning"}}, ready,
+        {"job":"train","step":30,"total":500}, ready,
+        {"job":None,"busy":True}, ready,
+        {"job":None}, ready,
+        {"job":None}, ready]
+    event = Mock()
+    event.wait.side_effect = [False, False, False, True]
+    def thread(target, daemon, args=()):
+        return SimpleNamespace(start=lambda: target(*args))
+    mod["threading"] = SimpleNamespace(Thread=thread, Event=lambda: event)
     mod["os"] = Mock(name="platform", environ={})
     mod["os"].name = "posix"
     monkeypatch.setattr(Path, "is_dir", lambda self: True)
     monkeypatch.setattr(Path, "mkdir", lambda *args, **kwargs: None)
+    monkeypatch.setattr(Path, "is_absolute", lambda self: True)
+    monkeypatch.setattr(Path, "resolve", lambda self: self)
     with pytest.raises(KeyboardInterrupt):
         mod["launch_lab"]()
     assert mock.run.call_count == 1 and mock.Popen.call_count == 2
-    assert mod["requests"].get.call_count == 5
-    assert capsys.readouterr().out.splitlines() == [url, url.replace("one","two")]
+    assert client.get.call_count == 12
+    client.post.assert_called_once()
+    assert client.post.call_args.args[0].endswith("/api/update/claim")
+    assert [call.args[0] for call in event.wait.call_args_list] == [10]*4
+    assert not capsys.readouterr().out
+    display.display.assert_called_once()
+    cards = [call.args[0] for call in display.display.return_value.update.call_args_list]
+    assert len(cards) < 20 and not any("photo.jpg" in c for c in cards)
+    assert any(url in c and "16,384 images found" in c for c in cards)
+    assert any('max="10000" value="250"' in c and "Captioning" in c for c in cards)
+    assert any("Training" in c and "30 / 500" in c for c in cards)
+    assert "1,000,000 images indexed" in cards[-1] and "lab-two" in cards[-1]
+    event.set.assert_called_once()
     assert mock.run.call_args.kwargs["stdout"] == mock.DEVNULL
     assert mock.run.call_args.kwargs["stderr"] == mock.DEVNULL
     assert all(c.kwargs["stderr"] == mock.DEVNULL for c in mock.check_output.call_args_list)
@@ -71,7 +97,7 @@ def test_launcher_is_single_cell_and_forwards_inputs(monkeypatch, capsys):
     assert cmd[2:] == ["run.py", "ui", "--tunnel", "--profile", "full",
                        "--dataset", "/kaggle/input/a b", "--dataset", "/kaggle/input/photo.zip"]
     mod["os"].name = "nt"
-    with pytest.raises(RuntimeError, match="Kaggle"):
+    with pytest.raises(ValueError, match="Kaggle"):
         mod["launch_lab"]()
     assert mock.run.call_count == 1 and mock.Popen.call_count == 2
 

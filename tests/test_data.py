@@ -14,6 +14,7 @@ from src.data.sources import discover, source
 
 @pytest.fixture
 def lab(tmp_path, monkeypatch):
+    monkeypatch.setattr(prep, "gpu_count", lambda c: 0)
     c = config("smoke")
     root = tmp_path / "input"
     root.mkdir()

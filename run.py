@@ -34,6 +34,11 @@ def worker(c: dict, action: str) -> None:
     elif action == "train":
         from src.train.engine import launch
         launch(c, ids)
+    elif action == "backup":
+        from src.train.backup import retry
+        if not c["backup"].get("active"):
+            raise RuntimeError("Kaggle backup is disabled.")
+        retry(run_dir(c, ids))
     elif action == "generate":
         import torch
         from src.model.dit import DiT
@@ -68,7 +73,11 @@ def main() -> None:
     from src.server.jobs import foreground
     root = Path(c["paths"]["input"])
     if a.command == "_worker":
-        worker(c, a.action)
+        import os
+        from contextlib import nullcontext
+        lock = FileLock(str(temp(c) / "worker.lock"), timeout=0) if int(os.getenv("LOCAL_RANK", "0")) == 0 else nullcontext()
+        with lock:
+            worker(c, a.action)
         return
     if a.command == "list":
         print(*discover(root), sep="\n")

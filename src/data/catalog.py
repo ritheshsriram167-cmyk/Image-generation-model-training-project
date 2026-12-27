@@ -45,16 +45,20 @@ def scan(c: dict, name: str, progress=None) -> dict:
     total = count = 0
     with closing(sqlite3.connect(partial)) as db:
         db.execute("CREATE TABLE images(path TEXT, member INTEGER, size INTEGER)")
+        pending = []
         for file, member, size, stamp in entries(c, name):
             version.update(json.dumps([file, member, size, stamp]).encode())
-            db.execute("INSERT INTO images VALUES(?,?,?)", (file, member, size))
+            pending.append((file, member, size))
             total += size
             count += 1
             if count % 4096 == 0:
+                db.executemany("INSERT INTO images VALUES(?,?,?)", pending)
+                pending.clear()
                 db.commit()
                 check_space(c)
                 if progress:
                     progress(count, total)
+        db.executemany("INSERT INTO images VALUES(?,?,?)", pending)
         db.commit()
     tag = version.hexdigest()[:24]
     final = location(c, tag)
@@ -116,11 +120,12 @@ class Catalog:
             return rows
 
 
-def chosen(c: dict, plan: dict) -> Iterator[tuple[str, str, int, int]]:
+def sampled_rows(c: dict, plan: dict, sizes_only=False):
     """Sample unique global positions, then load only selected rows in source order."""
     n, k = plan["total"], plan["count"]
     complement = k > n // 2
-    picked = set(random.Random(plan["seed"]).sample(range(n), min(k, n-k)))
+    picked = sorted(random.Random(plan["seed"]).sample(range(n), min(k, n-k)))
+    start = 0
     offset = 0
     for row in plan["sources"]:
         file = location(c, row["version"])
@@ -128,18 +133,29 @@ def chosen(c: dict, plan: dict) -> Iterator[tuple[str, str, int, int]]:
             raise ValueError("Scan cache missing. Refresh and confirm the selection again.")
         length = row["images"]
         with closing(sqlite3.connect(file)) as db:
-            if complement:
+            if complement and not sizes_only:
+                excluded = set()
+                while start < len(picked) and picked[start] < offset + length:
+                    excluded.add(picked[start])
+                    start += 1
                 for i, record in enumerate(db.execute("SELECT * FROM images ORDER BY rowid")):
-                    if offset+i not in picked:
+                    if offset+i not in excluded:
                         yield row["id"], *record
             else:
-                local = sorted(i-offset+1 for i in picked if offset <= i < offset+length)
-                for start in range(0, len(local), 500):
-                    part = local[start:start+500]
-                    query = "SELECT * FROM images WHERE rowid IN (" + ",".join("?"*len(part)) + ") ORDER BY rowid"
+                columns = "SUM(size)" if sizes_only else "*"
+                while start < len(picked) and picked[start] < offset + length:
+                    part = []
+                    while start < len(picked) and picked[start] < offset+length and len(part) < 500:
+                        part.append(picked[start]-offset+1)
+                        start += 1
+                    query = f"SELECT {columns} FROM images WHERE rowid IN (" + ",".join("?"*len(part)) + ") ORDER BY rowid"
                     for record in db.execute(query, part):
-                        yield row["id"], *record
+                        yield record[0] if sizes_only else (row["id"], *record)
         offset += length
+
+
+def chosen(c: dict, plan: dict) -> Iterator[tuple[str, str, int, int]]:
+    yield from sampled_rows(c, plan)
 
 
 def make_plan(c: dict, rows: list[dict], mode: str, value: int) -> dict:
@@ -161,10 +177,8 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int) -> dict:
         raise ValueError(f"Select at least {minimum} candidates for this profile.")
     plan = dict(sources=rows, mode=mode, value=value, count=count, total=n, seed=c["data"]["sample_seed"])
     plan["id"] = digest(plan)
-    if count == n:
-        plan["bytes"] = sum(row["bytes"] for row in rows)
-    else:
-        plan["bytes"] = sum(size for _, _, _, size in chosen(c, plan))
+    sampled = sum(sampled_rows(c, plan, sizes_only=True)) if count != n else 0
+    plan["bytes"] = sum(row["bytes"] for row in rows) - sampled if count > n // 2 else sampled
     return plan
 
 

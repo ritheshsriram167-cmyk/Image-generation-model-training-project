@@ -110,6 +110,12 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
     <div><button class="btn" id="start" disabled>Start training</button> <button class="btn ghost" id="stop" disabled>Stop</button></div>
   </div>
   <p id="reason" role="status">Select a dataset to begin.</p>
+  <div class="card" id="backupPanel">
+    <small>Private Kaggle backup</small>
+    <p id="backupState" role="status"></p>
+    <a id="backupLink" hidden target="_blank" rel="noopener noreferrer">Open finished model on Kaggle</a>
+    <button class="btn ghost" id="backupRetry" hidden>Retry upload</button>
+  </div>
   <div class="grid stats">
     <div class="card stat"><small>Step</small><b id="step">0</b><div class="bar"><i id="prog"></i></div></div>
     <div class="card stat"><small>Loss (lower is better)</small><b id="loss">–</b></div>
@@ -139,6 +145,7 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
     <div class="card stat"><small>Selected image size</small><b id="subsetBytes">–</b></div>
   </div>
   <div class="sectionTitle"><h3>1. Choose sources</h3><span id="scanNote" role="status"></span></div>
+  <div id="scanBox" class="compact" hidden><progress aria-label="Scanning dataset image metadata"></progress></div>
   <div class="grid" id="list"></div>
   <details class="card compact" id="manual">
     <summary>Add a mounted folder, ZIP or Hugging Face dataset</summary>
@@ -163,6 +170,7 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
     <div class="sectionTitle"><h3 id="prepTitle">3. Prepare selected images</h3>
     <div><button class="btn" id="prepare" disabled>Start captioning &amp; encoding</button> <button class="btn ghost" id="cancel" disabled>Stop</button></div></div>
     <small id="profileNote"></small>
+    <p id="prepCompute" hidden></p>
     <div class="grid two" id="stages"></div><p id="counts"></p>
     <button class="btn ghost" id="goTrain" hidden>Continue to training →</button>
   </div></div>
@@ -237,7 +245,9 @@ function renderSelection(busy){
     !x.valid?"Enter a whole percentage from 1 to 100 or a count between "+fmt(x.min)+" and "+fmt(x.total)+" images.":
     (x.same?"Confirmed · ":"")+fmt(x.count)+" of "+fmt(x.total)+" images. Cleaning and the validation split reduce the final training count.";
   $("seedNote").textContent=s.seed!=null?"Random sample · seed "+s.seed:"";
-  $("scanNote").textContent=scanning?"Scanning image files…":datasets.length?"ZIP sizes use uncompressed image bytes.":"No inputs found. Add a path below.";
+  $("scanBox").hidden=!scanning;
+  $("scanNote").textContent=scanning?"Scanning · "+fmt(datasets.reduce((n,d)=>n+d.images,0))+" images found":
+    datasets.length?"ZIP sizes use uncompressed image bytes.":"No inputs found. Add a path below.";
   $("picked").textContent=selected.size+" of "+datasets.length+" sources selected";
   $("confirm").disabled=busy||!x.valid||!!x.same;
   $("refresh").disabled=busy||scanning;
@@ -280,8 +290,20 @@ function draw(id,data,a){
 }
 
 function format(n){return Number.isFinite(n)?n.toFixed(4):"–"}
+let chartsDirty=true,stageKey="";
 function render(){
-  const p=s.prep,busy=!!s.job||pending||generating||!connected,same=renderSelection(busy),ready=same && p.stage==="ready";
+  const p=s.prep,busy=!!s.job||s.busy||pending||generating||!connected,same=renderSelection(busy),ready=same && p.stage==="ready";
+  const backup=s.backup||{};
+  const states={off:"Disabled · temporary checkpoints only",checking:"Checking for a saved training state…",
+    checked:"No newer cloud checkpoint found",restored:"Checkpoint available at step "+backup.step,
+    uploading:"Uploading step "+backup.step+"…",verified:"Verified step "+backup.step+
+      (backup.model?" · Image Generation Model 1 Test 1":" · training checkpoint")};
+  $("backupState").textContent=backup.error||(backup.pending&&!s.job?"Saved locally · upload pending":
+    states[backup.state]||"Enable KAGGLE_API_TOKEN in Kaggle Secrets before starting training.");
+  $("backupRetry").hidden=!backup.pending||backup.state==="off";
+  $("backupRetry").disabled=busy;
+  $("backupLink").hidden=!backup.model;
+  if(backup.model)$("backupLink").href="https://www.kaggle.com/datasets/"+backup.model;
   const count=p.done.toLocaleString()+(p.total?" of "+p.total.toLocaleString():"");
   const title=!same?"Prepare selected images":ready?"Dataset ready":p.stage==="not_started"?"Prepare selected images":
     p.stage==="failed"?"Preparation interrupted":p.stage[0].toUpperCase()+p.stage.slice(1)+" · "+count;
@@ -289,6 +311,11 @@ function render(){
     !same?"Prepare this selection on the Datasets page.":p.error||title);
   $("mode").textContent=connected?"Kaggle · "+s.profile:"Disconnected";
   $("prepTitle").textContent="3. "+title;
+  const avg=p.stages?.[p.stage]?.avg_cores;
+  $("prepCompute").hidden=!same||s.job!=="prepare";
+  $("prepCompute").textContent=(p.cpus?p.cpus+" CPU cores available":"")+
+    (avg!=null?" · "+avg+" cores used on average this stage":"")+
+    (s.gpu?.length?" · GPU utilization "+s.gpu.join("% / ")+"%":"");
   $("space").textContent=s.free!=null?s.free+" GiB free in temporary storage":"";
   $("profileNote").textContent=s.profile?s.profile+" profile · "+fmt(s.total)+" training steps · "+
     (s.overfit?"100 training examples, remaining accepted images held out":(s.validation_fraction*100).toFixed(0)+"% reserved for validation"):"";
@@ -305,7 +332,7 @@ function render(){
   $("gpu").textContent=s.gpu?s.gpu.join("% / ")+"%":"– / –";
   $("memory").textContent=s.memory?.join(" / ")||"–";
   $("speed").textContent=s.throughput!=null?s.throughput.toFixed(2):"–";
-  $("state").textContent=s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
+  $("state").textContent=s.resuming?"Recovering":s.job==="backup"?"Uploading":s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
     s.error?"Stopped":s.step&&s.step>=s.total?"Finished":s.step?"Stopped":"Idle";
   $("state").classList.toggle("run",s.running);
   $("ckpt").textContent=s.checkpoint?s.checkpoint+(s.running?" · live EMA":""):"No checkpoint yet";
@@ -314,17 +341,26 @@ function render(){
   $("error").textContent=notice||(same&&p.error)||s.error||(!connected?"Connecting to the lab…":"");
   const m=same&&p.counts;
   $("counts").textContent=m?fmt(m.train)+" training · "+fmt(m.validation)+" validation · "+fmt(m.rejected)+" rejected · "+Object.entries(m.reasons).map(([k,v])=>k+" "+v).join(" · "):"";
-  $("stages").replaceChildren(...stages.map(k=>{
-    const r=same&&p.stages?.[k],box=document.createElement("div"),bar=document.createElement("progress");
-    const complete=r&&r.total>0&&r.done===r.total;
-    const name=k==="captioning"?"Captions":k[0].toUpperCase()+k.slice(1);
-    box.append(node("b",name+(complete?" completed":"")));
-    bar.max=r?.total||1;if(r?.total||!r)bar.value=r?.done||0;
-    box.append(bar,node("span",r?r.done.toLocaleString()+" / "+(r.total||"…")+
-      (!complete&&r.eta!=null?" · "+r.eta+"s left":""):"Waiting"));return box;
-  }));
+  const nextStageKey=JSON.stringify(same&&p.stages);
+  if(nextStageKey!==stageKey){
+    stageKey=nextStageKey;
+    $("stages").replaceChildren(...stages.map(k=>{
+      const r=same&&p.stages?.[k],box=document.createElement("div"),bar=document.createElement("progress");
+      const complete=r&&r.total>0&&r.done===r.total;
+      const name=k==="captioning"?"Captions":k[0].toUpperCase()+k.slice(1);
+      box.append(node("b",name+(complete?" completed":"")));
+      bar.max=r?.total||1;if(r?.total||!r)bar.value=r?.done||0;
+      box.append(bar,node("span",r?r.done.toLocaleString()+" / "+(r.total||"…")+
+        (r.workers?" · "+r.workers+(k==="cleaning"?" CPU":" GPU")+(r.workers===1?" worker":" workers"):"")+
+        (r.rate?" · "+r.rate+" img/s":"")+
+        (!complete&&r.eta!=null?" · "+r.eta+"s left":""):"Waiting"));return box;
+    }));
+  }
   $("review").hidden=!ready;
-  draw("c1",losses,"#0b72e7");draw("c2",clips,"#0a4ea8");
+  if(chartsDirty&&$("train").classList.contains("on")){
+    draw("c1",losses,"#0b72e7");draw("c2",clips,"#0a4ea8");
+    chartsDirty=false;
+  }
 }
 function pair(src,caption){
   const figure=document.createElement("figure"),img=new Image();
@@ -334,7 +370,7 @@ function pair(src,caption){
 async function poll(){
   if(polling)return;polling=true;
   try{
-    const d=await api("/api/status?cursor="+(s.cursor||0)+"&seen="+(s.seen||""));
+    const d=await api("/api/status?cursor="+(s.cursor||0)+"&seen="+(s.seen||"")+"&charts="+(s.charts||""));
     if(initial||datasets.some(r=>r.state==="scanning")){
       datasets=await api("/api/datasets");
       if(initial){
@@ -359,8 +395,11 @@ async function poll(){
     if(d.samples)$("samples").replaceChildren(...d.samples.map((src,i)=>pair(src,d.prompts?.[i]||"EMA sample")));
     s=d;connected=true;
     suggestCount();
-    losses=d.history.slice(-500).map(x=>x.loss);
-    clips=d.history.filter(x=>x.score_step===x.step).slice(-500).map(x=>x.clip).filter(Number.isFinite);
+    if(d.history){
+      losses=d.history.slice(-500).map(x=>x.loss);
+      clips=d.history.filter(x=>x.score_step===x.step).slice(-500).map(x=>x.clip).filter(Number.isFinite);
+      chartsDirty=true;
+    }
     if(d.plan&&d.prep.stage==="ready"&&reviewKey!==key){
       const rows=await api("/api/preview");
       $("preview").replaceChildren(...rows.map(([i,t])=>pair("/api/preview/"+i,t)));
@@ -407,22 +446,34 @@ $("goTrain").onclick=()=>show("train");
 $("start").onclick=()=>action("train/start",{datasets:[...selected],selection:s.plan.id});
 $("prepare").onclick=()=>action("prepare/start",{datasets:[...selected],selection:s.plan.id});
 $("stop").onclick=()=>action("train/stop");
+$("backupRetry").onclick=()=>action("backup/retry");
 $("cancel").onclick=()=>action("prepare/stop");
 function renderData(){
-  $("list").replaceChildren(...datasets.map(d=>{
+  const list=$("list");
+  for(const [index,d] of datasets.entries()){
+    const details=d.state==="failed"?d.error:(d.state==="scanning"?"Scanning · ":"")+fmt(d.images)+" images · "+bytes(d.bytes);
+    const old=list.children[index];
+    if(old?.dataset.id===d.id){
+      old.classList.toggle("sel",selected.has(d.id));
+      old.setAttribute("aria-pressed",selected.has(d.id));
+      const info=old.querySelector("strong");
+      if(info.textContent!==details)info.textContent=details;
+      continue;
+    }
     const el=document.createElement("div"),ico=document.createElement("div"),txt=document.createElement("div"),b=document.createElement("b"),i=document.createElement("span");
     el.className="card ds"+(selected.has(d.id)?" sel":"");el.tabIndex=0;el.setAttribute("role","button");
     el.setAttribute("aria-pressed",selected.has(d.id));
     ico.className="ico";ico.innerHTML=document.querySelector('nav [data-p="data"] svg').outerHTML;
     const name=d.id.split("/").pop().replace(/[-_]+/g," ");
     b.textContent=name.charAt(0).toUpperCase()+name.slice(1);i.textContent=d.id;
-    const details=d.state==="failed"?d.error:(d.state==="scanning"?"Scanning · ":"")+fmt(d.images)+" images · "+bytes(d.bytes);
+    el.dataset.id=d.id;
     txt.append(b,i,node("strong",details));el.append(ico,txt);el.title=d.info||"";
     el.onclick=()=>{if(s.job||pending||generating||!connected)return;selected.has(d.id)?selected.delete(d.id):selected.add(d.id);
       dirty=true;notice="";suggestCount();renderData();render()};
     el.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();el.click()}};
-    return el;
-  }));
+    if(old)old.replaceWith(el);else list.append(el);
+  }
+  while(list.children.length>datasets.length)list.lastElementChild.remove();
 }
 $("add").onclick=async()=>{
   const id=$("newds").value.trim();
@@ -451,7 +502,7 @@ function show(p){
   if(p==="train") render();
 }
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>show(b.dataset.p));
-addEventListener("resize",render);
+addEventListener("resize",()=>{chartsDirty=true;render()});
 
 poll();setInterval(poll,2000);
 </script>

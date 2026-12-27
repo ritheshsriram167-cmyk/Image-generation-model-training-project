@@ -16,8 +16,8 @@ data:
   limit: 0
   sample_seed: 42
   shard: 256
-  caption_batch: 4
-  vae_batch: 8
+  caption_batch: 8
+  vae_batch: 16
   caption_tokens: 120
   caption_beams: 3
   retry_captions: true
@@ -26,6 +26,16 @@ data:
   hf_column: image
   revision: 1   # increment after changing inputs in place
   reserve_gib: 2
+backup:
+  enabled: true        # named Kaggle Secrets, private datasets only
+  local_every: 100     # recovery-only saves between evaluation checkpoints
+  cloud_every: 500
+  first_save: 50
+performance:
+  clean_workers: 0   # auto from CPU affinity and container quota, up to 8
+  prep_gpus: 2       # independent replicas, limited to available devices
+  prefetch: 2        # CPU microbatches per training rank, 0 disables
+  shard_cache_mb: 256  # mapped tensor payload per rank
 network:
   width: 384
   depth: 12

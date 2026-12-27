@@ -1,40 +1,51 @@
 import gc
 import hashlib
+import json
 import random
 import sqlite3
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing
+from itertools import islice
 from pathlib import Path
 
 import torch
 from safetensors.torch import load_file, save_file
 
-from src.core import check_space, digest, read, workspace, write
+from src.core import check_space, cpu_count, digest, read, workspace, write
 from src.data.catalog import selected_records
-from src.data.encoding import Captioner, Encoder, caption_ok
-from src.data.sources import Dedup, clean, fingerprint, records
+from src.data.encoding import Captioner, Encoder, caption_ok, lookahead
+from src.data.sources import Dedup, clean, fingerprint, opened, records
 
 
 class Progress:
     def __init__(self, folder: Path, ids: list[str]):
         self.folder = folder
-        self.state = dict(datasets=ids, stages={}, error=None)
+        self.state = dict(datasets=ids, stages={}, error=None, cpus=cpu_count())
         self.last = 0.0
 
     def update(self, stage: str, done: int, total: int = 0, **extra) -> None:
         now = time.monotonic()
         if self.state.get("stage") != stage:
             self.start, self.offset, self.last = now, done, 0
-        if (self.folder / "stop").exists():
-            raise InterruptedError("Preparation stopped. Prepare again to resume.")
+            self.cpu_start = time.process_time()
+            self.last_log = None
         if done != total and now - self.last < 0.6:
             return
+        if (self.folder / "stop").exists():
+            raise InterruptedError("Preparation stopped. Prepare again to resume.")
         self.last = now
         eta = round((total-done)*(now-self.start)/(done-self.offset)) if total and done > self.offset else None
-        progress = dict(done=done, total=total, eta=eta)
+        rate = round((done-self.offset) / max(now-self.start, 0.001), 2)
+        cores = round((time.process_time()-self.cpu_start)/(now-self.start), 2) if now-self.start > .2 else None
+        progress = dict(done=done, total=total, eta=eta, rate=rate, avg_cores=cores,
+                        workers=extra.pop("workers", self.state["stages"].get(stage, {}).get("workers")))
         self.state["stages"][stage] = progress
         self.state.update(stage=stage, **progress, **extra)
         write(self.folder / "status.json", self.state)
-        print(stage, done, "/", total or "?", flush=True)
+        if self.last_log is None or done == total or now - self.last_log >= 30:
+            print(stage, done, "/", total or "?", flush=True)
+            self.last_log = now
 
 
 def status(c: dict, ids: list[str]) -> dict:
@@ -75,15 +86,19 @@ def index(db: sqlite3.Connection, c: dict, p: Progress) -> int:
     else:
         stream = (item for name in p.state["datasets"]
                   for item in records(name, Path(c["paths"]["input"]), p.folder / digest(name), d))
+    pending = []
     for file, member in stream:
         n += 1
-        db.execute("INSERT OR IGNORE INTO items(id,path,member) VALUES(?,?,?)", (n, file, member))
-        if n % 256 == 0:
+        pending.append((n, file, member))
+        if len(pending) == 2048:
+            db.executemany("INSERT OR IGNORE INTO items(id,path,member) VALUES(?,?,?)", pending)
+            pending.clear()
             db.commit()
             check_space(c)
             p.update("loading", n, target)
         if n == target:
             break
+    db.executemany("INSERT OR IGNORE INTO items(id,path,member) VALUES(?,?,?)", pending)
     if subset and n != target:
         raise ValueError("Selection changed. Scan and confirm again.")
     if not n:
@@ -98,56 +113,153 @@ def picture(folder: Path, i: int) -> Path:
     return folder / "images" / f"{i}.png"
 
 
+def decode(row, folder, settings):
+    i, file, member, bits, rgb, reason = row
+    if bits and picture(folder, i).is_file():
+        return None
+    if not bits and reason:
+        return None
+    im = clean(file, member, settings)
+    if isinstance(im, str):
+        return im
+    return im, *fingerprint(im)
+
+
+def store_crop(im, path):
+    tmp = path.with_suffix(".part")
+    im.save(tmp, format="PNG", compress_level=1)
+    tmp.replace(path)
+    return hashlib.sha256(im.tobytes()).hexdigest()
+
+
 def cleaning(db: sqlite3.Connection, c: dict, p: Progress, n: int) -> None:
     seen = Dedup(c["data"]["near_bits"])
     (p.folder / "images").mkdir(exist_ok=True)
-    p.update("cleaning", 0, n)
-    for i, file, member, bits, rgb, reason in db.execute(
-            "SELECT id,path,member,bits,rgb,reason FROM items ORDER BY id"):
-        path = picture(p.folder, i)
-        if bits and path.is_file():
-            seen.duplicate(int(bits), rgb)
-        elif bits or reason is None:
-            if i % 64 == 1:
-                check_space(c)
-            im = clean(file, member, c["data"])
-            if isinstance(im, str):
-                db.execute("UPDATE items SET reason=? WHERE id=?", (im, i))
-            else:
-                code, rgb = fingerprint(im)
-                if seen.duplicate(code, rgb):
-                    db.execute("UPDATE items SET reason='duplicate' WHERE id=?", (i,))
+    workers = min(cpu_count(), c["performance"]["clean_workers"] or 8, n)
+    p.update("cleaning", 0, n, workers=workers)
+    # Only the coordinator touches SQLite or decides which duplicate wins.
+    # Never submit a whole dataset to an executor. At most 64 crops are live.
+    with ThreadPoolExecutor(workers) as pool:
+        last = 0
+        while last < n:
+            check_space(c)
+            rows = db.execute("SELECT id,path,member,bits,rgb,reason FROM items "
+                              "WHERE id>? ORDER BY id LIMIT 64", (last,)).fetchall()
+            if not rows:
+                raise ValueError("Incomplete image index. Rebuild the selection.")
+            results = [pool.submit(decode, row, p.folder, c["data"]) for row in rows]
+            saving, rejected = [], []
+            for (i, _, _, bits, rgb, _), future in zip(rows, results):
+                result = future.result()
+                if result is None:
+                    if bits:
+                        seen.duplicate(int(bits), rgb, accepted=True)
+                    continue
+                if isinstance(result, str):
+                    rejected.append((result, i))
+                    continue
+                im, code, color = result
+                if seen.duplicate(code, color):
+                    rejected.append(("duplicate", i))
                 else:
-                    tmp = path.with_suffix(".part")
-                    im.save(tmp, format="PNG", compress_level=1)
-                    tmp.replace(path)
-                    h = hashlib.sha256(im.tobytes()).hexdigest()
-                    db.execute("UPDATE items SET bits=?,rgb=?,hash=? WHERE id=?", (str(code), rgb, h, i))
-            db.commit()
-        p.update("cleaning", i, n)
+                    saving.append((str(code), color, pool.submit(store_crop, im, picture(p.folder, i)), i))
+            with db:
+                db.executemany("UPDATE items SET bits=?,rgb=?,hash=? WHERE id=?",
+                               ((code, color, job.result(), i) for code, color, job, i in saving))
+                db.executemany("UPDATE items SET reason=?,bits=NULL,rgb=NULL,hash=NULL,caption=NULL WHERE id=?",
+                               rejected)
+            last = rows[-1][0]
+            p.update("cleaning", last, n)
+
+
+def gpu_count(c):
+    return min(c["performance"]["prep_gpus"], torch.cuda.device_count())
+
+
+def gpu_jobs(c, factory, jobs, process):
+    """Keep one model and at most one active task per GPU. Results carry their own IDs."""
+    stream = iter(jobs)
+    devices = gpu_count(c)
+    initial = list(islice(stream, max(1, devices)))
+    if not initial:
+        return
+    if not devices:  # Allows offline pipeline tests with injected CPU models.
+        model = factory(c)
+        yield process(model, initial[0])
+        for job in stream:
+            yield process(model, job)
+        return
+
+    # Load serially. Model loaders may temporarily change the process default dtype.
+    models = []
+    for device in range(len(initial)):
+        with torch.cuda.device(device):
+            models.append(factory(c))
+
+    def run(device, job):
+        with torch.cuda.device(device):
+            return process(models[device], job)
+
+    with ThreadPoolExecutor(len(initial)) as pool:
+        pending = {pool.submit(run, i, job): i for i, job in enumerate(initial)}
+        while pending:
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                device = pending.pop(future)
+                result = future.result()
+                job = next(stream, None)
+                if job is not None:
+                    pending[pool.submit(run, device, job)] = device
+                yield result
 
 
 def captioning(db: sqlite3.Connection, c: dict, p: Progress) -> None:
-    todo = [i for i, in db.execute("SELECT id FROM items WHERE reason IS NULL AND caption IS NULL ORDER BY id")]
+    todo = db.execute("SELECT count(*) FROM items WHERE reason IS NULL AND caption IS NULL").fetchone()[0]
     total = db.execute("SELECT count(*) FROM items WHERE bits IS NOT NULL").fetchone()[0]
     if total < 2:
         raise ValueError("Need at least two unique usable images after cleaning.")
-    done = total-len(todo)
-    p.update("captioning", done, total)
-    if not todo:
-        return
-    model = Captioner(c)
+    done = total-todo
     batch = c["data"]["caption_batch"]
-    for j in range(0, len(todo), batch):
-        group = todo[j:j+batch]
-        texts = model([picture(p.folder, i) for i in group])
-        for i, text in zip(group, texts, strict=True):
-            db.execute("UPDATE items SET caption=?,reason=? WHERE id=?",
-                       (text, None if caption_ok(text) else "bad_caption", i))
-        db.commit()
-        done += len(group)
-        p.update("captioning", done, total)
-    print("Captions recovered by retry:", getattr(model, "recovered", 0), flush=True)
+    workers = min(gpu_count(c), todo)
+    if workers:
+        batch = min(batch, (todo+workers-1)//workers)
+    p.update("captioning", done, total, workers=workers)
+
+    def groups():
+        last = 0
+        while True:
+            rows = db.execute("SELECT id FROM items WHERE id>? AND reason IS NULL AND caption IS NULL "
+                              "ORDER BY id LIMIT 2048", (last,)).fetchall()
+            if not rows:
+                return
+            last = rows[-1][0]
+            for j in range(0, len(rows), batch):
+                yield [i for i, in rows[j:j+batch]]
+
+    def load(group):
+        paths = [picture(p.folder, i) for i in group]
+        return group, Captioner.preload(paths) if hasattr(Captioner, "preload") else paths
+
+    def process(model, task):
+        group, images = task
+        before = getattr(model, "recovered", 0)
+        texts = model(images)
+        return group, texts, getattr(model, "recovered", 0) - before
+
+    recovered = 0
+    with (closing(lookahead(groups(), load, max(1, workers))) as decoded,
+          closing(gpu_jobs(c, Captioner, decoded, process)) as results):
+        for group, texts, retries in results:
+            with db:
+                db.executemany("UPDATE items SET caption=?,reason=? WHERE id=?",
+                               ((text, None if caption_ok(text) else "bad_caption", i)
+                                for i, text in zip(group, texts, strict=True)))
+            recovered += retries
+            done += len(group)
+            p.update("captioning", done, total)
+    if done != total:
+        raise ValueError("Incomplete caption queue. Resume preparation.")
+    print("Captions recovered by retry:", recovered, flush=True)
 
 
 def valid(file: Path, n: int, c: dict) -> bool:
@@ -167,42 +279,93 @@ def valid(file: Path, n: int, c: dict) -> bool:
 
 
 def encoding(db: sqlite3.Connection, c: dict, p: Progress, n: int) -> None:
-    rows = db.execute("SELECT id,caption,hash FROM items WHERE reason IS NULL ORDER BY id").fetchall()
-    count = len(rows)
+    count = db.execute("SELECT count(*) FROM items WHERE reason IS NULL").fetchone()[0]
     if count < max(2, c["train"]["overfit"] + 1):
         raise ValueError("Too few accepted captions for this profile. Add more varied images.")
     rejects = dict(db.execute("SELECT reason,count(*) FROM items WHERE reason IS NOT NULL GROUP BY reason"))
-    if count + sum(rejects.values()) != n or not all(text and h for _, text, h in rows):
+    if count + sum(rejects.values()) != n:
         raise ValueError("Incomplete preparation records.")
-    preview = random.Random(42).sample(rows, min(count, 50))
-    write(p.folder / "preview.json", [[i, text] for i, text, _ in preview])
-    model, shards, encoded = None, {}, 0
+    sample = random.Random(42).sample(range(count), min(count, 50))
+    wanted, preview = set(sample), {}
+    # Match digest(rows) byte for byte so old checkpoints still resume.
+    fingerprint = hashlib.sha256(b"[")
+    pairs_tmp = p.folder / "pairs.part"
+    offsets = []
+    shards, encoded = {}, 0
     step = c["data"]["shard"]
-    p.update("encoding", 0, count)
-    for offset in range(0, count, step):
-        group = rows[offset:offset+step]
-        file = p.folder / f"{offset:09}-{digest(group)}.safetensors"
-        if not valid(file, len(group), c):
+    workers = gpu_count(c)
+    p.update("encoding", 0, count, workers=workers)
+
+    def record(file, size):
+        nonlocal encoded
+        shards[file.name] = file.stat().st_size
+        encoded += size
+        p.update("encoding", encoded, count)
+
+    def missing():
+        cursor = db.execute("SELECT id,caption,hash FROM items WHERE reason IS NULL ORDER BY id")
+        for offset in range(0, count, step):
+            group = cursor.fetchmany(step)
+            if not group or not all(text and h for _, text, h in group):
+                raise ValueError("Incomplete preparation records.")
+            for pos, (i, text, _) in enumerate(group, offset):
+                if pos in wanted:
+                    preview[pos] = [i, text]
+            if offset:
+                pairs.write(b", ")
+                fingerprint.update(b", ")
+            fingerprint.update(json.dumps(group).encode()[1:-1])
+            data = json.dumps([[i, text] for i, text, _ in group]).encode()[1:-1]
+            offsets.append((pairs.tell(), len(data)))
+            pairs.write(data)
+            file = p.folder / f"{offset:09}-{digest(group)}.safetensors"
+            if valid(file, len(group), c):
+                record(file, len(group))
+                continue
             check_space(c)
-            if model is None:
-                model = Encoder(c)
-            x = model([picture(p.folder, i) for i, _, _ in group], [s for _, s, _ in group])
+            # Smoke runs can fit entirely inside one shard.
+            if count <= step and workers == 2:
+                mid = (count + 1) // 2
+                yield file, 0, group[:mid]
+                yield file, 1, group[mid:]
+            else:
+                yield file, 0, group
+
+    def process(model, job):
+        file, part, group = job
+        x = model([picture(p.folder, i) for i, _, _ in group], [s for _, s, _ in group])
+        return file, part, len(group), x
+
+    pieces = {}
+    with pairs_tmp.open("wb") as pairs, closing(gpu_jobs(c, Encoder, missing(), process)) as results:
+        pairs.write(b"[")
+        for file, part, size, x in results:
+            if count <= step and workers == 2:
+                pieces[part] = x
+                if len(pieces) < 2:
+                    continue
+                x = {key: torch.cat([pieces[0][key], pieces[1][key]]) for key in x}
+                size = count
             tmp = file.with_suffix(".part")
             save_file(x, tmp)
-            if not valid(tmp, len(group), c):
+            if not valid(tmp, size, c):
                 raise ValueError("Invalid shapes or non-finite VAE latents.")
             tmp.replace(file)
-        shards[file.name] = file.stat().st_size
-        encoded += len(group)
-        p.update("encoding", encoded, count)
+            record(file, size)
+        pairs.write(b"]")
+    if encoded != count:
+        raise ValueError("Incomplete encoded selection.")
+    fingerprint.update(b"]")
+    pairs_tmp.replace(p.folder / "pairs.json")
+    write(p.folder / "preview.json", [preview[i] for i in sample])
+    shards = dict(sorted(shards.items()))
     training = c["train"]["overfit"] or count - max(1, round(count * c["train"]["validation_fraction"]))
     manifest = dict(datasets=p.state["datasets"], loaded=n, kept=count, rejected=n-count,
                     train=training, validation=count-training,
                     reasons=rejects, captioned=count, encoded=encoded, shards=shards,
-                    fingerprint=digest(rows))
+                    pair_offsets=offsets, fingerprint=fingerprint.hexdigest()[:20])
     write(p.folder / "manifest.json", manifest)
-    write(p.folder / "pairs.json", [[i, s] for i, s, _ in rows])
-    p.update("ready", count, count, counts={k: v for k, v in manifest.items() if k != "shards"})
+    p.update("ready", count, count, counts={k: v for k, v in manifest.items() if k not in ("shards", "pair_offsets")})
 
 
 def prepare(c: dict, ids: list[str]) -> None:
@@ -212,8 +375,15 @@ def prepare(c: dict, ids: list[str]) -> None:
     p = Progress(folder, ids)
     db = sqlite3.connect(folder / "index.sqlite")
     try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
         n = index(db, c, p)
-        cleaning(db, c, p, n)
+        try:
+            cleaning(db, c, p, n)
+        finally:
+            opened.cache_clear()
+        if gpu_count(c):
+            torch.set_num_threads(max(1, cpu_count() // gpu_count(c)))
         captioning(db, c, p)
         gc.collect()
         torch.cuda.empty_cache()

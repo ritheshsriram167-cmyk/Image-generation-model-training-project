@@ -1,13 +1,19 @@
 import io
 import os
 import re
+import stat
+import threading
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from typing import Iterator
 
 from PIL import Image, ImageOps
+
+from src.core import cpu_count
 
 EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif", ".avif"}
 
@@ -62,15 +68,33 @@ def image_files(path: Path) -> Iterator[Path]:
         files.sort()
         for name in files:
             f = Path(folder) / name
-            if f.suffix.lower() in EXT | {".zip"} and not f.is_symlink() and f.is_file():
+            if f.suffix.lower() in EXT or f.suffix.lower() == ".zip":
                 yield f
 
 
+def metadata(path: Path):
+    """Overlap high-latency mounted filesystem reads, preserving directory order."""
+    files = image_files(path)
+    workers = min(8, cpu_count())
+    def inspect(block):
+        return [(f, f.lstat()) for f in block]
+
+    with ThreadPoolExecutor(workers) as pool:
+        while paths := list(islice(files, workers * 64)):
+            if len(paths) <= 64 or workers == 1:
+                yield from inspect(paths)
+                continue
+            chunks = [paths[i:i+32] for i in range(0, len(paths), 32)]
+            for results in pool.map(inspect, chunks):
+                yield from results
+
+
 def inventory(path: Path) -> Iterator[tuple[str, int, int, str]]:
-    for f in image_files(path):
-        stat = f.stat()
+    for f, info in metadata(path):
+        if not stat.S_ISREG(info.st_mode):
+            continue
         if f.suffix.lower() != ".zip":
-            yield str(f), -1, stat.st_size, str(stat.st_mtime_ns)
+            yield str(f), -1, info.st_size, str(info.st_mtime_ns)
             continue
         try:
             with zipfile.ZipFile(f) as archive:
@@ -103,6 +127,9 @@ def records(name: str, root: Path, scratch: Path, d: dict) -> Iterator[tuple[str
             yield file, member
 
 
+_zip_lock = threading.Lock()
+
+
 @lru_cache(maxsize=2)
 def opened(file: str) -> zipfile.ZipFile:
     return zipfile.ZipFile(file)
@@ -112,7 +139,9 @@ def clean(file: str, member: int, d: dict) -> Image.Image | str:
     limit = d["max_file_mb"] * 2**20
     try:
         if member >= 0:
-            archive = opened(file)
+            # A cold ZIP cache miss can parse a million entries. Only do it once.
+            with _zip_lock:
+                archive = opened(file)
             record = archive.infolist()[member]
             if record.file_size > limit or record.flag_bits & 1:
                 return "oversize_or_locked"
@@ -129,7 +158,8 @@ def clean(file: str, member: int, d: dict) -> Image.Image | str:
                 return "tiny"
             if max(im.size) / min(im.size) > d["max_ratio"]:
                 return "aspect"
-            return ImageOps.fit(ImageOps.exif_transpose(im).convert("RGB"),
+            ImageOps.exif_transpose(im, in_place=True)
+            return ImageOps.fit(im if im.mode == "RGB" else im.convert("RGB"),
                                 (d["size"],) * 2, method=Image.Resampling.LANCZOS)
     except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError,
             NotImplementedError, zipfile.BadZipFile, Image.DecompressionBombError):
@@ -148,13 +178,14 @@ class Dedup:
         self.threshold = threshold
         self.bands = [{} for _ in range(4)]
 
-    def duplicate(self, bits: int, rgb: bytes) -> bool:
+    def duplicate(self, bits: int, rgb: bytes, *, accepted=False) -> bool:
         buckets = [table.setdefault(bits >> (i*16) & 65535, []) for i, table in enumerate(self.bands)]
-        for bucket in buckets:
+        for bucket in (() if accepted else buckets):
             for other, color in bucket:
                 if (bits ^ other).bit_count() <= self.threshold and sum(
                         abs(x-y) for x, y in zip(rgb, color)) <= 6 * len(rgb):
                     return True
+        record = (bits, rgb)
         for bucket in buckets:
-            bucket.append((bits, rgb))
+            bucket.append(record)
         return False

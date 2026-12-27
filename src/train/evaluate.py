@@ -77,10 +77,10 @@ class Evaluation:
         indices = data.val[:e["kid_images"]].tolist()
         if len(indices) < 2:
             return None
-        pairs = read(data.folder / "pairs.json")
+        pairs = data.pairs(indices)
         real, fake = [], []
         for start in range(0, len(indices), 4):
-            rows = [pairs[i] for i in indices[start:start+4]]
+            rows = pairs[start:start+4]
             real.extend(load_images([picture(data.folder, i) for i, _ in rows]))
             fake.extend(self.generate(net, [s for _, s in rows], e["seed"]+start, e["steps"], e["guidance"]))
         if self.inception is None:
@@ -110,8 +110,7 @@ class Evaluation:
             total += objective(net, *data.get(group, self.text), rng).item() * len(group)
         prompts = e["prompts"]
         if self.c["train"]["overfit"]:
-            pairs = read(data.folder / "pairs.json")
-            prompts = [pairs[i][1] for i in data.train[:4].tolist()]
+            prompts = [text for _, text in data.pairs(data.train[:4].tolist())]
         images = self.generate(net, prompts, e["seed"], e["steps"], e["guidance"])
         write(run / "samples.json", dict(step=step, samples=list(map(png, images)), prompts=prompts))
         result = dict(val=total / len(val))

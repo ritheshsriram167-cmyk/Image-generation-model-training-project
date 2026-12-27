@@ -20,6 +20,15 @@ def config(profile: str = "full") -> dict:
             c[section].update(values)
     c["profile"] = profile
     d, t, n = c["data"], c["train"], c["network"]
+    perf = c["performance"]
+    backup = c["backup"]
+    if type(backup["enabled"]) is not bool or any(type(backup[k]) is not int or backup[k] < 1
+            for k in ("local_every", "cloud_every", "first_save")):
+        raise ValueError("Check Kaggle backup settings and positive save intervals")
+    for key, low, high in (("clean_workers", 0, 16), ("prep_gpus", 1, 2),
+                           ("prefetch", 0, 8), ("shard_cache_mb", 1, 2048)):
+        if type(perf[key]) is not int or not low <= perf[key] <= high:
+            raise ValueError(f"performance.{key} must be an integer from {low} to {high}")
     if os.environ.get("LAB_TRAIN_STEPS"):
         t["steps"] = int(os.environ["LAB_TRAIN_STEPS"])
         t["warmup"] = min(t["warmup"], max(1, t["steps"] // 10))
@@ -79,6 +88,27 @@ def check_space(c: dict, extra: int = 0) -> None:
         raise OSError("Insufficient temporary disk. Reduce data.limit or free scratch space.")
 
 
+def cpu_count() -> int:
+    """Respect container limits even when the notebook sees the whole host."""
+    count = os.cpu_count() or 1
+    try:
+        count = min(count, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    root = Path("/sys/fs/cgroup")
+    try:
+        quota, period = (root / "cpu.max").read_text().split()
+    except (OSError, ValueError):
+        try:
+            quota, period = ((root / "cpu" / f"cpu.cfs_{x}_us").read_text()
+                             for x in ("quota", "period"))
+        except OSError:
+            return max(1, count)
+    if quota.strip().isdigit() and int(period) > 0:
+        count = min(count, (int(quota) + int(period) - 1) // int(period))
+    return max(1, count)
+
+
 def setup(c: dict) -> None:
     if not (Path("/kaggle/input").is_dir() and Path("/kaggle/working").is_dir()
             and os.name == "posix"):
@@ -87,6 +117,7 @@ def setup(c: dict) -> None:
     if not root.is_relative_to(Path("/kaggle/temp").resolve()) or root.is_relative_to(Path("/kaggle/working")):
         raise ValueError("The scratch directory must be under /kaggle/temp")
     root.mkdir(parents=True, exist_ok=True)
+    c["backup"]["active"] = c["backup"]["enabled"] and os.getenv("LAB_KAGGLE_BACKUP", "1") == "1"
     for var, sub in {
         "HF_HOME": "hf", "HF_HUB_CACHE": "hf/hub", "HF_DATASETS_CACHE": "hf/datasets",
         "HF_XET_CACHE": "hf/xet", "TORCH_HOME": "torch", "XDG_CACHE_HOME": "cache",
@@ -98,8 +129,10 @@ def setup(c: dict) -> None:
     tempfile.tempdir = str(root / "tmp")
     for key in ("TRANSFORMERS_CACHE", "HUGGINGFACE_HUB_CACHE", "DIFFUSERS_CACHE"):
         os.environ.pop(key, None)
+    threads = str(max(1, cpu_count() // c["train"]["gpus"]))
     os.environ.update(TOKENIZERS_PARALLELISM="false", USE_TF="0", USE_FLAX="0",
-                      PYTHONUNBUFFERED="1", OMP_NUM_THREADS="2", HF_HUB_DISABLE_TELEMETRY="1")
+                      PYTHONUNBUFFERED="1", OMP_NUM_THREADS=threads, MKL_NUM_THREADS=threads,
+                      HF_HUB_DISABLE_TELEMETRY="1")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if not os.getenv("HF_TOKEN") and not os.getenv("LAB_SECRETS_CHECKED"):
         os.environ["LAB_SECRETS_CHECKED"] = "1"

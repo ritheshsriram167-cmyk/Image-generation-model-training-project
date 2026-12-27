@@ -85,3 +85,28 @@ def test_web_selection_roundtrip(lab, monkeypatch):
         assert client.get("/api/status").json()["prep"]["stage"] == "not_started"
         assert post("train/start", body).status_code == 409
         assert post("prepare/start", body).status_code == 409
+
+
+def test_launcher_poll_is_lightweight_and_defers_scan(lab, monkeypatch):
+    c, ids = lab
+    c["server"]["inputs"] = ids
+    temp(c).mkdir()
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Reading unrelated mounts, sample images, logs or GPU data")
+    monkeypatch.setattr("src.server.app.discover", unexpected)
+    monkeypatch.setattr("src.server.app.Jobs.logs", unexpected)
+    monkeypatch.setattr("src.server.app.Jobs.usage", unexpected)
+    with TestClient(create_app(c, "secret")) as client:
+        assert client.get("/api/status?compact=true").status_code == 401
+        assert client.get("/?token=secret").status_code == 200
+        response = client.get("/api/status?compact=true").json()
+        assert response["job"] is None and not response["busy"]
+        assert not {"samples","history","logs","gpu"}.intersection(response)
+        assert not (temp(c)/"catalog").exists()
+        assert [r["id"] for r in client.get("/api/datasets").json()] == ids
+        for _ in range(100):
+            row = client.get("/api/datasets").json()[0]
+            if row["state"] == "ready":
+                break
+            time.sleep(.01)
+        assert row["images"] == 9 and row["state"] == "ready"

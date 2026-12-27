@@ -12,9 +12,17 @@
 | Training memory | AdamW state always occupied accelerator memory. CPU EMA did many synchronous transfers. | Lean mode runs AdamW on CPU and reuses CPU weights for EMA. Normal mode stages EMA copies through pinned memory. Frozen text encoding trims padding and CPU mode caches repeated embeddings with a byte budget. |
 | Monitoring | Throughput, peak memory, training counts and holdout counts were missing. | Display all four. The launcher accepts a total optimizer step target independent of sample count. |
 
+## Performance diagnosis
+
+The former cleaner decoded, hashed and wrote each image on one thread and committed each result separately. Florence and the VAE used one default CUDA device. Training fetched random input shards on the compute thread. Dashboard polls repeatedly transferred chart history, checked all shards and ran a GPU query on the HTTP event loop.
+
+- A local CPU comparison used 192 synthetic RGB JPEGs, 768 × 512, quality 88, generated with NumPy seed 100. Timing included cleaning and database commits, excluding image generation and indexing. The original took 9.22 seconds. Four-worker runs took 2.12 and 1.62 seconds. The SHA-256 digest of ordered IDs, rejection reasons and crop hashes matched across runs. This small workload measures local disk and CPU performance only.
+- A synthetic one-million-row SQLite catalog took 7.20 seconds to build from generated metadata. Confirming a seeded sample of 10,000 took 0.047 seconds with about 1.15 MiB of Python allocations in a separate traced run. The retrieved sample had 10,000 distinct rows and matching byte totals. Confirming 10% and 90% took 0.31 and 0.33 seconds. These figures exclude remote storage and image decoding.
+- The dashboard caches successful preparation checks for up to 30 seconds. Starting training still verifies all shards. A partial cleaning transaction may repeat up to 64 files after an interruption. Completed captions and verified shards remain reusable.
+
 ## Local evidence
 
-Ran `python -m pytest -q` on Windows with the already installed CPU PyTorch runtime. Sixteen tests passed. The local Starlette test client issued one deprecation warning about its HTTP test transport. No model or training dataset was downloaded.
+Ran `python -m pytest -q` on Windows with the already installed CPU PyTorch runtime. All 26 tests passed. The performance suite covers concurrent cleaning, two simulated devices, memory backoff, prefetched microbatches, EMA synchronization, random access to caption pairs, checkpoint fingerprint compatibility and chart caching. The local Starlette test client issued one deprecation warning about its HTTP test transport. No model or training dataset was downloaded.
 
 - Authenticated Chrome and a real loopback FastAPI server exercised scan, confirmation and invalidation without launching a GPU worker. Separate UI tests checked the 10% and 20% shortcuts, 10,000 count entry, preparation readiness and checkpoint gating.
 - Tested a 100,000-record synthetic inventory split between two sources. Both 10% and count 10,000 produced the same 10,000 distinct positions. The 20% case returned 20,000. Recomputed selected byte totals matched. These were metadata records, not 100,000 decoded photographs.
