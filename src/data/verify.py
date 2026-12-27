@@ -1,5 +1,6 @@
 """Idempotent verification: near-dup dHash+thumb, counts, scaling_factor, val split, 50 pairs, manifest."""
 import hashlib
+import os
 import random
 import shutil
 from pathlib import Path
@@ -152,11 +153,18 @@ def _verify(c, run_dir, force, progress):
     train_items = [e for e in kept_entries if e["id"] not in val_ids]
     val_items = [e for e in kept_entries if e["id"] in val_ids]
 
+    def _link_or_copy(src: Path, dst: Path) -> None:
+        dst.unlink(missing_ok=True)
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copyfile(src, dst)
+
     for e in val_items:
         src_png = cand_dir / f"{e['id']}.png"
         dst_png = val_dir / f"{e['id']}.png"
         if src_png.is_file():
-            shutil.copyfile(src_png, dst_png)
+            _link_or_copy(src_png, dst_png)
 
     sample_pairs = random.Random(42).sample(kept_entries, min(50, len(kept_entries)))
     pairs_json = []
@@ -164,7 +172,7 @@ def _verify(c, run_dir, force, progress):
         src_png = cand_dir / f"{e['id']}.png"
         dst_png = pairs_dir / f"{e['id']}.png"
         if src_png.is_file():
-            shutil.copyfile(src_png, dst_png)
+            _link_or_copy(src_png, dst_png)
         if dst_png.is_file():
             pairs_json.append([e["id"], e["caption"], e["source"]])
     write_json(pairs_dir / "pairs.json", pairs_json)

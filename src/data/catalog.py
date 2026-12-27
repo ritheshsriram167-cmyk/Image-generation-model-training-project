@@ -7,7 +7,9 @@ import re
 import sqlite3
 import stat
 import threading
+import time
 import zipfile
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from pathlib import Path
@@ -67,69 +69,91 @@ def hf_dataset(name: str, d: dict):
     return ds.select_columns([col]).cast_column(col, HFImage(decode=False)), getattr(ds.info, "license", None) or "unknown"
 
 
-def _iter_files(path: Path) -> Iterator[Path]:
+def _iter_files(path: Path) -> Iterator[tuple[str, int]]:
+    """Yield (file_path, size) in deterministic sorted order via os.scandir without extra lstat syscalls."""
     if path.is_file():
-        yield path
+        try:
+            st = path.lstat()
+        except OSError:
+            return
+        if stat.S_ISREG(st.st_mode):
+            yield str(path), st.st_size
         return
-    def _fail(err):
-        raise err
-    for folder, dirs, files in os.walk(path, onerror=_fail):
-        dirs.sort()
-        files.sort()
-        for fname in files:
-            fpath = Path(folder) / fname
-            if fpath.suffix.lower() in EXT or fpath.suffix.lower() == ".zip":
-                yield fpath
+    stack = [str(path)]
+    while stack:
+        folder = stack.pop()
+        dirs: list[tuple[str, str]] = []
+        files: list[tuple[str, str, os.DirEntry]] = []
+        with os.scandir(folder) as scan:
+            for entry in scan:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        dirs.append((entry.name, entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        lname = entry.name.lower()
+                        dot = lname.rfind(".")
+                        if dot >= 0:
+                            ext = lname[dot:]
+                            if ext in EXT or ext == ".zip":
+                                files.append((entry.name, entry.path, entry))
+                except OSError:
+                    continue
+        files.sort(key=lambda r: r[0])
+        for _name, fpath, entry in files:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                yield fpath, st.st_size
+        dirs.sort(key=lambda r: r[0], reverse=True)
+        for _dname, dpath in dirs:
+            stack.append(dpath)
 
 
-def _hash_regular_file(fpath: Path) -> str:
-    with fpath.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+def _hash_regular_file(fpath: str) -> str:
+    h = hashlib.sha256()
+    with open(fpath, "rb", buffering=2 * 1024 * 1024) as stream:
+        for chunk in iter(lambda: stream.read(2 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def resolve_scan_workers(c: dict | None = None) -> int:
     raw = (c or {}).get("data", {}).get("scan_workers", "auto")
     if isinstance(raw, int) and raw >= 1:
         return raw
-    # Use 2x vCPU threads for I/O + OpenSSL SHA-256 (GIL released in hashlib.file_digest).
-    return min(16, max(4, cpu_count() * 2))
+    # Use 4x vCPU threads (8..32) to hide network/FUSE latency while OpenSSL SHA-256 releases the GIL.
+    return min(32, max(8, cpu_count() * 4))
 
 
 def inventory_local(path: Path, *, fingerprint_files=True, workers: int | None = None) -> Iterator[tuple[str, int, int, str]]:
+    """Deterministic sliding-window local inventory (zero stop-and-go batch barriers)."""
     n_workers = workers if (workers is not None and workers >= 1) else resolve_scan_workers()
-    pending_files: list[tuple[Path, int]] = []
-
-    def _flush(pool: ThreadPoolExecutor | None) -> Iterator[tuple[str, int, int, str]]:
-        if not pending_files:
-            return
-        batch = list(pending_files)
-        pending_files.clear()
-        if not fingerprint_files or len(batch) == 1 or pool is None:
-            for fpath, size in batch:
-                fp = _hash_regular_file(fpath) if fingerprint_files else ""
-                yield str(fpath), -1, size, fp
-        else:
-            for (fpath, size), fp in zip(batch, pool.map(lambda row: _hash_regular_file(row[0]), batch), strict=True):
-                yield str(fpath), -1, size, fp
+    max_in_flight = max(64, n_workers * 8)
 
     with ThreadPoolExecutor(n_workers) if (fingerprint_files and n_workers > 1) else nullcontext(None) as maybe_pool:
         pool = maybe_pool if isinstance(maybe_pool, ThreadPoolExecutor) else None
-        for fpath in _iter_files(path):
-            try:
-                info = fpath.lstat()
-            except OSError:
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                continue
-            if fpath.suffix.lower() != ".zip":
+        in_flight: deque = deque()
+
+        def _drain_one() -> tuple[str, int, int, str]:
+            fpath, size, fut = in_flight.popleft()
+            return fpath, -1, size, fut.result()
+
+        for fpath, size in _iter_files(path):
+            if not fpath.lower().endswith(".zip"):
                 if not fingerprint_files:
-                    yield str(fpath), -1, info.st_size, ""
+                    yield fpath, -1, size, ""
                     continue
-                pending_files.append((fpath, info.st_size))
-                if len(pending_files) >= 256:
-                    yield from _flush(pool)
+                if pool is None:
+                    yield fpath, -1, size, _hash_regular_file(fpath)
+                    continue
+                in_flight.append((fpath, size, pool.submit(_hash_regular_file, fpath)))
+                if len(in_flight) >= max_in_flight:
+                    yield _drain_one()
                 continue
-            yield from _flush(pool)
+            while in_flight:
+                yield _drain_one()
             try:
                 with zipfile.ZipFile(fpath) as zf:
                     for idx, entry in enumerate(zf.infolist()):
@@ -140,14 +164,23 @@ def inventory_local(path: Path, *, fingerprint_files=True, workers: int | None =
                             and not parts[-1].startswith("._")
                             and Path(entry.filename).suffix.lower() in EXT
                         ):
-                            yield str(fpath), idx, entry.file_size, f"{entry.CRC}/{entry.filename}"
+                            yield fpath, idx, entry.file_size, f"{entry.CRC}/{entry.filename}"
             except zipfile.BadZipFile as exc:
                 raise ValueError(f"Unreadable ZIP archive: {fpath}") from exc
-        yield from _flush(pool)
+        while in_flight:
+            yield _drain_one()
 
 
 def _catalog_path(c: dict, version: str) -> Path:
     return resolve_scratch(c) / "catalog" / f"{version}.sqlite"
+
+
+def _hash_hf_row(name: str, idx: int, val: dict) -> tuple[str, int, int, str]:
+    data = val.get("bytes")
+    if data is not None:
+        return name, idx, len(data), hashlib.sha256(data).hexdigest()
+    f = str(val.get("path") or "")
+    return name, idx, os.path.getsize(f), _hash_regular_file(f)
 
 
 def scan_source(c: dict, name: str, progress=None) -> dict:
@@ -158,48 +191,62 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
     version = hashlib.sha256(name.encode("utf8"))
     count = total = 0
     src_license = "local/user-provided"
-    with closing(sqlite3.connect(partial)) as db:
-        db.execute("CREATE TABLE images(path TEXT, member INTEGER, size INTEGER)")
-        pending = []
-        if path is not None:
-            stream = inventory_local(path, workers=resolve_scan_workers(c))
-        else:
-            ds, src_license = hf_dataset(name, c["data"])
-            col = c["data"]["hf_column"]
-            def _hf_iter():
-                for idx, row in enumerate(ds):
-                    val = row[col] or {}
-                    data = val.get("bytes")
-                    if data is not None:
-                        yield name, idx, len(data), hashlib.sha256(data).hexdigest()
-                    else:
-                        f = Path(val.get("path") or "")
-                        with f.open("rb") as stream:
-                            fingerprint = hashlib.file_digest(stream, "sha256").hexdigest()
-                        yield name, idx, f.stat().st_size, fingerprint
-            stream = _hf_iter()
-        for file_path, member, size, stamp in stream:
-            version.update(json.dumps([file_path, member, size, stamp]).encode("utf8"))
-            pending.append((file_path, member, size))
-            total += size
-            count += 1
-            if count % 4096 == 0:
-                db.executemany("INSERT INTO images VALUES(?,?,?)", pending)
-                pending.clear()
-                db.commit()
-                check_disk(c, partial.parent)
-                if progress:
+    n_workers = resolve_scan_workers(c)
+    last_cb = time.monotonic()
+    try:
+        with closing(sqlite3.connect(partial)) as db:
+            # Safe because `partial` is unpublished and atomically renamed only after close.
+            db.execute("PRAGMA journal_mode=OFF")
+            db.execute("PRAGMA synchronous=OFF")
+            db.execute("PRAGMA temp_store=MEMORY")
+            db.execute("CREATE TABLE images(path TEXT, member INTEGER, size INTEGER)")
+            pending: list[tuple[str, int, int]] = []
+            if path is not None:
+                stream = inventory_local(path, workers=n_workers)
+            else:
+                ds, src_license = hf_dataset(name, c["data"])
+                col = c["data"]["hf_column"]
+
+                def _hf_iter():
+                    max_in_flight = max(64, n_workers * 8)
+                    with ThreadPoolExecutor(n_workers) as pool:
+                        in_flight: deque = deque()
+                        for idx, row in enumerate(ds):
+                            in_flight.append(pool.submit(_hash_hf_row, name, idx, row[col] or {}))
+                            if len(in_flight) >= max_in_flight:
+                                yield in_flight.popleft().result()
+                        while in_flight:
+                            yield in_flight.popleft().result()
+
+                stream = _hf_iter()
+            for file_path, member, size, stamp in stream:
+                version.update(f"{len(file_path)}:{file_path}\0{member}\0{size}\0{stamp}\n".encode("utf8"))
+                pending.append((file_path, member, size))
+                total += size
+                count += 1
+                if count % 4096 == 0:
+                    db.executemany("INSERT INTO images VALUES(?,?,?)", pending)
+                    pending.clear()
+                    db.commit()
+                    check_disk(c, partial.parent)
+                if progress and (count % 512 == 0 or (time.monotonic() - last_cb) >= 0.5):
+                    last_cb = time.monotonic()
                     progress(count, total)
-        if pending:
-            db.executemany("INSERT INTO images VALUES(?,?,?)", pending)
-            db.commit()
-    tag = version.hexdigest()[:24]
-    final = _catalog_path(c, tag)
-    if final.exists():
+            if pending:
+                db.executemany("INSERT INTO images VALUES(?,?,?)", pending)
+                db.commit()
+        if progress:
+            progress(count, total)
+        tag = version.hexdigest()[:24]
+        final = _catalog_path(c, tag)
+        if final.exists():
+            partial.unlink(missing_ok=True)
+        else:
+            partial.replace(final)
+        return dict(id=name, images=count, bytes=total, version=tag, state="ready", license=src_license)
+    except BaseException:
         partial.unlink(missing_ok=True)
-    else:
-        partial.replace(final)
-    return dict(id=name, images=count, bytes=total, version=tag, state="ready", license=src_license)
+        raise
 
 
 def inventory_versions(c, ids, selection=None):

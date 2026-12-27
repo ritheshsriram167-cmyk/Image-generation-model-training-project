@@ -628,18 +628,33 @@ class Evaluator:
         val = _polynomial_kid(real_feats, fake_feats)
         return val if math.isfinite(val) else None
 
-    def serve_requests(self, net, train_dir: Path) -> None:
+    def serve_requests(self, net, train_dir: Path, *, manifest_hash: str | None = None) -> None:
         req_dir = train_dir / "requests"
         if not req_dir.is_dir():
             return
         for req_file in sorted(req_dir.glob("request-*.json"))[:1]:
             reply_file = req_dir / req_file.name.replace("request-", "reply-")
+            guide_net = None
             try:
                 body = read_json(req_file, {})
                 if (body.get("expires",float("inf")) < time.time() or
                         body.get("attempt") != self.c.get("attempt") or (train_dir/"user_stop").exists()):
                     continue
                 s_cfg = self.c.get("sample", {})
+                raw_ag = body.get("autoguidance_weight")
+                ag_w = float(s_cfg.get("autoguidance_weight", 0.0) if raw_ag is None else raw_ag)
+                ag_pt = train_dir / "checkpoints" / "autoguidance.pt"
+                if ag_w > 0.0 and ag_pt.is_file() and manifest_hash:
+                    from src.model.dit import build_dit
+                    from src.train.checkpoint import load_checkpoint
+                    m = self.c["model"]
+                    repa_flag = bool(m.get("repa") or float(self.c["train"].get("repa_weight", 0.0)) > 0.0)
+                    guide_net = build_dit(m, repa=repa_flag).to(self.device)
+                    load_checkpoint(
+                        self.c, train_dir, guide_net, guide_net, None, None,
+                        manifest_hash, path=ag_pt,
+                    )
+                    guide_net.eval()
                 imgs = self.samples(
                     net,
                     [str(body.get("prompt", ""))],
@@ -648,6 +663,8 @@ class Evaluator:
                     float(body.get("cfg", s_cfg["guidance"])),
                     sampler=body.get("sampler") or s_cfg.get("sampler", "euler"),
                     guidance_interval=tuple(body.get("guidance_interval") or s_cfg.get("guidance_interval", (0.0, 1.0))),
+                    guide_net=guide_net,
+                    autoguidance_weight=ag_w,
                     best_of=int(body.get("best_of", s_cfg.get("best_of", 1))),
                 )
                 if req_file.exists():
@@ -655,6 +672,7 @@ class Evaluator:
             except Exception as exc:
                 write_json(reply_file, {"error": str(exc)})
             finally:
+                del guide_net
                 req_file.unlink(missing_ok=True)
                 _maybe_empty_cache(self.device)
 

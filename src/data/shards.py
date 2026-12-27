@@ -150,12 +150,13 @@ def load_empty_embedding(run_dir: Path) -> torch.Tensor:
 class ShardStore:
     """Memory-mapped read-only accessor across verified shards with true LRU handle/offset caches."""
 
-    def __init__(self, run_dir: Path, manifest: dict, *, max_open: int = 64):
+    def __init__(self, run_dir: Path, manifest: dict, *, max_open: int = 256):
         self.run_dir = run_dir
         self.manifest = manifest
         self.shard_files = {name: run_dir / "shards" / name for name in manifest["shards"]}
         self.empty_emb = load_empty_embedding(run_dir)
         self._handles: OrderedDict[str, Any] = OrderedDict()
+        self._keys_cache: OrderedDict[str, frozenset[str]] = OrderedDict()
         self._offset_cache: OrderedDict[str, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
         self._max_open = max(1, max_open)
 
@@ -167,8 +168,20 @@ class ShardStore:
         handle = safe_open(str(self.shard_files[shard_name]), framework="pt", device="cpu")
         self._handles[shard_name] = handle
         while len(self._handles) > self._max_open:
-            self._handles.popitem(last=False)
+            evicted, _ = self._handles.popitem(last=False)
+            self._keys_cache.pop(evicted, None)
         return handle
+
+    def _keys(self, shard_name: str) -> frozenset[str]:
+        cached = self._keys_cache.get(shard_name)
+        if cached is not None:
+            self._keys_cache.move_to_end(shard_name)
+            return cached
+        keys = frozenset(self._open(shard_name).keys())
+        self._keys_cache[shard_name] = keys
+        while len(self._keys_cache) > self._max_open:
+            self._keys_cache.popitem(last=False)
+        return keys
 
     def _offsets(self, shard_name: str) -> tuple[torch.Tensor, torch.Tensor]:
         cached = self._offset_cache.get(shard_name)
@@ -178,20 +191,21 @@ class ShardStore:
         f = self._open(shard_name)
         pair = (f.get_tensor("det_off"), f.get_tensor("short_off"))
         self._offset_cache[shard_name] = pair
-        while len(self._offset_cache) > 256:
+        while len(self._offset_cache) > max(256, self._max_open):
             self._offset_cache.popitem(last=False)
         return pair
 
     def has_flips(self, shard_name: str) -> bool:
-        return "flip_mean" in self._open(shard_name).keys()
+        return "flip_mean" in self._keys(shard_name)
 
     def has_dino(self, shard_name: str) -> bool:
-        return "dino_patch" in self._open(shard_name).keys()
+        return "dino_patch" in self._keys(shard_name)
 
     def get_item(self, shard_name: str, row: int, *, use_short: bool = False, flipped: bool = False, with_dino: bool = False) -> dict:
         f = self._open(shard_name)
+        keys = self._keys(shard_name)
         det_off, short_off = self._offsets(shard_name)
-        if flipped and "flip_mean" in f.keys():
+        if flipped and "flip_mean" in keys:
             mean = f.get_slice("flip_mean")[row]
             logvar = f.get_slice("flip_logvar")[row]
         else:
@@ -204,12 +218,13 @@ class ShardStore:
             s0, s1 = int(det_off[row]), int(det_off[row + 1])
             emb = f.get_slice("det_emb")[s0:s1]
         out = {"mean": mean, "logvar": logvar, "emb": emb}
-        if with_dino and "dino_patch" in f.keys():
+        if with_dino and "dino_patch" in keys:
             out["dino_patch"] = f.get_slice("dino_patch")[row]
-            if "dino_cls" in f.keys():
+            if "dino_cls" in keys:
                 out["dino_cls"] = f.get_slice("dino_cls")[row]
         return out
 
     def close(self) -> None:
         self._handles.clear()
+        self._keys_cache.clear()
         self._offset_cache.clear()

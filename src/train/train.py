@@ -209,15 +209,19 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1) -> int:
     best = None
     best_tps = 0.0
     m = c["model"]
-    for candidate in (16, 32, 64, 96, 128, 192):
-        net = opt = ema_buf = z = h = mask = loss = None
+    for candidate in (16, 32, 48, 64, 80, 96, 128, 160, 192):
+        net = opt = ema_buf = ema_buf2 = z = h = mask = loss = None
         try:
+            gc.collect()
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats(device)
             net = build_dit(m, repa=(float(c["train"].get("repa_weight", 0.0)) > 0.0)).to(device)
             net.grad_checkpointing = bool(c["train"].get("grad_checkpointing", False))
             # Reserve EMA-equivalent memory footprint during probe so rank 0 does not OOM later.
-            ema_buf = copy.deepcopy(net).eval().requires_grad_(False).to(device)
+            if not c["train"].get("ema_cpu", False):
+                ema_buf = copy.deepcopy(net).eval().requires_grad_(False).to(device)
+                if c["train"].get("dual_ema", False):
+                    ema_buf2 = copy.deepcopy(net).eval().requires_grad_(False).to(device)
             opt = _build_optimizer(net, c["train"], 1e-4, True)
             z = torch.randn((candidate, 4, m["latent"], m["latent"]), device=device, dtype=torch.float32)
             h = torch.randn((candidate, seq_len, m["text_dim"]), device=device, dtype=torch.float16)
@@ -243,11 +247,11 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1) -> int:
             tps = (3 * candidate) / dt
             if free_ratio >= headroom_ratio and tps > best_tps:
                 best, best_tps = candidate, tps
-            del net, opt, ema_buf, z, h, mask, loss
+            del net, opt, ema_buf, ema_buf2, z, h, mask, loss
         except Exception as exc:
             if not _is_oom(exc):
                 raise
-            del net, opt, ema_buf, z, h, mask, loss
+            del net, opt, ema_buf, ema_buf2, z, h, mask, loss
             gc.collect()
             torch.cuda.empty_cache()
             break
@@ -557,16 +561,19 @@ def train_loop(
             return None
         return pending_ref
 
+    def _finish_ema() -> None:
+        if ema_updater is not None:
+            ema_updater.finish()
+        if ema_fast_updater is not None:
+            ema_fast_updater.finish()
+
     def _save_state(save_pool: ThreadPoolExecutor, pending_ref: Future | None, s_val: int, pos_val: int, factor_val: float, sync: bool = False):
         if not main:
             return None
         nonlocal last_ckpt_time
         if pending_ref is not None:
             last_ckpt_time = pending_ref.result(timeout=timeout)
-        if ema_updater is not None:
-            ema_updater.finish()
-        if ema_fast_updater is not None:
-            ema_fast_updater.finish()
+        _finish_ema()
         snap = snapshot_checkpoint(
             c, net, ema, optimizer, scaler, {
                "lr_factor": factor_val, "lr_scale": lr_scale, "attempts": attempts,
@@ -604,8 +611,9 @@ def train_loop(
 
     results_doc: dict[str, Any] = read_json(train_dir / "eval" / "results.json", {})
     pending_save: Future | None = None
+    use_async_ema = main and ema is not None and ema_dev != dev
     try:
-        with ThreadPoolExecutor(1) as save_pool:
+        with ThreadPoolExecutor(1) as save_pool, (ThreadPoolExecutor(1) if use_async_ema else nullcontext(None)) as ema_pool:
             optimizer.zero_grad(set_to_none=True)
             while max_cycles_mode or step < total_steps or replay_final:
                 pending_save = _poll_pending(pending_save)
@@ -813,14 +821,15 @@ def train_loop(
                     cycle = step // max(1, steps_per_cycle)
                 if not replay_final and main and ema is not None:
                     decay = min(float(t["ema_decay"]), (1.0 + step) / (10.0 + step))
-                    ema_updater(decay)
+                    ema_updater(decay, pool=ema_pool)
                     if ema_fast_updater is not None:
                         decay_f = min(float(t.get("ema_decay_fast", 0.999)), (1.0 + step) / (10.0 + step))
-                        ema_fast_updater(decay_f)
+                        ema_fast_updater(decay_f, pool=ema_pool)
 
                 # Save early autoguidance checkpoint once at ~1/8 of training.
                 ag_target = max(1, int(total_steps * float(t.get("autoguidance_frac", 0.125))))
                 if main and not ag_saved and step >= ag_target and float(t.get("autoguidance_frac", 0.125)) > 0:
+                    _finish_ema()
                     ag_snap = snapshot_checkpoint(
                         c, net, ema, optimizer, scaler, {
                             "lr_factor": lr_factor, "lr_scale": lr_scale, "attempts": attempts,
@@ -887,10 +896,19 @@ def train_loop(
                 before_eval = time.perf_counter()
                 if main and due & Event.REQUEST and not cancelled():
                     _write_heartbeat(train_dir,rank,step,total_steps,"generating")
-                    evaluator.serve_requests(ema,train_dir)
+                    _finish_ema()
+                    moved_req = ema is not None and ema_dev != dev
+                    if moved_req:
+                        ema.to(dev)
+                    try:
+                        evaluator.serve_requests(ema, train_dir, manifest_hash=manifest["manifest_hash"])
+                    finally:
+                        if moved_req:
+                            ema.to(ema_dev)
                 val_loss = clip_val = kid_val = None
                 selected_ema = ema
                 if do_eval or do_kid:
+                    _finish_ema()
                     _write_heartbeat(train_dir, rank, step, total_steps, "eval")
                     if do_eval:
                         saved_live = _swap_in_ema_across_ranks(net, ema, rank=rank, multi=multi)
@@ -953,6 +971,7 @@ def train_loop(
                                 if pending_save is not None:
                                     last_ckpt_time = pending_save.result(timeout=timeout)
                                     pending_save = None
+                                _finish_ema()
                                 best_snap = snapshot_checkpoint(
                                     c, net, selected_ema, optimizer, scaler, {
                                         "lr_factor": lr_factor, "lr_scale": lr_scale, "attempts": attempts,
@@ -1002,6 +1021,7 @@ def train_loop(
                     deferred |= int(due & (Event.PREVIEW | Event.SCORE))
                     do_preview = do_score = False
                 if main and selected_ema is not None and (do_preview or do_score):
+                    _finish_ema()
                     _write_heartbeat(train_dir, rank, step, total_steps, "samples")
                     prompts = c["score"]["prompts"]
                     moved_ema = ema_dev != dev
@@ -1028,6 +1048,7 @@ def train_loop(
                     if do_score:
                         clip_val = evaluator.siglip_score(prompts, imgs)
                 if main and selected_ema is not None and (do_eval or (is_final and t.get("show_results_after_training", True))) and not cancelled() and (cycle_eval_due or patience_stop or (not max_cycles_mode and step >= total_steps)):
+                    _finish_ema()
                     _write_heartbeat(train_dir, rank, step, total_steps, "results")
                     moved_ema = ema_dev != dev
                     if moved_ema:

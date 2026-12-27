@@ -6,7 +6,7 @@ data:
   max_aspect_ratio: 2.0
   work_unit_images: 1000
   prefetch_batches: 6       # decoded batches queued ahead per GPU worker
-  scan_workers: auto        # auto uses all CPU cores (2x for I/O overlap, capped at 16)
+  scan_workers: auto        # auto uses 4x CPU cores (min 8, max 32) to hide FUSE I/O latency
   val_fraction: 0.02        # chosen by file hash; at least 100 images when dataset allows
   flips: false
   sample_seed: 42
@@ -108,7 +108,7 @@ train:
   keep_checkpoints: 3
   grad_checkpointing: false
   compile: false
-  group_shard_reads: false
+  group_shard_reads: true
   kid_reserve_seconds: 0  # optional minimum time before session cutoff
   # Optional experiment: first_save 50, preview_every 2500, preview_steps 20
   first_save: 0           # zero disables the extra early save

@@ -1,13 +1,14 @@
 """Content validation shared by preflight, initial publication and restore."""
 import hashlib
 import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
 from PIL import Image
 from safetensors import safe_open
 
-from src.config import digest, read_json, run_id, write_json
+from src.config import cpu_count, digest, read_json, run_id, write_json
 
 
 def checksum(path):
@@ -68,36 +69,64 @@ def reconcile(c, root, coord, existing=None, progress=None):
     hashes = {}
     seen = set()
     required = set()
-    for i,(uid, fingerprint) in enumerate(sorted(expected.items())):
-        if progress:
-            progress(i)
-        rows = read_json(units / "expected" / (uid+".json"))["items"]
-        marker = read_json(units / "done" / (uid+".done"))
+    def _check_unit(item: tuple[str, str]):
+        uid, fingerprint = item
+        rows = read_json(units / "expected" / (uid + ".json"))["items"]
+        marker = read_json(units / "done" / (uid + ".done"))
         ids = [(r["id"], r["sha256"]) for r in rows]
-        if (not ids or digest(ids,64) != fingerprint or marker["unit_id"] != uid
-                or marker["sha256s"] != [h for _,h in ids] or marker["meta"] != uid+".meta.json"):
+        if (not ids or digest(ids, 64) != fingerprint or marker["unit_id"] != uid
+                or marker["sha256s"] != [h for _, h in ids] or marker["meta"] != uid + ".meta.json"):
             raise ValueError(f"Invalid unit {uid}")
         meta = root / "shards" / marker["meta"]
-        required.add(meta.name)
-        hashes[meta.name] = checksum(meta)
+        meta_hash = checksum(meta)
         results = read_json(meta)
-        if sorted(ids) != sorted((r["id"],r["sha256"]) for r in results):
+        if sorted(ids) != sorted((r["id"], r["sha256"]) for r in results):
             raise ValueError("Unit rows do not match inventory")
-        seen.update(h for _,h in ids)
         kept = [r for r in results if r["kept"]]
         n = len(kept)
-        if (n != marker["kept"] or n+marker["rejected"] != len(rows)
+        if (n != marker["kept"] or n + marker["rejected"] != len(rows)
                 or [r["row"] for r in kept] != list(range(n))
-                or marker["shard"] != (uid+".safetensors" if n else None)):
+                or marker["shard"] != (uid + ".safetensors" if n else None)):
             raise ValueError("Inconsistent shard rows")
+        shard_name = shard_hash = None
         if n:
-            path = root / "shards" / marker["shard"]
-            required.add(path.name)
-            hashes[path.name] = checksum(path)
-            if not existing or existing.get("checksums",{}).get(path.name) != hashes[path.name]:
-                if tensors_ok(c,path,n) != [r["flip_ok"] for r in kept]:
+            shard_name = marker["shard"]
+            path = root / "shards" / shard_name
+            shard_hash = checksum(path)
+            if not existing or existing.get("checksums", {}).get(shard_name) != shard_hash:
+                if tensors_ok(c, path, n) != [r["flip_ok"] for r in kept]:
                     raise ValueError("Flip flags disagree")
-    if len(seen) != coord["accepted"] or len(seen) != sum(len(read_json(p)["items"]) for p in (units/"expected").glob("*.json")):
+        return ids, meta.name, meta_hash, shard_name, shard_hash, len(rows)
+
+    items_sorted = sorted(expected.items())
+    n_workers = min(8, max(2, cpu_count() * 2)) if len(items_sorted) > 1 else 1
+    total_expected_rows = 0
+    if n_workers > 1:
+        with ThreadPoolExecutor(n_workers) as pool:
+            checked = pool.map(_check_unit, items_sorted)
+            for i, (ids, meta_name, meta_hash, shard_name, shard_hash, n_rows) in enumerate(checked):
+                if progress:
+                    progress(i)
+                required.add(meta_name)
+                hashes[meta_name] = meta_hash
+                seen.update(h for _, h in ids)
+                total_expected_rows += n_rows
+                if shard_name is not None:
+                    required.add(shard_name)
+                    hashes[shard_name] = shard_hash
+    else:
+        for i, item in enumerate(items_sorted):
+            if progress:
+                progress(i)
+            ids, meta_name, meta_hash, shard_name, shard_hash, n_rows = _check_unit(item)
+            required.add(meta_name)
+            hashes[meta_name] = meta_hash
+            seen.update(h for _, h in ids)
+            total_expected_rows += n_rows
+            if shard_name is not None:
+                required.add(shard_name)
+                hashes[shard_name] = shard_hash
+    if len(seen) != coord["accepted"] or len(seen) != total_expected_rows:
         raise ValueError("Accepted inputs missing or duplicated")
     if required != {p.name for p in (root/"shards").iterdir() if p.suffix in (".safetensors",".json")}:
         raise ValueError("Orphaned or missing shard")

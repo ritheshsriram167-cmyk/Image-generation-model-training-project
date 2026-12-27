@@ -21,7 +21,7 @@ from src.config import ROOT, read_json, resolve_scratch, run_id, train_run_id, w
 from src.control.backup import BackupManager
 from src.control.monitor import HardwareMonitor
 from src.control.state import StateStore
-from src.data.catalog import Catalog, allowed_roots, make_plan, validate_source
+from src.data.catalog import Catalog, allowed_roots, make_plan, resolve_scan_workers, validate_source
 from src.data.coordinator import coordinate
 from src.data.shards import release_incomplete_claims
 from src.data.verify import verify_run
@@ -1012,7 +1012,17 @@ class Controller:
         if not final and interval and (info.get("pending") or
                                       info.get("verified_at") and time.time()-info["verified_at"] < interval):
             return
-        paths = [ckpt,train/"stats.json",train/"eval/history.json",train/"events.json",train/"batch.json",train/"oom_batch.json"]
+        paths = [
+            ckpt,
+            train / "checkpoints" / "best.pt",
+            train / "checkpoints" / "autoguidance.pt",
+            train / "stats.json",
+            train / "eval/history.json",
+            train / "eval/results.json",
+            train / "events.json",
+            train / "batch.json",
+            train / "oom_batch.json",
+        ]
         backup.queue_files_batch([(p,p.relative_to(train).as_posix()) for p in paths if p.is_file()],
                                  kind="model",publish=True)
 
@@ -1176,6 +1186,7 @@ class Controller:
             try:
                 write_json(req_file,dict(prompt=prompt,steps=steps,cfg=cfg,seed=seed,attempt=attempt,
                                          sampler=sampler,guidance_interval=guidance_interval,
+                                         autoguidance_weight=autoguidance_weight,
                                          best_of=int(best_of),expires=time.time()+timeout))
                 deadline = time.monotonic()+timeout
                 while time.monotonic()<deadline:
@@ -1270,10 +1281,22 @@ class Controller:
                 self._generating = False
 
     def _compute_prep_eta(self, done: int, total: int) -> str | None:
-        if total <= 0 or done <= 0 or done >= total or self._prep_started_at is None:
+        if total <= 0 or done <= 0 or done >= total:
             return None
-        elapsed = max(time.monotonic() - self._prep_started_at, 1.0)
-        eta_s = round(elapsed * (total - done) / done)
+        now = time.monotonic()
+        with self._lock:
+            prev = self._prep_rate_hist.get("base")
+            if prev is None or done < prev[1]:
+                self._prep_rate_hist["base"] = (now, done)
+                base_t = self._prep_started_at if self._prep_started_at is not None else now
+                base_done = 0
+            else:
+                base_t, base_done = prev
+        elapsed = max(now - base_t, 1.0)
+        progressed = done - base_done
+        if progressed <= 0:
+            return None
+        eta_s = round(elapsed * (total - done) / progressed)
         if eta_s >= 3600:
             return f"{eta_s // 3600} h {(eta_s % 3600) // 60} min"
         return f"{eta_s // 60} min {eta_s % 60} s"
@@ -1345,7 +1368,7 @@ class Controller:
             prep["total"] = found or cleaned or kept
             prep["stages"] = {
                 "loading": {"done": found, "total": found, "workers": 1},
-                "cleaning": {"done": found, "total": found, "workers": cpu_count()},
+                "cleaning": {"done": found, "total": found, "workers": resolve_scan_workers(self.c)},
                 "captioning": {"done": kept, "total": kept, "workers": gpu_workers},
                 "encoding": {"done": kept, "total": kept, "workers": gpu_workers},
             }
@@ -1359,12 +1382,19 @@ class Controller:
             kept_so_far = sum(self._prep_progress[df][0] for df in done_files)
             rej_so_far = sum(self._prep_progress[df][1] for df in done_files)
             inflight_done = 0
+            with self._lock:
+                active_pids = {p.pid for p in self._prep_procs if p.poll() is None}
+                cur_attempt = self._attempt
             hb_dir = data_dir / "heartbeats"
             if hb_dir.is_dir():
                 for hf in hb_dir.glob("*.json"):
                     if hf.name.startswith("writer-"):
                         continue
                     rec = read_json(hf, {})
+                    if rec.get("attempt") and cur_attempt and rec["attempt"] != cur_attempt:
+                        continue
+                    if active_pids and rec.get("pid") and rec["pid"] not in active_pids:
+                        continue
                     if rec.get("unit_id") and rec.get("unit_id") not in done_unit_ids:
                         inflight_done += int(rec.get("done", 0))
             coord = read_json(data_dir / "coordinator.json", {})
@@ -1392,7 +1422,7 @@ class Controller:
             prep["eta"] = self._compute_prep_eta(done_live, total_target)
             prep["stages"] = {
                 "loading": {"done": found, "total": found, "workers": 1},
-                "cleaning": {"done": found, "total": found, "workers": cpu_count()},
+                "cleaning": {"done": found, "total": found, "workers": resolve_scan_workers(self.c)},
                 "captioning": {"done": min(total_target, done_live) if total_target else done_live, "total": total_target, "workers": gpu_workers},
                 "encoding": {"done": kept_so_far, "total": total_target, "workers": gpu_workers},
             }

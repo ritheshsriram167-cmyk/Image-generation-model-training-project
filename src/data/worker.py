@@ -177,17 +177,13 @@ class RealCaptioner:
 
     def preprocess(self, images: list[Image.Image]) -> dict:
         inputs = self.processor(text=[self.task] * len(images), images=images, padding=True, return_tensors="pt")
-        if self.device.type == "cuda":
-            out = {}
-            with torch.cuda.device(self.device):
-                for k, v in inputs.items():
-                    if torch.is_tensor(v):
-                        t = v.to(torch.float16) if v.is_floating_point() else v
-                        out[k] = t.pin_memory()
-                    else:
-                        out[k] = v
-            return out
-        return dict(inputs)
+        out = {}
+        for k, v in inputs.items():
+            if torch.is_tensor(v):
+                out[k] = v.to(torch.float16) if v.is_floating_point() else v
+            else:
+                out[k] = v
+        return out
 
     @torch.inference_mode()
     def caption_inputs(self, inputs: dict, *, num_beams: int = 1, no_repeat_ngram_size: int = 4) -> list[str]:
@@ -290,12 +286,17 @@ class RealVAE:
 
     @torch.inference_mode()
     def encode(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        x = x.to(self.device, non_blocking=True).float() / 127.5 - 1.0
+        if x.ndim == 4 and x.shape[-1] == 3 and x.shape[1] != 3:
+            x = x.to(self.device, non_blocking=True).permute(0, 3, 1, 2).contiguous()
+        else:
+            x = x.to(self.device, non_blocking=True)
+        x = x.float() / 127.5 - 1.0
         if self.device.type == "cuda":
             with torch.autocast("cuda", dtype=torch.float16):
                 dist = self.vae.encode(x).latent_dist
                 mean, logvar = dist.mean.float(), dist.logvar.float()
-            if torch.isfinite(mean).all() and torch.isfinite(logvar).all():
+            # Single device-to-host finiteness sync instead of two separate .all() checks.
+            if bool((torch.isfinite(mean).all() & torch.isfinite(logvar).all()).item()):
                 return mean.cpu(), logvar.cpu()
         dist = self.vae.encode(x).latent_dist
         return dist.mean.float().cpu(), dist.logvar.float().cpu()
@@ -356,6 +357,14 @@ def _should_abort(run_dir: Path, stop_event: threading.Event | None) -> bool:
     return bool(coord.get("failed"))
 
 
+class _NullExec:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *args):
+        return False
+
+
 def process_unit(
     c: dict,
     run_dir: Path,
@@ -389,35 +398,9 @@ def process_unit(
     def _submit_batch(slice_items: list[dict]) -> list:
         return [decode_pool.submit(decode_and_crop, it, img_sz, cap_sz, max_mb) for it in slice_items]
 
-    # Queue up to `prefetch_batches` (default 6) batches concurrently with per-image futures so every CPU core stays busy.
-    pending_batches = [
-        _submit_batch(items[i : i + chunk_sz])
-        for i in range(0, min(len(items), chunk_sz * prefetch_batches), chunk_sz)
-    ]
-    next_offset = len(pending_batches) * chunk_sz
-
-    kept_means, kept_logvars = [], []
-    kept_fmeans, kept_flogvars = [], []
-    kept_dino_patch, kept_dino_cls = [], []
-    kept_flip_ok = []
-    det_seqs, short_seqs = [], []
-    min_sharp = float(c["data"].get("min_sharpness", 0.0))
-    kept_png_jobs: list[tuple[str, np.ndarray]] = []
-    meta_rows = []
-    preview_dir = run_dir / "candidates"
-    preview_dir.mkdir(parents=True, exist_ok=True)
-    processed = kept_count = rejected_count = 0
-    item_timeout = c["server"]["heartbeat_timeout_seconds"]
-
-    while pending_batches:
-        if _should_abort(run_dir, stop_event):
-            raise InterruptedError("Worker aborted cleanly.")
-        loaded_batch = [fut.result(timeout=item_timeout) for fut in pending_batches.pop(0)]
-        if next_offset < len(items):
-            pending_batches.append(_submit_batch(items[next_offset : next_offset + chunk_sz]))
-            next_offset += chunk_sz
-
-        good = []
+    def _partition_loaded(loaded_batch: list[dict]) -> list[dict]:
+        nonlocal processed, rejected_count
+        good_out = []
         for entry in loaded_batch:
             processed += 1
             if not entry["ok"]:
@@ -442,157 +425,263 @@ def process_unit(
                     "reason": "blurry",
                 })
             else:
-                good.append(entry)
+                good_out.append(entry)
+        return good_out
 
-        if good:
-            raw_caps, cap_bs = _run_adaptive(
-                [g["cap_im"] for g in good],
-                cap_bs,
-                lambda imgs: captioner.caption_batch(imgs, num_beams=beams),
-                "Captioner",
+    can_overlap_cap = hasattr(captioner, "preprocess") and hasattr(captioner, "caption_inputs")
+
+    def _pre_chunks(imgs: list[Image.Image], bs: int) -> list[tuple[list[Image.Image], dict]]:
+        return [
+            (imgs[i : i + bs], captioner.preprocess(imgs[i : i + bs]))
+            for i in range(0, len(imgs), max(1, bs))
+        ]
+
+    # Queue up to `prefetch_batches` (default 6) batches concurrently with per-image futures so every CPU core stays busy.
+    pending_batches = [
+        _submit_batch(items[i : i + chunk_sz])
+        for i in range(0, min(len(items), chunk_sz * prefetch_batches), chunk_sz)
+    ]
+    next_offset = len(pending_batches) * chunk_sz
+
+    kept_means, kept_logvars = [], []
+    kept_fmeans, kept_flogvars = [], []
+    kept_dino_patch, kept_dino_cls = [], []
+    kept_flip_ok = []
+    det_seqs, short_seqs = [], []
+    min_sharp = float(c["data"].get("min_sharpness", 0.0))
+    kept_png_jobs: list[tuple[str, np.ndarray]] = []
+    meta_rows = []
+    preview_dir = run_dir / "candidates"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    processed = kept_count = rejected_count = 0
+    item_timeout = c["server"]["heartbeat_timeout_seconds"]
+
+    def _pull_next_good() -> list[dict] | None:
+        nonlocal next_offset
+        while pending_batches:
+            loaded_batch = [fut.result(timeout=item_timeout) for fut in pending_batches.pop(0)]
+            if next_offset < len(items):
+                pending_batches.append(_submit_batch(items[next_offset : next_offset + chunk_sz]))
+                next_offset += chunk_sz
+            good_out = _partition_loaded(loaded_batch)
+            if good_out:
+                return good_out
+            _write_heartbeat(run_dir, worker_id, unit_id, processed, len(items), "processing")
+        return None
+
+    with ThreadPoolExecutor(1) if can_overlap_cap else _NullExec() as pre_pool:
+        cur_pre_fut = None
+        next_pre_fut = None
+        try:
+            cur_good = _pull_next_good() if not _should_abort(run_dir, stop_event) else None
+            cur_pre_fut = (
+                pre_pool.submit(_pre_chunks, [g["cap_im"] for g in cur_good], cap_bs)
+                if (can_overlap_cap and cur_good is not None and pre_pool is not None)
+                else None
             )
-            captioner.batch_size = cap_bs
+            if _should_abort(run_dir, stop_event) and pending_batches:
+                raise InterruptedError("Worker aborted cleanly.")
+            while cur_good is not None:
+                if _should_abort(run_dir, stop_event):
+                    raise InterruptedError("Worker aborted cleanly.")
+                good = cur_good
+                pre_fut = cur_pre_fut
 
-            valid_entries = []
-            for entry, raw in zip(good, raw_caps, strict=True):
-                norm = normalize_caption(raw)
-                if not caption_ok(norm):
-                    rejected_count += 1
-                    meta_rows.append({
-                        "id": entry["item"]["id"],
-                        "sha256": entry["item"]["sha256"],
-                        "source": entry["item"]["source"],
-                        "license": entry["item"]["license"],
-                        "kept": False,
-                        "reason": "bad_caption",
-                    })
-                else:
-                    valid_entries.append((entry, norm, short_caption(norm), flippable(norm)))
-
-            if valid_entries:
-                arr = np.stack([e["vae_arr"] for e, _, _, _ in valid_entries])
-                x = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
-                vae_out, vae_bs = _run_adaptive(
-                    list(range(len(valid_entries))),
-                    vae_bs,
-                    lambda idxs: list(zip(*vae.encode(x[idxs]))),
-                    "VAE",
+                # Overlap CPU decode + Florence-2 preprocessing of batch k+1 with GPU work on batch k.
+                next_good = _pull_next_good() if pending_batches else None
+                next_pre_fut = (
+                    pre_pool.submit(_pre_chunks, [g["cap_im"] for g in next_good], cap_bs)
+                    if (can_overlap_cap and next_good is not None and pre_pool is not None)
+                    else None
                 )
-                vae.batch_size = vae_bs
-                means = [m.to(torch.float16) for m, _ in vae_out]
-                logvars = [lv.to(torch.float16) for _, lv in vae_out]
 
-                # Encode flipped latents ONLY for flip_ok rows (aligned per index).
-                flip_map: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-                if flips:
-                    flip_indices = [i for i, (_, _, _, f_ok) in enumerate(valid_entries) if f_ok]
-                    if flip_indices:
-                        fx = x[flip_indices].flip(-1)
-                        f_out, vae_bs = _run_adaptive(
-                            list(range(len(flip_indices))),
-                            vae_bs,
-                            lambda idxs: list(zip(*vae.encode(fx[idxs]))),
-                            "VAE-flip",
+                if pre_fut is not None:
+                    raw_caps = []
+                    pre_pairs = pre_fut.result(timeout=item_timeout)
+                    oom_fallback = False
+                    for chunk_imgs, chunk_inputs in pre_pairs:
+                        try:
+                            raw_caps.extend(captioner.caption_inputs(chunk_inputs, num_beams=beams))
+                        except Exception as exc:
+                            if _is_oom(exc) and len(chunk_imgs) > 1:
+                                oom_fallback = True
+                                break
+                            raise
+                    if oom_fallback:
+                        if torch.cuda.is_available():
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                        cap_bs = _shrink_batch(cap_bs)
+                        raw_caps, cap_bs = _run_adaptive(
+                            [g["cap_im"] for g in good],
+                            cap_bs,
+                            lambda imgs: captioner.caption_batch(imgs, num_beams=beams),
+                            "Captioner",
                         )
-                        vae.batch_size = vae_bs
-                        for local_k, orig_k in enumerate(flip_indices):
-                            fm, flv = f_out[local_k]
-                            flip_map[orig_k] = (fm.to(torch.float16), flv.to(torch.float16))
-
-                # Adaptive length-sorted T5 encoding (both detailed and short together).
-                all_texts = [norm for _, norm, _, _ in valid_entries] + [short for _, _, short, _ in valid_entries]
-                t5_bs = getattr(text_enc, "safe_batch", max(16, cap_bs * 2))
-                order = list(range(len(all_texts)))
-                if c["text"].get("length_buckets"):
-                    order.sort(key=lambda i: len(all_texts[i]))
-                packed, text_enc.safe_batch = _run_adaptive([all_texts[i] for i in order], t5_bs, text_enc.encode, "T5")
-                enc_out = [None] * len(order)
-                for i, emb in zip(order, packed, strict=True):
-                    enc_out[i] = emb
-                half = len(valid_entries)
-                det_embs = enc_out[:half]
-                short_embs = enc_out[half:]
-
-                dino_patches = dino_clss = None
-                if dino is not None:
-                    d_bs = getattr(dino, "safe_batch", int(c.get("dino", {}).get("batch_size", 16)) if str(c.get("dino", {}).get("batch_size", "auto")).isdigit() else 16)
-                    d_out, d_bs = _run_adaptive(
-                        list(range(len(valid_entries))),
-                        max(1, d_bs),
-                        lambda idxs: list(zip(*dino.extract(x[idxs]))),
-                        "DINOv2",
+                        captioner.batch_size = cap_bs
+                else:
+                    raw_caps, cap_bs = _run_adaptive(
+                        [g["cap_im"] for g in good],
+                        cap_bs,
+                        lambda imgs: captioner.caption_batch(imgs, num_beams=beams),
+                        "Captioner",
                     )
-                    dino.safe_batch = d_bs
-                    dino_patches = [p.to(torch.float16).cpu() for p, _ in d_out]
-                    dino_clss = [cls.to(torch.float16).cpu() for _, cls in d_out]
+                    captioner.batch_size = cap_bs
 
-                for idx, (entry, norm, short, f_ok) in enumerate(valid_entries):
-                    m, lv = means[idx], logvars[idx]
-                    de, se = det_embs[idx], short_embs[idx]
-                    if not (torch.isfinite(m).all() and torch.isfinite(lv).all()):
+                valid_entries = []
+                for entry, raw in zip(good, raw_caps, strict=True):
+                    norm = normalize_caption(raw)
+                    if not caption_ok(norm):
                         rejected_count += 1
                         meta_rows.append({
-                            "id": entry["item"]["id"], "sha256": entry["item"]["sha256"],
-                            "source": entry["item"]["source"], "license": entry["item"]["license"],
-                            "kept": False, "reason": "non_finite_latent",
+                            "id": entry["item"]["id"],
+                            "sha256": entry["item"]["sha256"],
+                            "source": entry["item"]["source"],
+                            "license": entry["item"]["license"],
+                            "kept": False,
+                            "reason": "bad_caption",
                         })
-                        continue
-                    de16 = de.to(torch.float16)
-                    se16 = se.to(torch.float16)
-                    if not (torch.isfinite(de16).all() and torch.isfinite(se16).all()):
-                        rejected_count += 1
-                        meta_rows.append({
-                            "id": entry["item"]["id"], "sha256": entry["item"]["sha256"],
-                            "source": entry["item"]["source"], "license": entry["item"]["license"],
-                            "kept": False, "reason": "non_finite_text",
-                        })
-                        continue
-                    fm, flv = m, lv
-                    if flips and idx in flip_map:
-                        cand_fm, cand_flv = flip_map[idx]
-                        if torch.isfinite(cand_fm).all() and torch.isfinite(cand_flv).all():
-                            fm, flv = cand_fm, cand_flv
-                        else:
-                            f_ok = False
-                    if dino is not None and dino_patches is not None and dino_clss is not None:
-                        if not (torch.isfinite(dino_patches[idx]).all() and torch.isfinite(dino_clss[idx]).all()):
+                    else:
+                        valid_entries.append((entry, norm, short_caption(norm), flippable(norm)))
+
+                if valid_entries:
+                    arr = np.stack([e["vae_arr"] for e, _, _, _ in valid_entries])
+                    x = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
+                    if torch.cuda.is_available() and not c.get("tiny"):
+                        x = x.pin_memory()
+                    vae_out, vae_bs = _run_adaptive(
+                        list(range(len(valid_entries))),
+                        vae_bs,
+                        lambda idxs: list(zip(*vae.encode(x[idxs]))),
+                        "VAE",
+                    )
+                    vae.batch_size = vae_bs
+                    means = [m.to(torch.float16) for m, _ in vae_out]
+                    logvars = [lv.to(torch.float16) for _, lv in vae_out]
+
+                    # Encode flipped latents ONLY for flip_ok rows (aligned per index).
+                    flip_map: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                    if flips:
+                        flip_indices = [i for i, (_, _, _, f_ok) in enumerate(valid_entries) if f_ok]
+                        if flip_indices:
+                            fx = x[flip_indices].flip(-1)
+                            f_out, vae_bs = _run_adaptive(
+                                list(range(len(flip_indices))),
+                                vae_bs,
+                                lambda idxs: list(zip(*vae.encode(fx[idxs]))),
+                                "VAE-flip",
+                            )
+                            vae.batch_size = vae_bs
+                            for local_k, orig_k in enumerate(flip_indices):
+                                fm, flv = f_out[local_k]
+                                flip_map[orig_k] = (fm.to(torch.float16), flv.to(torch.float16))
+
+                    # Adaptive length-sorted T5 encoding (both detailed and short together).
+                    all_texts = [norm for _, norm, _, _ in valid_entries] + [short for _, _, short, _ in valid_entries]
+                    t5_bs = getattr(text_enc, "safe_batch", max(16, cap_bs * 2))
+                    order = list(range(len(all_texts)))
+                    if c["text"].get("length_buckets"):
+                        order.sort(key=lambda i: len(all_texts[i]))
+                    packed, text_enc.safe_batch = _run_adaptive([all_texts[i] for i in order], t5_bs, text_enc.encode, "T5")
+                    enc_out = [None] * len(order)
+                    for i, emb in zip(order, packed, strict=True):
+                        enc_out[i] = emb
+                    half = len(valid_entries)
+                    det_embs = enc_out[:half]
+                    short_embs = enc_out[half:]
+
+                    dino_patches = dino_clss = None
+                    if dino is not None:
+                        raw_dbs = c.get("dino", {}).get("batch_size", "auto")
+                        default_dbs = int(raw_dbs) if str(raw_dbs).isdigit() else (32 if (torch.cuda.is_available() and not c.get("tiny")) else 16)
+                        d_bs = getattr(dino, "safe_batch", default_dbs)
+                        d_out, d_bs = _run_adaptive(
+                            list(range(len(valid_entries))),
+                            max(1, d_bs),
+                            lambda idxs: list(zip(*dino.extract(x[idxs]))),
+                            "DINOv2",
+                        )
+                        dino.safe_batch = d_bs
+                        dino_patches = [p.to(torch.float16).cpu() for p, _ in d_out]
+                        dino_clss = [cls.to(torch.float16).cpu() for _, cls in d_out]
+
+                    for idx, (entry, norm, short, f_ok) in enumerate(valid_entries):
+                        m, lv = means[idx], logvars[idx]
+                        de, se = det_embs[idx], short_embs[idx]
+                        if not (torch.isfinite(m).all() and torch.isfinite(lv).all()):
                             rejected_count += 1
                             meta_rows.append({
                                 "id": entry["item"]["id"], "sha256": entry["item"]["sha256"],
                                 "source": entry["item"]["source"], "license": entry["item"]["license"],
-                                "kept": False, "reason": "non_finite_dino",
+                                "kept": False, "reason": "non_finite_latent",
                             })
                             continue
-                    kept_means.append(m)
-                    kept_logvars.append(lv)
-                    if flips:
-                        kept_fmeans.append(fm)
-                        kept_flogvars.append(flv)
-                    if dino is not None and dino_patches is not None and dino_clss is not None:
-                        kept_dino_patch.append(dino_patches[idx])
-                        kept_dino_cls.append(dino_clss[idx])
-                    kept_flip_ok.append(f_ok)
-                    det_seqs.append(de16)
-                    short_seqs.append(se16)
-                    img_id = entry["item"]["id"]
-                    kept_png_jobs.append((img_id, entry["vae_arr"]))
-                    meta_rows.append({
-                        "id": img_id,
-                        "sha256": entry["item"]["sha256"],
-                        "source": entry["item"]["source"],
-                        "license": entry["item"]["license"],
-                        "dhash": entry["dhash"],
-                        "thumb": entry["thumb"],
-                        "sharpness": entry.get("sharpness", 0.0),
-                        "caption": norm,
-                        "short": short,
-                        "flip_ok": f_ok,
-                        "kept": True,
-                        "row": kept_count,
-                    })
-                    kept_count += 1
+                        de16 = de.to(torch.float16)
+                        se16 = se.to(torch.float16)
+                        if not (torch.isfinite(de16).all() and torch.isfinite(se16).all()):
+                            rejected_count += 1
+                            meta_rows.append({
+                                "id": entry["item"]["id"], "sha256": entry["item"]["sha256"],
+                                "source": entry["item"]["source"], "license": entry["item"]["license"],
+                                "kept": False, "reason": "non_finite_text",
+                            })
+                            continue
+                        fm, flv = m, lv
+                        if flips and idx in flip_map:
+                            cand_fm, cand_flv = flip_map[idx]
+                            if torch.isfinite(cand_fm).all() and torch.isfinite(cand_flv).all():
+                                fm, flv = cand_fm, cand_flv
+                            else:
+                                f_ok = False
+                        if dino is not None and dino_patches is not None and dino_clss is not None:
+                            if not (torch.isfinite(dino_patches[idx]).all() and torch.isfinite(dino_clss[idx]).all()):
+                                rejected_count += 1
+                                meta_rows.append({
+                                    "id": entry["item"]["id"], "sha256": entry["item"]["sha256"],
+                                    "source": entry["item"]["source"], "license": entry["item"]["license"],
+                                    "kept": False, "reason": "non_finite_dino",
+                                })
+                                continue
+                        kept_means.append(m)
+                        kept_logvars.append(lv)
+                        if flips:
+                            kept_fmeans.append(fm)
+                            kept_flogvars.append(flv)
+                        if dino is not None and dino_patches is not None and dino_clss is not None:
+                            kept_dino_patch.append(dino_patches[idx])
+                            kept_dino_cls.append(dino_clss[idx])
+                        kept_flip_ok.append(f_ok)
+                        det_seqs.append(de16)
+                        short_seqs.append(se16)
+                        img_id = entry["item"]["id"]
+                        kept_png_jobs.append((img_id, entry["vae_arr"]))
+                        meta_rows.append({
+                            "id": img_id,
+                            "sha256": entry["item"]["sha256"],
+                            "source": entry["item"]["source"],
+                            "license": entry["item"]["license"],
+                            "dhash": entry["dhash"],
+                            "thumb": entry["thumb"],
+                            "sharpness": entry.get("sharpness", 0.0),
+                            "caption": norm,
+                            "short": short,
+                            "flip_ok": f_ok,
+                            "kept": True,
+                            "row": kept_count,
+                        })
+                        kept_count += 1
 
-        _write_heartbeat(run_dir, worker_id, unit_id, processed, len(items), "processing")
+                _write_heartbeat(run_dir, worker_id, unit_id, processed, len(items), "processing")
+                cur_good = next_good
+                cur_pre_fut = next_pre_fut
+        finally:
+            if cur_pre_fut is not None:
+                cur_pre_fut.cancel()
+            if next_pre_fut is not None:
+                next_pre_fut.cancel()
+            for batch_futs in pending_batches:
+                for fut in batch_futs:
+                    fut.cancel()
 
     tensors: dict[str, torch.Tensor] = {}
     if kept_count > 0:
@@ -703,8 +792,9 @@ def run_worker(
         if want_dino:
             dino = RealDINOv2(c, device)
         gpus = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
-        num_loaders = max(2, cpu_count() // gpus)
-        num_encoders = 1 if (gpus >= 2 and cpu_count() <= 4) else max(2, cpu_count() // gpus)
+        # Keep enough loader/encoder threads per GPU to overlap FUSE reads & PNG zlib writes on Kaggle T4 x2.
+        num_loaders = min(8, max(2, (cpu_count() * 2) // gpus))
+        num_encoders = max(2, cpu_count() // gpus)
     # Persist VAE scaling_factor once so DDP rank 1 never needs to load SD-VAE during normal training.
     sf_path = run_dir / "scaling_factor.json"
     if not sf_path.is_file():
@@ -763,7 +853,7 @@ def run_worker(
                     else:
                         still_pending.append(fut)
                 pending_writes = still_pending
-                while len(pending_writes) >= 4:
+                while len(pending_writes) >= 2:
                     pending_writes.pop(0).result(timeout=c["server"]["heartbeat_timeout_seconds"])
             for fut in pending_writes:
                 fut.result(timeout=c["server"]["heartbeat_timeout_seconds"])

@@ -85,21 +85,33 @@ class RealDINOv2:
     @torch.inference_mode()
     def extract(self, images: list[Image.Image] | Tensor) -> tuple[Tensor, Tensor]:
         if isinstance(images, Tensor):
-            x = images.float()
+            # Keep tensor preprocessing on-device (no float->uint8->numpy->PIL round-trip).
+            if images.ndim == 4 and images.shape[-1] == 3 and images.shape[1] != 3:
+                x = images.permute(0, 3, 1, 2).contiguous()
+            else:
+                x = images
+            x = x.to(self.device, dtype=torch.float32, non_blocking=True)
             if images.dtype == torch.uint8 or x.max() > 1.5:
                 x = x / 255.0
-            pil = [
-                Image.fromarray((t.clamp(0.0, 1.0) * 255.0).round().byte().permute(1, 2, 0).cpu().numpy())
-                for t in x
-            ]
+            x = x.clamp(0.0, 1.0)
+            if x.shape[-2] != self.image_size or x.shape[-1] != self.image_size:
+                x = F.interpolate(
+                    x, size=(self.image_size, self.image_size),
+                    mode="bicubic", align_corners=False, antialias=True,
+                ).clamp(0.0, 1.0)
+            mean_vals = getattr(self.processor, "image_mean", (0.485, 0.456, 0.406))
+            std_vals = getattr(self.processor, "image_std", (0.229, 0.224, 0.225))
+            mean = torch.tensor(mean_vals, device=self.device, dtype=torch.float32).view(1, 3, 1, 1)
+            std = torch.tensor(std_vals, device=self.device, dtype=torch.float32).view(1, 3, 1, 1)
+            inputs = {"pixel_values": (x - mean) / std}
         else:
             pil = [im.convert("RGB") for im in images]
-        inputs = self.processor(
-            images=pil,
-            size={"height": self.image_size, "width": self.image_size},
-            do_center_crop=False,
-            return_tensors="pt",
-        ).to(self.device)
+            inputs = self.processor(
+                images=pil,
+                size={"height": self.image_size, "width": self.image_size},
+                do_center_crop=False,
+                return_tensors="pt",
+            ).to(self.device)
         with torch.autocast("cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
             out = self.net(**inputs).last_hidden_state
         cls = F.normalize(out[:, 0].float(), dim=-1, eps=1e-6).cpu()

@@ -1,6 +1,7 @@
 """CPU coordinator: header-first scan, streaming SHA-256 dedup, resume-safe tail-aware work units."""
 import hashlib
 import io
+import os
 import struct
 import threading
 import time
@@ -69,11 +70,10 @@ def read_raw_bytes(path: str, member: int, max_bytes: int) -> tuple[bytes | None
         return None, "unreadable"
 
 
-def _stream_sha256_file(path: Path) -> str:
+def _stream_sha256_fp(fp) -> str:
     h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
+    for chunk in iter(lambda: fp.read(2 * 1024 * 1024), b""):
+        h.update(chunk)
     return h.hexdigest()
 
 
@@ -89,10 +89,25 @@ def _effective_size(im: Image.Image) -> tuple[int, int]:
 
 def inspect_candidate(candidate: tuple, settings: dict) -> dict:
     """Header-first check before hashing so rejected files avoid full reads and 64 MB RAM spikes."""
-    source_id, src_license, path, member, is_hf_temp = candidate
+    source_id, src_license, path, member, is_hf_temp = candidate[:5]
+    in_memory: bytes | None = candidate[5] if len(candidate) > 5 else None
     max_bytes = int(settings["max_file_mb"]) * 2**20
     try:
-        if member >= 0:
+        if in_memory is not None:
+            if len(in_memory) > max_bytes:
+                return {"ok": False, "reason": "oversize", "source": source_id, "license": src_license}
+            with Image.open(io.BytesIO(in_memory)) as im:
+                w, h = _effective_size(im)
+            if w <= 0 or h <= 0:
+                return {"ok": False, "reason": "unreadable", "source": source_id, "license": src_license}
+            if w * h > int(settings["max_pixels"]):
+                return {"ok": False, "reason": "oversize", "source": source_id, "license": src_license}
+            if min(w, h) < int(settings["min_short_side"]):
+                return {"ok": False, "reason": "too_small", "source": source_id, "license": src_license}
+            if max(w, h) / min(w, h) > float(settings["max_aspect_ratio"]):
+                return {"ok": False, "reason": "aspect_ratio", "source": source_id, "license": src_license}
+            sha = hashlib.sha256(in_memory).hexdigest()
+        elif member >= 0:
             zf = _open_zip(path)
             info = zf.infolist()[member]
             if info.file_size > max_bytes or (info.flag_bits & 1):
@@ -114,20 +129,21 @@ def inspect_candidate(candidate: tuple, settings: dict) -> dict:
                     h_obj.update(chunk)
             sha = h_obj.hexdigest()
         else:
-            p = Path(path)
-            if p.stat().st_size > max_bytes:
-                return {"ok": False, "reason": "oversize", "source": source_id, "license": src_license}
-            with Image.open(p) as im:
-                w, h = _effective_size(im)
-            if w <= 0 or h <= 0:
-                return {"ok": False, "reason": "unreadable", "source": source_id, "license": src_license}
-            if w * h > int(settings["max_pixels"]):
-                return {"ok": False, "reason": "oversize", "source": source_id, "license": src_license}
-            if min(w, h) < int(settings["min_short_side"]):
-                return {"ok": False, "reason": "too_small", "source": source_id, "license": src_license}
-            if max(w, h) / min(w, h) > float(settings["max_aspect_ratio"]):
-                return {"ok": False, "reason": "aspect_ratio", "source": source_id, "license": src_license}
-            sha = _stream_sha256_file(p)
+            with open(path, "rb", buffering=2 * 1024 * 1024) as fp:
+                if os.fstat(fp.fileno()).st_size > max_bytes:
+                    return {"ok": False, "reason": "oversize", "source": source_id, "license": src_license}
+                with Image.open(fp) as im:
+                    w, h = _effective_size(im)
+                if w <= 0 or h <= 0:
+                    return {"ok": False, "reason": "unreadable", "source": source_id, "license": src_license}
+                if w * h > int(settings["max_pixels"]):
+                    return {"ok": False, "reason": "oversize", "source": source_id, "license": src_license}
+                if min(w, h) < int(settings["min_short_side"]):
+                    return {"ok": False, "reason": "too_small", "source": source_id, "license": src_license}
+                if max(w, h) / min(w, h) > float(settings["max_aspect_ratio"]):
+                    return {"ok": False, "reason": "aspect_ratio", "source": source_id, "license": src_license}
+                fp.seek(0)
+                sha = _stream_sha256_fp(fp)
     except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError, zipfile.BadZipFile, Image.DecompressionBombError, struct.error):
         return {"ok": False, "reason": "unreadable", "source": source_id, "license": src_license}
 
@@ -145,7 +161,27 @@ def inspect_candidate(candidate: tuple, settings: dict) -> dict:
     }
 
 
-def _stream_candidates(c: dict, dataset_ids: list[str], run_dir: Path, subset: dict | None) -> Iterator[tuple]:
+def _stream_candidates(
+    c: dict,
+    dataset_ids: list[str],
+    run_dir: Path,
+    subset: dict | None,
+    done_hashes: set[str] | None = None,
+) -> Iterator[tuple]:
+    def _stage_hf_bytes(source_id: str, idx: int, raw: bytes) -> tuple[str, bool, bytes | None]:
+        raw_dir = run_dir / "hf_raw" / digest(source_id, 12)
+        raw_file = raw_dir / f"{idx}"
+        if done_hashes and hashlib.sha256(raw).hexdigest() in done_hashes and not raw_file.exists():
+            # Inspect directly from memory so completed HF items are not rewritten to disk on resume.
+            return str(raw_file), False, raw
+        check_disk(c, run_dir)
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        if not raw_file.exists():
+            tmp = raw_file.with_suffix(".part")
+            tmp.write_bytes(raw)
+            tmp.replace(raw_file)
+        return str(raw_file), True, None
+
     if subset is not None:
         hf_cache = {}
         for source_id, src_license, path, member, _size in sampled_rows(c, subset):
@@ -157,15 +193,8 @@ def _stream_candidates(c: dict, dataset_ids: list[str], run_dir: Path, subset: d
                 ds, real_lic = hf_cache[source_id]
                 val = ds[member][c["data"]["hf_column"]] or {}
                 if val.get("bytes") is not None:
-                    check_disk(c, run_dir)
-                    raw_dir = run_dir / "hf_raw" / digest(source_id, 12)
-                    raw_dir.mkdir(parents=True, exist_ok=True)
-                    raw_file = raw_dir / f"{member}"
-                    if not raw_file.exists():
-                        tmp = raw_file.with_suffix(".part")
-                        tmp.write_bytes(val["bytes"])
-                        tmp.replace(raw_file)
-                    yield source_id, real_lic, str(raw_file), -1, True
+                    staged, is_temp, mem = _stage_hf_bytes(source_id, member, val["bytes"])
+                    yield source_id, real_lic, staged, -1, is_temp, mem
                 else:
                     yield source_id, real_lic, str(val.get("path") or ""), -1, False
         return
@@ -174,22 +203,16 @@ def _stream_candidates(c: dict, dataset_ids: list[str], run_dir: Path, subset: d
     for name in sorted(set(dataset_ids)):
         resolved = validate_source(name, roots)
         if resolved is not None:
-            for file_path, member, _size, _stamp in inventory_local(resolved,fingerprint_files=False):
+            for file_path, member, _size, _stamp in inventory_local(resolved, fingerprint_files=False):
                 yield name, "local/user-provided", file_path, member, False
         else:
             ds, src_lic = hf_dataset(name, c["data"])
             col = c["data"]["hf_column"]
-            raw_dir = run_dir / "hf_raw" / digest(name, 12)
             for idx, row in enumerate(ds):
                 val = row[col] or {}
                 if val.get("bytes") is not None:
-                    raw_dir.mkdir(parents=True, exist_ok=True)
-                    raw_file = raw_dir / f"{idx}"
-                    if not raw_file.exists():
-                        tmp = raw_file.with_suffix(".part")
-                        tmp.write_bytes(val["bytes"])
-                        tmp.replace(raw_file)
-                    yield name, src_lic, str(raw_file), -1, True
+                    staged, is_temp, mem = _stage_hf_bytes(name, idx, val["bytes"])
+                    yield name, src_lic, staged, -1, is_temp, mem
                 else:
                     yield name, src_lic, str(val.get("path") or ""), -1, False
 
@@ -313,8 +336,9 @@ def coordinate(
     # Warm-start the first 2*gpus units at <=128 images so GPUs begin immediately instead of idling.
     warm_unit_size = min(unit_size, 128)
     warm_units_limit = gpus * 2
-    workers = max(2, cpu_count() // 2) if gpus >= 2 else resolve_scan_workers(c)
-    max_in_flight = max(16, workers * 4)
+    # Scanning/header/SHA-256 is mostly FUSE I/O wait with GIL released; never choke to 2 threads on T4 x2.
+    workers = resolve_scan_workers(c)
+    max_in_flight = max(64, workers * 8)
     # Recount cleanly from the stream on resume while skipping re-emission of already-emitted hashes.
     # This guarantees zero duplicate units, zero double-counted rejections, and never negative rejected counts.
     seen_hashes: set[str] = set()
@@ -322,57 +346,88 @@ def coordinate(
     found = accepted = 0
     buffer: list[dict] = []
     start = time.monotonic()
+    last_cb = start
 
+    def _clear_pool_zip_caches(pool: ThreadPoolExecutor) -> None:
+        barrier = threading.Barrier(workers)
+
+        def _flush():
+            clear_zip_cache()
+            try:
+                barrier.wait(timeout=2.0)
+            except threading.BrokenBarrierError:
+                pass
+
+        futs = [pool.submit(_flush) for _ in range(workers)]
+        for fut in futs:
+            try:
+                fut.result(timeout=3.0)
+            except Exception:
+                pass
+
+    # Collect strictly completed hashes so pending/claimed HF bytes are still guaranteed on disk.
+    done_hashes: set[str] = set()
+    for df in (run_dir / "units/done").glob("*.done"):
+        marker = read_json(df, {})
+        for sha in marker.get("sha256s") or ():
+            if sha:
+                done_hashes.add(str(sha))
     try:
         with ThreadPoolExecutor(workers) as pool:
-            stream = _stream_candidates(c, dataset_ids, run_dir, subset)
-            in_flight: deque = deque()
-            exhausted = False
-            while not exhausted or in_flight:
-                if (stop_event and stop_event.is_set()) or (run_dir / "stop").exists():
-                    raise InterruptedError("Preparation stopped during listing.")
-                while not exhausted and len(in_flight) < max_in_flight:
-                    cand = next(stream, None)
-                    if cand is None:
-                        exhausted = True
+            try:
+                stream = _stream_candidates(c, dataset_ids, run_dir, subset, done_hashes=done_hashes)
+                in_flight: deque = deque()
+                exhausted = False
+                while not exhausted or in_flight:
+                    if (stop_event and stop_event.is_set()) or (run_dir / "stop").exists():
+                        raise InterruptedError("Preparation stopped during listing.")
+                    while not exhausted and len(in_flight) < max_in_flight:
+                        cand = next(stream, None)
+                        if cand is None:
+                            exhausted = True
+                            break
+                        in_flight.append(pool.submit(inspect_candidate, cand, c["data"]))
+                    if not in_flight:
                         break
-                    in_flight.append(pool.submit(inspect_candidate, cand, c["data"]))
-                if not in_flight:
-                    break
-                res = in_flight.popleft().result()
-                sources_info[res["source"]] = res.get("license", "unknown")
-                found += 1
-                if not res["ok"]:
-                    reasons[res["reason"]] = reasons.get(res["reason"], 0) + 1
-                else:
-                    sha = res["sha256"]
-                    if sha in seen_hashes:
-                        reasons["exact_duplicate"] = reasons.get("exact_duplicate", 0) + 1
+                    res = in_flight.popleft().result()
+                    sources_info[res["source"]] = res.get("license", "unknown")
+                    found += 1
+                    if not res["ok"]:
+                        reasons[res["reason"]] = reasons.get(res["reason"], 0) + 1
                     else:
-                        seen_hashes.add(sha)
-                        accepted += 1
-                        if sha not in emitted_hashes:
-                            buffer.append(res)
-                            emitted_hashes.add(sha)
-                            target_sz = warm_unit_size if unit_seq < warm_units_limit else unit_size
-                            if len(buffer) >= target_sz:
-                                check_disk(c, run_dir)
-                                unit_id = f"unit-{unit_seq:06d}"
-                                unit_seq += 1
-                                write_work_unit(run_dir, unit_id, buffer, is_hf_temp=any(x.get("hf_temp") for x in buffer))
-                                buffer = []
-                                write_json(run_dir / "coordinator_progress.json", {"accepted": accepted, "reasons": reasons, "sources": sources_info})
-                if progress_cb and found % 64 == 0:
-                    progress_cb({
-                        "complete": False,
-                        "failed": False,
-                        "found": found,
-                        "accepted": accepted,
-                        "rejected": max(0, found - accepted),
-                        "reasons": reasons,
-                        "units": unit_seq,
-                        "elapsed": round(time.monotonic() - start, 2),
-                    })
+                        sha = res["sha256"]
+                        if sha in seen_hashes:
+                            reasons["exact_duplicate"] = reasons.get("exact_duplicate", 0) + 1
+                        else:
+                            seen_hashes.add(sha)
+                            accepted += 1
+                            if sha not in emitted_hashes:
+                                buffer.append(res)
+                                emitted_hashes.add(sha)
+                                target_sz = warm_unit_size if unit_seq < warm_units_limit else unit_size
+                                if len(buffer) >= target_sz:
+                                    check_disk(c, run_dir)
+                                    unit_id = f"unit-{unit_seq:06d}"
+                                    unit_seq += 1
+                                    write_work_unit(run_dir, unit_id, buffer, is_hf_temp=any(x.get("hf_temp") for x in buffer))
+                                    buffer = []
+                                    write_json(run_dir / "coordinator_progress.json", {"accepted": accepted, "reasons": reasons, "sources": sources_info})
+                    if progress_cb and (found % 256 == 0 or (time.monotonic() - last_cb) >= 0.5):
+                        last_cb = time.monotonic()
+                        progress_cb({
+                            "complete": False,
+                            "failed": False,
+                            "found": found,
+                            "accepted": accepted,
+                            "rejected": max(0, found - accepted),
+                            "reasons": reasons,
+                            "units": unit_seq,
+                            "elapsed": round(time.monotonic() - start, 2),
+                        })
+            finally:
+                for fut in in_flight:
+                    fut.cancel()
+                _clear_pool_zip_caches(pool)
         # Tail-aware splitting so multiple GPUs finish the last images together.
         if buffer:
             check_disk(c, run_dir)

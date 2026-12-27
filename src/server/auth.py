@@ -101,7 +101,10 @@ def _read_lines_with_deadline(proc: subprocess.Popen, stop_event: threading.Even
 
 def start_tunnel(folder: Path, local_url: str, token: str, stop_event: threading.Event) -> None:
     binary = folder / "cloudflared"
-    if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest() != RELEASE_SHA256:
+    def _bin_sha(p: Path) -> str:
+        with p.open("rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+    if not binary.exists() or _bin_sha(binary) != RELEASE_SHA256:
         for attempt in range(3):
             try:
                 with urlopen(RELEASE_URL, timeout=60) as r:
