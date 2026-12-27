@@ -15,7 +15,11 @@ EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif", ".avif
 def discover(root: Path) -> list[str]:
     result = []
     if root.is_dir():
-        for path in sorted(root.iterdir()):
+        # Do not build a sorted list of every loose image in the input root.
+        with os.scandir(root) as scan:
+            mounts = sorted(Path(item.path) for item in scan
+                            if item.is_dir() or item.name.lower().endswith(".zip"))
+        for path in mounts:
             if path.name in ("datasets", "competitions") and path.is_dir():
                 pattern = "*/*" if path.name == "datasets" else "*"
                 found = sorted(p for p in path.glob(pattern) if p.is_dir())
@@ -55,7 +59,8 @@ def image_files(path: Path) -> Iterator[Path]:
         raise error
     for folder, dirs, files in os.walk(path, onerror=fail):
         dirs.sort()
-        for name in sorted(files):
+        files.sort()
+        for name in files:
             f = Path(folder) / name
             if f.suffix.lower() in EXT | {".zip"} and not f.is_symlink() and f.is_file():
                 yield f
