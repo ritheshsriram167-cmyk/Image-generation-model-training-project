@@ -87,7 +87,7 @@ def _profile_summary(c: dict, data_dir: Path, train_dir: Path, dev: torch.device
         if dev.type == "cuda":
             acts.append(ProfilerActivity.CUDA)
         prof_c = dict(c)
-        prof_c["train"] = dict(c["train"], total_steps=2, eval_every=10**9, score_every=10**9, kid_every=0, checkpoint_every=10**9)
+        prof_c["train"] = dict(c["train"], cycles=None, total_steps=2, eval_every=10**9, score_every=10**9, kid_every=0, checkpoint_every=10**9)
         prof_dir = train_dir / "prof"
         prof_dir.mkdir(parents=True, exist_ok=True)
         with profile(activities=acts, record_shapes=False) as prof:
@@ -126,8 +126,8 @@ def run_benchmark(tiny=False, images=None, steps=None, dataset=None, *, compile_
     bench=Path(tempfile.mkdtemp(prefix="benchmark-",dir=base)).resolve()
     c["data"]["input_root"]=str(resolve_input_root(c))
     c["storage"].update(scratch_dir=str(bench),backup="none",restore_run_id="")
-    c["train"].update(total_steps=steps,compile=compile_model,eval_every=10**9,score_every=10**9,
-                      kid_every=0,checkpoint_every=steps)
+    c["train"].update(cycles=None, total_steps=steps, compile=compile_model, eval_every=10**9, score_every=10**9,
+                      kid_every=0, checkpoint_every=steps)
     c["score"].update(validation_batch=validation_batch,cache_features=cache_features)
     c["train"].update(group_shard_reads=group_shard_reads,lr_schedule=lr_schedule)
     c["text"]["length_buckets"]=length_buckets

@@ -44,7 +44,7 @@ class TinyDINOv2:
     def extract(self, images: list[Image.Image] | Tensor) -> tuple[Tensor, Tensor]:
         if isinstance(images, Tensor):
             x = images.float()
-            if x.max() > 1.5:
+            if images.dtype == torch.uint8 or x.max() > 1.5:
                 x = x / 255.0
         else:
             x = torch.stack([
@@ -70,6 +70,7 @@ class RealDINOv2:
         revision = cfg.get("revision")
         self.device = device
         self.image_size = int(cfg.get("image_size", 224))
+        self.target_grid = int(c["model"]["latent"]) // int(c["model"]["patch"])
         self.processor = AutoImageProcessor.from_pretrained(name, revision=revision)
         self.net = AutoModel.from_pretrained(name, revision=revision, use_safetensors=True).eval().requires_grad_(False).to(device)
 
@@ -85,7 +86,7 @@ class RealDINOv2:
     def extract(self, images: list[Image.Image] | Tensor) -> tuple[Tensor, Tensor]:
         if isinstance(images, Tensor):
             x = images.float()
-            if x.max() > 1.5:
+            if images.dtype == torch.uint8 or x.max() > 1.5:
                 x = x / 255.0
             pil = [
                 Image.fromarray((t.clamp(0.0, 1.0) * 255.0).round().byte().permute(1, 2, 0).cpu().numpy())
@@ -102,5 +103,12 @@ class RealDINOv2:
         with torch.autocast("cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
             out = self.net(**inputs).last_hidden_state
         cls = F.normalize(out[:, 0].float(), dim=-1, eps=1e-6).cpu()
-        patches = out[:, 1:].float().cpu()
-        return patches.contiguous(), cls.contiguous()
+        patches = out[:, 1:].float()
+        want_tokens = self.target_grid * self.target_grid
+        if patches.shape[1] != want_tokens:
+            side = int(round(patches.shape[1] ** 0.5))
+            if side * side == patches.shape[1]:
+                grid = patches.transpose(1, 2).reshape(patches.shape[0], patches.shape[2], side, side)
+                grid = F.interpolate(grid, size=(self.target_grid, self.target_grid), mode="bilinear", align_corners=False)
+                patches = grid.flatten(2).transpose(1, 2)
+        return patches.cpu().contiguous(), cls.contiguous()

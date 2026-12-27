@@ -93,7 +93,8 @@ def run_experiment(name: str, base_cfg: dict, data_dir: Path, out_root: Path, st
         e0_dir = out_root / "E0"
         manifest = read_json(data_dir / "manifest.json")
         dev = torch.device("cuda", 0) if torch.cuda.is_available() and not c.get("tiny") else torch.device("cpu")
-        net = build_dit(base_cfg["model"]).to(dev).eval()
+        repa_flag = bool(base_cfg["model"].get("repa") or float(base_cfg["train"].get("repa_weight", 0)) > 0)
+        net = build_dit(base_cfg["model"], repa=repa_flag).to(dev).eval()
         load_checkpoint(base_cfg, e0_dir, net, net, None, None, manifest["manifest_hash"])
         text_enc = TinyTextEncoder(c, dev) if c.get("tiny") else __import__("src.data.worker", fromlist=["RealTextEncoder"]).RealTextEncoder(c, dev)
         vae = TinyVAE(c, dev) if c.get("tiny") else __import__("src.data.worker", fromlist=["RealVAE"]).RealVAE(c, dev)
@@ -101,7 +102,7 @@ def run_experiment(name: str, base_cfg: dict, data_dir: Path, out_root: Path, st
         ag_path = e0_dir / "checkpoints" / "autoguidance.pt"
         guide_net = None
         if ag_path.is_file() and c["sample"]["autoguidance_weight"] > 0:
-            guide_net = build_dit(base_cfg["model"]).to(dev).eval()
+            guide_net = build_dit(base_cfg["model"], repa=repa_flag).to(dev).eval()
             load_checkpoint(base_cfg, e0_dir, guide_net, guide_net, None, None, manifest["manifest_hash"], path=ag_path)
         t0 = time.monotonic()
         imgs = generate_images(
@@ -118,12 +119,16 @@ def run_experiment(name: str, base_cfg: dict, data_dir: Path, out_root: Path, st
 
     run_dir = out_root / name
     exp_data = data_dir
-    if spec["overrides"].get("dino", {}).get("cache_features") and not read_json(data_dir / "manifest.json", {}).get("has_dino"):
-        exp_data = out_root / f"data_{name}"
-        if not (exp_data / "manifest.json").is_file():
-            coordinate(c, list(read_json(data_dir / "manifest.json")["datasets"]), exp_data)
-            run_worker(c, exp_data)
-            verify_run(c, exp_data)
+    base_manifest = read_json(data_dir / "manifest.json", {})
+    if spec["overrides"].get("dino", {}).get("cache_features") and not base_manifest.get("has_dino"):
+        shared_dino = out_root / "data_dino"
+        if not (shared_dino / "manifest.json").is_file():
+            subset_id = base_manifest.get("subset_id")
+            subset = read_json(data_dir / "confirmed.json") or ({"id": subset_id} if subset_id else None)
+            coordinate(c, list(base_manifest["datasets"]), shared_dino, subset=subset)
+            run_worker(c, shared_dino)
+            verify_run(c, shared_dino)
+        exp_data = shared_dino
     t0 = time.monotonic()
     res = train_loop(c, exp_data, run_dir)
     elapsed = round(time.monotonic() - t0, 3)

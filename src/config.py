@@ -170,6 +170,9 @@ def validate_config(c: dict) -> None:
     positive(t.get("patience", 6), "patience")
     if t.get("optimizer", "adamw") not in ("adamw", "muon"):
         raise ValueError("train.optimizer must be adamw or muon")
+    if t.get("optimizer", "adamw") == "muon" and bool(t.get("optimizer_cpu", False)):
+        raise ValueError("train.optimizer='muon' cannot be combined with train.optimizer_cpu=true.")
+    positive(t.get("weight_decay", 0.0), "weight_decay", zero=True, integer=False)
     positive(t.get("muon_lr", 1e-4), "muon_lr", integer=False)
     if not (0 <= float(t.get("muon_momentum", 0.95)) < 1):
         raise ValueError("train.muon_momentum must be in [0, 1)")
@@ -193,6 +196,8 @@ def validate_config(c: dict) -> None:
     positive(m.get("text_adapter_layers", 0), "text_adapter_layers", zero=True)
     positive(m.get("repa_block", 4), "repa_block")
     positive(m.get("repa_dim", 768), "repa_dim")
+    if int(m.get("repa_block", 4)) > int(m["depth"]):
+        raise ValueError("model.repa_block cannot exceed model.depth")
     if m.get("rope_2d") and (m["width"] // m["heads"]) % 4 != 0:
         raise ValueError("rope_2d requires head_dim divisible by 4")
     if "dino" in c:
@@ -202,6 +207,8 @@ def validate_config(c: dict) -> None:
             positive(c["dino"]["batch_size"], "dino.batch_size")
         if not (-1.0 <= float(c["dino"].get("copy_threshold", 0.92)) <= 1.0):
             raise ValueError("dino.copy_threshold must be in [-1, 1]")
+        if (bool(c["dino"].get("cache_features")) or float(t.get("repa_weight", 0.0)) > 0.0) and int(c["dino"].get("dim", 768)) != int(m.get("repa_dim", 768)):
+            raise ValueError("dino.dim must equal model.repa_dim when REPA or DINO caching is enabled")
     for section, key in (("caption","batch_size"), ("vae","batch_size"), ("train","batch_per_gpu")):
         if c[section][key] != "auto":
             positive(c[section][key], key)
@@ -291,6 +298,13 @@ def train_run_id(c: dict, data_run_id: str) -> str:
         "lr": c["train"]["lr"],
         "final_lr": c["train"]["final_lr"],
         "warmup": c["train"]["warmup_steps"],
+        "lr_schedule": c["train"].get("lr_schedule", "hold_cosine"),
+        "weight_decay": c["train"].get("weight_decay", 0.01),
+        "grad_clip": c["train"].get("grad_clip", 1.0),
+        "caption_dropout": c["train"].get("caption_dropout", 0.1),
+        "short_caption_ratio": c["train"].get("short_caption_ratio", 0.5),
+        "ema_decay": c["train"].get("ema_decay", 0.9999),
+        "dual_ema": bool(c["train"].get("dual_ema", False)),
         "optimizer": c["train"].get("optimizer", "adamw"),
         "direction_loss_weight": c["train"].get("direction_loss_weight", 0.0),
         "repa_weight": c["train"].get("repa_weight", 0.0),

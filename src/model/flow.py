@@ -37,7 +37,11 @@ def flow_losses(
     x_t = (1.0 - t_view) * z + t_view * noise
     target = noise - z
 
-    want_proj = bool(dino_feats is not None and (getattr(net, "repa_enabled", False) or getattr(getattr(net, "module", None), "repa_enabled", False)))
+    want_proj = bool(
+        getattr(net, "repa_enabled", False)
+        or getattr(getattr(net, "module", None), "repa_enabled", False)
+        or getattr(getattr(net, "_orig_mod", None), "repa_enabled", False)
+    )
     if want_proj:
         out = net(x_t, t, hidden, mask, return_proj=True)
         if isinstance(out, tuple):
@@ -58,11 +62,14 @@ def flow_losses(
     if proj is not None and dino_feats is not None:
         align = -F.cosine_similarity(proj.float(), dino_feats.float(), dim=-1, eps=1e-6).mean()
         w_repa = float(repa_weight) if use_repa else 0.0
+        total = mse + float(direction_weight) * direction + w_repa * align
+    elif proj is not None:
+        # Keep REPA projector parameters connected with zero loss contribution when dino_feats is absent.
+        align = torch.zeros((), device=z.device, dtype=torch.float32)
+        total = mse + float(direction_weight) * direction + 0.0 * proj.float().sum()
     else:
         align = torch.zeros((), device=z.device, dtype=torch.float32)
-        w_repa = 0.0
-
-    total = mse + float(direction_weight) * direction + w_repa * align
+        total = mse + float(direction_weight) * direction
     return total, {"mse": mse, "direction": direction, "align": align}
 
 

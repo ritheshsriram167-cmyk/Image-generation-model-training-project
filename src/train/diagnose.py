@@ -88,15 +88,14 @@ def run_diagnosis(
     images_saved: list[str] = []
 
     try:
-        # 1. VAE encode & decode 16 training images.
-        n_vae = min(16, len(manifest["train_items"]))
+        # 1. VAE encode & decode up to 16 validation images.
         orig_imgs, dec_imgs, psnrs, sharp_orig, sharp_dec = [], [], [], [], []
         val_dir = data_dir / "val_images"
-        vae_pool = [it for it in manifest.get("val_items", []) if (val_dir / f"{it['id']}.png").is_file()][:n_vae]
+        vae_pool = [it for it in manifest.get("val_items", []) if (val_dir / f"{it['id']}.png").is_file()][:16]
         for it in vae_pool:
             with Image.open(val_dir / f"{it['id']}.png") as im:
                 orig = im.convert("RGB").copy()
-            x = torch.from_numpy(np.asarray(orig, dtype=np.uint8)).permute(2, 0, 1).unsqueeze(0)
+            x = torch.from_numpy(np.asarray(orig, dtype=np.uint8).copy()).permute(2, 0, 1).unsqueeze(0)
             m_lat, _ = vae.encode(x)
             dec = decode_latents(vae, m_lat.to(dev) * scale)[0]
             orig_imgs.append(orig)
@@ -122,12 +121,21 @@ def run_diagnosis(
 
         # 2. Sharpness of training images (variance of Laplacian + up to 50 images grid).
         sharp_pairs = []
-        for it in (manifest.get("val_items", []) + manifest.get("pairs", []))[:50]:
-            fp = val_dir / f"{it['id']}.png"
-            if fp.is_file():
-                with Image.open(fp) as im:
-                    cp = im.convert("RGB").copy()
-                sharp_pairs.append((laplacian_variance(cp), cp))
+        pairs_dir = data_dir / "pairs"
+        preview_paths = [val_dir / f"{it['id']}.png" for it in manifest.get("val_items", [])]
+        for row in read_json(pairs_dir / "pairs.json", []):
+            if row and isinstance(row, list):
+                preview_paths.append(pairs_dir / f"{row[0]}.png")
+        seen_paths = set()
+        for fp in preview_paths:
+            if len(sharp_pairs) >= 50:
+                break
+            if fp.name in seen_paths or not fp.is_file():
+                continue
+            seen_paths.add(fp.name)
+            with Image.open(fp) as im:
+                cp = im.convert("RGB").copy()
+            sharp_pairs.append((laplacian_variance(cp), cp))
         sharp_pairs.sort(key=lambda pair: pair[0])
         m_sharp = manifest.get("sharpness")
         if sharp_pairs:

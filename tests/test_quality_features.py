@@ -292,3 +292,116 @@ def test_api_cycles_results_and_generate_options(tmp_path):
             "sampler": "heun", "guidance_interval": [0.2, 0.8], "best_of": 4,
         })
         assert gen.status_code == 200 and gen.json()["image"].startswith("data:image/png;base64,")
+
+
+def _ddp_dual_ema_worker(rank, world, c, data_dir, train_dir, rdv_uri):
+    import torch.distributed as dist
+    from datetime import timedelta
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rdv_uri, rank=rank, world_size=world, timeout=timedelta(seconds=45))
+    try:
+        res = train_loop(c, data_dir, train_dir, rank=rank, world=world, device=torch.device("cpu"))
+        assert res["status"] == "finished" and res["step"] == 4
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ddp_dual_ema_no_deadlock(tmp_path):
+    import torch.multiprocessing as mp
+    inputs = _make_dataset(tmp_path, n=12)
+    c = load_config(tiny=True, overrides={
+        "storage": {"scratch_dir": str(tmp_path / "s"), "backup": "none"},
+        "data": {"input_root": str(tmp_path / "inputs")},
+    })
+    c["train"].update(dual_ema=True, total_steps=4, eval_every=2, checkpoint_every=2, score_every=4, kid_every=0, log_every=2)
+    data_dir = tmp_path / "s" / "data"
+    coordinate(c, [str(inputs)], data_dir)
+    run_worker(c, data_dir)
+    verify_run(c, data_dir)
+    mp.spawn(_ddp_dual_ema_worker, args=(2, c, data_dir, tmp_path / "s" / "train", (tmp_path / "rdv").as_uri()), nprocs=2)
+
+
+def test_dual_stream_and_repa_without_dino_have_no_unused_params_and_resume(tmp_path):
+    from src.model.flow import flow_losses
+    from src.train.checkpoint import snapshot_checkpoint, write_checkpoint
+    for extra, opt_kind in (({"dual_stream": True}, "adamw"), ({"repa": True, "repa_block": 1, "repa_dim": 16}, "muon")):
+        c = load_config(tiny=True)
+        c["model"].update(text_dim=16, **extra)
+        c["train"].update(optimizer=opt_kind, total_steps=2, keep_checkpoints=2)
+        net = build_dit(c["model"], repa=bool(extra.get("repa")))
+        opt = build_optimizer(net, c["train"], 1e-3, amp=False)
+        z = torch.randn(2, 4, 4, 4)
+        h = torch.randn(2, 3, 16)
+        mask = torch.ones(2, 3, dtype=torch.bool)
+        loss, _ = flow_losses(net, z, h, mask)
+        loss.backward()
+        unused = [n for n, p in net.named_parameters() if p.grad is None]
+        assert unused == [], f"{extra} had unused params: {unused}"
+        opt.step()
+        scaler = torch.amp.GradScaler("cuda", enabled=False)
+        snap = snapshot_checkpoint(c, net, net, opt, scaler, {"attempts": 1, "noise_schema": 1, "horizon": 2}, step=1, data_pos=2, manifest_hash="mh")
+        tdir = tmp_path / f"ckpt_{opt_kind}"
+        write_checkpoint(c, tdir, snap)
+        net2 = build_dit(c["model"], repa=bool(extra.get("repa")))
+        opt2 = build_optimizer(net2, c["train"], 1e-3, amp=False)
+        assert load_checkpoint(c, tdir, net2, net2, opt2, scaler, "mh")["step"] == 1
+
+
+def test_dino_uint8_auth_detail_and_config_guards(tmp_path):
+    from src.config import validate_config
+    from src.model.dino import TinyDINOv2
+    c = load_config(tiny=True)
+    dino = TinyDINOv2(c)
+    x_u8 = torch.ones((1, 3, 32, 32), dtype=torch.uint8)
+    patches, _ = dino.extract(x_u8)
+    assert patches.max().item() < 0.02
+
+    with pytest.raises(ValueError, match="optimizer_cpu"):
+        bad = load_config(tiny=True)
+        bad["train"].update(optimizer="muon", optimizer_cpu=True)
+        validate_config(bad)
+    with pytest.raises(ValueError, match="repa_block"):
+        bad = load_config(tiny=True)
+        bad["model"]["repa_block"] = 99
+        validate_config(bad)
+    with pytest.raises(ValueError, match="dino.dim"):
+        bad = load_config(tiny=True)
+        bad["train"]["repa_weight"] = 0.5
+        bad["dino"]["dim"] = 999
+        validate_config(bad)
+    with pytest.raises(ValueError, match="weight_decay"):
+        bad = load_config(tiny=True)
+        bad["train"]["weight_decay"] = -0.1
+        validate_config(bad)
+
+    with TestClient(create_app(load_config(tiny=True, overrides={"storage": {"scratch_dir": str(tmp_path / "s")}}), "tok")) as cl:
+        r = cl.get("/api/status")
+        assert r.status_code == 401 and "detail" in r.json() and "error" in r.json()
+
+
+def test_nan_reload_with_cycles_extended_horizon_and_ema_fast(tmp_path):
+    inputs = _make_dataset(tmp_path, n=12)
+    c = load_config(tiny=True, overrides={
+        "storage": {"scratch_dir": str(tmp_path / "s"), "backup": "none"},
+        "data": {"input_root": str(tmp_path / "inputs")},
+    })
+    # Force total_steps < cycles * steps_per_cycle so horizon exceeds train.total_steps.
+    c["train"].update(
+        cycles=3, total_steps=2, eval_every_cycles=1, dual_ema=True,
+        checkpoint_every=2, eval_every=100, score_every=100, kid_every=0, log_every=2,
+    )
+    data_dir = tmp_path / "s" / "data"
+    train_dir = tmp_path / "s" / "train"
+    coordinate(c, [str(inputs)], data_dir)
+    run_worker(c, data_dir)
+    verify_run(c, data_dir)
+    injected = [0]
+
+    def inject(step, _net, _opt, loss):
+        if step >= 2 and injected[0] < 10:
+            injected[0] += 1
+            loss.fill_(float("nan"))
+
+    res = train_loop(c, data_dir, train_dir, _step_hook=inject)
+    assert res["status"] == "finished" and res["cycle"] == 3 and injected[0] == 10
+    assert read_json(train_dir / "stats.json")["lr"] > 0

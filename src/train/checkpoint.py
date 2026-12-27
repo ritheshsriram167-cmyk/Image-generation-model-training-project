@@ -192,7 +192,8 @@ def write_checkpoint(
 ) -> Path:
     step = int(state["step"])
     ckpt_dir = checkpoints_dir(train_dir)
-    est_bytes = sum(t.numel() * t.element_size() for t in state["model"].values()) * 5
+    est_mult = 6 if "ema_fast" in state else 5
+    est_bytes = sum(t.numel() * t.element_size() for t in state["model"].values()) * est_mult
     check_disk(c, ckpt_dir, extra_gb=est_bytes / 2**30)
     dest = ckpt_dir / f"step-{step:09d}.pt"
     tmp = dest.with_suffix(f".{os.getpid()}.{threading.get_ident()}.part")
@@ -300,13 +301,28 @@ def _validate_state(state, net, optimizer, scaler):
             muon_opt = opt["muon"]
             muon_params = [p for g in optimizer.muon.param_groups for p in g["params"]]
             ids = [i for g in muon_opt["param_groups"] for i in g["params"]]
-            if len(ids) != len(muon_params):
+            if len(ids) != len(muon_params) or len(set(ids)) != len(ids) or not set(muon_opt["state"]).issubset(ids):
                 raise ValueError("Invalid Muon optimizer layout")
+            for g in muon_opt["param_groups"]:
+                if not (0 < g["lr"] < math.inf and 0 <= g["weight_decay"] < math.inf and 0 <= g["momentum"] < 1):
+                    raise ValueError("Invalid Muon hyperparameters")
             for idx, p in zip(ids, muon_params):
                 if idx in muon_opt["state"] and "momentum_buffer" in muon_opt["state"][idx]:
                     buf = muon_opt["state"][idx]["momentum_buffer"]
-                    if buf.shape != p.shape or not torch.isfinite(buf).all():
+                    if buf.shape != p.shape or buf.dtype != p.dtype or not torch.isfinite(buf).all():
                         raise ValueError("Invalid Muon momentum buffer")
+        else:
+            if not {"adamw", "muon"} <= opt.keys():
+                raise ValueError("Incomplete Muon+AdamW optimizer state")
+            for part_name in ("adamw", "muon"):
+                if not isinstance(opt[part_name], dict) or not {"param_groups", "state"} <= opt[part_name].keys():
+                    raise ValueError(f"Invalid {part_name} optimizer state")
+            for g in opt["muon"]["param_groups"]:
+                if not (0 < g["lr"] < math.inf and 0 <= g["weight_decay"] < math.inf and 0 <= g["momentum"] < 1):
+                    raise ValueError("Invalid Muon hyperparameters")
+            for st_entry in opt["muon"]["state"].values():
+                if "momentum_buffer" in st_entry and not torch.isfinite(st_entry["momentum_buffer"]).all():
+                    raise ValueError("Invalid Muon momentum buffer")
     else:
         if optimizer is not None and hasattr(optimizer, "muon"):
             raise ValueError("Checkpoint uses AdamW; switch train.optimizer to adamw.")

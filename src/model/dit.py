@@ -141,9 +141,11 @@ class DiTBlock(nn.Module):
         rmsnorm: bool = False,
         qk_norm: bool = False,
         dual_stream: bool = False,
+        update_text: bool = True,
     ):
         super().__init__()
         self.dual_stream = dual_stream
+        self.update_text = bool(update_text)
         self.norm = _make_norm(width, rmsnorm=rmsnorm, elementwise_affine=False)
         self.self_attn = Attention(width, heads, cross=False, qk_norm=qk_norm)
         self.cross = None if dual_stream else Attention(width, heads, cross=True, qk_norm=qk_norm)
@@ -155,12 +157,16 @@ class DiTBlock(nn.Module):
         self.modulate = nn.Sequential(nn.SiLU(), zero_init(nn.Linear(width, 6 * width)))
         if dual_stream:
             self.txt_norm = _make_norm(width, rmsnorm=rmsnorm, elementwise_affine=False)
-            self.txt_mlp = SwiGLU(width) if swiglu else nn.Sequential(
-                nn.Linear(width, 4 * width),
-                nn.GELU(approximate="tanh"),
-                nn.Linear(4 * width, width),
-            )
-            self.txt_modulate = nn.Sequential(nn.SiLU(), zero_init(nn.Linear(width, 6 * width)))
+            if self.update_text:
+                self.txt_mlp = SwiGLU(width) if swiglu else nn.Sequential(
+                    nn.Linear(width, 4 * width),
+                    nn.GELU(approximate="tanh"),
+                    nn.Linear(4 * width, width),
+                )
+                self.txt_modulate = nn.Sequential(nn.SiLU(), zero_init(nn.Linear(width, 6 * width)))
+            else:
+                self.txt_mlp = None
+                self.txt_modulate = None
 
     def forward(
         self,
@@ -176,34 +182,42 @@ class DiTBlock(nn.Module):
             x = x + gate * self.self_attn(y, y, rope=rope)
             x = x + self.cross(self.norm(x), text, mask)
             return x + gain * self.mlp(self.norm(x) * (1.0 + c) + d)
-        ta, tb, tgate, tc, td, tgain = self.txt_modulate(t_emb).unsqueeze(1).chunk(6, dim=-1)
-        ty = self.txt_norm(text) * (1.0 + ta) + tb
+        if self.update_text and self.txt_modulate is not None and self.txt_mlp is not None:
+            ta, tb, tgate, tc, td, tgain = self.txt_modulate(t_emb).unsqueeze(1).chunk(6, dim=-1)
+            ty = self.txt_norm(text) * (1.0 + ta) + tb
+            q_txt = self.self_attn._split(self.self_attn.q(ty))
+        else:
+            ty = self.txt_norm(text)
+            q_txt = None
         n_img = y.shape[1]
         q_img = self.self_attn._split(self.self_attn.q(y))
-        q_txt = self.self_attn._split(self.self_attn.q(ty))
         k_img, v_img = self.self_attn.kv(y).chunk(2, dim=-1)
         k_txt, v_txt = self.self_attn.kv(ty).chunk(2, dim=-1)
         k_img, v_img = self.self_attn._split(k_img), self.self_attn._split(v_img)
         k_txt, v_txt = self.self_attn._split(k_txt), self.self_attn._split(v_txt)
         if self.self_attn.q_norm is not None:
             q_img = self.self_attn.q_norm(q_img)
-            q_txt = self.self_attn.q_norm(q_txt)
+            if q_txt is not None:
+                q_txt = self.self_attn.q_norm(q_txt)
             k_img = self.self_attn.k_norm(k_img)
             k_txt = self.self_attn.k_norm(k_txt)
         if rope is not None:
             q_img = _apply_rope(q_img, rope[0], rope[1])
             k_img = _apply_rope(k_img, rope[0], rope[1])
-        q = torch.cat([q_img, q_txt], dim=2)
+        q = torch.cat([q_img, q_txt], dim=2) if q_txt is not None else q_img
         k = torch.cat([k_img, k_txt], dim=2)
         v = torch.cat([v_img, v_txt], dim=2)
         img_mask = torch.ones((y.shape[0], 1, 1, n_img), device=y.device, dtype=torch.bool)
         joint_mask = torch.cat([img_mask, mask], dim=-1)
         attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=joint_mask)
-        img_attn, txt_attn = attn_out[:, :, :n_img], attn_out[:, :, n_img:]
-        x = x + gate * self.self_attn.out(img_attn.transpose(1, 2).reshape_as(x))
-        text = text + tgate * self.self_attn.out(txt_attn.transpose(1, 2).reshape_as(text))
+        if q_txt is not None:
+            img_attn, txt_attn = attn_out[:, :, :n_img], attn_out[:, :, n_img:]
+            x = x + gate * self.self_attn.out(img_attn.transpose(1, 2).reshape_as(x))
+            text = text + tgate * self.self_attn.out(txt_attn.transpose(1, 2).reshape_as(text))
+            text = text + tgain * self.txt_mlp(self.txt_norm(text) * (1.0 + tc) + td)
+        else:
+            x = x + gate * self.self_attn.out(attn_out.transpose(1, 2).reshape_as(x))
         x = x + gain * self.mlp(self.norm(x) * (1.0 + c) + d)
-        text = text + tgain * self.txt_mlp(self.txt_norm(text) * (1.0 + tc) + td)
         return x, text
 
 
@@ -280,8 +294,11 @@ class DiT(nn.Module):
         else:
             self.text_adapter = None
         self.blocks = nn.ModuleList(
-            DiTBlock(width, heads, swiglu=swiglu, rmsnorm=rmsnorm, qk_norm=qk_norm, dual_stream=dual_stream)
-            for _ in range(depth)
+            DiTBlock(
+                width, heads, swiglu=swiglu, rmsnorm=rmsnorm, qk_norm=qk_norm,
+                dual_stream=dual_stream, update_text=(idx < depth - 1),
+            )
+            for idx in range(depth)
         )
         if self.long_skip:
             self.skip_projs = nn.ModuleList(
@@ -335,7 +352,7 @@ class DiT(nn.Module):
                     x = blk(x, t_emb, ctx, attn_mask, rope=rope)
             if self.long_skip and idx < half:
                 skips.append(x)
-            if (idx + 1) == self.repa_block and self.repa_proj is not None and (return_proj or self.training):
+            if (idx + 1) == self.repa_block and self.repa_proj is not None and return_proj:
                 proj = self.repa_proj(x)
 
         scale, shift = self.final_mod(t_emb).unsqueeze(1).chunk(2, dim=-1)

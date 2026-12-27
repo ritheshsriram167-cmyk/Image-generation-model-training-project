@@ -1018,10 +1018,17 @@ class Controller:
         import torch
         if self.c.get("tiny"):
             from src.train.train import train_loop
-            return train_loop(self.c,data,train,force=force,session_deadline=self.budget["stop"],
-                              backup_cb=lambda p,s:self._queue_model(backup,train,p,s==self.c["train"]["total_steps"]
-                                                                    or self._stop_event.is_set()),
-                              is_pending_upload=backup.is_pending)
+            cyc_mode = self.c["train"].get("cycles")
+            res = train_loop(self.c,data,train,force=force,session_deadline=self.budget["stop"],
+                             backup_cb=lambda p,s:self._queue_model(backup,train,p,(cyc_mode is None and s==self.c["train"]["total_steps"])
+                                                                   or self._stop_event.is_set()),
+                             is_pending_upload=backup.is_pending)
+            ckpt = train/"checkpoints"/f"step-{res['step']:09d}.pt"
+            if not ckpt.is_file():
+                ckpt = train/"checkpoints"/"last.pt"
+            if ckpt.is_file():
+                self._queue_model(backup, train, ckpt, True)
+            return res
         world = torch.cuda.device_count()
         cfg = train/f"train-{self._attempt}.yaml"
         cfg.write_text(yaml.safe_dump(self.c),encoding="utf8")
@@ -1203,8 +1210,14 @@ class Controller:
             if not manifest.get("manifest_hash"):
                 raise RuntimeError("Prepared manifest missing")
             best_pt = train_dir / "checkpoints" / "best.pt"
-            loaded = load_checkpoint(self.c,train_dir,net,net,None,None,manifest["manifest_hash"],
-                                     path=best_pt if best_pt.is_file() else None)
+            loaded = None
+            if best_pt.is_file():
+                try:
+                    loaded = load_checkpoint(self.c,train_dir,net,net,None,None,manifest["manifest_hash"],path=best_pt)
+                except ValueError:
+                    loaded = None
+            if not loaded or not loaded["path"]:
+                loaded = load_checkpoint(self.c,train_dir,net,net,None,None,manifest["manifest_hash"])
             if not loaded["path"]:
                 raise RuntimeError("No valid checkpoint")
             net.eval()
@@ -1216,15 +1229,30 @@ class Controller:
                 guide_net.eval()
             text_enc = TinyTextEncoder(self.c, dev) if self.c.get("tiny") else RealTextEncoder(self.c, dev)
             vae = TinyVAE(self.c, dev) if self.c.get("tiny") else RealVAE(self.c, dev)
-            rank_fn = None
             if int(best_of) > 1:
-                ev = Evaluator(self.c, text_enc, vae, dev)
-                rank_fn = lambda ps, imgs: ev.siglip_logits(ps, imgs).diagonal().tolist()
+                # Generate candidates first, then free gen models before loading SigLIP so T4 VRAM stays safe.
+                cands = []
+                for k in range(int(best_of)):
+                    cands.append(generate_images(
+                        self.c, net, text_enc, vae, [prompt],
+                        seed=seed + k * 9973, steps=steps, guidance=cfg,
+                        sampler=sampler, guidance_interval=tuple(guidance_interval) if guidance_interval else None,
+                        guide_net=guide_net, autoguidance_weight=ag_w, best_of=1, device=dev,
+                    )[0])
+                del net, guide_net, text_enc, vae
+                net = guide_net = text_enc = vae = None
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                ev = Evaluator(self.c, None, None, dev)
+                scores = ev.siglip_logits([prompt] * len(cands), cands).diagonal().tolist()
+                winner = cands[max(range(len(cands)), key=lambda idx: float(scores[idx]))]
+                return image_to_data_url(winner)
             imgs = generate_images(
                 self.c, net, text_enc, vae, [prompt],
                 seed=seed, steps=steps, guidance=cfg,
                 sampler=sampler, guidance_interval=tuple(guidance_interval) if guidance_interval else None,
-                guide_net=guide_net, autoguidance_weight=ag_w, best_of=int(best_of), rank_fn=rank_fn, device=dev,
+                guide_net=guide_net, autoguidance_weight=ag_w, best_of=1, device=dev,
             )
             return image_to_data_url(imgs[0])
         finally:
@@ -1332,6 +1360,8 @@ class Controller:
             hb_dir = data_dir / "heartbeats"
             if hb_dir.is_dir():
                 for hf in hb_dir.glob("*.json"):
+                    if hf.name.startswith("writer-"):
+                        continue
                     rec = read_json(hf, {})
                     if rec.get("unit_id") and rec.get("unit_id") not in done_unit_ids:
                         inflight_done += int(rec.get("done", 0))
@@ -1393,9 +1423,16 @@ class Controller:
         bk_backend = bk_compat.get("backend") or self.c["storage"]["backup"]
         if bk_backend == "none":
             bk_compat["state"] = "off"
+        elif bk_backend == "working":
+            bk_compat["state"] = "working"
         elif bk_compat.get("state") in ("ready", "idle", None):
             bk_compat["state"] = "verified" if bk_compat.get("verified_at") else "configured"
-        bk_compat.setdefault("step", int(stats.get("step", 0)))
+        if bk_compat.get("kind") == "model" or (active_kind == "train" and bk_backend != "none"):
+            bk_compat.setdefault("step", int(stats.get("step", 0)))
+        if bk_backend == "kaggle" and not bk_compat.get("model"):
+            dest = str(bk_compat.get("destination", ""))
+            if "/" in dest and not dest.startswith("http"):
+                bk_compat["model"] = dest
         if cursor is not None:
             logs_out, next_cursor = self._read_logs_cursor(cursor)
         else:

@@ -515,13 +515,14 @@ def process_unit(
 
                 dino_patches = dino_clss = None
                 if dino is not None:
-                    d_bs = int(c.get("dino", {}).get("batch_size", 16)) if str(c.get("dino", {}).get("batch_size", "auto")).isdigit() else 16
-                    d_out, _ = _run_adaptive(
+                    d_bs = getattr(dino, "safe_batch", int(c.get("dino", {}).get("batch_size", 16)) if str(c.get("dino", {}).get("batch_size", "auto")).isdigit() else 16)
+                    d_out, d_bs = _run_adaptive(
                         list(range(len(valid_entries))),
                         max(1, d_bs),
                         lambda idxs: list(zip(*dino.extract(x[idxs]))),
                         "DINOv2",
                     )
+                    dino.safe_batch = d_bs
                     dino_patches = [p.to(torch.float16).cpu() for p, _ in d_out]
                     dino_clss = [cls.to(torch.float16).cpu() for _, cls in d_out]
 
@@ -553,6 +554,15 @@ def process_unit(
                             fm, flv = cand_fm, cand_flv
                         else:
                             f_ok = False
+                    if dino is not None and dino_patches is not None and dino_clss is not None:
+                        if not (torch.isfinite(dino_patches[idx]).all() and torch.isfinite(dino_clss[idx]).all()):
+                            rejected_count += 1
+                            meta_rows.append({
+                                "id": entry["item"]["id"], "sha256": entry["item"]["sha256"],
+                                "source": entry["item"]["source"], "license": entry["item"]["license"],
+                                "kept": False, "reason": "non_finite_dino",
+                            })
+                            continue
                     kept_means.append(m)
                     kept_logvars.append(lv)
                     if flips:

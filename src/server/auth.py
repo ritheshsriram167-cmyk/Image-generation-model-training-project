@@ -37,9 +37,11 @@ def install_auth_middleware(app, token: str, *, secure: bool = False) -> None:
             if not request.cookies.get(SESSION_COOKIE):
                 resp.set_cookie(SESSION_COOKIE, secrets.token_hex(12), httponly=True, secure=secure, samesite="lax")
         elif not hmac.compare_digest(request.cookies.get(COOKIE_NAME, "").encode(), token.encode()):
-            return JSONResponse({"error": "Open the private notebook link with your access token."}, status_code=401)
+            msg = "Open the private notebook link with your access token."
+            return JSONResponse({"error": msg, "detail": msg}, status_code=401)
         elif request.method == "POST" and content_type != "application/json":
-            return JSONResponse({"error": "Content-Type must be application/json."}, status_code=415)
+            msg = "Content-Type must be application/json."
+            return JSONResponse({"error": msg, "detail": msg}, status_code=415)
         else:
             resp = await call_next(request)
             if request.url.path == "/" and not request.cookies.get(SESSION_COOKIE):
