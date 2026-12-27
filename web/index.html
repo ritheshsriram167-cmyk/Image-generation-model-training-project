@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Image Training Lab</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%2040%2040%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%271%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%2345b4ff%27/%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%230753c4%27/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect%20width%3D%2740%27%20height%3D%2740%27%20rx%3D%2711%27%20fill%3D%27url%28%23g%29%27/%3E%3Cpath%20d%3D%27M7%2030l9-12%206%207%204-5%207%2010z%27%20fill%3D%27%23fff%27/%3E%3Cpath%20d%3D%27M28%206c.8%203.6%201.9%204.700%205.500%205.500-3.600.8-4.700%201.900-5.500%205.500-.8-3.600-1.900-4.700-5.500-5.500%203.6-.8%204.7-1.9%205.500-5.500z%27%20fill%3D%27%23fff%27/%3E%3C/svg%3E">
+<style>
+:root{--text:#0b2545;--dim:#44638c;--line:#b9d6f3;--blue:#0b72e7;--field:#f7fbff;
+--shine:linear-gradient(180deg,#2e93fb,#0a6ce0);
+--glass:linear-gradient(180deg,#ffffffc7,#f4faffad);
+--edge:0 1px 2px #1c5a9a12,0 12px 32px #2a6fb81f}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#d3eaff;color:var(--text);font:14px/1.5 Inter,"Segoe UI",system-ui,sans-serif;display:flex;min-height:100vh;-webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;inset:0;z-index:-1;background:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .1 0 0 0 0 .35 0 0 0 0 .65 0 0 0 .14 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>"),url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='1600' height='1000' viewBox='0 0 1600 1000' preserveAspectRatio='xMidYMid slice'><defs><linearGradient id='a' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='white' stop-opacity='.95'/><stop offset='1' stop-color='white' stop-opacity='0'/></linearGradient><linearGradient id='b' x1='1' y1='0' x2='0' y2='1'><stop offset='0' stop-color='rgb(90,170,245)' stop-opacity='.55'/><stop offset='1' stop-color='rgb(90,170,245)' stop-opacity='.04'/></linearGradient></defs><path d='M0 0H900C700 180 520 120 330 300S80 520 0 500Z' fill='url(%23a)'/><path d='M1600 80C1350 130 1240 330 1010 390S690 380 560 560S300 900 0 860V1000H1600Z' fill='url(%23b)'/><path d='M1600 300C1380 330 1250 560 1000 600S650 640 500 820S260 1000 180 1000H760C900 820 1100 860 1260 740S1460 560 1600 540Z' fill='url(%23a)'/><g fill='none' stroke='white' stroke-width='1.5'><path d='M1600 80C1350 130 1240 330 1010 390S690 380 560 560S300 900 0 860'/><path d='M1600 300C1380 330 1250 560 1000 600S650 640 500 820S260 1000 180 1000'/><path d='M900 0C700 180 520 120 330 300S80 520 0 500'/></g></svg>") center/cover,linear-gradient(150deg,#eef7ff,#c4e1ff 55%,#def0ff)}
+aside{width:232px;flex-shrink:0;padding:24px 14px;background:var(--glass);border-right:1px solid #ffffff;box-shadow:var(--edge);backdrop-filter:blur(16px);position:sticky;top:0;height:100vh}
+.logo{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px;letter-spacing:-.01em;margin:0 4px 28px;white-space:nowrap}
+.logo img{width:36px;height:36px;flex-shrink:0}
+nav button{display:flex;align-items:center;gap:12px;width:100%;background:none;border:1px solid transparent;color:var(--dim);padding:11px 12px;border-radius:8px;cursor:pointer;font-family:inherit;font-size:14px;font-weight:600;margin-bottom:4px}
+nav button.on{color:#fff;background:var(--shine);box-shadow:0 6px 16px #0a6ce040}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+main{flex:1;min-width:0;padding:32px;max-width:1280px;margin:0 auto}
+section{display:none}section.on{display:block}
+.top{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:22px}
+h2{font-size:26px;line-height:1.2;margin-bottom:4px}
+.badge{display:inline-block;color:var(--dim);font-size:13px;margin-right:14px}
+#state.run{color:var(--blue);font-weight:700}
+.btn{background:var(--shine);border:1px solid transparent;color:#fff;box-shadow:0 6px 16px #0a6ce040;font-family:inherit;font-size:14px;font-weight:700;padding:10px 20px;border-radius:8px;cursor:pointer}
+.btn.ghost{background:#ffffffd9;color:var(--text);border-color:var(--line);box-shadow:none}
+.btn:disabled{opacity:.4;cursor:not-allowed}
+button:focus-visible,.ds:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.grid{display:grid;gap:14px;margin-bottom:14px}
+.stats{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}
+.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+.card{min-width:0;padding:18px;border-radius:16px;border:1px solid #ffffffd9;background:var(--glass);box-shadow:var(--edge);backdrop-filter:blur(16px)}
+.card small{display:block;color:var(--dim);font-size:13px;font-weight:500;margin-bottom:8px}
+.stat b{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums}
+.bar{height:4px;background:#cfe4f9;margin-top:10px}
+.bar i{display:block;height:100%;width:0;background:var(--blue)}
+canvas.chart{width:100%;height:210px;display:block}
+#samples{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+#samples img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px;border:1px solid var(--line);display:block}
+#samples p{color:var(--dim);grid-column:1/-1}
+#logs{height:220px;overflow:auto;font:12px/1.8 ui-monospace,Consolas,monospace;color:var(--text);white-space:pre-wrap;background:var(--field);border:1px solid var(--line);border-radius:6px;padding:12px}
+.ds{cursor:pointer;display:flex;align-items:center;gap:14px}
+.ds b{display:block;font-size:15px;overflow-wrap:anywhere}
+.ds span{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
+.ds .ico{width:42px;height:42px;flex-shrink:0;border-radius:8px;display:grid;place-items:center;border:1px solid var(--line);background:var(--field);color:var(--blue)}
+.ds.sel{border-color:var(--blue);box-shadow:0 10px 26px #2a6fb830}
+.ds.sel .ico{background:var(--shine);color:#fff;border-color:transparent}
+label{color:var(--dim);font-size:13px;display:block}
+input,textarea{width:100%;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:11px;margin:6px 0 14px;font-family:inherit;font-size:14px}
+input:focus,textarea:focus{outline:1px solid var(--blue);border-color:var(--blue)}
+.row{display:flex;gap:10px}.row>*{flex:1;min-width:0}
+#out{width:100%;aspect-ratio:1;border-radius:6px;border:1px solid var(--line);display:block;margin-bottom:14px;background:var(--field)}
+#msg{color:var(--dim);margin-top:12px}
+@media(max-width:850px){body{display:block}aside{width:auto;height:auto;padding:8px;z-index:2;border-right:0;border-bottom:1px solid var(--line)}.logo{display:none}nav{display:flex;gap:4px}nav button{justify-content:center;margin:0;padding:10px 4px}main{padding:18px}.two{grid-template-columns:minmax(0,1fr)}#samples{grid-template-columns:repeat(2,minmax(0,1fr))}}
+button:disabled{cursor:not-allowed;opacity:.55}
+#start:disabled{background:#93a5ba;opacity:1;box-shadow:none}
+#reason,#error,#counts{margin:6px 0 16px;overflow-wrap:anywhere}
+#error{color:#932935}
+#review h3{margin:24px 0 14px}
+figure img{width:100%;border-radius:8px;display:block}
+figcaption{font-size:13px;margin-top:8px;overflow-wrap:anywhere}
+progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px 0}
+.ds>div{min-width:0}
+#stages span{font-size:13px;color:var(--dim)}
+</style>
+</head>
+<body>
+<aside>
+  <div class="logo"><img src="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%2040%2040%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%271%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%2345b4ff%27/%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%230753c4%27/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect%20width%3D%2740%27%20height%3D%2740%27%20rx%3D%2711%27%20fill%3D%27url%28%23g%29%27/%3E%3Cpath%20d%3D%27M7%2030l9-12%206%207%204-5%207%2010z%27%20fill%3D%27%23fff%27/%3E%3Cpath%20d%3D%27M28%206c.8%203.6%201.9%204.700%205.500%205.500-3.600.8-4.700%201.900-5.500%205.500-.8-3.600-1.900-4.700-5.500-5.500%203.6-.8%204.7-1.9%205.500-5.500z%27%20fill%3D%27%23fff%27/%3E%3C/svg%3E" alt=""><span>Image Training Lab</span></div>
+  <nav>
+    <button class="on" data-p="train"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Training</button>
+    <button data-p="data"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>Datasets</button>
+    <button data-p="test" disabled><svg viewBox="0 0 24 24"><path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 17v4M17 19h4"/></svg>Test Model</button>
+  </nav>
+</aside>
+<main>
+<section id="train" class="on">
+  <div class="top">
+    <div><h2>Training</h2><span class="badge" id="mode">Connecting…</span><span class="badge" id="state">Idle</span></div>
+    <div><button class="btn" id="start" disabled>Start training</button> <button class="btn ghost" id="stop" disabled>Stop</button></div>
+  </div>
+  <p id="reason" role="status">Select a dataset to begin.</p>
+  <div class="grid stats">
+    <div class="card stat"><small>Step</small><b id="step">0</b><div class="bar"><i id="prog"></i></div></div>
+    <div class="card stat"><small>Loss (lower is better)</small><b id="loss">–</b></div>
+    <div class="card stat"><small>SigLIP score (prompt match)</small><b id="clip">–</b></div>
+    <div class="card stat"><small>Validation loss</small><b id="val">–</b></div>
+    <div class="card stat"><small>KID</small><b id="kid">–</b></div>
+    <div class="card stat"><small>Time left</small><b id="eta">–</b></div>
+    <div class="card stat"><small>GPU 0 / GPU 1</small><b id="gpu">– / –</b></div>
+  </div>
+  <div class="grid two">
+    <div class="card"><small>Training loss</small><canvas class="chart" id="c1"></canvas></div>
+    <div class="card"><small>SigLIP score</small><canvas class="chart" id="c2"></canvas></div>
+  </div>
+  <div class="grid"><div class="card"><small>Latest samples</small><div id="samples"><p>Samples appear at each checkpoint.</p></div></div></div>
+  <div class="card"><small>Logs</small><div id="logs"></div></div>
+</section>
+
+<section id="data">
+  <div class="top"><div><h2>Datasets</h2><span class="badge" id="picked">0 selected</span></div></div>
+  <div class="grid"><div class="card">
+    <div class="top"><div><h3 id="prepTitle">Prepare selected images</h3><span class="badge" id="space"></span></div>
+    <div><button class="btn" id="prepare" disabled>Prepare dataset</button> <button class="btn ghost" id="cancel" disabled>Stop</button></div></div>
+    <div class="grid two" id="stages"></div><p id="counts"></p><p id="error" role="alert"></p>
+  </div></div>
+  <div class="grid stats" id="list"></div>
+  <div class="card">
+    <small>Add a mounted folder, ZIP path or Hugging Face dataset ID</small>
+    <input id="newds" placeholder="/kaggle/input/… or owner/dataset">
+    <button class="btn" id="add">Add dataset</button>
+  </div>
+  <div id="review" hidden><h3>Caption review</h3><div class="grid stats" id="preview"></div></div>
+</section>
+
+<section id="test">
+  <div class="top"><div><h2>Test Model</h2><span class="badge" id="ckpt">No checkpoint yet</span></div></div>
+  <div class="grid two">
+    <div class="card">
+      <small>Prompt</small>
+      <textarea id="prompt" rows="5" placeholder="a mountain lake at sunset"></textarea>
+      <div class="row">
+        <label>Steps<input id="steps" type="number" value="30" min="1" max="100"></label>
+        <label>Guidance<input id="cfg" type="number" value="5" step="0.5"></label>
+        <label>Seed<input id="seed" type="number" value="42"></label>
+      </div>
+      <button class="btn" id="gen" disabled>Generate image</button>
+      <p id="msg"></p>
+    </div>
+    <div class="card"><small>Output</small><canvas id="out" width="1024" height="1024"></canvas><button class="btn ghost" id="save" disabled>Download PNG</button></div>
+  </div>
+</section>
+</main>
+
+<script>
+/* BACKEND CONTRACT
+   GET  /api/status   -> {running,step,total,loss,clip,eta,gpu:[n,n],logs:[new lines],checkpoint,
+                          samples:["data:image/png;base64,..."]}   (clip, samples may be null)
+   POST /api/prepare/start {datasets:[id]}
+   POST /api/prepare/stop
+   GET  /api/datasets -> [{id,info}]
+   POST /api/datasets        {id}
+   POST /api/train/start     {datasets:[id]}
+   POST /api/train/stop
+   POST /api/generate        {prompt,steps,cfg,seed} -> {image:"data:image/png;base64,..."}
+*/
+const $=id=>document.getElementById(id);
+let s={prep:{datasets:[],stage:"not_started",done:0,total:0},total:0,step:0},datasets=[],losses=[],clips=[];
+let polling=false,connected=false,initial=true,generating=false,reviewKey="",sampleRun="",pending=false;
+const selected=new Set(), stages=["loading","cleaning","captioning","encoding"];
+const testNav=document.querySelector('nav [data-p="test"]');
+function node(tag,text){
+  const el=document.createElement(tag);el.textContent=text;return el;
+}
+async function api(path,body){
+  const r=await fetch(path,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{});
+  if(!r.ok){const x=await r.json().catch(()=>({}));throw new Error(typeof x.detail==="string"?x.detail:"Request failed ("+r.status+")")}
+  return r.json();
+}
+function log(t){
+  const l=$("logs");
+  l.append(new Date().toLocaleTimeString()+"  "+t+"\n");
+  while(l.childNodes.length>500) l.firstChild.remove();
+  l.scrollTop=l.scrollHeight;
+}
+function draw(id,data,a){
+  const c=$(id),w=c.clientWidth,h=c.clientHeight,d=devicePixelRatio||1;
+  if(!w) return;
+  c.width=Math.round(w*d);c.height=Math.round(h*d);
+  const x=c.getContext("2d");x.scale(d,d);x.font="11px system-ui";x.fillStyle="#44638c";
+  if(!data.length){x.fillText("Press Start training to see this graph",10,h/2);return}
+  const min=Math.min(...data),max=Math.max(...data),range=max-min||1,L=44;
+  x.strokeStyle="#c3dbf4";x.lineWidth=1;
+  for(let i=0;i<5;i++){const y=10+i*(h-20)/4;x.beginPath();x.moveTo(L,y);x.lineTo(w,y);x.stroke();x.fillText((max-i*range/4).toFixed(3),2,y+4)}
+  const p=data.map((v,i)=>[L+i*(w-L-6)/Math.max(data.length-1,1),10+(max-v)/range*(h-20)]);
+  const line=()=>{x.beginPath();p.forEach(q=>x.lineTo(q[0],q[1]))};
+  let g=x.createLinearGradient(0,0,0,h);g.addColorStop(0,a+"33");g.addColorStop(1,a+"00");
+  line();x.lineTo(p[p.length-1][0],h-10);x.lineTo(L,h-10);x.fillStyle=g;x.fill();
+  line();x.strokeStyle=a;x.lineWidth=2;x.lineJoin="round";x.stroke();
+  const e=p[p.length-1];x.fillStyle=a;x.beginPath();x.arc(e[0],e[1],3.5,0,7);x.fill();
+}
+
+function match(){
+  return selected.size>0 && selected.size===s.prep.datasets.length && s.prep.datasets.every(id=>selected.has(id));
+}
+function format(n){return Number.isFinite(n)?n.toFixed(4):"–"}
+function render(){
+  const p=s.prep,same=match(),ready=same && p.stage==="ready",busy=!!s.job||pending||generating;
+  const count=p.done.toLocaleString()+(p.total?" of "+p.total.toLocaleString():"");
+  const title=!same?"Prepare selected images":ready?"Dataset ready":p.stage==="not_started"?"Prepare selected images":
+    p.stage==="failed"?"Preparation interrupted":p.stage[0].toUpperCase()+p.stage.slice(1)+" · "+count;
+  $("reason").textContent=!connected?"Waiting for the backend":s.error||(!selected.size?"Choose images on the Datasets page.":
+    !same?"Prepare this selection on the Datasets page.":p.error||title);
+  $("mode").textContent=connected?"Kaggle · "+s.profile:"Disconnected";
+  $("prepTitle").textContent=title;
+  $("space").textContent=s.free!=null?s.free+" GiB free in temporary storage":"";
+  $("start").disabled=!connected||busy||!ready||s.step>=s.total;
+  $("stop").disabled=!s.running||pending;
+  $("prepare").disabled=!connected||busy||!selected.size;
+  $("cancel").disabled=s.job!=="prepare"||pending;
+  $("add").disabled=busy||!connected;
+  $("step").textContent=s.step+" / "+s.total;
+  $("prog").style.width=Math.min(100,100*s.step/(s.total||1))+"%";
+  for(const k of ["loss","val","kid","clip"]) $(k).textContent=format(s[k]);
+  $("eta").textContent=s.eta||"–";
+  $("gpu").textContent=s.gpu?s.gpu.join("% / ")+"%":"– / –";
+  $("state").textContent=s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
+    s.error?"Stopped":s.step&&s.step>=s.total?"Finished":s.step?"Stopped":"Idle";
+  $("state").classList.toggle("run",s.running);
+  $("ckpt").textContent=s.checkpoint?s.checkpoint+(s.running?" · live EMA":""):"No checkpoint yet";
+  testNav.disabled=!s.checkpoint||!connected||s.job==="prepare";
+  $("gen").disabled=testNav.disabled||generating||s.job==="generate";
+  $("error").textContent=(same&&p.error)||s.error||"";
+  const m=same&&p.counts;
+  $("counts").textContent=m?m.kept+" kept · "+m.rejected+" rejected · "+Object.entries(m.reasons).map(([k,v])=>k+" "+v).join(" · "):"";
+  $("stages").replaceChildren(...stages.map(k=>{
+    const r=same&&p.stages?.[k],box=document.createElement("div"),bar=document.createElement("progress");
+    const complete=r&&r.total>0&&r.done===r.total;
+    const name=k==="captioning"?"Captions":k[0].toUpperCase()+k.slice(1);
+    box.append(node("b",name+(complete?" completed":"")));
+    bar.max=r?.total||1;if(r?.total||!r)bar.value=r?.done||0;
+    box.append(bar,node("span",r?r.done.toLocaleString()+" / "+(r.total||"…")+
+      (!complete&&r.eta!=null?" · "+r.eta+"s left":""):"Waiting"));return box;
+  }));
+  $("review").hidden=!ready;
+  draw("c1",losses,"#0b72e7");draw("c2",clips,"#0a4ea8");
+}
+function pair(src,caption){
+  const figure=document.createElement("figure"),img=new Image();
+  img.loading="lazy";img.src=src;img.alt=caption;figure.className="card";
+  figure.append(img,node("figcaption",caption));return figure;
+}
+async function poll(){
+  if(polling)return;polling=true;
+  try{
+    const d=await api("/api/status?cursor="+(s.cursor||0)+"&seen="+(s.seen||""));
+    if(initial){
+      datasets=await api("/api/datasets");d.prep.datasets.forEach(id=>selected.add(id));
+      renderData();initial=false;
+    }
+    const key=JSON.stringify(d.prep.datasets);
+    if(key!==sampleRun){
+      $("samples").replaceChildren(node("p","Samples appear at each checkpoint."));
+      sampleRun=key;reviewKey="";
+    }
+    d.logs.forEach(log);
+    if(d.samples)$("samples").replaceChildren(...d.samples.map((src,i)=>pair(src,d.prompts?.[i]||"EMA sample")));
+    s=d;connected=true;
+    losses=d.history.slice(-500).map(x=>x.loss);
+    clips=d.history.filter(x=>x.score_step===x.step).slice(-500).map(x=>x.clip).filter(Number.isFinite);
+    if(d.prep.stage==="ready"&&reviewKey!==key){
+      const rows=await api("/api/preview");
+      $("preview").replaceChildren(...rows.map(([i,t])=>pair("/api/preview/"+i,t)));
+      reviewKey=key;
+    }
+  }catch(e){if(connected||initial)log(e.message);connected=false}
+  finally{polling=false;render()}
+}
+async function action(path,body={}){
+  pending=true;render();
+  try{await api("/api/"+path,body);await poll()}
+  catch(e){log(e.message);s.error=e.message}
+  finally{pending=false;render()}
+}
+$("start").onclick=()=>action("train/start",{datasets:[...selected]});
+$("prepare").onclick=()=>action("prepare/start",{datasets:[...selected]});
+$("stop").onclick=()=>action("train/stop");
+$("cancel").onclick=()=>action("prepare/stop");
+function renderData(){
+  $("list").replaceChildren(...datasets.map(d=>{
+    const el=document.createElement("div"),ico=document.createElement("div"),txt=document.createElement("div"),b=document.createElement("b"),i=document.createElement("span");
+    el.className="card ds"+(selected.has(d.id)?" sel":"");el.tabIndex=0;el.setAttribute("role","button");
+    el.setAttribute("aria-pressed",selected.has(d.id));
+    ico.className="ico";ico.innerHTML=document.querySelector('nav [data-p="data"] svg').outerHTML;
+    const name=d.id.split("/").pop().replace(/[-_]+/g," ");
+    b.textContent=name.charAt(0).toUpperCase()+name.slice(1);i.textContent=d.id;
+    txt.append(b,i);el.append(ico,txt);el.title=d.info||"";
+    el.onclick=()=>{if(s.job||pending)return;selected.has(d.id)?selected.delete(d.id):selected.add(d.id);renderData()};
+    el.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();el.click()}};
+    return el;
+  }));
+  $("picked").textContent=selected.size+" selected";render();
+}
+$("add").onclick=async()=>{
+  const id=$("newds").value.trim();
+  if(!id) return;
+  if(datasets.some(d=>d.id===id)){$("picked").textContent=id+" is already in the list";return}
+  try{
+    await api("/api/datasets",{id});
+    datasets.push({id,info:"Added by you"});selected.add(id);$("newds").value="";renderData();
+  }catch(e){$("picked").textContent=e.message}
+};
+$("newds").onkeydown=e=>{if(e.key==="Enter")$("add").click()};
+
+$("gen").onclick=async()=>{
+  const prompt=$("prompt").value.trim();
+  if(!prompt){$("msg").textContent="Type a prompt first.";return}
+  generating=true;render();$("msg").textContent="Generating…";
+  try{
+    const d=await api("/api/generate",{prompt,steps:+$("steps").value,cfg:+$("cfg").value,seed:+$("seed").value});
+    const c=$("out"),img=new Image();img.src=d.image;await img.decode();
+    c.width=img.naturalWidth;c.height=img.naturalHeight;c.getContext("2d").drawImage(img,0,0);
+    $("save").disabled=false;$("msg").textContent="Done.";
+  }catch(e){$("msg").textContent=e.message}
+  finally{generating=false;render()}
+};
+$("save").onclick=()=>{const a=document.createElement("a");a.download="sample.png";a.href=$("out").toDataURL();a.click()};
+function show(p){
+  document.querySelectorAll("section").forEach(e=>e.classList.toggle("on",e.id===p));
+  document.querySelectorAll("nav button").forEach(e=>e.classList.toggle("on",e.dataset.p===p));
+  if(p==="train") render();
+}
+document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>show(b.dataset.p));
+addEventListener("resize",render);
+
+poll();setInterval(poll,2000);
+</script>
+</body>
+</html>
