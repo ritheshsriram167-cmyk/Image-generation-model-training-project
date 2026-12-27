@@ -20,13 +20,16 @@ def config(profile: str = "full") -> dict:
             c[section].update(values)
     c["profile"] = profile
     d, t, n = c["data"], c["train"], c["network"]
+    if os.environ.get("LAB_TRAIN_STEPS"):
+        t["steps"] = int(os.environ["LAB_TRAIN_STEPS"])
+        t["warmup"] = min(t["warmup"], max(1, t["steps"] // 10))
     if not (0 <= d["near_bits"] <= 3 and d["size"] == n["latent"] * 8
             and n["latent"] % n["patch"] == 0 and n["width"] % n["heads"] == 0
             and n["width"] % 4 == 0 and n["text_dim"] == 512):
         raise ValueError("Check image size, model dimensions and near_bits in lab.yaml")
     if min(t[k] for k in ("batch", "accumulate", "save_every", "steps", "keep", "log_every", "gpus")) < 1:
         raise ValueError("Training counts must be positive")
-    if min(d[k] for k in ("shard", "caption_batch", "vae_batch", "tokens")) < 1:
+    if min(d[k] for k in ("shard", "caption_batch", "vae_batch", "tokens", "caption_beams", "caption_tokens")) < 1:
         raise ValueError("Preparation batch sizes must be positive")
     if (not 0 < t["validation_fraction"] < 1 or t["overfit"] < 0 or d["limit"] < 0
             or any(not 0 <= t[k] <= 1 for k in ("null_prob", "short_prob", "flip_prob", "ema"))
@@ -34,6 +37,8 @@ def config(profile: str = "full") -> dict:
         raise ValueError("Invalid split, image count, probability, learning rate or gradient clip")
     if not c["eval"]["prompts"] or min(c["eval"]["steps"], c["eval"]["validation_images"]) < 1:
         raise ValueError("Set evaluation prompts, sampling steps and validation count")
+    if t["text_cache_mb"] < 0 or t["warmup"] < 0 or d["max_ratio"] < 1:
+        raise ValueError("Check text cache, warmup and aspect ratio")
     return c
 
 
@@ -53,7 +58,8 @@ def workspace(c: dict, ids: list[str]) -> Path:
 def run_dir(c: dict, ids: list[str]) -> Path:
     t = c["train"]
     key = digest([workspace(c, ids).name, c["network"], c["profile"], t["seed"],
-                  t["overfit"], t["experiment"], t["init_weights"]])
+                  t["overfit"], t["experiment"], t["init_weights"], t["validation_fraction"],
+                  t["gpus"], t["accumulate"], t["batch"]])
     return temp(c) / "runs" / key
 
 
@@ -94,6 +100,7 @@ def setup(c: dict) -> None:
         os.environ.pop(key, None)
     os.environ.update(TOKENIZERS_PARALLELISM="false", USE_TF="0", USE_FLAX="0",
                       PYTHONUNBUFFERED="1", OMP_NUM_THREADS="2", HF_HUB_DISABLE_TELEMETRY="1")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if not os.getenv("HF_TOKEN") and not os.getenv("LAB_SECRETS_CHECKED"):
         os.environ["LAB_SECRETS_CHECKED"] = "1"
         try:

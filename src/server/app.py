@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import hmac
 import secrets
 import shutil
@@ -6,6 +7,7 @@ import subprocess
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
@@ -13,13 +15,24 @@ from pydantic import BaseModel, Field
 
 from src.core import ROOT, read, run_dir, temp, workspace, write
 from src.data.prepare import picture, status
+from src.data.catalog import Catalog, make_plan
 from src.data.sources import discover, source
 from src.server.jobs import start_job
 from src.train.storage import checkpoints
 
 
-class Selection(BaseModel):
+class Sources(BaseModel):
     datasets: list[str] = Field(min_length=1, max_length=100)
+
+
+class Selection(Sources):
+    selection: str = ""
+
+
+class Confirmation(Sources):
+    mode: Literal["count", "percent", "all"]
+    value: int = Field(ge=1, strict=True)
+    versions: dict[str, str]
 
 
 class Dataset(BaseModel):
@@ -36,7 +49,19 @@ class Prompt(BaseModel):
 class Jobs:
     def __init__(self, c: dict):
         self.c, self.root = c, temp(c)
+        self.confirmation = self.root / f"confirmed-{c['profile']}.json"
+        self.plan = read(self.confirmation)
         self.ids = read(self.root / "selection.json", [])
+        inputs = c["server"].get("inputs", [])
+        if (self.plan and self.plan["seed"] == c["data"]["sample_seed"]
+                and (not inputs or inputs == [r["id"] for r in self.plan["sources"]])):
+            self.ids = [row["id"] for row in self.plan["sources"]]
+            self.c["data"]["subset"] = self.plan
+        else:
+            self.plan = None
+            if inputs:
+                self.ids = inputs
+        self.confirming = False
         self.child, self.kind, self.error = None, None, None
         self.last_gpu, self.gpu = 0., None
         self.generating = False
@@ -59,11 +84,21 @@ class Jobs:
             folder = workspace(self.c, self.ids) if self.kind == "prepare" else self.run
             (folder / "stop").touch()
 
-    def begin(self, kind: str, ids: list[str]) -> None:
+    def require_idle(self) -> None:
         self.refresh()
-        if self.kind or self.generating:
+        if self.kind or self.generating or self.confirming:
             raise HTTPException(409, "Another job is active.")
-        if kind == "train" and (ids != self.ids or status(self.c, ids)["stage"] != "ready"):
+
+    def begin(self, kind: str, ids: list[str], selection: str, catalog: Catalog) -> None:
+        self.require_idle()
+        if not self.plan or ids != self.ids or selection != self.plan["id"]:
+            raise HTTPException(409, "Confirm this exact dataset selection first.")
+        try:
+            if self.plan["sources"] != catalog.selected(ids):
+                raise ValueError("Input metadata changed. Confirm the selection again.")
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+        if kind == "train" and status(self.c, ids)["stage"] != "ready":
             raise HTTPException(409, "Prepare the selected datasets first.")
         self.child = start_job(self.c, ids, kind)
         self.ids, self.kind, self.error = ids, kind, None
@@ -95,12 +130,19 @@ class Jobs:
 
 
 def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
+    c = copy.deepcopy(c)
     jobs = Jobs(c)
     root = jobs.root
     inputs = Path(c["paths"]["input"])
+    catalog = Catalog(c)
+    presets = c["server"].get("inputs", [])
+
+    def names():
+        return sorted(set(discover(inputs) + presets + read(root / "added.json", []) + jobs.ids))
 
     @asynccontextmanager
     async def lifespan(app):
+        catalog.schedule(names())
         yield
         jobs.stop()
         if jobs.child:
@@ -113,7 +155,7 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
         key = request.query_params.get("token", "")
         if request.url.path == "/" and hmac.compare_digest(key.encode(), token.encode()):
             response = RedirectResponse("/", status_code=303)
-            response.set_cookie("lab", token, httponly=True, secure=secure, samesite="strict")
+            response.set_cookie("lab", token, httponly=True, secure=secure, samesite="lax")
         elif not hmac.compare_digest(request.cookies.get("lab", "").encode(), token.encode()):
             return JSONResponse({"detail": "Use the private notebook link."}, 401)
         elif request.method == "POST" and not request.headers.get("content-type", "").startswith("application/json"):
@@ -139,24 +181,49 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
 
     @app.get("/api/datasets")
     async def datasets():
-        return [dict(id=i, info="Kaggle" if i.startswith("/") else "Hugging Face")
-                for i in sorted(set(discover(inputs) + read(root / "added.json", [])))]
+        return catalog.schedule(names())
+
+    @app.post("/api/datasets/refresh")
+    async def refresh():
+        jobs.require_idle()
+        return catalog.schedule(names(), refresh=True)
 
     @app.post("/api/datasets")
     async def add(body: Dataset):
+        jobs.require_idle()
         ids = checked([body.id])
         file = root / "added.json"
         write(file, sorted(set(read(file, []) + ids)))
+        catalog.schedule(ids)
         return {"ok": True}
+
+    @app.post("/api/datasets/confirm")
+    async def confirm(body: Confirmation):
+        jobs.require_idle()
+        ids = checked(body.datasets)
+        jobs.confirming = True
+        try:
+            rows = catalog.selected(ids)
+            if body.versions != {r["id"]: r["version"] for r in rows}:
+                raise HTTPException(409, "The scan changed. Check the totals and confirm again.")
+            plan = await asyncio.to_thread(make_plan, c, rows, body.mode, body.value)
+            write(jobs.confirmation, plan)
+            jobs.ids, jobs.plan, jobs.error = ids, plan, None
+            c["data"]["subset"] = plan
+            return plan
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        finally:
+            jobs.confirming = False
 
     @app.post("/api/prepare/start")
     async def prepare(body: Selection):
-        jobs.begin("prepare", checked(body.datasets))
+        jobs.begin("prepare", checked(body.datasets), body.selection, catalog)
         return {"ok": True}
 
     @app.post("/api/train/start")
     async def train(body: Selection):
-        jobs.begin("train", checked(body.datasets))
+        jobs.begin("train", checked(body.datasets), body.selection, catalog)
         return {"ok": True}
 
     @app.post("/api/prepare/stop")
@@ -178,14 +245,17 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
         log, offset = jobs.logs(cursor)
         files = checkpoints(run)
         sample_file = run / "samples.json"
-        tag = str(sample_file.stat().st_mtime_ns) if sample_file.exists() else ""
+        tag = f"{run.name}-{sample_file.stat().st_mtime_ns}" if sample_file.exists() else ""
         sample = read(sample_file, {}) if tag and tag != seen else {}
         return dict(running=jobs.kind == "train", job=jobs.kind, error=jobs.error, prep=prep,
+                    plan=jobs.plan, presets=presets, limit=c["data"]["limit"], overfit=c["train"]["overfit"],
+                    validation_fraction=c["train"]["validation_fraction"], seed=c["data"]["sample_seed"],
+                    memory=stats.get("memory"), throughput=stats.get("throughput"),
                     total=c["train"]["steps"], step=stats.get("step", 0), loss=stats.get("loss"),
                     clip=stats.get("clip"), val=stats.get("val"), kid=stats.get("kid"),
                     eta=stats.get("eta") if jobs.kind == "train" else None, gpu=jobs.usage(),
                     logs=log, cursor=offset, checkpoint=files[0].stem if files else None,
-                    history=read(run / "history.json", []), seen=tag, samples=sample.get("samples"),
+                    history=read(run / "history.json", [])[-1000:], seen=tag, samples=sample.get("samples"),
                     prompts=sample.get("prompts"), profile=c["profile"],
                     free=round(shutil.disk_usage(root).free/2**30, 1))
 
@@ -204,7 +274,7 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
     async def generate(body: Prompt):
         jobs.refresh()
         run = jobs.run
-        if jobs.generating or jobs.kind in ("prepare", "generate") or not checkpoints(run):
+        if jobs.confirming or jobs.generating or jobs.kind in ("prepare", "generate") or not checkpoints(run):
             raise HTTPException(409, "Wait for an available checkpoint.")
         jobs.generating = True
         key = secrets.token_hex(12)

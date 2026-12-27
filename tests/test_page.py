@@ -17,10 +17,18 @@ def test_page(tmp_path):
     page = (ROOT / "web/index.html").read_text(encoding="utf8")
     fixture = """
     <script>
-    let response={prep:{stage:"captioning",done:2,total:5,datasets:["one"]},
-      step:0,total:10,logs:[],history:[],profile:"smoke"};
-    window.fetch=async url=>({ok:true,json:async()=>url.includes("status")?response:
-        url.includes("datasets")?[{id:"one"},{id:"two"}]:[]});
+    const rows=[{id:"one",images:100000,bytes:1048576,state:"ready",version:"v1"},
+                {id:"two",images:100,bytes:1024,state:"ready",version:"v2"}];
+    let response={prep:{stage:"not_started",done:0,total:0,datasets:[]},presets:["one"],
+      step:0,total:10,logs:[],history:[],profile:"full",seed:42};
+    window.fetch=async (url,opts)=>{
+      if(url.includes("confirm")){
+        const b=JSON.parse(opts.body);
+        response.plan={...b,id:"sample",sources:[rows[0]],count:10000,bytes:105000};
+        response.prep.datasets=b.datasets;
+      }
+      return {ok:true,json:async()=>url.includes("status")?response:url.includes("datasets")?rows:[]};
+    };
     </script>
     """
     checks = """
@@ -28,10 +36,24 @@ def test_page(tmp_path):
     setTimeout(async()=>{
       function check(b){if(!b)throw Error("page assertion failed")}
       check(document.querySelectorAll(".ds").length===2);
+      check($("totalImages").textContent==="100,000" && $("totalBytes").textContent==="1 MiB");
+      check($("prepare").disabled && !$("confirm").disabled);
+      document.querySelector('[data-percent="20"]').click();
+      check($("subsetImages").textContent==="20,000");
+      document.querySelector('[data-percent="10"]').click();
+      check($("subsetImages").textContent==="10,000");
+      await $("confirm").onclick();
+      check(!$("prepare").disabled && $("start").disabled);
+      response.prep={stage:"captioning",done:2,total:5,datasets:["one"]};await poll();
       check($("start").disabled && testNav.disabled);
       check($("reason").textContent.includes("2 of 5"));
       response.prep.stage="ready";await poll();
       check(!$("start").disabled && testNav.disabled);
+      $("selectionMode").value="count";$("selectionMode").onchange();
+      $("amount").value="10000";$("amount").oninput();
+      check($("start").disabled && $("prepare").disabled && !$("confirm").disabled);
+      await $("confirm").onclick();
+      check(!$("start").disabled);
       document.querySelectorAll(".ds")[1].click();
       check($("start").disabled);
       response.checkpoint="step-1";await poll();

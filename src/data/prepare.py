@@ -9,6 +9,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from src.core import check_space, digest, read, workspace, write
+from src.data.catalog import selected_records
 from src.data.encoding import Captioner, Encoder, caption_ok
 from src.data.sources import Dedup, clean, fingerprint, records
 
@@ -48,6 +49,10 @@ def status(c: dict, ids: list[str]) -> dict:
                 and all((folder / f).is_file() and (folder / f).stat().st_size == size
                         for f, size in m["shards"].items())):
             state.update(stage="failed", error="Incomplete cache. Prepare again to repair.")
+        elif "counts" in state:
+            count = m["kept"]
+            training = c["train"]["overfit"] or count - max(1, round(count * c["train"]["validation_fraction"]))
+            state["counts"].update(train=training, validation=count-training)
     return state
 
 
@@ -63,18 +68,24 @@ def index(db: sqlite3.Connection, c: dict, p: Progress) -> int:
         return row[0]
     n = 0
     p.update("loading", 0)
-    for name in p.state["datasets"]:
-        for file, member in records(name, Path(c["paths"]["input"]), p.folder / digest(name), d):
-            n += 1
-            db.execute("INSERT OR IGNORE INTO items(id,path,member) VALUES(?,?,?)", (n, file, member))
-            if n % 256 == 0:
-                db.commit()
-                check_space(c)
-                p.update("loading", n)
-            if n == d["limit"]:
-                break
-        if n == d["limit"]:
+    subset = d.get("subset")
+    target = subset["count"] if subset else d["limit"]
+    if subset:
+        stream = selected_records(c, p.folder)
+    else:
+        stream = (item for name in p.state["datasets"]
+                  for item in records(name, Path(c["paths"]["input"]), p.folder / digest(name), d))
+    for file, member in stream:
+        n += 1
+        db.execute("INSERT OR IGNORE INTO items(id,path,member) VALUES(?,?,?)", (n, file, member))
+        if n % 256 == 0:
+            db.commit()
+            check_space(c)
+            p.update("loading", n, target)
+        if n == target:
             break
+    if subset and n != target:
+        raise ValueError("Selection changed. Scan and confirm again.")
     if not n:
         raise ValueError("No supported images found in the selection.")
     db.execute("INSERT INTO finished VALUES(?)", (n,))
@@ -136,6 +147,7 @@ def captioning(db: sqlite3.Connection, c: dict, p: Progress) -> None:
         db.commit()
         done += len(group)
         p.update("captioning", done, total)
+    print("Captions recovered by retry:", getattr(model, "recovered", 0), flush=True)
 
 
 def valid(file: Path, n: int, c: dict) -> bool:
@@ -146,6 +158,9 @@ def valid(file: Path, n: int, c: dict) -> bool:
         s = c["network"]["latent"]
         return (x["latent"].shape == (n, 4, s, s) and x["flip"].shape == (n,)
                 and x["ids"].shape == x["short"].shape == (n, c["data"]["tokens"])
+                and x["latent"].dtype == torch.float16 and x["flip"].dtype == torch.bool
+                and all(x[k].dtype == torch.int32 and x[k].min() >= 0 and x[k].max() < 32128
+                        for k in ("ids", "short"))
                 and bool(torch.isfinite(x["latent"]).all()))
     except Exception:
         return False
@@ -180,7 +195,9 @@ def encoding(db: sqlite3.Connection, c: dict, p: Progress, n: int) -> None:
         shards[file.name] = file.stat().st_size
         encoded += len(group)
         p.update("encoding", encoded, count)
+    training = c["train"]["overfit"] or count - max(1, round(count * c["train"]["validation_fraction"]))
     manifest = dict(datasets=p.state["datasets"], loaded=n, kept=count, rejected=n-count,
+                    train=training, validation=count-training,
                     reasons=rejects, captioned=count, encoded=encoded, shards=shards,
                     fingerprint=digest(rows))
     write(p.folder / "manifest.json", manifest)

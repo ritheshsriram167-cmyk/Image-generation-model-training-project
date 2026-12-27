@@ -24,7 +24,10 @@ def preflight(c: dict) -> None:
 
 
 def worker(c: dict, action: str) -> None:
-    ids = read(temp(c) / "selection.json")
+    job = read(temp(c) / "worker-selection.json")
+    ids = job["ids"]
+    if job.get("subset"):
+        c["data"]["subset"] = job["subset"]
     if action == "prepare":
         from src.data.prepare import prepare
         prepare(c, ids)
@@ -81,6 +84,9 @@ def main() -> None:
             return
         if a.command == "ui":
             from src.server.serve import serve
+            for name in a.dataset:
+                source(name, root)
+            c["server"]["inputs"] = sorted(set(a.dataset))
             serve(c, a.tunnel)
         elif a.command == "sample":
             if not a.weights or not a.prompt:

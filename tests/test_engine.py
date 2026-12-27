@@ -94,7 +94,7 @@ def worker(rank, c, ids, url):
 
 def test_two_process(lab, tmp_path):
     c, ids = lab
-    c["train"].update(steps=3, accumulate=2, batch=1)
+    c["train"].update(steps=3, accumulate=2, batch=1, optimizer_cpu=True)
     prepare(c, ids)
     mp.spawn(worker, args=(c, ids, (tmp_path / "rendezvous").as_uri()), nprocs=2)
     assert read(run_dir(c, ids) / "stats.json")["step"] == 3

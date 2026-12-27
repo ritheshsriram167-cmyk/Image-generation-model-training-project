@@ -1,6 +1,8 @@
 import io
+import os
 import re
 import zipfile
+import zlib
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterator
@@ -35,39 +37,65 @@ def source(name: str, root: Path) -> Path | None:
     return path
 
 
-def records(name: str, root: Path, scratch: Path, d: dict) -> Iterator[tuple[str, int]]:
-    path = source(name, root)
-    if path is None:
-        from datasets import Image as HFImage, load_dataset
-        ds = load_dataset(name, split=d["hf_split"])
-        key = d["hf_column"]
-        if key not in ds.column_names:
-            raise ValueError(f"{name} needs data.hf_column set to an image column: {ds.column_names}")
-        ds = ds.select_columns([key]).cast_column(key, HFImage(decode=False))
-        scratch.mkdir(exist_ok=True, parents=True)
-        for i, row in enumerate(ds):
-            value = row[key] or {}
-            if value.get("bytes") is not None:
-                f = scratch / str(i)
-                if not f.exists():
-                    partial = f.with_suffix(".part")
-                    partial.write_bytes(value["bytes"])
-                    partial.replace(f)
-                yield str(f), -1
-            else:
-                yield value.get("path") or "", -1
+def hf_images(name: str, d: dict):
+    from datasets import Image as HFImage, load_dataset
+    ds = load_dataset(name, split=d["hf_split"])
+    key = d["hf_column"]
+    if key not in ds.column_names:
+        raise ValueError(f"{name} needs data.hf_column set to an image column: {ds.column_names}")
+    return ds.select_columns([key]).cast_column(key, HFImage(decode=False))
+
+
+def image_files(path: Path) -> Iterator[Path]:
+    """Bound memory to one directory at a time. Never follow nested symlinks."""
+    if path.is_file():
+        yield path
         return
-    files = sorted(path.rglob("*")) if path.is_dir() else [path]
-    for f in files:
-        if not f.is_file() or not f.resolve().is_relative_to(root.resolve()):
+    def fail(error):
+        raise error
+    for folder, dirs, files in os.walk(path, onerror=fail):
+        dirs.sort()
+        for name in sorted(files):
+            f = Path(folder) / name
+            if f.suffix.lower() in EXT | {".zip"} and not f.is_symlink() and f.is_file():
+                yield f
+
+
+def inventory(path: Path) -> Iterator[tuple[str, int, int, str]]:
+    for f in image_files(path):
+        stat = f.stat()
+        if f.suffix.lower() != ".zip":
+            yield str(f), -1, stat.st_size, str(stat.st_mtime_ns)
             continue
-        if f.suffix.lower() in EXT:
-            yield str(f), -1
-        elif f.suffix.lower() == ".zip":
+        try:
             with zipfile.ZipFile(f) as archive:
                 for i, info in enumerate(archive.infolist()):
                     if not info.is_dir() and Path(info.filename).suffix.lower() in EXT:
-                        yield str(f), i
+                        yield str(f), i, info.file_size, f"{info.CRC}/{info.filename}"
+        except zipfile.BadZipFile as e:
+            raise ValueError(f"Unreadable archive {f}. Select a valid folder or ZIP.") from e
+
+
+def hf_record(value: dict, scratch: Path, i: int) -> str:
+    if value.get("bytes") is not None:
+        scratch.mkdir(exist_ok=True, parents=True)
+        f = scratch / str(i)
+        if not f.exists():
+            partial = f.with_suffix(".part")
+            partial.write_bytes(value["bytes"])
+            partial.replace(f)
+        return str(f)
+    return value.get("path") or ""
+
+
+def records(name: str, root: Path, scratch: Path, d: dict) -> Iterator[tuple[str, int]]:
+    path = source(name, root)
+    if path is None:
+        for i, row in enumerate(hf_images(name, d)):
+            yield hf_record(row[d["hf_column"]] or {}, scratch, i), -1
+    else:
+        for file, member, _, _ in inventory(path):
+            yield file, member
 
 
 @lru_cache(maxsize=2)
@@ -98,7 +126,8 @@ def clean(file: str, member: int, d: dict) -> Image.Image | str:
                 return "aspect"
             return ImageOps.fit(ImageOps.exif_transpose(im).convert("RGB"),
                                 (d["size"],) * 2, method=Image.Resampling.LANCZOS)
-    except (OSError, ValueError, SyntaxError, zipfile.BadZipFile, Image.DecompressionBombError):
+    except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError,
+            NotImplementedError, zipfile.BadZipFile, Image.DecompressionBombError):
         return "corrupt"
 
 

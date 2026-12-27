@@ -9,6 +9,8 @@ from src.core import ROOT, run_dir, temp, workspace, write
 def start_job(c: dict, ids: list[str], action: str, background: bool = True) -> subprocess.Popen:
     job = temp(c) / "selection.json"
     write(job, ids)
+    # Both torchrun workers must see exactly the confirmed input snapshot.
+    write(temp(c) / "worker-selection.json", dict(ids=ids, subset=c["data"].get("subset")))
     run = run_dir(c, ids)
     run.mkdir(parents=True, exist_ok=True)
     folder = workspace(c, ids) if action == "prepare" else run

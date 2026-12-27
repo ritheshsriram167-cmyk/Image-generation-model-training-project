@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 
@@ -18,15 +19,41 @@ class Text:
         self.encoder = T5EncoderModel.from_pretrained(name, use_safetensors=True)
         self.encoder.eval().requires_grad_(False).to("cpu" if c["train"]["text_cpu"] else device)
         self.empty = self.ids([""])[0]
+        self.capacity = c["train"]["text_cache_mb"] * 2**20 if c["train"]["text_cpu"] else 0
+        self.used = 0
+        self.cache = OrderedDict()
 
     def ids(self, texts: list[str]) -> torch.Tensor:
         return tokenize(self.tok, texts, self.length)
 
     @torch.no_grad()
     def __call__(self, ids: torch.Tensor) -> tuple:
-        ids = ids.long().to(self.encoder.device)
+        # T5 uses right padding. Keep EOS for the empty CFG sequence.
+        lengths = ids.ne(self.tok.pad_token_id).sum(1).clamp_min(1)
+        ids = ids[:, :int(lengths.max())].long().to(self.encoder.device)
         mask = ids.ne(self.tok.pad_token_id)
-        hidden = self.encoder(input_ids=ids, attention_mask=mask).last_hidden_state
+        if not self.capacity:
+            hidden = self.encoder(input_ids=ids, attention_mask=mask).last_hidden_state
+            return hidden.to(self.device), mask.to(self.device)
+        keys = [row[:int(n)].numpy().tobytes() for row, n in zip(ids, lengths)]
+        values = {}
+        missing = {}
+        for i, key in enumerate(keys):
+            if key in self.cache:
+                self.cache.move_to_end(key)
+                values[key] = self.cache[key]
+            else:
+                missing[key] = i
+        if missing:
+            idx = list(missing.values())
+            h = self.encoder(input_ids=ids[idx], attention_mask=mask[idx]).last_hidden_state
+            for key, row, i in zip(missing, h, idx):
+                value = row[:int(lengths[i])].clone()
+                values[key] = self.cache[key] = value
+                self.used += value.nbytes
+                while self.used > self.capacity:
+                    self.used -= self.cache.popitem(last=False)[1].nbytes
+        hidden = torch.nn.utils.rnn.pad_sequence([values[k] for k in keys], batch_first=True)
         return hidden.to(self.device), mask.to(self.device)
 
 

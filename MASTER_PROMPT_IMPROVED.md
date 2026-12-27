@@ -18,6 +18,12 @@ Build a GitHub-ready, Kaggle-only training application. The operator supplies un
 
 ## Operator experience
 
+Supply an importable one-cell Kaggle web launcher. The cell clones the GitHub project to scratch, accepts optional preselected paths, checks the environment and opens an authenticated temporary web tunnel. Display its private URL after registration. Do not start training or captioning when launching the webpage.
+
+On the Datasets page, scan mounted image folders and ZIP directories in the background. Report source counts and bytes, selected totals, and the size of the proposed subset. Support a refresh, manual input paths, whole percentages, absolute counts such as 10,000 and an all-images option. Sample uniformly without replacement using a repeatable seed. Require separate confirmation and preparation actions. Bind both workers, caches, checkpoints and readiness checks to the same confirmed subset. Report how many images survive cleaning and how many remain for training after the validation split. Reject stale or overlapping selections.
+
+Retry invalid captions once. Reduce caption and VAE batches on GPU memory errors. Include optional CPU AdamW, CPU T5 with bounded caching, staged EMA transfers, real memory readings and throughput. Verify optimizer equivalence and recovery, profile settings, input selection and frontend controls with offline tests. Record any untested GPU or network paths.
+
 Retain the Training, Datasets and Test Model pages and API field names. Show counts, stage progress, time estimates where measurable, free space, resource use, sample pairs, metrics and logs. Enforce readiness on both client and server. Invalidate the start button when selection changes. Serialize GPU jobs, queue live requests at update boundaries and allow testing after a stop. Bind to loopback by default and offer an explicit authenticated temporary tunnel. Avoid demo data in live views.
 
 ## Acceptance

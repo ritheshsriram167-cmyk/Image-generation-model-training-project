@@ -7,6 +7,7 @@ from src.model.flow import integrate, objective
 
 def test_network():
     torch.set_num_threads(2)
+    torch.manual_seed(42)
     with torch.device("meta"):
         n = sum(p.numel() for p in DiT(**config()["network"]).parameters())
     print(n)

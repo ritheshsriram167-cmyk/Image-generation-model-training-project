@@ -14,10 +14,13 @@ data:
   max_pixels: 40000000
   near_bits: 3
   limit: 0
+  sample_seed: 42
   shard: 256
   caption_batch: 4
   vae_batch: 8
   caption_tokens: 120
+  caption_beams: 3
+  retry_captions: true
   tokens: 77
   hf_split: train
   hf_column: image
@@ -44,6 +47,8 @@ train:
   ema: 0.999
   ema_cpu: true
   text_cpu: false
+  text_cache_mb: 128
+  optimizer_cpu: false
   null_prob: 0.10
   short_prob: 0.25
   flip_prob: 0.5
@@ -81,5 +86,5 @@ profiles:
     train: {overfit: 100, steps: 3000, warmup: 100, null_prob: 0.0, short_prob: 0.0, flip_prob: 0.0, save_every: 250}
     eval: {kid_every: 0}
   lean:
-    train: {batch: 4, accumulate: 8, text_cpu: true}
+    train: {batch: 4, accumulate: 8, text_cpu: true, optimizer_cpu: true}
     data: {caption_batch: 1, vae_batch: 2}

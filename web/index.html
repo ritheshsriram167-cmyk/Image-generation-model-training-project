@@ -65,6 +65,33 @@ figcaption{font-size:13px;margin-top:8px;overflow-wrap:anywhere}
 progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px 0}
 .ds>div{min-width:0}
 #stages span{font-size:13px;color:var(--dim)}
+#list{grid-template-columns:repeat(auto-fit,minmax(min(100%,285px),1fr));max-height:350px;overflow:auto;padding:2px}
+#list .ds strong{display:block;margin-top:5px;font-weight:600;color:var(--blue)}
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:12px 0}
+.controls .btn{padding:9px 14px}
+.controls input,.controls select{margin:0;max-width:165px;font:inherit;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--text)}
+.controls #newds{max-width:none;flex:1;min-width:175px}
+#portion .btn[aria-pressed=true]{background:var(--blue);color:white}
+#selectionText,#scanNote{color:var(--dim);overflow-wrap:anywhere}
+#selectionText.confirmed{color:#126047;font-weight:600}
+#selectionBar{height:7px;background:#c8e1fa;overflow:hidden;border-radius:8px;margin:14px 0}
+#selectionBar i{display:block;height:100%;background:var(--blue)}
+.sectionTitle{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+#error:empty,#counts:empty{display:none}
+#data .stat b{font-size:23px}
+#list .ds[aria-disabled=true]{cursor:default}
+#data details summary{cursor:pointer;color:var(--blue);font-weight:600}
+@media(max-width:550px){
+  #data .stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  #data .stat{padding:12px}
+  #data .stat b{font-size:19px;overflow-wrap:anywhere}
+  #data .stat small{min-height:38px}
+  #portion select,#portion input{flex:1;min-width:95px}
+  #portion #confirm{width:100%}
+  #prepare{margin-bottom:5px}
+  nav button{gap:5px;font-size:13px}
+}
+.compact{margin-bottom:14px}
 </style>
 </head>
 <body>
@@ -91,6 +118,8 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
     <div class="card stat"><small>KID</small><b id="kid">–</b></div>
     <div class="card stat"><small>Time left</small><b id="eta">–</b></div>
     <div class="card stat"><small>GPU 0 / GPU 1</small><b id="gpu">– / –</b></div>
+    <div class="card stat"><small>Peak GPU memory (GiB)</small><b id="memory">–</b></div>
+    <div class="card stat"><small>Images per second</small><b id="speed">–</b></div>
   </div>
   <div class="grid two">
     <div class="card"><small>Training loss</small><canvas class="chart" id="c1"></canvas></div>
@@ -101,18 +130,42 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
 </section>
 
 <section id="data">
-  <div class="top"><div><h2>Datasets</h2><span class="badge" id="picked">0 selected</span></div></div>
-  <div class="grid"><div class="card">
-    <div class="top"><div><h3 id="prepTitle">Prepare selected images</h3><span class="badge" id="space"></span></div>
-    <div><button class="btn" id="prepare" disabled>Prepare dataset</button> <button class="btn ghost" id="cancel" disabled>Stop</button></div></div>
-    <div class="grid two" id="stages"></div><p id="counts"></p><p id="error" role="alert"></p>
-  </div></div>
-  <div class="grid stats" id="list"></div>
-  <div class="card">
-    <small>Add a mounted folder, ZIP path or Hugging Face dataset ID</small>
-    <input id="newds" placeholder="/kaggle/input/… or owner/dataset">
-    <button class="btn" id="add">Add dataset</button>
+  <div class="top"><div><h2>Datasets</h2><span class="badge" id="picked">Scanning inputs…</span><span class="badge" id="space"></span></div>
+    <button id="refresh" class="btn ghost" disabled>Rescan inputs</button></div>
+  <div class="grid stats">
+    <div class="card stat"><small>Images in selected sources</small><b id="totalImages">–</b></div>
+    <div class="card stat"><small>Total image size</small><b id="totalBytes">–</b></div>
+    <div class="card stat"><small>Images to prepare</small><b id="subsetImages">–</b></div>
+    <div class="card stat"><small>Selected image size</small><b id="subsetBytes">–</b></div>
   </div>
+  <div class="sectionTitle"><h3>1. Choose sources</h3><span id="scanNote" role="status"></span></div>
+  <div class="grid" id="list"></div>
+  <details class="card compact" id="manual">
+    <summary>Add a mounted folder, ZIP or Hugging Face dataset</summary>
+    <div class="controls"><input id="newds" aria-label="Input path or dataset ID" placeholder="/kaggle/input/… or owner/dataset">
+      <button class="btn" id="add">Add and scan</button></div>
+    <small>Adding a Hugging Face ID loads its split into temporary storage to measure the images.</small>
+  </details>
+  <div class="card compact">
+    <div class="sectionTitle"><h3>2. Choose how many images to use</h3><span class="badge" id="seedNote"></span></div>
+    <div class="controls" id="portion">
+      <select id="selectionMode" aria-label="Selection method"><option value="count">Image count</option><option value="percent">Percentage</option><option value="all">All images</option></select>
+      <input id="amount" type="number" aria-label="Number of images or percent" value="10000" min="1" step="1">
+      <button class="btn ghost" data-percent="10">10%</button><button class="btn ghost" data-percent="20">20%</button>
+      <button class="btn ghost" data-percent="50">50%</button><button class="btn ghost" data-percent="100">All</button>
+      <button class="btn" id="confirm" disabled>Confirm selection</button>
+    </div>
+    <div id="selectionBar"><i></i></div>
+    <p id="selectionText" role="status"></p>
+  </div>
+  <p id="error" role="alert"></p>
+  <div class="grid"><div class="card">
+    <div class="sectionTitle"><h3 id="prepTitle">3. Prepare selected images</h3>
+    <div><button class="btn" id="prepare" disabled>Start captioning &amp; encoding</button> <button class="btn ghost" id="cancel" disabled>Stop</button></div></div>
+    <small id="profileNote"></small>
+    <div class="grid two" id="stages"></div><p id="counts"></p>
+    <button class="btn ghost" id="goTrain" hidden>Continue to training →</button>
+  </div></div>
   <div id="review" hidden><h3>Caption review</h3><div class="grid stats" id="preview"></div></div>
 </section>
 
@@ -139,11 +192,12 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
 /* BACKEND CONTRACT
    GET  /api/status   -> {running,step,total,loss,clip,eta,gpu:[n,n],logs:[new lines],checkpoint,
                           samples:["data:image/png;base64,..."]}   (clip, samples may be null)
-   POST /api/prepare/start {datasets:[id]}
+   POST /api/datasets/confirm {datasets:[id],mode,value,versions}
+   POST /api/prepare/start {datasets:[id],selection}
    POST /api/prepare/stop
    GET  /api/datasets -> [{id,info}]
    POST /api/datasets        {id}
-   POST /api/train/start     {datasets:[id]}
+   POST /api/train/start     {datasets:[id],selection}
    POST /api/train/stop
    POST /api/generate        {prompt,steps,cfg,seed} -> {image:"data:image/png;base64,..."}
 */
@@ -152,6 +206,48 @@ let s={prep:{datasets:[],stage:"not_started",done:0,total:0},total:0,step:0},dat
 let polling=false,connected=false,initial=true,generating=false,reviewKey="",sampleRun="",pending=false;
 const selected=new Set(), stages=["loading","cleaning","captioning","encoding"];
 const testNav=document.querySelector('nav [data-p="test"]');
+let dirty=false,notice="",preset=true;
+const fmt=n=>n.toLocaleString("en-US");
+function bytes(n){
+  const unit=Math.min(4,Math.floor(Math.log(Math.max(n,1))/Math.log(1024)));
+  return (n/1024**unit).toLocaleString("en-US",{maximumFractionDigits:2})+" "+["B","KiB","MiB","GiB","TiB"][unit];
+}
+function selection(){
+  const rows=datasets.filter(d=>selected.has(d.id));
+  const ready=rows.length>0&&rows.length===selected.size&&rows.every(d=>d.state==="ready"&&d.images>0);
+  const total=rows.reduce((n,d)=>n+d.images,0),size=rows.reduce((n,d)=>n+d.bytes,0);
+  const mode=$("selectionMode").value,value=mode==="all"?100:+$("amount").value;
+  const count=mode==="count"?value:Math.floor(total*value/100);
+  const min=Math.max(2,(s.overfit||0)+1);
+  const valid=ready&&Number.isSafeInteger(value)&&value>0&&count>=min&&count<=total&&(mode!=="percent"||value<=100);
+  const versions=Object.fromEntries(rows.map(r=>[r.id,r.version]));
+  const same=valid&&!dirty&&s.plan?.mode===mode&&s.plan.value===value&&s.plan.sources.length===rows.length&&
+    s.plan.sources.every(r=>versions[r.id]===r.version);
+  return {rows,total,size,count,min,mode,value,valid,versions,same,ready};
+}
+function renderSelection(busy){
+  const x=selection(),scanning=datasets.some(d=>d.state==="scanning");
+  $("totalImages").textContent=x.ready?fmt(x.total):"–";
+  $("totalBytes").textContent=x.ready?bytes(x.size):"–";
+  $("subsetImages").textContent=x.valid?fmt(x.count):"–";
+  $("subsetBytes").textContent=x.same?bytes(s.plan.bytes):x.valid?(x.count===x.total?"":"≈ ")+bytes(x.size*x.count/x.total):"–";
+  $("selectionBar").firstChild.style.width=(x.valid?100*x.count/x.total:0)+"%";
+  $("selectionText").classList.toggle("confirmed",!!x.same);
+  $("selectionText").textContent=!x.rows.length?"Select one or more sources above.":!x.ready?"Wait for scanning to finish and deselect failed or empty inputs.":
+    !x.valid?"Enter a whole percentage from 1 to 100 or a count between "+fmt(x.min)+" and "+fmt(x.total)+" images.":
+    (x.same?"Confirmed · ":"")+fmt(x.count)+" of "+fmt(x.total)+" images. Cleaning and the validation split reduce the final training count.";
+  $("seedNote").textContent=s.seed!=null?"Random sample · seed "+s.seed:"";
+  $("scanNote").textContent=scanning?"Scanning image files…":datasets.length?"ZIP sizes use uncompressed image bytes.":"No inputs found. Add a path below.";
+  $("picked").textContent=selected.size+" of "+datasets.length+" sources selected";
+  $("confirm").disabled=busy||!x.valid||!!x.same;
+  $("refresh").disabled=busy||scanning;
+  $("amount").hidden=x.mode==="all";
+  $("amount").max=x.mode==="percent"?100:x.total;
+  for(const el of document.querySelectorAll("#portion select,#portion input,[data-percent],#newds"))el.disabled=busy;
+  for(const el of document.querySelectorAll("[data-percent]"))el.setAttribute("aria-pressed",x.mode!=="count"&& +el.dataset.percent===x.value);
+  for(const el of document.querySelectorAll(".ds"))el.setAttribute("aria-disabled",busy);
+  return x.same;
+}
 function node(tag,text){
   const el=document.createElement(tag);el.textContent=text;return el;
 }
@@ -183,23 +279,23 @@ function draw(id,data,a){
   const e=p[p.length-1];x.fillStyle=a;x.beginPath();x.arc(e[0],e[1],3.5,0,7);x.fill();
 }
 
-function match(){
-  return selected.size>0 && selected.size===s.prep.datasets.length && s.prep.datasets.every(id=>selected.has(id));
-}
 function format(n){return Number.isFinite(n)?n.toFixed(4):"–"}
 function render(){
-  const p=s.prep,same=match(),ready=same && p.stage==="ready",busy=!!s.job||pending||generating;
+  const p=s.prep,busy=!!s.job||pending||generating||!connected,same=renderSelection(busy),ready=same && p.stage==="ready";
   const count=p.done.toLocaleString()+(p.total?" of "+p.total.toLocaleString():"");
   const title=!same?"Prepare selected images":ready?"Dataset ready":p.stage==="not_started"?"Prepare selected images":
     p.stage==="failed"?"Preparation interrupted":p.stage[0].toUpperCase()+p.stage.slice(1)+" · "+count;
   $("reason").textContent=!connected?"Waiting for the backend":s.error||(!selected.size?"Choose images on the Datasets page.":
     !same?"Prepare this selection on the Datasets page.":p.error||title);
   $("mode").textContent=connected?"Kaggle · "+s.profile:"Disconnected";
-  $("prepTitle").textContent=title;
+  $("prepTitle").textContent="3. "+title;
   $("space").textContent=s.free!=null?s.free+" GiB free in temporary storage":"";
+  $("profileNote").textContent=s.profile?s.profile+" profile · "+fmt(s.total)+" training steps · "+
+    (s.overfit?"100 training examples, remaining accepted images held out":(s.validation_fraction*100).toFixed(0)+"% reserved for validation"):"";
   $("start").disabled=!connected||busy||!ready||s.step>=s.total;
   $("stop").disabled=!s.running||pending;
-  $("prepare").disabled=!connected||busy||!selected.size;
+  $("prepare").disabled=busy||!same||ready;
+  $("goTrain").hidden=!ready;
   $("cancel").disabled=s.job!=="prepare"||pending;
   $("add").disabled=busy||!connected;
   $("step").textContent=s.step+" / "+s.total;
@@ -207,15 +303,17 @@ function render(){
   for(const k of ["loss","val","kid","clip"]) $(k).textContent=format(s[k]);
   $("eta").textContent=s.eta||"–";
   $("gpu").textContent=s.gpu?s.gpu.join("% / ")+"%":"– / –";
+  $("memory").textContent=s.memory?.join(" / ")||"–";
+  $("speed").textContent=s.throughput!=null?s.throughput.toFixed(2):"–";
   $("state").textContent=s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
     s.error?"Stopped":s.step&&s.step>=s.total?"Finished":s.step?"Stopped":"Idle";
   $("state").classList.toggle("run",s.running);
   $("ckpt").textContent=s.checkpoint?s.checkpoint+(s.running?" · live EMA":""):"No checkpoint yet";
   testNav.disabled=!s.checkpoint||!connected||s.job==="prepare";
   $("gen").disabled=testNav.disabled||generating||s.job==="generate";
-  $("error").textContent=(same&&p.error)||s.error||"";
+  $("error").textContent=notice||(same&&p.error)||s.error||(!connected?"Connecting to the lab…":"");
   const m=same&&p.counts;
-  $("counts").textContent=m?m.kept+" kept · "+m.rejected+" rejected · "+Object.entries(m.reasons).map(([k,v])=>k+" "+v).join(" · "):"";
+  $("counts").textContent=m?fmt(m.train)+" training · "+fmt(m.validation)+" validation · "+fmt(m.rejected)+" rejected · "+Object.entries(m.reasons).map(([k,v])=>k+" "+v).join(" · "):"";
   $("stages").replaceChildren(...stages.map(k=>{
     const r=same&&p.stages?.[k],box=document.createElement("div"),bar=document.createElement("progress");
     const complete=r&&r.total>0&&r.done===r.total;
@@ -237,11 +335,22 @@ async function poll(){
   if(polling)return;polling=true;
   try{
     const d=await api("/api/status?cursor="+(s.cursor||0)+"&seen="+(s.seen||""));
-    if(initial){
-      datasets=await api("/api/datasets");d.prep.datasets.forEach(id=>selected.add(id));
-      renderData();initial=false;
+    if(initial||datasets.some(r=>r.state==="scanning")){
+      datasets=await api("/api/datasets");
+      if(initial){
+        const defaults=d.plan?d.prep.datasets:d.presets?.length?d.presets:d.prep.datasets;
+        defaults.forEach(id=>selected.add(id));
+        if(!selected.size&&datasets.length===1)selected.add(datasets[0].id);
+        if(d.plan){
+          preset=false;$("selectionMode").value=d.plan.mode;$("amount").value=d.plan.value;
+        }
+        if(!datasets.length)$("manual").open=true;
+        if(!d.running)show("data");
+        initial=false;
+      }
+      renderData();
     }
-    const key=JSON.stringify(d.prep.datasets);
+    const key=d.plan?.id||JSON.stringify(d.prep.datasets);
     if(key!==sampleRun){
       $("samples").replaceChildren(node("p","Samples appear at each checkpoint."));
       sampleRun=key;reviewKey="";
@@ -249,9 +358,10 @@ async function poll(){
     d.logs.forEach(log);
     if(d.samples)$("samples").replaceChildren(...d.samples.map((src,i)=>pair(src,d.prompts?.[i]||"EMA sample")));
     s=d;connected=true;
+    suggestCount();
     losses=d.history.slice(-500).map(x=>x.loss);
     clips=d.history.filter(x=>x.score_step===x.step).slice(-500).map(x=>x.clip).filter(Number.isFinite);
-    if(d.prep.stage==="ready"&&reviewKey!==key){
+    if(d.plan&&d.prep.stage==="ready"&&reviewKey!==key){
       const rows=await api("/api/preview");
       $("preview").replaceChildren(...rows.map(([i,t])=>pair("/api/preview/"+i,t)));
       reviewKey=key;
@@ -260,13 +370,42 @@ async function poll(){
   finally{polling=false;render()}
 }
 async function action(path,body={}){
-  pending=true;render();
-  try{await api("/api/"+path,body);await poll()}
-  catch(e){log(e.message);s.error=e.message}
+  pending=true;notice="";render();
+  try{
+    await api("/api/"+path,body);
+    if(path==="datasets/confirm")dirty=false;
+    if(path==="datasets"||path==="datasets/refresh"){
+      datasets=await api("/api/datasets");dirty=true;
+      if(path==="datasets"){selected.add(body.id);$("newds").value=""}
+      renderData();
+    }
+    await poll();
+  }
+  catch(e){log(e.message);notice=e.message}
   finally{pending=false;render()}
 }
-$("start").onclick=()=>action("train/start",{datasets:[...selected]});
-$("prepare").onclick=()=>action("prepare/start",{datasets:[...selected]});
+function suggestCount(){
+  const x=selection();
+  if(preset&&x.ready)$("amount").value=Math.min(x.total,s.limit||10000);
+}
+function changed(){dirty=true;notice="";preset=false;render()}
+$("selectionMode").onchange=()=>{
+  $("amount").value=$("selectionMode").value==="percent"?10:Math.min(selection().total||10000,s.limit||10000);
+  changed();
+};
+$("amount").oninput=changed;
+for(const el of document.querySelectorAll("[data-percent]"))el.onclick=()=>{
+  $("selectionMode").value=el.dataset.percent==="100"?"all":"percent";
+  $("amount").value=el.dataset.percent;changed();
+};
+$("refresh").onclick=()=>action("datasets/refresh");
+$("confirm").onclick=()=>{
+  const {mode,value,versions}=selection();
+  return action("datasets/confirm",{datasets:[...selected],mode,value,versions});
+};
+$("goTrain").onclick=()=>show("train");
+$("start").onclick=()=>action("train/start",{datasets:[...selected],selection:s.plan.id});
+$("prepare").onclick=()=>action("prepare/start",{datasets:[...selected],selection:s.plan.id});
 $("stop").onclick=()=>action("train/stop");
 $("cancel").onclick=()=>action("prepare/stop");
 function renderData(){
@@ -277,21 +416,19 @@ function renderData(){
     ico.className="ico";ico.innerHTML=document.querySelector('nav [data-p="data"] svg').outerHTML;
     const name=d.id.split("/").pop().replace(/[-_]+/g," ");
     b.textContent=name.charAt(0).toUpperCase()+name.slice(1);i.textContent=d.id;
-    txt.append(b,i);el.append(ico,txt);el.title=d.info||"";
-    el.onclick=()=>{if(s.job||pending)return;selected.has(d.id)?selected.delete(d.id):selected.add(d.id);renderData()};
+    const details=d.state==="failed"?d.error:(d.state==="scanning"?"Scanning · ":"")+fmt(d.images)+" images · "+bytes(d.bytes);
+    txt.append(b,i,node("strong",details));el.append(ico,txt);el.title=d.info||"";
+    el.onclick=()=>{if(s.job||pending||generating||!connected)return;selected.has(d.id)?selected.delete(d.id):selected.add(d.id);
+      dirty=true;notice="";suggestCount();renderData();render()};
     el.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();el.click()}};
     return el;
   }));
-  $("picked").textContent=selected.size+" selected";render();
 }
 $("add").onclick=async()=>{
   const id=$("newds").value.trim();
   if(!id) return;
-  if(datasets.some(d=>d.id===id)){$("picked").textContent=id+" is already in the list";return}
-  try{
-    await api("/api/datasets",{id});
-    datasets.push({id,info:"Added by you"});selected.add(id);$("newds").value="";renderData();
-  }catch(e){$("picked").textContent=e.message}
+  if(datasets.some(d=>d.id===id)){selected.add(id);dirty=true;suggestCount();renderData();render();return}
+  await action("datasets",{id});suggestCount();render();
 };
 $("newds").onkeydown=e=>{if(e.key==="Enter")$("add").click()};
 

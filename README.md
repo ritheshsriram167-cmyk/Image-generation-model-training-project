@@ -2,7 +2,21 @@
 
 Train a 256 × 256 text-to-image model on two Kaggle T4s. The denoising transformer starts from random weights by default. The captioner, text encoder, VAE and scoring networks are frozen. The launcher checks for Kaggle before importing model libraries. No pretrained weights or training data are in this repository.
 
-## First run
+## Launch the webpage from one Kaggle cell
+
+1. Publish the **updated** files at the root of your GitHub repository. Open [Kaggle_Web_Launcher.ipynb](Kaggle_Web_Launcher.ipynb) in Kaggle or paste [START_KAGGLE.py](START_KAGGLE.py) into one Kaggle cell. Those two launchers contain identical code.
+2. Select **GPU T4 x2**, enable Internet and attach data with **Add Input**. The existing GitHub URL is filled in. Change `REPO` if using a different repository. For private code, set `PRIVATE_GITHUB = True` and attach a read-only `GITHUB_TOKEN` secret.
+3. Leave `DATASETS = []` for automatic discovery. To preselect a path, set `DATASETS = ["/kaggle/input/my-images"]`. Multiple paths and ZIPs are supported. Set `PROFILE` to `"full"` for normal training, `"lean"` for more offloading, or `"smoke"` for a 50-step check. To shorten training independently of image count, set `TRAIN_STEPS = 500` or another positive target. This is the total target including prior steps on resume. An override caps warmup at 10% of that target, with a one-step minimum. Running this cell starts the web server. No captioning or training starts automatically.
+4. Keep the cell running. Open the private HTTPS link it prints after tunnel registration. Anyone with the complete link can control the lab. Do not publish the cell output. If the tunnel restarts, use the replacement link.
+5. **Datasets** opens first. The background scanner counts supported files and sums image bytes for each source. ZIP entries use their original byte counts before ZIP compression. Select one or more cards. Use **Rescan inputs** after attaching a new dataset or **Add a mounted folder, ZIP or Hugging Face dataset** to supply a subfolder or remote ID. Avoid selecting a folder together with one of its children.
+6. Select **Image count** and type `10000`, use **10%** or **20%**, enter another whole percentage or choose **All**. The initial suggestion is up to 10,000 candidates for full and lean profiles, or 200 for smoke and overfit. The explicit web choice overrides the suggested count. Percentages round down across the selected sources combined. The estimate marked ≈ becomes the actual source byte count on **Confirm selection**. This figure excludes generated crops, models and scratch caches.
+7. Click **Start captioning & encoding**. Only the selected candidates enter cleaning. Verify accepted, rejected, training and validation counts and inspect the sample caption pairs. Then click **Continue to training** and **Start training**. Changing the sample requires another confirmation. Equivalent confirmed work can resume within a session.
+
+The seed in `data.sample_seed` selects unique positions uniformly from the combined inventory. A 10,000-image selection caps preparation at 10,000 candidates. With no rejections and the default 5% validation split, 9,500 images train the denoiser and 500 measure validation loss. Rejected files are not replaced. This selection limits the number of distinct source images. The optimization step count is independent, so reduce `train.steps` for short experiments and inspect validation loss for overfitting.
+
+Scanning mounted files reads metadata and ZIP directories without decoding images. Adding a Hugging Face ID can cache its **entire source split** in temporary storage to compute totals. Use mounted images for the smallest download footprint. File counts are preliminary until content validation runs. Rescan after input changes and increment `data.revision` for replacements that keep the same names, timestamps and sizes.
+
+## Alternative sequential notebook
 
 1. Put the contents of this project at the root of a GitHub repository. Keep `run.py`, `configs`, `web` and `src` together. A public code repository is simplest. Keep images, credentials and private links out of Git.
 2. Import [Kaggle_Training.ipynb](Kaggle_Training.ipynb) into a new Kaggle notebook. Select **GPU T4 x2**, switch on Internet and use **Add Input** to attach the image collections. Check your remaining GPU time.
@@ -41,7 +55,7 @@ Set `WEB = True` in the notebook or run the following cell in the project direct
 !python run.py ui --profile smoke --tunnel
 ```
 
-Open the printed private URL. The access token moves into an HttpOnly cookie. Leave the cell running. Choose **Datasets**, select mounted sources, click **Prepare dataset**, review the captions, then use **Training → Start training**. Stop finishes the current update and saves. **Test Model** becomes available after the first checkpoint. Live requests run on worker zero between updates. Idle requests use a separate process. Logs and charts survive a browser refresh within the session.
+Open the printed private URL. The access token moves into an HttpOnly cookie. Leave the cell running. Confirm a sample in **Datasets**, start captioning and encoding, review the captions, then use **Training → Start training**. Stop finishes the current update and saves. **Test Model** becomes available after the first checkpoint. Live requests run on worker zero between updates. Idle requests use a separate process. Logs and charts survive a browser refresh within the session. To preselect a source when launching directly, append `--dataset "/kaggle/input/my-images"`. Repeat the flag to preselect multiple sources.
 
 `python run.py` serves the full profile on notebook loopback only. The optional `--tunnel` flag starts a [Cloudflare Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) using a SHA-256 checked Linux binary from the [official release](https://github.com/cloudflare/cloudflared/releases/latest). Treat the URL as a password. The tunnel carries preview content and controls. Use it only if allowed for your environment. A tunnel may be blocked or may time out on long generations. The notebook workflow needs no tunnel.
 
@@ -72,7 +86,17 @@ All settings live in [configs/lab.yaml](configs/lab.yaml). A profile overrides o
 | smoke | First 200 candidate images, 50 steps, 10 sampling steps, no KID |
 | overfit | First 200 candidates, train on 100 accepted examples with augmentation and caption dropout disabled. Requires at least 101 accepted images. Uses training captions for samples. |
 | full | All images, 30,000 optimizer steps, 8 images per GPU × 2 GPUs × 4 accumulation steps |
-| lean | Full training with T5 on CPU, 4 images per GPU, 8 accumulation steps and smaller preparation batches |
+| lean | Full training with CPU AdamW, CPU T5 and CPU EMA, 4 images per GPU, 8 accumulation steps and smaller preparation batches |
+
+The first-200 cap in the table applies to the sequential CLI. In the web interface the confirmed count wins. The overfit profile always trains on exactly 100 accepted examples and holds out the rest. Selection and run directories are independent for web and sequential jobs.
+
+### Memory controls and recovery
+
+- `train.ema_cpu` stages weights in reusable pinned host buffers on GPU training runs. `train.optimizer_cpu` keeps AdamW master weights, moments and updates on CPU. Each worker unscales and clips the synchronized GPU gradients first. CPU optimizer offload trades throughput and host RAM for GPU memory. It is enabled in lean mode. Both profiles retain the same effective batch of 64 for full training.
+- `train.text_cpu` runs the frozen text encoder on CPU. `train.text_cache_mb` bounds cached embedding tensor bytes per worker. A zero budget disables caching. Only non-padding positions are encoded up to the longest prompt in a batch. The cache lives in RAM and resets on restart.
+- Florence uses the [detailed caption task](https://huggingface.co/florence-community/Florence-2-base) and retries a poor result once with the concise caption task. Change `data.caption_beams` or `data.retry_captions` to tune this. Florence and VAE preparation automatically reduce the image batch after CUDA out-of-memory errors. A single image that still exceeds memory stops the job with a resume message.
+- Training shows peak PyTorch tensor memory per GPU in GiB and average images per second since the current start, including time spent evaluating and saving. Training never silently changes the optimization batch. If it exceeds memory, try lean mode or reduce the batch and increase accumulation.
+- [Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) must be reachable from the notebook. The launcher verifies the [pinned cloudflared binary](https://github.com/cloudflare/cloudflared/releases/tag/2026.12.2) before executing it and attempts up to three connections. It never exposes an unauthenticated session. If the notebook network blocks the tunnel, use the sequential notebook.
 
 Choose a single coherent subject or style first. The loader recursively scans JPEG, PNG, WebP, BMP, TIFF, GIF and AVIF files and images inside ZIPs. It reads archive members directly. Animated formats use the first frame. Add absolute paths under `/kaggle/input` or use `owner/dataset` for a Hugging Face dataset with a standard image feature. Adjust `data.hf_split` and `data.hf_column` for non-default names. A private dataset needs an enabled read token. Arbitrary tabular schemas, nested archives, video and dataset scripts are outside this loader.
 
