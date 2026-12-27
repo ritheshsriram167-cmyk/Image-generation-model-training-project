@@ -12,27 +12,29 @@ class Event(IntFlag):
     LOG = 64
     REQUEST = 128
     DEFER_KID = 256
+    REPORT = 512
 
 
-def events(t, step, now, last_save, *, stop=False, deadline=None, pending=False, request=False):
+def events(t, step, now, last_save, *, stop=False, deadline=None, pending=False, request=False, cycle_due=False):
     if stop or (deadline is not None and now >= deadline):
         return Event.STOP | Event.SAVE | Event.LOG
     final = step >= t["total_steps"]
     result = Event(0)
     if final or step == 1 or step % t["log_every"] == 0:
         result |= Event.LOG
-    if final or step == t.get("first_save") or step % t["checkpoint_every"] == 0 or (
+    if final or cycle_due or step == t.get("first_save") or step % t["checkpoint_every"] == 0 or (
             not pending and now - last_save >= 60*t["checkpoint_minutes"]):
         result |= Event.SAVE
-    if final or step % t["eval_every"] == 0:
+    validate = cycle_due if t.get("cycles") is not None else step % t["eval_every"] == 0
+    if final or validate:
         result |= Event.VALIDATE
-    if final or step % (t.get("preview_every") or t["eval_every"]) == 0:
+    if final or (step % t["preview_every"] == 0 if t.get("preview_every") else validate):
         result |= Event.PREVIEW
     if step % t["score_every"] == 0:
         result |= Event.SCORE
     if t["kid_every"] and step % t["kid_every"] == 0:
         result |= Event.KID
-    if request and not final and not result & (Event.KID | Event.PREVIEW | Event.SCORE):
+    if request and not final and not result & (Event.VALIDATE | Event.KID | Event.PREVIEW | Event.SCORE):
         result |= Event.REQUEST
     return result
 

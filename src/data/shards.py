@@ -156,6 +156,7 @@ class ShardStore:
         self.shard_files = {name: run_dir / "shards" / name for name in manifest["shards"]}
         self.empty_emb = load_empty_embedding(run_dir)
         self._handles: OrderedDict[str, Any] = OrderedDict()
+        self._views = {}
         self._keys_cache: OrderedDict[str, frozenset[str]] = OrderedDict()
         self._offset_cache: OrderedDict[str, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
         self._max_open = max(1, max_open)
@@ -170,6 +171,8 @@ class ShardStore:
         while len(self._handles) > self._max_open:
             evicted, _ = self._handles.popitem(last=False)
             self._keys_cache.pop(evicted, None)
+            self._views.pop(evicted,None)
+            self._offset_cache.pop(evicted,None)
         return handle
 
     def _keys(self, shard_name: str) -> frozenset[str]:
@@ -205,26 +208,31 @@ class ShardStore:
         f = self._open(shard_name)
         keys = self._keys(shard_name)
         det_off, short_off = self._offsets(shard_name)
+        views = self._views.get(shard_name)
+        if views is None:
+            views = {k:f.get_slice(k) for k in keys if k not in ("short_off","det_off","flip_ok")}
+            self._views[shard_name] = views
         if flipped and "flip_mean" in keys:
-            mean = f.get_slice("flip_mean")[row]
-            logvar = f.get_slice("flip_logvar")[row]
+            mean = views["flip_mean"][row]
+            logvar = views["flip_logvar"][row]
         else:
-            mean = f.get_slice("mean")[row]
-            logvar = f.get_slice("logvar")[row]
+            mean = views["mean"][row]
+            logvar = views["logvar"][row]
         if use_short:
             s0, s1 = int(short_off[row]), int(short_off[row + 1])
-            emb = f.get_slice("short_emb")[s0:s1]
+            emb = views["short_emb"][s0:s1]
         else:
             s0, s1 = int(det_off[row]), int(det_off[row + 1])
-            emb = f.get_slice("det_emb")[s0:s1]
+            emb = views["det_emb"][s0:s1]
         out = {"mean": mean, "logvar": logvar, "emb": emb}
         if with_dino and "dino_patch" in keys:
-            out["dino_patch"] = f.get_slice("dino_patch")[row]
+            out["dino_patch"] = views["dino_patch"][row]
             if "dino_cls" in keys:
-                out["dino_cls"] = f.get_slice("dino_cls")[row]
+                out["dino_cls"] = views["dino_cls"][row]
         return out
 
     def close(self) -> None:
+        self._views.clear()
         self._handles.clear()
         self._keys_cache.clear()
         self._offset_cache.clear()

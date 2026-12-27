@@ -1,6 +1,7 @@
 """Hardware monitor: GPU %, GPU mem, CPU %, disk free, and Kaggle session countdown."""
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -14,6 +15,7 @@ class HardwareMonitor:
         self.max_seconds = max(0.0, max_hours * 3600.0)
         self.margin_seconds = max(0.0, stop_margin_minutes * 60.0)
         self._last_poll = 0.0
+        self._sampling = threading.Lock()
         self._gpu_util: list[int] | None = None
         self._gpu_mem: list[float] = [0.0, 0.0]
         self._cpu_pct: float = 0.0
@@ -40,6 +42,17 @@ class HardwareMonitor:
             self._gpu_util = None
 
     def _sample_cpu(self) -> None:
+        if os.name == "nt":
+            import ctypes
+            idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+            if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle),ctypes.byref(kernel),ctypes.byref(user)):
+                total = kernel.value + user.value
+                if self._prev_cpu is not None:
+                    delta = total - self._prev_cpu[0]
+                    if delta > 0:
+                        self._cpu_pct = round(100 * (1-(idle.value-self._prev_cpu[1])/delta),1)
+                self._prev_cpu = total,idle.value
+                return
         stat_file = Path("/proc/stat")
         if stat_file.is_file():
             try:
@@ -62,12 +75,22 @@ class HardwareMonitor:
         except (AttributeError, OSError):
             self._cpu_pct = 0.0
 
+    def _refresh(self):
+        try:
+            self._sample_cpu()
+            self._sample_gpu()
+        finally:
+            self._sampling.release()
+
     def snapshot(self) -> dict:
         now = time.monotonic()
-        if now - self._last_poll >= 3.0 or self._last_poll == 0.0:
-            self._sample_gpu()
-            self._sample_cpu()
+        if (now - self._last_poll >= 3.0 or not self._last_poll) and self._sampling.acquire(False):
             self._last_poll = now
+            try:
+                threading.Thread(target=self._refresh, daemon=True).start()
+            except BaseException:
+                self._sampling.release()
+                raise
         elapsed = now - self.started_at
         remaining = max(0.0, self.max_seconds - self.margin_seconds - elapsed) if self.max_seconds > 0 else None
         free_gb = round(free_disk_gb(self.scratch_dir), 2)

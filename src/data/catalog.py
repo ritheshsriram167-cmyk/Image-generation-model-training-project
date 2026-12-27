@@ -10,6 +10,7 @@ import threading
 import time
 import zipfile
 from collections import deque
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from pathlib import Path
@@ -69,15 +70,12 @@ def hf_dataset(name: str, d: dict):
     return ds.select_columns([col]).cast_column(col, HFImage(decode=False)), getattr(ds.info, "license", None) or "unknown"
 
 
-def _iter_files(path: Path) -> Iterator[tuple[str, int]]:
-    """Yield (file_path, size) in deterministic sorted order via os.scandir without extra lstat syscalls."""
+def _iter_files(path: Path) -> Iterator[tuple[str, os.stat_result]]:
+    """Yield paths and file metadata in deterministic order."""
     if path.is_file():
-        try:
-            st = path.lstat()
-        except OSError:
-            return
+        st = path.lstat()
         if stat.S_ISREG(st.st_mode):
-            yield str(path), st.st_size
+            yield str(path), st
         return
     stack = [str(path)]
     while stack:
@@ -96,27 +94,41 @@ def _iter_files(path: Path) -> Iterator[tuple[str, int]]:
                             ext = lname[dot:]
                             if ext in EXT or ext == ".zip":
                                 files.append((entry.name, entry.path, entry))
-                except OSError:
-                    continue
+                except OSError as exc:
+                    raise OSError(f"Cannot scan {entry.path}: {exc}") from exc
         files.sort(key=lambda r: r[0])
         for _name, fpath, entry in files:
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
+            st = entry.stat(follow_symlinks=False)
             if stat.S_ISREG(st.st_mode):
-                yield fpath, st.st_size
+                yield fpath, st
         dirs.sort(key=lambda r: r[0], reverse=True)
         for _dname, dpath in dirs:
             stack.append(dpath)
 
 
 def _hash_regular_file(fpath: str) -> str:
-    h = hashlib.sha256()
-    with open(fpath, "rb", buffering=2 * 1024 * 1024) as stream:
-        for chunk in iter(lambda: stream.read(2 * 1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    with open(fpath, "rb", buffering=0) as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _identity(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@lru_cache(maxsize=250_000)
+def _unchanged_digest(path, identity):
+    with open(path,"rb",buffering=0) as stream:
+        value = hashlib.file_digest(stream,"sha256").hexdigest()
+        if _identity(os.fstat(stream.fileno())) != identity:
+            raise ValueError(f"Input changed during scanning: {path}. Refresh the dataset.")
+    return value
+
+
+def _fingerprint(path, st):
+    # Windows ctime is creation time. Avoid reuse on coarse clocks and unknown inodes.
+    if os.name == "posix" and st.st_ino and st.st_ctime_ns % 1_000_000_000:
+        return _unchanged_digest(path, _identity(st))
+    return _hash_regular_file(path)
 
 
 def resolve_scan_workers(c: dict | None = None) -> int:
@@ -140,15 +152,16 @@ def inventory_local(path: Path, *, fingerprint_files=True, workers: int | None =
             fpath, size, fut = in_flight.popleft()
             return fpath, -1, size, fut.result()
 
-        for fpath, size in _iter_files(path):
+        for fpath, st in _iter_files(path):
+            size = st.st_size
             if not fpath.lower().endswith(".zip"):
                 if not fingerprint_files:
                     yield fpath, -1, size, ""
                     continue
                 if pool is None:
-                    yield fpath, -1, size, _hash_regular_file(fpath)
+                    yield fpath, -1, size, _fingerprint(fpath,st)
                     continue
-                in_flight.append((fpath, size, pool.submit(_hash_regular_file, fpath)))
+                in_flight.append((fpath, size, pool.submit(_fingerprint, fpath, st)))
                 if len(in_flight) >= max_in_flight:
                     yield _drain_one()
                 continue
@@ -208,7 +221,7 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
                 col = c["data"]["hf_column"]
 
                 def _hf_iter():
-                    max_in_flight = max(64, n_workers * 8)
+                    max_in_flight = min(32, n_workers * 2)
                     with ThreadPoolExecutor(n_workers) as pool:
                         in_flight: deque = deque()
                         for idx, row in enumerate(ds):
@@ -249,8 +262,34 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
         raise
 
 
-def inventory_versions(c, ids, selection=None):
-    versions = {name: scan_source(c, name)["version"] for name in sorted(set(ids))}
+def inventory_versions(c, ids, selection=None, *, progress=None):
+    versions = {}
+    known = {r["id"]:r["version"] for r in selection["sources"]} if selection else {}
+    seen = 0
+    for name in sorted(set(ids)):
+        path = validate_source(name, allowed_roots(c))
+        tag = known.get(name) or (c.get("inventory") or {}).get(name)
+        if path is not None and tag and _catalog_path(c,tag).is_file():
+            version = hashlib.sha256(name.encode("utf8"))
+            count = 0
+            last = time.monotonic()
+            for file_path, member, size, stamp in inventory_local(path,workers=resolve_scan_workers(c)):
+                version.update(f"{len(file_path)}:{file_path}\0{member}\0{size}\0{stamp}\n".encode("utf8"))
+                count += 1
+                if progress and time.monotonic()-last >= .4:
+                    progress(name,seen+count)
+                    last = time.monotonic()
+            versions[name] = version.hexdigest()[:24]
+            if not selection and versions[name] != tag:
+                row = scan_source(c,name)
+                versions[name], count = row["version"], row["images"]
+        else:
+            notify = (lambda count, size: progress(name,seen+count)) if progress else None
+            row = scan_source(c,name,notify)
+            versions[name], count = row["version"], row["images"]
+        seen += count
+        if progress:
+            progress(name,seen)
     if selection and versions != {r["id"]: r["version"] for r in selection["sources"]}:
         raise ValueError("Input inventory changed. Refresh and confirm the selection again.")
     return versions
@@ -265,6 +304,7 @@ class Catalog:
         self.lock = threading.Lock()
         self.pending: list[str] = []
         self.thread: threading.Thread | None = None
+        self._drainers = 0
 
     def schedule(self, names: list[str], *, refresh: bool = False) -> list[dict]:
         with self.lock:
@@ -274,8 +314,9 @@ class Catalog:
                     continue
                 self.rows[name] = dict(id=name, state="scanning", images=0, bytes=0, license="unknown")
                 self.pending.append(name)
-            if self.pending and self.thread is None:
+            while self._drainers < min(2, len(self.pending)):
                 self.thread = threading.Thread(target=self._drain, daemon=True)
+                self._drainers += 1
                 self.thread.start()
             return [
                 dict(self.rows[n], info=("Local/Mounted" if Path(n).is_absolute() else "Hugging Face"))
@@ -286,7 +327,9 @@ class Catalog:
         while True:
             with self.lock:
                 if not self.pending:
-                    self.thread = None
+                    self._drainers -= 1
+                    if not self._drainers:
+                        self.thread = None
                     return
                 name = self.pending.pop(0)
 
@@ -296,7 +339,10 @@ class Catalog:
                         self.rows[name].update(images=count, bytes=size)
 
             try:
-                row = scan_source(self.c, name, _progress)
+                cfg = self.c
+                if self._drainers > 1:
+                    cfg = dict(cfg,data=dict(cfg["data"],scan_workers=max(1,resolve_scan_workers(cfg)//2)))
+                row = scan_source(cfg, name, _progress)
             except Exception as exc:
                 row = dict(id=name, state="failed", error=str(exc), images=0, bytes=0, license="unknown")
             with self.lock:

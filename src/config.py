@@ -15,6 +15,11 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "configs/default.yaml"
+TRAINING_SIZES = (128, 192, 256, 320, 360, 384, 480, 512)
+
+
+def patch_grid(latent: int, patch: int) -> int:
+    return (latent + patch - 1) // patch
 
 
 def is_kaggle() -> bool:
@@ -167,6 +172,7 @@ def validate_config(c: dict) -> None:
     if t.get("cycles") is not None and t.get("cycles") != "max":
         positive(t["cycles"], "cycles")
     positive(t.get("eval_every_cycles", 1), "eval_every_cycles")
+    positive(t.get("results_every_cycles", 0), "results_every_cycles", zero=True)
     positive(t.get("patience", 6), "patience")
     if t.get("optimizer", "adamw") not in ("adamw", "muon"):
         raise ValueError("train.optimizer must be adamw or muon")
@@ -231,8 +237,8 @@ def validate_config(c: dict) -> None:
         raise ValueError("Need score prompts and near_bits between 0 and 3")
     if d["image_size"] != m["latent"] * 8:
         raise ValueError("data.image_size must equal model.latent * 8")
-    if m["latent"] % m["patch"] != 0 or m["width"] % m["heads"] != 0 or m["width"] % 4 != 0:
-        raise ValueError("Check model latent/patch/width/heads divisibility")
+    if m["patch"] > m["latent"] or m["width"] % m["heads"] != 0 or m["width"] % 4 != 0:
+        raise ValueError("Check model patch size and width/head divisibility")
     if not (0 < d["val_fraction"] < 1):
         raise ValueError("data.val_fraction must be between 0 and 1")
     if d["max_aspect_ratio"] < 1 or d["work_unit_images"] < 1 or d["min_short_side"] < 1:

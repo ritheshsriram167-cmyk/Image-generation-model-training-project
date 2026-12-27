@@ -6,12 +6,15 @@ from src.config import read_json
 import threading
 from pathlib import Path
 
-import uvicorn
-
 from src.config import load_config, resolve_scratch, setup_runtime
-from src.control.controller import Controller
-from src.server.api import create_app
-from src.server.auth import make_access_token, start_tunnel
+
+
+def _controller(config):
+    from src.control.controller import Controller
+    return Controller(config)
+
+
+Controller = _controller
 
 
 def main() -> None:
@@ -118,6 +121,9 @@ def main() -> None:
         finally:
             ctrl.shutdown()
 
+    import uvicorn
+    from src.server.api import create_app
+    from src.server.auth import make_access_token, start_tunnel
     token = make_access_token()
     port = int(c["server"]["port"])
     url = f"http://127.0.0.1:{port}"

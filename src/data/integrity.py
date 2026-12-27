@@ -8,7 +8,7 @@ import torch
 from PIL import Image
 from safetensors import safe_open
 
-from src.config import cpu_count, digest, read_json, run_id, write_json
+from src.config import cpu_count, digest, patch_grid, read_json, run_id, write_json
 
 
 def checksum(path):
@@ -33,7 +33,7 @@ def tensors_ok(c, path, n):
             dino_dim = int(c.get("dino", {}).get("dim", 768))
             dp = f.get_tensor("dino_patch")
             dc = f.get_tensor("dino_cls")
-            grid = side // int(c["model"]["patch"])
+            grid = patch_grid(side, c["model"]["patch"])
             if dp.ndim != 3 or dp.shape[0] != n or dp.shape[1] != grid * grid or dp.shape[2] != dino_dim or dp.dtype != torch.float16 or not torch.isfinite(dp).all():
                 raise ValueError("Invalid dino_patch")
             if dc.shape != (n, dino_dim) or dc.dtype != torch.float16 or not torch.isfinite(dc).all():
@@ -106,7 +106,7 @@ def reconcile(c, root, coord, existing=None, progress=None):
             checked = pool.map(_check_unit, items_sorted)
             for i, (ids, meta_name, meta_hash, shard_name, shard_hash, n_rows) in enumerate(checked):
                 if progress:
-                    progress(i)
+                    progress(i+1)
                 required.add(meta_name)
                 hashes[meta_name] = meta_hash
                 seen.update(h for _, h in ids)
@@ -116,9 +116,9 @@ def reconcile(c, root, coord, existing=None, progress=None):
                     hashes[shard_name] = shard_hash
     else:
         for i, item in enumerate(items_sorted):
-            if progress:
-                progress(i)
             ids, meta_name, meta_hash, shard_name, shard_hash, n_rows = _check_unit(item)
+            if progress:
+                progress(i+1)
             required.add(meta_name)
             hashes[meta_name] = meta_hash
             seen.update(h for _, h in ids)

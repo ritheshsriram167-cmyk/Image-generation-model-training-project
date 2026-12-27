@@ -80,6 +80,8 @@ class StateStore:
             prep = copy.deepcopy(self.data.get("prep", {}))
             prep.update(copy.deepcopy(fields))
             self.data["prep"] = prep
+            if prep.get("stage") in ("listing","processing","verifying"):
+                self.data["last_heartbeat"] = time.time()
             self.data["updated_at"] = time.time()
             write_json(self.path, self.data)
             return copy.deepcopy(self.data)

@@ -74,6 +74,7 @@ train:
   eval_every_cycles: 25     # aim for ~1 quality check per 2,000 steps
   patience: 6               # "max" only: checks without gain before halving LR (twice max)
   show_results_after_training: true
+  results_every_cycles: 0   # full prompt report at completion only, or set a cycle interval
   total_steps: 100000
   batch_per_gpu: auto
   grad_accum: 1
@@ -112,7 +113,7 @@ train:
   kid_reserve_seconds: 0  # optional minimum time before session cutoff
   # Optional experiment: first_save 50, preview_every 2500, preview_steps 20
   first_save: 0           # zero disables the extra early save
-  preview_every: 0        # zero follows eval_every
+  preview_every: 0        # zero follows validation, including cycle-based validation
   preview_steps: 0        # zero follows sample.steps
   lr_schedule: hold_cosine  # optional cosine after warmup
 sample:

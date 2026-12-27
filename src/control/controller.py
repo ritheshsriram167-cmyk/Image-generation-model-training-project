@@ -17,7 +17,7 @@ from typing import Any
 
 import yaml
 
-from src.config import ROOT, read_json, resolve_scratch, run_id, train_run_id, write_json
+from src.config import ROOT, TRAINING_SIZES, read_json, resolve_scratch, run_id, train_run_id, validate_config, write_json
 from src.control.backup import BackupManager
 from src.control.monitor import HardwareMonitor
 from src.control.state import StateStore
@@ -71,6 +71,9 @@ class Controller:
 
     def __init__(self, c: dict):
         self.c = c
+        self._default_size = c["data"]["image_size"]
+        self._min_side = c["data"]["min_short_side"]
+        self._sizes = sorted({self._default_size, *TRAINING_SIZES})
         self.scratch = resolve_scratch(c)
         self.scratch.mkdir(parents=True, exist_ok=True)
         self.log_file = self.scratch / "lab.log"
@@ -100,6 +103,11 @@ class Controller:
         self._prompt_lock = threading.Lock()
         self._pending_requests = {}
         self._prep_progress = {}
+        self._verified_units = 0
+        self._inventory_status = None
+        self._input_count = 0
+        self._last_progress_scan = 0.
+        self._progress_lock = threading.Lock()
         self._stage_proc = None
         self._coord_thread = None
         self._stop_event = threading.Event()
@@ -123,6 +131,22 @@ class Controller:
         self._prep_started_at: float | None = None
         self._prep_rate_hist: dict[str, tuple[float, int]] = {}
 
+    def _size_config(self, size):
+        if size is None:
+            size = self.c["data"]["image_size"]
+        if type(size) is not int or size not in self._sizes:
+            raise ValueError(f"Unsupported training size. Choose one of {self._sizes}.")
+        minimum = min(self._min_side, size) if size < self._default_size else self._min_side
+        cfg = dict(self.c, data=dict(self.c["data"], image_size=size, min_short_side=minimum),
+                   model=dict(self.c["model"], latent=size // 8))
+        validate_config(cfg)
+        return cfg
+
+    def _restore_size(self, saved):
+        if saved.get("image_size") is not None:
+            cfg = self._size_config(saved["image_size"])
+            self.c.update(data=cfg["data"], model=cfg["model"])
+
     def _claim(self):
         if self._closing:
             raise RuntimeError("Controller is shutting down")
@@ -141,6 +165,7 @@ class Controller:
                 raise
             raise RuntimeError("Another controller or worker owns this scratch directory") from exc
         self.state = StateStore(self.scratch/"state.json")
+        self._restore_size(self.state.get())
         self.plan = read_json(self.confirmation_file)
 
     def _new_attempt(self):
@@ -167,7 +192,10 @@ class Controller:
             if initial["stage"] in ("listing","processing","verifying","training") or self.plan:
                 raise RuntimeError("Explicit dataset conflicts with interrupted or confirmed selection")
         elif not self.expired():
-            self._try_startup_restore()
+            try:
+                self._try_startup_restore()
+            finally:
+                self._inventory_status = None
         for field,kind in (("data_run_id","data"),("train_run_id","model")):
             key = self.state.get().get(field)
             if key and any((self.scratch/".backup_spool"/key).glob("job-*.json")):
@@ -235,21 +263,31 @@ class Controller:
             if not dr.isalnum():
                 raise ValueError("Invalid restore ID")
             need_restore = not (data_dir / "manifest.json").is_file()
+            def verify_saved(folder):
+                def progress(done):
+                    self._inventory_status = dict(phase="Verifying saved shards", source=dr, done=done)
+                progress(0)
+                return verify_run(self.c, folder, progress=progress)
+
             if not need_restore:
                 try:
-                    verify_run(self.c,data_dir)
+                    verify_saved(data_dir)
                 except ValueError:
                     need_restore = True
             if need_restore:
                 try:
+                    self._inventory_status = dict(phase="Restoring dataset", source=dr, done=0)
                     bk = self._ensure_backup(dr, kind="data")
                     with tempfile.TemporaryDirectory(dir=self.scratch) as tmp:
                         restored = Path(tmp)/"restore"
                         n = bk.restore(restored,kind="data",prefix=f"{dr}/")
                         if n:
                             if read_json(restored/"manifest.json",{}).get("schema")==2:
-                                manifest = verify_run(self.c,restored)
                                 snapshot = read_json(restored/"state.json",{})
+                                if not st.get("data_run_id"):
+                                    self._restore_size(snapshot)
+                                    tr = train_run_id(self.c, dr)
+                                manifest = verify_saved(restored)
                                 selected = read_json(restored/"confirmed.json",{})
                                 if (snapshot.get("data_run_id") != dr or snapshot.get("subset_id") != selected.get("id")
                                     or sorted(snapshot.get("datasets",[])) != sorted(manifest["datasets"])
@@ -284,6 +322,7 @@ class Controller:
             train_dir = self.scratch / "runs" / tr
             if not list_checkpoints(train_dir):
                 try:
+                    self._inventory_status = dict(phase="Restoring checkpoint", source=tr, done=0)
                     bk = self._ensure_backup(tr, kind="model")
                     with tempfile.TemporaryDirectory(dir=self.scratch) as tmp:
                         restored = Path(tmp)/"model"
@@ -373,7 +412,7 @@ class Controller:
                         continue
                     if rec.get("ts") and (not self._attempt or rec["ts"] >= self._job_started):
                         stamp = rec.get("progress_ts",rec["ts"])
-                        if rec.get("stage") == "initializing":
+                        if rec.get("stage") == "initializing" or rec.get("stage","").startswith("loading_"):
                             stamp += self.c["server"].get("startup_timeout",900) - timeout_s
                         stamps.append(stamp)
                         active_ids.add(hf.stem)
@@ -467,6 +506,22 @@ class Controller:
             write_json(self._added_file, sorted(set(self._added)))
         return self.catalog.schedule([cleaned])[0]
 
+    def _inspect_inputs(self, ids, plan, phase):
+        expected = plan["total"] if plan else 0
+        started = time.monotonic()
+        def report(name, count):
+            if self._closing or self.expired() or (self._active_kind and self._stop_event.is_set()):
+                raise InterruptedError("Input check cancelled or out of time")
+            self._inventory_status = dict(phase=phase, source=name, done=count, total=expected,
+                                          elapsed=round(time.monotonic()-started,1))
+        report("",0)
+        try:
+            versions = inventory_versions(self.c, ids, plan, progress=report)
+            self._input_count = self._inventory_status["done"]
+            return versions
+        finally:
+            self._inventory_status = None
+
     def confirm_selection(self, dataset_ids: list[str], mode: str, value: int, versions: dict[str, str]) -> dict:
         with self._lock:
             self._claim()
@@ -479,7 +534,7 @@ class Controller:
             if versions != {r["id"]:r["version"] for r in rows}:
                 raise RuntimeError("Scan changed. Confirm again.")
             plan = make_plan(self.c,rows,mode,value)
-            inventory_versions(self.c, ids, plan)
+            self._inspect_inputs(ids, plan, "Confirming selection")
             with self._lock:
                 if self._closing or self._active_kind or self.catalog.selected(ids) != rows:
                     raise RuntimeError("Selection changed during confirmation")
@@ -549,12 +604,13 @@ class Controller:
         if items:
             backup.queue_files_batch(items,kind="data",publish=True)
 
-    def start_prepare(self, dataset_ids: list[str], *, train_when_ready: bool = False, selection: str | None = None, force: bool = False, _recover=False) -> dict:
+    def start_prepare(self, dataset_ids: list[str], *, train_when_ready: bool = False, selection: str | None = None, force: bool = False, _recover=False, image_size=None) -> dict:
         with self._lock:
             self._claim()
             if self.is_busy():
                 raise RuntimeError("Another GPU job is already active.")
             ids = sorted(set(dataset_ids))
+            cfg = self._size_config(image_size)
             subset = None
             if selection:
                 if not self.plan or self.plan.get("id") != selection:
@@ -571,7 +627,7 @@ class Controller:
                 raise RuntimeError("Preparation recovery budget exhausted")
             self._confirming = True
         try:
-            fresh_inventory = inventory_versions(self.c, ids, subset)
+            fresh_inventory = self._inspect_inputs(ids, subset, "Checking preparation inputs")
         except BaseException:
             with self._lock:
                 self._confirming = False
@@ -580,8 +636,8 @@ class Controller:
             self._confirming = False
             if self._closing or self._active_kind is not None:
                 raise RuntimeError("Controller state changed during inventory scan.")
-            self.c["inventory"] = fresh_inventory
-            dr = run_id(self.c, ids, subset)
+            cfg["inventory"] = fresh_inventory
+            dr = run_id(cfg, ids, subset)
             if _recover and previous.get("data_run_id") != dr:
                 raise RuntimeError("Preparation inputs or configuration changed. Confirm the new selection.")
             data_dir = self.scratch / "runs" / dr
@@ -592,11 +648,17 @@ class Controller:
                 (data_dir / marker).unlink(missing_ok=True)
             self._stop_event.clear()
             self._new_attempt()
+            self.c.update(data=cfg["data"], model=cfg["model"], inventory=fresh_inventory)
             self._prep_started_at = time.monotonic()
             self._prep_rate_hist.clear()
-            self._prep_progress.clear()
+            with self._progress_lock:
+                self._prep_progress.clear()
+                self._verified_units = 0
+                self._last_progress_scan = 0.
             self.state.update(
                 stage="listing", force=force, stop_requested=False,
+                image_size=self.c["data"]["image_size"],
+                prep=dict(stage="listing",datasets=ids,total=0,counts={},reasons={},error=None),
                 datasets=ids,
                 subset_id=subset["id"] if subset else None,
                 data_run_id=dr,
@@ -616,7 +678,7 @@ class Controller:
                 self._active_kind = self._active_thread = None
                 self.state.update(stage="failed",error="Cannot start preparation thread")
                 raise
-            return {"ok": True, "data_run_id": dr}
+            return {"ok": True, "data_run_id": dr, "image_size": self.c["data"]["image_size"]}
 
     def _spawn_prep_workers(self, data_dir: Path, gpu_count: int) -> list[subprocess.Popen]:
         cfg_file = data_dir / f"worker-{self._attempt}.yaml"
@@ -659,13 +721,14 @@ class Controller:
         expected_dir = data_dir / "units" / "expected"
         shards_dir = data_dir / "shards"
         seen = backed_units if backed_units is not None else set()
+        next_backup_scan = 0.
         while True:
-            if backup is not None and backup.backend is not None and done_dir.is_dir():
+            if backup is not None and backup.backend is not None and time.monotonic() >= next_backup_scan and done_dir.is_dir():
+                next_backup_scan = time.monotonic()+3.
                 new_batch: list[tuple[Path, str]] = []
                 for df in sorted(done_dir.glob("*.done")):
                     if df.stem in seen:
                         continue
-                    seen.add(df.stem)
                     new_batch.append((df, df.relative_to(data_dir).as_posix()))
                     exp_file = expected_dir / f"{df.stem}.json"
                     if exp_file.is_file():
@@ -678,7 +741,9 @@ class Controller:
                 if new_batch:
                     try:
                         backup.queue_files_batch(new_batch, kind="data")
+                        seen.update(p.stem for p,_ in new_batch if p.suffix==".done")
                     except Exception as exc:
+                        next_backup_scan = time.monotonic()+30.
                         self.log(f"Incremental unit backup warning: {exc}")
             if self.expired():
                 self.stop()
@@ -745,12 +810,13 @@ class Controller:
                 raise RuntimeError(backup.info()["error"])
             import torch
             gpu_count = 0 if self.c.get("tiny") else (torch.cuda.device_count() if torch.cuda.is_available() else 0)
-            self.log(f"Listing datasets: {', '.join(ids)}")
+            side = self.c["data"]["image_size"]
+            self.log(f"Preparing {side} × {side} images from {', '.join(ids)}")
 
             def _coord_cb(info):
-                self.state.touch_heartbeat()
                 self.state.update_prep(
                     stage="listing" if not info.get("complete") else "processing",
+                    listing_complete=bool(info.get("complete")),
                     datasets=ids,
                     total=info.get("accepted", 0),
                     counts={
@@ -804,6 +870,14 @@ class Controller:
                     return
                 try:
                     release_incomplete_claims(data_dir)
+                    if (recovering and not coord_thread.is_alive() and not coord_err
+                            and (data_dir / "manifest.json").is_file()
+                            and (data_dir / "empty_text.safetensors").is_file()
+                            and (data_dir / "scaling_factor.json").is_file()
+                            and not any((data_dir / "units/pending").glob("*.json"))
+                            and not any((data_dir / "units/claimed").glob("*.json"))):
+                        self.log("Reusing prepared shards at this resolution. Verifying saved data.")
+                        break
                     procs = self._spawn_prep_workers(data_dir, gpu_count)
                     try:
                         self._wait_prep_workers(procs, data_dir, coord_err, backup=backup, backed_units=backed_units)
@@ -856,13 +930,17 @@ class Controller:
             self.state.update(stage="verifying")
             self.state.update_prep(stage="verifying")
             self.log("Verifying shards, near-duplicates, counts, and validation split…")
+            def verified(done):
+                self._verified_units = done
+                self.state.touch_heartbeat()
             if self.c.get("tiny"):
-                manifest = verify_run(self.c,data_dir,progress=lambda _:self.state.touch_heartbeat())
+                manifest = verify_run(self.c,data_dir,progress=verified)
             else:
-                manifest = self._stage("verify",data_dir,ids,subset,gpu_count,lambda _:self.state.touch_heartbeat())
+                manifest = self._stage("verify",data_dir,ids,subset,gpu_count,verified)
+            self._verified_units = self._cached(data_dir/"coordinator.json").get("units", self._verified_units)
             if self._stop_event.is_set() or self.expired():
                 raise InterruptedError("Stopped during verification")
-            if inventory_versions(self.c,ids,subset) != self.c["inventory"]:
+            if self._inspect_inputs(ids,subset,"Checking prepared inputs") != self.c["inventory"]:
                 raise RuntimeError("Inputs changed during preparation. Refresh the selection.")
             if self._stop_event.is_set() or self.expired():
                 raise InterruptedError("Stopped during final inventory check")
@@ -929,12 +1007,14 @@ class Controller:
         except BaseException as exc:
             bucket.append(exc)
 
-    def start_train(self,dataset_ids,*,force=False,_recover=False,selection=None,_verified_inventory=None,cycles=None,add_cycles=None):
+    def start_train(self,dataset_ids,*,force=False,_recover=False,selection=None,_verified_inventory=None,cycles=None,add_cycles=None,image_size=None):
         with self._lock:
             self._claim()
             if self.is_busy():
                 raise RuntimeError("Another GPU job is already active.")
             st = self.state.get()
+            if image_size is not None and self._size_config(image_size)["data"]["image_size"] != self.c["data"]["image_size"]:
+                raise ValueError("Prepare the dataset at the selected resolution before training.")
             allowed = ("training",) if _recover else ("ready","stopped","finished","failed")
             if st["stage"] not in allowed:
                 raise RuntimeError("Prepare the selected dataset before starting training.")
@@ -951,10 +1031,11 @@ class Controller:
                 self._confirming = True
         if need_scan:
             try:
-                inv = inventory_versions(self.c, ids, self.plan)
-            finally:
+                inv = self._inspect_inputs(ids, self.plan, "Checking training inputs")
+            except BaseException:
                 with self._lock:
                     self._confirming = False
+                raise
         else:
             inv = _verified_inventory
         with self._lock:
@@ -1032,14 +1113,10 @@ class Controller:
             from src.train.train import train_loop
             cyc_mode = self.c["train"].get("cycles")
             res = train_loop(self.c,data,train,force=force,session_deadline=self.budget["stop"],
-                             backup_cb=lambda p,s:self._queue_model(backup,train,p,(cyc_mode is None and s==self.c["train"]["total_steps"])
-                                                                   or self._stop_event.is_set()),
+                             backup_cb=lambda p,s:self._queue_model(backup,train,p,
+                                     (cyc_mode is None and s==self.c["train"]["total_steps"])
+                                     or self._stop_event.is_set() or self.expired()),
                              is_pending_upload=backup.is_pending)
-            ckpt = train/"checkpoints"/f"step-{res['step']:09d}.pt"
-            if not ckpt.is_file():
-                ckpt = train/"checkpoints"/"last.pt"
-            if ckpt.is_file():
-                self._queue_model(backup, train, ckpt, True)
             return res
         world = torch.cuda.device_count()
         cfg = train/f"train-{self._attempt}.yaml"
@@ -1113,6 +1190,13 @@ class Controller:
                         self._closing = True
                         raise RuntimeError("Prior trainer is still running. Recovery blocked.") from failure
                     restart = self._watchdog_restart_train or (failure and oom.get("pending_restart"))
+                    if failure and self._stop_event.is_set() and self.state.get()["stage"] != "failed":
+                        hb = read_json(train_dir / "heartbeats/train-rank0.json", {})
+                        if (hb.get("attempt") == self._attempt and
+                                (hb.get("phase") == "checking_data" or str(hb.get("phase", "")).startswith("Checking shards"))):
+                            self.state.update(stage="stopped", error=None)
+                            self.log("Stopped before training during dataset verification.")
+                            return
                     if not restart or self._stop_event.is_set() or self._closing or self.expired():
                         if failure:
                             raise failure
@@ -1303,14 +1387,17 @@ class Controller:
 
     def _cached(self,path):
         try:
-            stamp = path.stat().st_mtime_ns
+            stat = path.stat()
+            stamp = (stat.st_mtime_ns,stat.st_size,stat.st_ino)
         except FileNotFoundError:
             return {}
         cached = self._status_cache.get(path)
         if cached and cached[0] == stamp:
             return cached[1]
-        doc = read_json(path,{})
-        if len(self._status_cache)>256:
+        doc = read_json(path)
+        if not isinstance(doc,dict):
+            return {}
+        if len(self._status_cache)>512:
             self._status_cache.clear()
         self._status_cache[path] = (stamp,doc)
         return doc
@@ -1321,7 +1408,7 @@ class Controller:
         with self.log_file.open("rb") as fh:
             fh.seek(0, 2)
             size = fh.tell()
-            start = cursor if 0 < cursor <= size else (size if cursor > size else max(0, size - 32000))
+            start = cursor if 0 < cursor <= size else max(0, size - 32000)
             fh.seek(start)
             raw = fh.read(64000)
             if raw and not raw.endswith(b"\n") and self._get_active_kind() and len(raw) < 64000:
@@ -1337,7 +1424,12 @@ class Controller:
         train_dir = self._train_dir(st)
         data_dir = self._data_dir(st)
         active_kind = self._get_active_kind()
-        stats = read_json(train_dir / "stats.json", {}) if train_dir else {}
+        stats = self._cached(train_dir/"stats.json") if train_dir else {}
+        train_progress = {}
+        if train_dir and active_kind == "train":
+            live = self._cached(train_dir/"heartbeats/train-rank0.json")
+            if live.get("ts",0) >= self._job_started and live.get("attempt") in (None,self._attempt):
+                train_progress = live
         samples_doc = self._cached(train_dir / "eval" / "samples.json") if train_dir else {}
         samples_tag = f"{train_dir.name}:{samples_doc.get('step', 0)}" if (train_dir and samples_doc.get("samples")) else ""
         if seen is not None:
@@ -1348,8 +1440,8 @@ class Controller:
                 if samples_tag and self._sample_sessions.get(session_id) != samples_tag:
                     self._sample_sessions[session_id] = samples_tag
                     new_samples = samples_doc.get("samples")
-        ckpts = list_checkpoints(train_dir) if train_dir else []
         ckpt_dir = (train_dir / "checkpoints") if train_dir else None
+        latest_ckpt = max(ckpt_dir.glob("step-*.pt"), default=None) if ckpt_dir else None
         results_doc = self._cached(train_dir / "eval" / "results.json") if train_dir else {}
         prep = dict(st.get("prep", {}))
         prep.setdefault("counts", {"found": 0, "rejected": 0, "cleaned": 0, "captioned": 0, "encoded": 0})
@@ -1369,62 +1461,78 @@ class Controller:
             prep["stages"] = {
                 "loading": {"done": found, "total": found, "workers": 1},
                 "cleaning": {"done": found, "total": found, "workers": resolve_scan_workers(self.c)},
-                "captioning": {"done": kept, "total": kept, "workers": gpu_workers},
-                "encoding": {"done": kept, "total": kept, "workers": gpu_workers},
+                **{k: {"done": cleaned, "total": cleaned} for k in
+                   ("decoding","captioning","image_encoding","encoding","writing")},
+                "verifying": {"done": m.get("units",1), "total": m.get("units",1)},
             }
         elif data_dir and st.get("stage") in ("listing", "processing", "verifying"):
-            done_files = list((data_dir / "units" / "done").glob("*.done"))
-            done_unit_ids = {df.stem for df in done_files}
-            for df in done_files:
-                if df not in self._prep_progress:
-                    row = read_json(df,{})
-                    self._prep_progress[df] = (row.get("kept",0),row.get("rejected",0))
-            kept_so_far = sum(self._prep_progress[df][0] for df in done_files)
-            rej_so_far = sum(self._prep_progress[df][1] for df in done_files)
-            inflight_done = 0
+            with self._progress_lock:
+                now = time.monotonic()
+                if now - self._last_progress_scan >= .8:
+                    live = set()
+                    for df in (data_dir/"units/done").glob("*.done"):
+                        live.add(df.stem)
+                        if df.stem not in self._prep_progress:
+                            row = read_json(df)
+                            if row:
+                                self._prep_progress[df.stem] = (row["kept"],row["rejected"])
+                    for uid in self._prep_progress.keys() - live:
+                        self._prep_progress.pop(uid)
+                    self._last_progress_scan = now
+                committed = dict(self._prep_progress)
+            kept = sum(v[0] for v in committed.values())
+            rejected = sum(v[1] for v in committed.values())
             with self._lock:
                 active_pids = {p.pid for p in self._prep_procs if p.poll() is None}
                 cur_attempt = self._attempt
-            hb_dir = data_dir / "heartbeats"
-            if hb_dir.is_dir():
-                for hf in hb_dir.glob("*.json"):
-                    if hf.name.startswith("writer-"):
-                        continue
-                    rec = read_json(hf, {})
-                    if rec.get("attempt") and cur_attempt and rec["attempt"] != cur_attempt:
-                        continue
-                    if active_pids and rec.get("pid") and rec["pid"] not in active_pids:
-                        continue
-                    if rec.get("unit_id") and rec.get("unit_id") not in done_unit_ids:
-                        inflight_done += int(rec.get("done", 0))
-            coord = read_json(data_dir / "coordinator.json", {})
-            counts = dict(prep.get("counts", {}))
-            found = int(coord.get("found", counts.get("found", 0)))
-            total_target = int(coord.get("accepted", counts.get("cleaned", 0)))
-            done_live = kept_so_far + rej_so_far + inflight_done
-            counts.update({
-                "found": found,
-                "cleaned": total_target,
-                "captioned": min(total_target, done_live) if total_target else done_live,
-                "encoded": kept_so_far,
-                "rejected": int(coord.get("rejected", 0)) + rej_so_far,
-                "train": int(counts.get("train", 0)),
-                "validation": int(counts.get("validation", 0)),
-                "reasons": coord.get("reasons", prep.get("reasons", {})),
-            })
-            prep["stage"] = st.get("stage")
-            prep["counts"] = counts
-            prep["done"] = done_live
-            if total_target:
-                prep["total"] = total_target
-            else:
-                prep.setdefault("total", 0)
-            prep["eta"] = self._compute_prep_eta(done_live, total_target)
+            batches = {}
+            phases = []
+            verified = self._verified_units
+            for hf in (data_dir/"heartbeats").glob("*.json"):
+                rec = self._cached(hf)
+                if rec.get("attempt") and rec["attempt"] != cur_attempt:
+                    continue
+                if rec.get("pid") and rec["pid"] not in active_pids:
+                    continue
+                phase = rec.get("stage")
+                if phase == "verify":
+                    verified = max(verified, int(rec.get("progress",0)))
+                if not rec.get("worker_id") or phase in ("finished","waiting_for_unit"):
+                    continue
+                phases.append(phase)
+                uid = rec.get("unit_id")
+                if uid and uid not in committed:
+                    done = int(rec.get("processed",rec.get("done",0)))
+                    values = [max(done,int(rec.get(k,0))) for k in ("decoded","captioned","latents","done")]
+                    batches[uid] = [max(a,b) for a,b in zip(batches.get(uid,[0]*4),values)]
+            coord = self._cached(data_dir/"coordinator.json")
+            counts = dict(prep.get("counts",{}))
+            found = int(coord.get("found",counts.get("found",0)))
+            accepted = int(coord.get("accepted",counts.get("cleaned",0)))
+            listed = bool(coord.get("complete") and not coord.get("failed"))
+            expected = (self.plan or {}).get("count") or self._input_count
+            if listed:
+                expected = found
+            flushed = kept+rejected
+            decoded,captioned,latents,encoded = [
+                flushed+sum(batch[i] for batch in batches.values()) for i in range(4)]
+            counts.update(found=found,cleaned=accepted,captioned=captioned,encoded=encoded,
+                          rejected=int(coord.get("rejected",counts.get("rejected",0)))+rejected,
+                          train=0,validation=0,reasons=coord.get("reasons",prep.get("reasons",{})))
+            prep.update(stage=st["stage"],counts=counts,done=encoded,total=accepted,
+                        phases=sorted(set(phases)),listing_complete=listed,
+                        eta=self._compute_prep_eta(encoded,accepted) if listed else None)
+            def portion(done,workers):
+                return dict(done=done,total=accepted if listed else 0,workers=workers)
             prep["stages"] = {
-                "loading": {"done": found, "total": found, "workers": 1},
-                "cleaning": {"done": found, "total": found, "workers": resolve_scan_workers(self.c)},
-                "captioning": {"done": min(total_target, done_live) if total_target else done_live, "total": total_target, "workers": gpu_workers},
-                "encoding": {"done": kept_so_far, "total": total_target, "workers": gpu_workers},
+                "loading": dict(done=found,total=expected,workers=1),
+                "cleaning": dict(done=found,total=expected,workers=resolve_scan_workers(self.c)),
+                "decoding": portion(decoded,len(active_pids)),
+                "captioning": portion(captioned,len(active_pids)),
+                "image_encoding": portion(latents,len(active_pids)),
+                "encoding": portion(encoded,len(active_pids)),
+                "writing": portion(flushed,len(active_pids)),
+                "verifying": dict(done=verified,total=coord.get("units",0)),
             }
         else:
             counts = dict(prep.get("counts", {}))
@@ -1490,7 +1598,7 @@ class Controller:
                         "clip": clips_h[i] if i < len(clips_h) else None,
                         "score_step": steps_h[i] if (i < len(clips_h) and clips_h[i] is not None) else None,
                     }
-                    for i in range(len(steps_h))
+                    for i in range(max(0,len(steps_h)-500),len(steps_h))
                 ]
         with self._prompt_lock:
             pending = list(self._pending_requests.values())
@@ -1504,11 +1612,13 @@ class Controller:
                       "oldest_seconds":max([0]+[(time.time_ns()-ts)/1e9 for ts,_ in pending])},
             "running": active_kind == "train",
             "job": active_kind or ("generate" if self._generating else None),
+            "input_check": self._inventory_status,
             "busy": self.is_busy(),
             "resuming": False,
             "stage": st.get("stage", "not_started"),
-            "step": int(stats.get("step", 0)),
-            "total": int(stats.get("total") or self.c["train"]["total_steps"]),
+            "training_phase": train_progress.get("phase","starting" if active_kind=="train" else None),
+            "step": int(train_progress.get("step") if train_progress.get("total") else stats.get("step",0)),
+            "total": int(train_progress.get("total") or stats.get("total") or self.c["train"]["total_steps"]),
             "cycle": int(stats.get("cycle", 0)),
             "total_cycles": stats.get("total_cycles") if "total_cycles" in stats else (None if self.c["train"].get("cycles") == "max" else self.c["train"].get("cycles")),
             "steps_per_cycle": stats.get("steps_per_cycle"),
@@ -1522,6 +1632,9 @@ class Controller:
                 "autoguidance": bool(ckpt_dir and (ckpt_dir / "autoguidance.pt").is_file()),
             },
             "image_size": int(self.c["data"]["image_size"]),
+            "training_sizes": self._sizes,
+            "default_image_size": self._default_size,
+            "minimum_source_side": self._min_side,
             "default_cycles": self.c["train"].get("cycles"),
             "default_steps": int(self.c["sample"]["steps"]),
             "default_guidance": float(self.c["sample"]["guidance"]),
@@ -1544,12 +1657,14 @@ class Controller:
             "charts": hist_stamp,
             "history": history_rows,
             "logs": logs_out,
-            "checkpoint": ckpts[0].stem if ckpts else None,
+            "checkpoint": latest_ckpt.stem if latest_ckpt else None,
             "samples": new_samples,
             "prompts": samples_doc.get("prompts") if samples_doc else None,
             "prep": prep,
             "perf": {
                 "images_per_sec": ips_val,
+                "batch_per_gpu": stats.get("batch_per_gpu"),
+                "effective_batch": stats.get("effective_batch"),
                 "data_wait_pct": data_wait,
                 "gpu_mem": hw["gpu_mem"],
                 "cpu_pct": hw["cpu_pct"],

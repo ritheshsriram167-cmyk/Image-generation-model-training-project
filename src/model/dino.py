@@ -4,6 +4,7 @@ import torch
 from PIL import Image
 from torch import Tensor
 from torch.nn import functional as F
+from src.config import patch_grid
 
 
 def laplacian_variance(img: Image.Image | np.ndarray) -> float:
@@ -31,7 +32,7 @@ class TinyDINOv2:
 
     def __init__(self, c: dict, device: torch.device | None = None):
         self.device = device or torch.device("cpu")
-        self.grid = int(c["model"]["latent"]) // int(c["model"]["patch"])
+        self.grid = patch_grid(c["model"]["latent"], c["model"]["patch"])
         self.dim = int(c.get("dino", {}).get("dim", 32))
 
     def to_device(self, device: torch.device) -> None:
@@ -70,7 +71,7 @@ class RealDINOv2:
         revision = cfg.get("revision")
         self.device = device
         self.image_size = int(cfg.get("image_size", 224))
-        self.target_grid = int(c["model"]["latent"]) // int(c["model"]["patch"])
+        self.target_grid = patch_grid(c["model"]["latent"], c["model"]["patch"])
         self.processor = AutoImageProcessor.from_pretrained(name, revision=revision)
         self.net = AutoModel.from_pretrained(name, revision=revision, use_safetensors=True).eval().requires_grad_(False).to(device)
 

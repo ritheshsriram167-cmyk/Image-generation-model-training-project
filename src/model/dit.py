@@ -6,6 +6,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
+from src.config import patch_grid
 
 
 def sinusoid(x: Tensor, dim: int) -> Tensor:
@@ -272,7 +273,8 @@ class DiT(nn.Module):
         self.repa_block = max(1, min(int(repa_block), depth))
         self.grad_checkpointing = False
 
-        grid_size = latent // patch
+        grid_size = patch_grid(latent, patch)
+        self.edge_pad = grid_size * patch - latent
         self.patches = nn.Conv2d(4, width, kernel_size=patch, stride=patch)
         grid = torch.arange(grid_size)
         pos = torch.cat(
@@ -322,6 +324,8 @@ class DiT(nn.Module):
     ) -> Tensor | tuple[Tensor, Tensor | None]:
         b, _, h, w = z.shape
         p = self.patch
+        if self.edge_pad:
+            z = F.pad(z, (0, self.edge_pad, 0, self.edge_pad))
         x = self.patches(z).flatten(2).transpose(1, 2)
         if not self.rope_2d:
             x = x + self.position.to(z.dtype)
@@ -357,8 +361,11 @@ class DiT(nn.Module):
 
         scale, shift = self.final_mod(t_emb).unsqueeze(1).chunk(2, dim=-1)
         y = self.out(self.norm(x) * (1.0 + scale) + shift)
-        y = y.reshape(b, h // p, w // p, 4, p, p)
-        vel = y.permute(0, 3, 1, 4, 2, 5).reshape(b, 4, h, w)
+        ph, pw = z.shape[-2:]
+        y = y.reshape(b, ph // p, pw // p, 4, p, p)
+        vel = y.permute(0, 3, 1, 4, 2, 5).reshape(b, 4, ph, pw)
+        if self.edge_pad:
+            vel = vel[:, :, :h, :w]
         if return_proj:
             return vel, proj
         return vel

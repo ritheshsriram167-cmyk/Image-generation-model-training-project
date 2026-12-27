@@ -8,6 +8,7 @@ import time
 import zlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -87,7 +88,7 @@ def _encode_png(im: Image.Image) -> bytes:
 
 
 def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb: int) -> dict:
-    """Decode once, fix EXIF, composite alpha onto white, take one center square crop at <=768 and 256.
+    """Decode once and use the same center crop for the caption and training sizes.
     PNG encoding is deferred to the writer thread and performed ONLY for kept images."""
     data, err = read_raw_bytes(item["path"], int(item.get("member", -1)), int(max_file_mb) * 2**20)
     if data is not None and item.get("sha256"):
@@ -245,15 +246,16 @@ class RealTextEncoder:
 
     @torch.inference_mode()
     def encode_padded(self, texts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
-        seqs = self.encode(texts)
-        max_len = max(s.shape[0] for s in seqs)
-        dim = seqs[0].shape[-1]
-        hidden = torch.zeros((len(seqs), max_len, dim), dtype=torch.float32, device=self.device)
-        mask = torch.zeros((len(seqs), max_len), dtype=torch.bool, device=self.device)
-        for i, seq in enumerate(seqs):
-            n = seq.shape[0]
-            hidden[i, :n] = seq.to(self.device)
-            mask[i, :n] = True
+        positions = {text: i for i, text in enumerate(dict.fromkeys(texts))}
+        batch = self.tok(list(positions), max_length=self.max_tokens, truncation=True, padding=True, return_tensors="pt")
+        ids = batch["input_ids"].to(self.device, dtype=torch.long, non_blocking=True)
+        attention = batch["attention_mask"].to(self.device, dtype=torch.long, non_blocking=True)
+        hidden = self.encoder(input_ids=ids, attention_mask=attention).last_hidden_state.float()
+        mask = attention.bool()
+        hidden = hidden.masked_fill(~mask.unsqueeze(-1), 0)
+        if len(positions) != len(texts):
+            order = torch.tensor([positions[text] for text in texts], device=self.device)
+            return hidden.index_select(0, order), mask.index_select(0, order)
         return hidden, mask
 
 
@@ -274,7 +276,8 @@ class RealVAE:
         if self.device.type != "cuda":
             return 8
         total_gb = torch.cuda.get_device_properties(self.device).total_memory / 2**30
-        return 64 if total_gb >= 12 else 16
+        baseline = 64 if total_gb >= 12 else 16
+        return max(1, baseline * 256**2 // max(256, c["data"]["image_size"])**2)
 
     def to_device(self, device: torch.device) -> None:
         self.device = device
@@ -333,7 +336,7 @@ def _run_adaptive(items: list, batch_size: int, fn, label: str) -> tuple[list, i
     return results, batch_size
 
 
-def _write_heartbeat(run_dir: Path, worker_id: str, unit_id: str, done: int, total: int, stage: str) -> None:
+def _write_heartbeat(run_dir: Path, worker_id: str, unit_id: str, done: int, total: int, stage: str, **counts) -> None:
     hb_dir = run_dir / "heartbeats"
     hb_dir.mkdir(parents=True, exist_ok=True)
     write_json(hb_dir / f"{worker_id}.json", {
@@ -345,7 +348,13 @@ def _write_heartbeat(run_dir: Path, worker_id: str, unit_id: str, done: int, tot
         "total": total,
         "stage": stage,
         "ts": time.time(),
+        **counts,
     })
+
+
+@lru_cache(maxsize=4)
+def _coordinator_failed(path: Path, identity: tuple) -> bool:
+    return bool(read_json(path, {}).get("failed"))
 
 
 def _should_abort(run_dir: Path, stop_event: threading.Event | None) -> bool:
@@ -353,16 +362,12 @@ def _should_abort(run_dir: Path, stop_event: threading.Event | None) -> bool:
         return True
     if (run_dir / "stop").exists():
         return True
-    coord = read_json(run_dir / "coordinator.json", {})
-    return bool(coord.get("failed"))
-
-
-class _NullExec:
-    def __enter__(self):
-        return None
-
-    def __exit__(self, *args):
+    path = run_dir / "coordinator.json"
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
         return False
+    return _coordinator_failed(path, (stat.st_ino, stat.st_mtime_ns, stat.st_size))
 
 
 def process_unit(
@@ -393,7 +398,9 @@ def process_unit(
     cap_bs = max(1, getattr(captioner, "batch_size", 8))
     vae_bs = max(1, getattr(vae, "batch_size", 8))
     chunk_sz = max(cap_bs, vae_bs, 8)
-    prefetch_batches = max(2, int(c["data"].get("prefetch_batches", 6)))
+    per_batch = chunk_sz * (4 * cap_sz**2 + 3 * img_sz**2)
+    prefetch_batches = min(max(1, int(c["data"].get("prefetch_batches", 6))),
+                           max(1, (512 << 20) // max(1, per_batch)))
 
     def _submit_batch(slice_items: list[dict]) -> list:
         return [decode_pool.submit(decode_and_crop, it, img_sz, cap_sz, max_mb) for it in slice_items]
@@ -456,50 +463,58 @@ def process_unit(
     processed = kept_count = rejected_count = 0
     item_timeout = c["server"]["heartbeat_timeout_seconds"]
 
-    def _pull_next_good() -> list[dict] | None:
+    def _prepare_batch(futures, bs):
+        deadline = time.monotonic() + item_timeout
+        decoded = [f.result(timeout=max(0., deadline-time.monotonic())) for f in futures]
+        if can_overlap_cap:
+            images = [r["cap_im"] for r in decoded if r["ok"] and
+                      (min_sharp <= 0 or float(r.get("sharpness",0)) >= min_sharp)]
+            return decoded, _pre_chunks(images,bs)
+        return decoded, None
+
+    def _queue_next():
         nonlocal next_offset
-        while pending_batches:
-            loaded_batch = [fut.result(timeout=item_timeout) for fut in pending_batches.pop(0)]
-            if next_offset < len(items):
-                pending_batches.append(_submit_batch(items[next_offset : next_offset + chunk_sz]))
-                next_offset += chunk_sz
-            good_out = _partition_loaded(loaded_batch)
-            if good_out:
-                return good_out
-            _write_heartbeat(run_dir, worker_id, unit_id, processed, len(items), "processing")
-        return None
+        if not pending_batches:
+            return None
+        batch = pending_batches.pop(0)
+        if next_offset < len(items):
+            pending_batches.append(_submit_batch(items[next_offset:next_offset+chunk_sz]))
+            next_offset += chunk_sz
+        return pre_pool.submit(_prepare_batch, batch, cap_bs)
 
-    with ThreadPoolExecutor(1) if can_overlap_cap else _NullExec() as pre_pool:
-        cur_pre_fut = None
-        next_pre_fut = None
+    last_report = {}
+    def report(stage, finished, **counts):
+        now = time.monotonic()
+        if finished < len(items) and stage in last_report and now - last_report[stage] < .5:
+            return
+        last_report[stage] = now
+        _write_heartbeat(run_dir,worker_id,unit_id,finished,len(items),stage,
+                         kept=kept_count,rejected=rejected_count,**counts)
+
+    with ThreadPoolExecutor(1) as pre_pool:
+        cur_pre_fut = _queue_next()
         try:
-            cur_good = _pull_next_good() if not _should_abort(run_dir, stop_event) else None
-            cur_pre_fut = (
-                pre_pool.submit(_pre_chunks, [g["cap_im"] for g in cur_good], cap_bs)
-                if (can_overlap_cap and cur_good is not None and pre_pool is not None)
-                else None
-            )
-            if _should_abort(run_dir, stop_event) and pending_batches:
-                raise InterruptedError("Worker aborted cleanly.")
-            while cur_good is not None:
-                if _should_abort(run_dir, stop_event):
+            while cur_pre_fut is not None:
+                if _should_abort(run_dir,stop_event):
                     raise InterruptedError("Worker aborted cleanly.")
-                good = cur_good
-                pre_fut = cur_pre_fut
-
-                # Overlap CPU decode + Florence-2 preprocessing of batch k+1 with GPU work on batch k.
-                next_good = _pull_next_good() if pending_batches else None
-                next_pre_fut = (
-                    pre_pool.submit(_pre_chunks, [g["cap_im"] for g in next_good], cap_bs)
-                    if (can_overlap_cap and next_good is not None and pre_pool is not None)
-                    else None
-                )
-
-                if pre_fut is not None:
+                before = processed
+                report("decoding",before)
+                loaded, pre_pairs = cur_pre_fut.result(timeout=item_timeout)
+                cur_pre_fut = _queue_next()
+                good = _partition_loaded(loaded)
+                if not good:
+                    report("encoding",processed,captioned=processed)
+                    continue
+                if _should_abort(run_dir,stop_event):
+                    raise InterruptedError("Worker aborted cleanly.")
+                report("captioning",before,decoded=processed)
+                if pre_pairs is not None:
                     raw_caps = []
-                    pre_pairs = pre_fut.result(timeout=item_timeout)
                     oom_fallback = False
                     for chunk_imgs, chunk_inputs in pre_pairs:
+                        if len(chunk_imgs) > cap_bs:
+                            oom_fallback = True
+                            break
                         try:
                             raw_caps.extend(captioner.caption_inputs(chunk_inputs, num_beams=beams))
                         except Exception as exc:
@@ -511,7 +526,8 @@ def process_unit(
                         if torch.cuda.is_available():
                             gc.collect()
                             torch.cuda.empty_cache()
-                        cap_bs = _shrink_batch(cap_bs)
+                        if len(chunk_imgs) <= cap_bs:
+                            cap_bs = _shrink_batch(len(chunk_imgs))
                         raw_caps, cap_bs = _run_adaptive(
                             [g["cap_im"] for g in good],
                             cap_bs,
@@ -545,6 +561,7 @@ def process_unit(
                         valid_entries.append((entry, norm, short_caption(norm), flippable(norm)))
 
                 if valid_entries:
+                    report("image_encoding",before,decoded=processed,captioned=processed)
                     arr = np.stack([e["vae_arr"] for e, _, _, _ in valid_entries])
                     x = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
                     if torch.cuda.is_available() and not c.get("tiny"):
@@ -552,7 +569,7 @@ def process_unit(
                     vae_out, vae_bs = _run_adaptive(
                         list(range(len(valid_entries))),
                         vae_bs,
-                        lambda idxs: list(zip(*vae.encode(x[idxs]))),
+                        lambda idxs: list(zip(*vae.encode(x[idxs[0]:idxs[-1]+1]))),
                         "VAE",
                     )
                     vae.batch_size = vae_bs
@@ -568,7 +585,7 @@ def process_unit(
                             f_out, vae_bs = _run_adaptive(
                                 list(range(len(flip_indices))),
                                 vae_bs,
-                                lambda idxs: list(zip(*vae.encode(fx[idxs]))),
+                                lambda idxs: list(zip(*vae.encode(fx[idxs[0]:idxs[-1]+1]))),
                                 "VAE-flip",
                             )
                             vae.batch_size = vae_bs
@@ -579,26 +596,27 @@ def process_unit(
                     # Adaptive length-sorted T5 encoding (both detailed and short together).
                     all_texts = [norm for _, norm, _, _ in valid_entries] + [short for _, _, short, _ in valid_entries]
                     t5_bs = getattr(text_enc, "safe_batch", max(16, cap_bs * 2))
-                    order = list(range(len(all_texts)))
+                    report("text_encoding",before,decoded=processed,captioned=processed,latents=processed)
+                    unique = list(dict.fromkeys(all_texts))
                     if c["text"].get("length_buckets"):
-                        order.sort(key=lambda i: len(all_texts[i]))
-                    packed, text_enc.safe_batch = _run_adaptive([all_texts[i] for i in order], t5_bs, text_enc.encode, "T5")
-                    enc_out = [None] * len(order)
-                    for i, emb in zip(order, packed, strict=True):
-                        enc_out[i] = emb
+                        unique.sort(key=len)
+                    packed, text_enc.safe_batch = _run_adaptive(unique,t5_bs,text_enc.encode,"T5")
+                    by_text = dict(zip(unique,packed,strict=True))
+                    enc_out = [by_text[text] for text in all_texts]
                     half = len(valid_entries)
                     det_embs = enc_out[:half]
                     short_embs = enc_out[half:]
 
                     dino_patches = dino_clss = None
                     if dino is not None:
+                        report("dino",before,decoded=processed,captioned=processed,latents=processed)
                         raw_dbs = c.get("dino", {}).get("batch_size", "auto")
                         default_dbs = int(raw_dbs) if str(raw_dbs).isdigit() else (32 if (torch.cuda.is_available() and not c.get("tiny")) else 16)
                         d_bs = getattr(dino, "safe_batch", default_dbs)
                         d_out, d_bs = _run_adaptive(
                             list(range(len(valid_entries))),
                             max(1, d_bs),
-                            lambda idxs: list(zip(*dino.extract(x[idxs]))),
+                            lambda idxs: list(zip(*dino.extract(x[idxs[0]:idxs[-1]+1]))),
                             "DINOv2",
                         )
                         dino.safe_batch = d_bs
@@ -671,14 +689,11 @@ def process_unit(
                         })
                         kept_count += 1
 
-                _write_heartbeat(run_dir, worker_id, unit_id, processed, len(items), "processing")
-                cur_good = next_good
-                cur_pre_fut = next_pre_fut
+                report("encoding",processed,decoded=processed,captioned=processed,latents=processed)
+                del loaded, good, pre_pairs, valid_entries
         finally:
             if cur_pre_fut is not None:
                 cur_pre_fut.cancel()
-            if next_pre_fut is not None:
-                next_pre_fut.cancel()
             for batch_futs in pending_batches:
                 for fut in batch_futs:
                     fut.cancel()
@@ -713,17 +728,18 @@ def process_unit(
     def _finish_write():
         # Defer PNG compression exclusively to kept images, parallelized across encode_pool when supplied.
         writer_id = "writer-"+unit_id
+        _write_heartbeat(run_dir,writer_id,unit_id,0,len(kept_png_jobs),"writing",processed=len(items))
         if encode_pool is not None and len(kept_png_jobs) > 1:
             futs = [encode_pool.submit(_write_one_png, job) for job in kept_png_jobs]
-            for index, fut in enumerate(futs):
+            for index, fut in enumerate(futs, 1):
                 fut.result(timeout=item_timeout)
-                if index % 32 == 0:
-                    _write_heartbeat(run_dir, writer_id, unit_id, index, len(kept_png_jobs), "writing")
+                if index % 32 == 0 or index == len(futs):
+                    _write_heartbeat(run_dir, writer_id, unit_id, index, len(kept_png_jobs), "writing",processed=len(items))
         else:
-            for index, job in enumerate(kept_png_jobs):
-                if index % 32 == 0:
-                    _write_heartbeat(run_dir, writer_id, unit_id, index, len(kept_png_jobs), "writing")
+            for index, job in enumerate(kept_png_jobs, 1):
                 _write_one_png(job)
+                if index % 32 == 0 or index == len(kept_png_jobs):
+                    _write_heartbeat(run_dir, writer_id, unit_id, index, len(kept_png_jobs), "writing",processed=len(items))
         shard_path, meta_path = save_shard(run_dir, unit_id, tensors, meta_rows)
         summary = {
             "unit_id": unit_id,
@@ -786,15 +802,22 @@ def run_worker(
         num_loaders = 2
         num_encoders = 2
     else:
+        _write_heartbeat(run_dir,worker_id,"",0,3,"loading_captioner")
         captioner = RealCaptioner(c, device)
+        _write_heartbeat(run_dir,worker_id,"",1,3,"loading_vae")
         vae = RealVAE(c, device)
+        _write_heartbeat(run_dir,worker_id,"",2,3,"loading_text_encoder")
         text_enc = RealTextEncoder(c, device)
         if want_dino:
+            _write_heartbeat(run_dir,worker_id,"",3,4,"loading_dino")
             dino = RealDINOv2(c, device)
         gpus = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
         # Keep enough loader/encoder threads per GPU to overlap FUSE reads & PNG zlib writes on Kaggle T4 x2.
-        num_loaders = min(8, max(2, (cpu_count() * 2) // gpus))
-        num_encoders = max(2, cpu_count() // gpus)
+        cores = max(1, cpu_count() // gpus)
+        num_loaders = min(16, max(2, cores * 2))
+        num_encoders = min(8, max(1, cores))
+        if device.type == "cuda":
+            torch.set_num_threads(min(torch.get_num_threads(), max(1, cores // 2)))
     # Persist VAE scaling_factor once so DDP rank 1 never needs to load SD-VAE during normal training.
     sf_path = run_dir / "scaling_factor.json"
     if not sf_path.is_file():

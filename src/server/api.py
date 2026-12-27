@@ -29,12 +29,14 @@ class ConfirmBody(BaseModel):
 
 class PrepareStartBody(BaseModel):
     datasets: list[str] = Field(min_length=1, max_length=100)
+    image_size: int | None = Field(default=None, gt=0, strict=True)
     train_when_ready: bool = False
     selection: str | None = None
 
 
 class TrainStartBody(BaseModel):
     datasets: list[str] = Field(min_length=1, max_length=100)
+    image_size: int | None = Field(default=None, gt=0, strict=True)
     force: bool = False
     selection: str | None = None
     cycles: int | Literal["max"] | None = None
@@ -56,16 +58,47 @@ class GenerateBody(BaseModel):
 def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     cfg = copy.deepcopy(c)
     ctrl = Controller(cfg)
+    starting = False
+    startup_error = None
+
+    async def resume():
+        nonlocal starting, startup_error
+        try:
+            await asyncio.to_thread(ctrl.start_background_services)
+        except Exception as exc:
+            startup_error = scrub(f"Recovery failed: {exc}")
+            ctrl.log(startup_error)
+        finally:
+            starting = False
 
     @asynccontextmanager
     async def lifespan(_app):
+        nonlocal starting, startup_error
+        task = None
+        startup_error = None
         try:
-            await asyncio.to_thread(ctrl.start_background_services)
+            await asyncio.to_thread(ctrl._claim)
+            saved = ctrl.state.get()
+            if saved.get("data_run_id") or cfg["storage"].get("restore_run_id"):
+                starting = True
+                task = asyncio.create_task(resume())
+            else:
+                await asyncio.to_thread(ctrl.start_background_services)
             yield
         finally:
+            if task is not None:
+                await task
             await asyncio.to_thread(ctrl.shutdown)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def guard_recovery(request: Request, call_next):
+        if (starting or startup_error) and request.method == "POST":
+            msg = startup_error or "Checking saved work. Please wait for recovery to finish."
+            return JSONResponse({"error": msg, "detail": msg}, status_code=503)
+        return await call_next(request)
+
     install_auth_middleware(app, token, secure=secure)
 
     # Guarantee every error response carries both "error" (v2) and "detail" (v1 UI) with secrets scrubbed.
@@ -87,8 +120,16 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     def _sid(req: Request) -> str:
         return req.cookies.get(SESSION_COOKIE, "default")
 
-    def _discover():
-        return discover_inputs(resolve_input_root(cfg))
+    import threading
+    discovery_lock = threading.Lock()
+    discovered = None
+
+    def _discover(refresh=False):
+        nonlocal discovered
+        with discovery_lock:
+            if refresh or discovered is None:
+                discovered = discover_inputs(resolve_input_root(cfg))
+            return discovered
 
     @app.get("/")
     async def home():
@@ -96,7 +137,15 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.get("/api/status")
     async def status(req: Request, cursor: int | None = None, seen: str | None = None, charts: str | None = None):
-        return await asyncio.to_thread(ctrl.status, _sid(req), cursor=cursor, seen=seen, charts=charts)
+        recovering = starting
+        result = await asyncio.to_thread(ctrl.status, _sid(req), cursor=cursor, seen=seen, charts=charts)
+        if startup_error:
+            result.update(error=startup_error, busy=True, recovery_failed=True)
+        elif recovering:
+            result.update(resuming=True, busy=True)
+            if not result.get("input_check"):
+                result["input_check"] = {"phase": "Checking saved work", "done": 0}
+        return result
 
     @app.get("/api/history")
     async def history(after: int = -1):
@@ -119,7 +168,8 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     async def refresh_datasets():
         if ctrl.is_busy():
             raise HTTPException(409, "Stop the active job before rescanning inputs.")
-        return await asyncio.to_thread(lambda: ctrl.catalog.schedule(ctrl.dataset_names(discover_fn=_discover), refresh=True))
+        return await asyncio.to_thread(lambda: ctrl.catalog.schedule(
+            ctrl.dataset_names(discover_fn=lambda: _discover(True)), refresh=True))
 
     @app.post("/api/datasets")
     async def add_dataset(body: AddDatasetBody):
@@ -134,7 +184,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     async def confirm_dataset(body: ConfirmBody):
         try:
             return await asyncio.to_thread(ctrl.confirm_selection, body.datasets, body.mode, body.value, body.versions)
-        except (ValueError, RuntimeError) as exc:
+        except (ValueError, RuntimeError, InterruptedError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @app.get("/api/pairs")
@@ -167,8 +217,9 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         if any(not d or not d.strip() or "\x00" in d for d in body.datasets):
             raise HTTPException(400, "Invalid dataset identifier.")
         try:
-            return await asyncio.to_thread(ctrl.start_prepare,body.datasets, train_when_ready=body.train_when_ready, selection=body.selection)
-        except (ValueError, RuntimeError) as exc:
+            return await asyncio.to_thread(ctrl.start_prepare, body.datasets, train_when_ready=body.train_when_ready,
+                                           selection=body.selection, image_size=body.image_size)
+        except (ValueError, RuntimeError, InterruptedError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/prepare/stop")
@@ -191,9 +242,9 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         try:
             return await asyncio.to_thread(
                 ctrl.start_train, body.datasets, force=body.force, selection=body.selection,
-                cycles=body.cycles, add_cycles=body.add_cycles,
+                cycles=body.cycles, add_cycles=body.add_cycles, image_size=body.image_size,
             )
-        except (ValueError, RuntimeError) as exc:
+        except (ValueError, RuntimeError, InterruptedError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/train/stop")

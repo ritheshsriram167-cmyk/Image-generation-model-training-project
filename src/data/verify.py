@@ -216,7 +216,8 @@ def _verify(c, run_dir, force, progress):
     manifest = seal(run_dir,manifest,hashes,c)
     if existing and manifest != existing:
         raise ValueError("Rebuilt manifest differs")
-    write_json(run_dir / "summary.json", {k:manifest[k] for k in ("counts","manifest_hash","reasons","datasets","subset_id")})
+    summary = {k:manifest[k] for k in ("counts","manifest_hash","reasons","datasets","subset_id")}
+    write_json(run_dir / "summary.json", dict(summary,units=coord["units"]))
     write_json(manifest_path, manifest)
 
     # Delete raw candidate PNGs ONLY after manifest.json is atomically committed.

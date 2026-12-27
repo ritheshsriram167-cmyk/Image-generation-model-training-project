@@ -17,6 +17,11 @@ from src.model.sample import decode_latents, generate_images, image_to_data_url,
 from src.tiny import TinyScorer
 
 
+def _sample_batch(c, maximum):
+    side = max(256, c["data"]["image_size"])
+    return max(1, maximum * 256**2 // side**2)
+
+
 def _polynomial_kid(x: torch.Tensor, y: torch.Tensor) -> float:
     x, y = x.double(), y.double()
     if len(x) < 2 or len(y) < 2:
@@ -167,13 +172,17 @@ class Evaluator:
             rank_fn = None
             if int(best_of) > 1:
                 rank_fn = lambda ps, imgs: self.siglip_logits(ps, imgs).diagonal().tolist()
-            return generate_images(
-                self.c, net, self.text_enc, self.vae, prompts,
-                seed=seed, steps=steps, guidance=guidance,
-                sampler=sampler, guidance_interval=guidance_interval,
-                guide_net=guide_net, autoguidance_weight=autoguidance_weight,
-                best_of=best_of, rank_fn=rank_fn, device=self.device,
-            )
+            images = []
+            batch = _sample_batch(self.c, 8)
+            for start in range(0, len(prompts), batch):
+                images.extend(generate_images(
+                    self.c, net, self.text_enc, self.vae, prompts[start:start+batch],
+                    seed=seed+start, steps=steps, guidance=guidance,
+                    sampler=sampler, guidance_interval=guidance_interval,
+                    guide_net=guide_net, autoguidance_weight=autoguidance_weight,
+                    best_of=best_of, rank_fn=rank_fn, device=self.device,
+                ))
+            return images
         finally:
             _move_cpu(self.text_enc)
             _move_cpu(self.vae)
@@ -305,6 +314,7 @@ class Evaluator:
         val_loss: float | None = None,
         kid_val: float | None = None,
         best_ema: str | None = None,
+        progress: Callable[[int,int],None] | None = None,
     ) -> dict:
         """Compute QUALITY_PROMPT.md §5 Results panel metrics (best-of-4 strictly OFF)."""
         limit = int(self.c["score"].get("prompt_accuracy_images", 100))
@@ -317,6 +327,7 @@ class Evaluator:
             "step": int(step),
             "cycle": int(cycle),
             "n_eval": len(items),
+            "image_size": self.c["data"]["image_size"],
             "best_ema": best_ema,
             "val_loss": round(val_loss, 6) if (val_loss is not None and math.isfinite(val_loss)) else None,
             "kid": round(kid_val, 6) if (kid_val is not None and math.isfinite(kid_val)) else None,
@@ -352,17 +363,25 @@ class Evaluator:
         try:
             _move_to(self.vae, self.device)
             _move_to(self.text_enc, self.device)
-            for idx, it in enumerate(items):
-                with Image.open(val_dir / f"{it['id']}.png") as im:
-                    real_imgs.append(im.convert("RGB").copy())
-                rec = store.get_item(it["shard"], it["row"], use_short=False, flipped=False)
-                z_real = rec["mean"].unsqueeze(0).to(self.device, dtype=torch.float32) * self.scaling_factor
-                decoded = decode_latents(self.vae, z_real)[0]
-                vae_real_sharp.append(laplacian_variance(decoded))
+            sample_batch = _sample_batch(self.c, 8)
+            decode_batch = min(sample_batch,max(1,int(self.c["score"].get("validation_batch",1))))
+            for idx in range(0,len(items),decode_batch):
+                if progress:
+                    progress(idx,2*len(items))
+                means = []
+                for it in items[idx:idx+decode_batch]:
+                    with Image.open(val_dir / f"{it['id']}.png") as im:
+                        real_imgs.append(im.convert("RGB").copy())
+                    rec = store.get_item(it["shard"], it["row"], use_short=False, flipped=False)
+                    means.append(rec["mean"])
+                z_real = torch.stack(means).to(self.device,dtype=torch.float32) * self.scaling_factor
+                vae_real_sharp.extend(laplacian_variance(im) for im in decode_latents(self.vae,z_real))
 
             # Generate 1 image per held-out prompt (best_of=1 strictly forced!).
-            for start in range(0, len(prompts), 8):
-                chunk_p = prompts[start : start + 8]
+            for start in range(0, len(prompts), sample_batch):
+                if progress:
+                    progress(len(items)+start,2*len(items))
+                chunk_p = prompts[start : start + sample_batch]
                 imgs = generate_images(
                     self.c, net, self.text_enc, self.vae, chunk_p,
                     seed=seed + start, steps=steps, guidance=guidance,
@@ -387,10 +406,13 @@ class Evaluator:
         def _topk_pct(mat: torch.Tensor) -> tuple[float, float]:
             n = mat.shape[0]
             k5 = min(5, n)
-            top1 = sum(int(mat[i].argmax().item() == i) for i in range(n))
-            top5 = sum(int(i in mat[i].topk(k5).indices.tolist()) for i in range(n))
+            expected = torch.arange(n,device=mat.device)
+            top1 = (mat.argmax(dim=1)==expected).sum().item()
+            top5 = (mat.topk(k5,dim=1).indices==expected[:,None]).any(dim=1).sum().item()
             return round(100.0 * top1 / n, 2), round(100.0 * top5 / n, 2)
 
+        if progress:
+            progress(2*len(items),2*len(items))
         g_logits = self.siglip_logits(prompts, gen_imgs)
         r_logits = self.siglip_logits(prompts, real_imgs)
         out["prompt_top1_pct"], out["prompt_top5_pct"] = _topk_pct(g_logits)
@@ -553,10 +575,11 @@ class Evaluator:
             my_indices = list(range(self.rank, len(items), self.world))
             real_imgs: list[Image.Image] = []
             fake_imgs: list[Image.Image] = []
-            for start in range(0, len(my_indices), 4):
+            sample_batch = _sample_batch(self.c, 4)
+            for start in range(0, len(my_indices), sample_batch):
                 if heartbeat_cb:
                     heartbeat_cb()
-                chunk_idxs = my_indices[start : start + 4]
+                chunk_idxs = my_indices[start : start + sample_batch]
                 valid_idxs = []
                 for gi in chunk_idxs:
                     p = val_dir / f"{items[gi]['id']}.png"

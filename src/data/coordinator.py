@@ -331,10 +331,11 @@ def coordinate(
                 raise ValueError(f"Damaged work ledger for {record.stem}")
             write_json(pending,payload)
     emitted_hashes, unit_seq, _prev_reasons, _prev_accepted, sources_info = _load_existing_state(run_dir)
-    unit_size = int(c["data"]["work_unit_images"])
+    pixel_budget = int(c["data"]["work_unit_images"]) * 256**2
+    unit_size = max(1, pixel_budget // max(256, c["data"]["image_size"])**2)
     gpus = max(1, gpu_count)
     # Warm-start the first 2*gpus units at <=128 images so GPUs begin immediately instead of idling.
-    warm_unit_size = min(unit_size, 128)
+    warm_unit_size = min(unit_size, max(16, 128 * 256**2 // max(256, c["data"]["image_size"])**2))
     warm_units_limit = gpus * 2
     # Scanning/header/SHA-256 is mostly FUSE I/O wait with GIL released; never choke to 2 threads on T4 x2.
     workers = resolve_scan_workers(c)
@@ -347,23 +348,6 @@ def coordinate(
     buffer: list[dict] = []
     start = time.monotonic()
     last_cb = start
-
-    def _clear_pool_zip_caches(pool: ThreadPoolExecutor) -> None:
-        barrier = threading.Barrier(workers)
-
-        def _flush():
-            clear_zip_cache()
-            try:
-                barrier.wait(timeout=2.0)
-            except threading.BrokenBarrierError:
-                pass
-
-        futs = [pool.submit(_flush) for _ in range(workers)]
-        for fut in futs:
-            try:
-                fut.result(timeout=3.0)
-            except Exception:
-                pass
 
     # Collect strictly completed hashes so pending/claimed HF bytes are still guaranteed on disk.
     done_hashes: set[str] = set()
@@ -427,7 +411,7 @@ def coordinate(
             finally:
                 for fut in in_flight:
                     fut.cancel()
-                _clear_pool_zip_caches(pool)
+                # The pool ends here. Each worker's thread-local ZipFile cache dies with it.
         # Tail-aware splitting so multiple GPUs finish the last images together.
         if buffer:
             check_disk(c, run_dir)

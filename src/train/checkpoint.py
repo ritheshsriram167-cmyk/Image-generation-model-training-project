@@ -276,9 +276,13 @@ def _validate_state(state, net, optimizer, scaler):
     if not 0 < float(state.get("lr_factor",1)) < math.inf:
         raise ValueError("Invalid learning rate")
     scheduler = state["scheduler"]
+    if "trained_images" in scheduler:
+        count = scheduler["trained_images"]
+        if type(count) is not int or not state["step"] <= count <= state["data_pos"]:
+            raise ValueError("Invalid number of trained images")
     if scheduler.get("topology") is not None:
         topo = scheduler["topology"]
-        if (scheduler.get("noise_schema") != 1 or state.get("attempts") != scheduler.get("attempts")
+        if (not isinstance(topo, dict) or scheduler.get("noise_schema") != 1 or state.get("attempts") != scheduler.get("attempts")
                 or type(scheduler.get("horizon")) is not int or scheduler["horizon"] < state["step"]
                 or any(type(topo.get(k)) is not int or topo[k] < 1 for k in ("world","batch","accum"))
                 or topo.get("effective") != topo["world"] * topo["batch"] * topo["accum"]):

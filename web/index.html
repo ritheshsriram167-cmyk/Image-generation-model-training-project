@@ -52,7 +52,7 @@ label{color:var(--dim);font-size:13px;display:block}
 input,textarea{width:100%;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:11px;margin:6px 0 14px;font-family:inherit;font-size:14px}
 input:focus,textarea:focus{outline:1px solid var(--blue);border-color:var(--blue)}
 .row{display:flex;gap:10px}.row>*{flex:1;min-width:0}
-#out{width:100%;aspect-ratio:1;border-radius:6px;border:1px solid var(--line);display:block;margin-bottom:14px;background:var(--field)}
+#out{width:auto;max-width:100%;height:auto;aspect-ratio:1;border-radius:6px;border:1px solid var(--line);display:block;margin:0 auto 14px;background:var(--field)}
 #msg{color:var(--dim);margin-top:12px}
 @media(max-width:850px){body{display:block}aside{width:auto;height:auto;padding:8px;z-index:2;border-right:0;border-bottom:1px solid var(--line)}.logo{display:none}nav{display:flex;gap:4px}nav button{justify-content:center;margin:0;padding:10px 4px}main{padding:18px}.two{grid-template-columns:minmax(0,1fr)}#samples{grid-template-columns:repeat(2,minmax(0,1fr))}}
 button:disabled{cursor:not-allowed;opacity:.55}
@@ -71,6 +71,8 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
 .controls .btn{padding:9px 14px}
 .controls input,.controls select{margin:0;max-width:165px;font:inherit;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--text)}
 .controls #newds{max-width:none;flex:1;min-width:175px}
+.controls .resolution{max-width:100%;font-weight:600}
+.resolutionHint{color:var(--dim);flex:1;min-width:min(100%,250px);line-height:1.5}
 #portion .btn[aria-pressed=true]{background:var(--blue);color:white}
 #selectionText,#scanNote{color:var(--dim);overflow-wrap:anywhere}
 #selectionText.confirmed{color:#126047;font-weight:600}
@@ -110,6 +112,14 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
     <div><button class="btn" id="start" disabled>Start training</button> <button class="btn ghost" id="stop" disabled>Stop</button></div>
   </div>
   <p id="reason" role="status">Select a dataset to begin.</p>
+  <div class="card compact">
+    <div class="controls">
+      <label for="trainSize">Training resolution</label>
+      <select class="resolution" id="trainSize" disabled aria-describedby="sizeHint"></select>
+      <span class="resolutionHint" id="sizeHint" aria-live="polite"></span>
+    </div>
+    <small id="sizeRun"></small>
+  </div>
   <div class="card" id="backupPanel">
     <small>Private Kaggle backup</small>
     <p id="backupState" role="status"></p>
@@ -169,6 +179,11 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
   <div class="grid"><div class="card">
     <div class="sectionTitle"><h3 id="prepTitle">3. Prepare selected images</h3>
     <div><button class="btn" id="prepare" disabled>Start captioning &amp; encoding</button> <button class="btn ghost" id="cancel" disabled>Stop</button></div></div>
+    <div class="controls">
+      <label for="prepSize">Training resolution</label>
+      <select class="resolution" id="prepSize" disabled aria-describedby="prepSizeHint"></select>
+      <span class="resolutionHint" id="prepSizeHint"></span>
+    </div>
     <small id="profileNote"></small>
     <p id="prepCompute" hidden></p>
     <div class="grid two" id="stages"></div><p id="counts"></p>
@@ -192,7 +207,7 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
       <button class="btn" id="gen" disabled>Generate image</button>
       <p id="msg"></p>
     </div>
-    <div class="card"><small>Output</small><canvas id="out" width="1024" height="1024"></canvas><button class="btn ghost" id="save" disabled>Download PNG</button></div>
+    <div class="card"><small id="outputSize">Output</small><canvas id="out" width="256" height="256"></canvas><button class="btn ghost" id="save" disabled>Download PNG</button></div>
   </div>
 </section>
 </main>
@@ -202,21 +217,55 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
    GET  /api/status   -> {running,step,total,loss,clip,eta,gpu:[n,n],logs:[new lines],checkpoint,
                           samples:["data:image/png;base64,..."]}   (clip, samples may be null)
    POST /api/datasets/confirm {datasets:[id],mode,value,versions}
-   POST /api/prepare/start {datasets:[id],selection}
+   POST /api/prepare/start {datasets:[id],selection,image_size,train_when_ready}
    POST /api/prepare/stop
    GET  /api/datasets -> [{id,info}]
    POST /api/datasets        {id}
-   POST /api/train/start     {datasets:[id],selection}
+   POST /api/train/start     {datasets:[id],selection,image_size}
    POST /api/train/stop
    POST /api/generate        {prompt,steps,cfg,seed} -> {image:"data:image/png;base64,..."}
 */
 const $=id=>document.getElementById(id);
 let s={prep:{datasets:[],stage:"not_started",done:0,total:0},total:0,step:0},datasets=[],losses=[],clips=[];
 let polling=false,connected=false,initial=true,generating=false,reviewKey="",sampleRun="",pending=false;
-const selected=new Set(), stages=["loading","cleaning","captioning","encoding"];
+const selected=new Set(), stages=["loading","cleaning","decoding","captioning","image_encoding","encoding","writing","verifying"];
+const labels={loading:"Loading inputs",cleaning:"Checking images",decoding:"Decoding images",captioning:"Captions",image_encoding:"VAE image encoding",encoding:"Text encoding",writing:"Saved rows",verifying:"Verifying shards",loading_captioner:"Loading Florence",loading_vae:"Loading VAE",loading_text_encoder:"Loading T5",initializing:"Initializing workers",processing:"Preparing",starting:"Starting",checking_data:"Checking shards",batch_probe:"Selecting batch size",restoring:"Loading checkpoint",loading_batches:"Loading training batches",training:"Training",saving:"Saving checkpoint",eval:"Validating",kid:"Calculating KID",results:"Evaluating prompts",samples:"Generating samples",generating:"Generating",helpers:"Loading evaluation models"};
+Object.assign(labels,{text_encoding:"Text encoding",loading_dino:"Loading DINOv2",dino:"Extracting DINOv2 features"});
+const phaseName=k=>labels[k]||k;
+let catalogBusy=false,previewBusy=false,pollTimer,repeatPoll=false,failures=0,sourceError="",actionLabel="",catalogEpoch=0;
 const testNav=document.querySelector('nav [data-p="test"]');
 let dirty=false,notice="",preset=true;
-const fmt=n=>n.toLocaleString("en-US");
+let selectedSize=null;
+const sizeLabel=n=>n+" × "+n;
+const sizeControls=[$("trainSize"),$("prepSize")];
+for(const control of sizeControls)control.onchange=()=>{
+  selectedSize=Number(control.value);
+  notice="";
+  render();
+};
+function renderSize(busy){
+  if(!s.image_size)return;
+  if(s.job==="prepare"||s.running)selectedSize=null;
+  const sizes=s.training_sizes||[s.image_size];
+  if(!sizes.includes(selectedSize))selectedSize=null;
+  const size=selectedSize??s.image_size;
+  for(const control of sizeControls){
+    if(control.dataset.sizes!==sizes.join()){
+      control.replaceChildren(...sizes.map(n=>new Option(sizeLabel(n)+(n===s.default_image_size?" · Default":""),n)));
+      control.dataset.sizes=sizes.join();
+    }
+    control.value=String(size);
+    control.disabled=busy;
+  }
+  const min=size<s.default_image_size?Math.min(size,s.minimum_source_side):s.minimum_source_side;
+  $("sizeHint").textContent="Generates "+sizeLabel(size)+" px. Smaller sizes use less memory. Larger sizes take longer per image.";
+  $("prepSizeHint").textContent="Center crop to "+sizeLabel(size)+" px. Both source dimensions must be at least "+min+" px.";
+  const batch=s.perf?.effective_batch?" · "+fmt(s.perf.effective_batch)+" images per optimizer step":"";
+  $("sizeRun").textContent=(s.data_run_id?"Current run · "+sizeLabel(s.image_size)+" px"+batch+". ":"")+
+    (size!==s.image_size?"This size uses separate data and checkpoints. Your current run is kept.":"Training and generation use the same square resolution.");
+  $("outputSize").textContent="Model output · "+sizeLabel(s.image_size)+" px";
+}
+const fmt=n=>Number.isFinite(n)?n.toLocaleString("en-US"):"–";
 function bytes(n){
   const unit=Math.min(4,Math.floor(Math.log(Math.max(n,1))/Math.log(1024)));
   return (n/1024**unit).toLocaleString("en-US",{maximumFractionDigits:2})+" "+["B","KiB","MiB","GiB","TiB"][unit];
@@ -263,21 +312,26 @@ function node(tag,text){
   const el=document.createElement(tag);el.textContent=text;return el;
 }
 async function api(path,body){
-  const r=await fetch(path,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{});
-  if(!r.ok){const x=await r.json().catch(()=>({}));throw new Error(typeof x.detail==="string"?x.detail:"Request failed ("+r.status+")")}
-  return r.json();
+  const controller=new AbortController();
+  const timer=body?null:setTimeout(()=>controller.abort(),12000);
+  try{
+    const r=await fetch(path,{signal:controller.signal,...(body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{})});
+    const x=await r.json().catch(()=>null);
+    if(!r.ok||x==null)throw new Error(x?.error||x?.detail||"Request failed ("+r.status+")");
+    return x;
+  }finally{clearTimeout(timer)}
 }
+const recentLogs=[];
 function log(t){
-  const l=$("logs");
-  const stick=l.scrollHeight-l.scrollTop-l.clientHeight<40;
-  l.append(new Date().toLocaleTimeString()+"  "+t+"\n");
-  while(l.childNodes.length>500) l.firstChild.remove();
-  if(stick) l.scrollTop=l.scrollHeight;
-  const pl=$("prepLogs");
-  if(pl){
-    const pstick=pl.scrollHeight-pl.scrollTop-pl.clientHeight<40;
-    pl.textContent=l.textContent.split("\n").slice(-60).join("\n");
-    if(pstick) pl.scrollTop=pl.scrollHeight;
+  const rows=Array.isArray(t)?t:[t];
+  if(!rows.length)return;
+  const stamp=new Date().toLocaleTimeString();
+  recentLogs.push(...rows.slice(-500).map(row=>stamp+"  "+row));
+  if(recentLogs.length>500)recentLogs.splice(0,recentLogs.length-500);
+  for(const [id,n] of [["logs",500],["prepLogs",60]]){
+    const l=$(id),stick=l.scrollHeight-l.scrollTop-l.clientHeight<40;
+    l.textContent=recentLogs.slice(-n).join("\n")+"\n";
+    if(stick)l.scrollTop=l.scrollHeight;
   }
 }
 function draw(id,data,a){
@@ -300,7 +354,10 @@ function draw(id,data,a){
 function format(n){return Number.isFinite(n)?n.toFixed(4):"–"}
 let chartsDirty=true,stageKey="";
 function render(){
-  const p=s.prep,busy=!!s.job||s.busy||pending||generating||!connected,same=renderSelection(busy),ready=same && p.stage==="ready";
+  const p=s.prep,busy=!!s.job||s.busy||pending||generating||!connected,same=renderSelection(busy);
+  renderSize(busy);
+  const resized=selectedSize!=null&&selectedSize!==s.image_size;
+  const ready=same&&!resized&&p.stage==="ready";
   const backup=s.backup||{};
   const states={off:"Disabled · local safety checkpoints only",
     configured:"Ready · Kaggle backup secret detected (verified when training starts)",
@@ -315,27 +372,33 @@ function render(){
   $("backupRetry").disabled=busy;
   $("backupLink").hidden=!backup.model;
   if(backup.model)$("backupLink").href="https://www.kaggle.com/datasets/"+backup.model;
-  const count=p.done.toLocaleString()+(p.total?" of "+p.total.toLocaleString():"");
-  const title=!same?"Prepare selected images":ready?"Dataset ready":p.stage==="not_started"?"Prepare selected images":
-    p.stage==="failed"?"Preparation interrupted":p.stage[0].toUpperCase()+p.stage.slice(1)+" · "+count;
-  $("reason").textContent=!connected?"Waiting for the backend":s.error||(!selected.size?"Choose images on the Datasets page.":
-    !same?"Prepare this selection on the Datasets page.":p.error||title);
-  $("mode").textContent=connected?"Kaggle · "+s.profile:"Disconnected";
+  const count=fmt(p.done||0)+(p.total&&p.listing_complete?" of "+fmt(p.total):"");
+  const check=s.input_check;
+  const checking=check?check.phase+(check.done||check.total?" · "+fmt(check.done)+(check.total?" / "+fmt(check.total):""):""):"";
+  const phase=(p.phases||[]).map(phaseName).join(" · ");
+  const title=checking||(!same?"Prepare selected images":resized?"Prepare for "+sizeLabel(selectedSize):ready?"Dataset ready":
+    p.stage==="failed"?"Preparation interrupted":s.job==="prepare"?
+    (p.stage==="verifying"?"Verifying shards":phase||"Listing images")+" · "+count+" processed":
+    p.stage==="stopped"?"Preparation paused":"Prepare selected images");
+  const cpu=Number.isFinite(s.perf?.cpu_pct)?"CPU "+s.perf.cpu_pct+"%":"";
+  const utilization=[cpu,s.gpu?.length?"GPU "+s.gpu.join("% / ")+"%":""].filter(Boolean).join(" · ");
+  const progress=checking||actionLabel||(s.running?[phaseName(s.training_phase),s.cycle!=null?"Cycle "+fmt(s.cycle)+(s.total_cycles?" / "+fmt(s.total_cycles):""):"",utilization,s.perf?.bottleneck].filter(Boolean).join(" · "):"");
+  $("reason").textContent=!connected?"Waiting for the backend":notice||s.error||progress||(s.job==="prepare"?[title,utilization,p.eta?"ETA "+p.eta:""].filter(Boolean).join(" · "):!selected.size?"Choose images on the Datasets page.":!same?"Confirm this selection on the Datasets page.":p.error||title);
+  $("mode").textContent=connected?s.profile+" · "+(s.gpu?.length?s.gpu.length+" GPU":"CPU / waiting for GPU data"):"Disconnected";
   $("prepTitle").textContent="3. "+title;
-  const avg=p.stages?.[p.stage]?.avg_cores;
-  $("prepCompute").hidden=!same||s.job!=="prepare";
-  $("prepCompute").textContent=(p.cpus?p.cpus+" CPU cores available":"")+
-    (avg!=null?" · "+avg+" cores used on average this stage":"")+
-    (s.gpu?.length?" · GPU utilization "+s.gpu.join("% / ")+"%":"");
+  $("prepCompute").hidden=!check&&!actionLabel&&s.job!=="prepare";
+  $("prepCompute").textContent=[checking?check.source:actionLabel,p.cpus?p.cpus+" CPU cores available":"",utilization,p.eta?"ETA "+p.eta:""].filter(Boolean).join(" · ");
   $("space").textContent=s.free!=null?s.free+" GiB free in temporary storage":"";
-  $("profileNote").textContent=s.profile?s.profile+" profile · "+fmt(s.total)+" training steps · "+
+  const schedule=s.default_cycles==="max"?"Train until progress stalls":s.default_cycles?fmt(s.default_cycles)+" cycles":fmt(s.total)+" training steps";
+  $("profileNote").textContent=s.profile?s.profile+" profile · "+schedule+" · "+
     (s.overfit?"100 training examples, remaining accepted images held out":(s.validation_fraction*100).toFixed(0)+"% reserved for validation"):"";
-  $("start").disabled=!connected||busy||!ready||s.step>=s.total;
-  $("stop").disabled=!s.running||pending;
+  $("start").textContent=same&&!ready?"Prepare & train":"Start training";
+  $("start").disabled=busy||!same||(ready&&s.stage==="finished"&&s.default_cycles!=="max"&&s.step>=s.total);
+  $("stop").disabled=(!s.running&&s.job!=="prepare")||pending;
   $("prepare").disabled=busy||!same||ready;
-  $("prepare").textContent=p.stage==="failed"&&same?"Resume & retry preparation":"Start captioning & encoding";
+  $("prepare").textContent=p.stage==="failed"&&same&&!resized?"Resume & retry preparation":"Start captioning & encoding";
   $("goTrain").hidden=!ready;
-  $("prepLogBox").hidden=!(same&&p.stage==="failed"||s.error);
+  $("prepLogBox").hidden=!(s.job==="prepare"||same&&p.stage==="failed"||s.error);
   if(same&&p.stage==="failed"&&$("prepLogs").textContent)$("prepLogBox").open=true;
   $("cancel").disabled=s.job!=="prepare"||pending;
   $("add").disabled=busy||!connected;
@@ -343,33 +406,32 @@ function render(){
   $("prog").style.width=Math.min(100,100*s.step/(s.total||1))+"%";
   for(const k of ["loss","val","kid","clip"]) $(k).textContent=format(s[k]);
   $("eta").textContent=s.eta||"–";
-  $("gpu").textContent=s.gpu?s.gpu.join("% / ")+"%":"– / –";
+  $("gpu").textContent=s.gpu?.length?s.gpu.join("% / ")+"%":"– / –";
   $("memory").textContent=s.memory?.join(" / ")||"–";
   $("speed").textContent=s.throughput!=null?s.throughput.toFixed(2):"–";
   $("state").textContent=s.resuming?"Recovering":s.job==="backup"?"Uploading":s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
     s.error?"Stopped":s.step&&s.step>=s.total?"Finished":s.step?"Stopped":"Idle";
   $("state").classList.toggle("run",s.running);
   $("ckpt").textContent=s.checkpoint?s.checkpoint+(s.running?" · live EMA":""):"No checkpoint yet";
-  testNav.disabled=!s.checkpoint||!connected||s.job==="prepare";
+  testNav.disabled=!s.checkpoint||!connected||s.resuming||s.recovery_failed||s.job==="prepare";
   $("gen").disabled=testNav.disabled||generating||s.job==="generate";
-  $("error").textContent=notice||(same&&p.error)||s.error||(!connected?"Connecting to the lab…":"");
-  const m=same&&p.counts;
+  $("error").textContent=notice||sourceError||(same&&p.error)||s.error||(!connected?"Connecting to the lab…":"");
+  const m=same&&!resized&&p.counts;
   $("counts").textContent=m?fmt(m.train)+" training · "+fmt(m.validation)+" validation · "+fmt(m.rejected)+" rejected"+
     (m.repaired?" · "+fmt(m.repaired)+" auto-repaired":"")+
     (Object.keys(m.reasons||{}).length?" · "+Object.entries(m.reasons).map(([k,v])=>k+" "+v).join(" · "):""):"";
-  const nextStageKey=JSON.stringify(same&&p.stages);
+  const showStages=(same&&!resized)||s.job==="prepare";
+  const nextStageKey=JSON.stringify(showStages&&p.stages);
   if(nextStageKey!==stageKey){
     stageKey=nextStageKey;
     $("stages").replaceChildren(...stages.map(k=>{
-      const r=same&&p.stages?.[k],box=document.createElement("div"),bar=document.createElement("progress");
-      const complete=r&&r.total>0&&r.done===r.total;
-      const name=k==="captioning"?"Captions":k[0].toUpperCase()+k.slice(1);
-      box.append(node("b",name+(complete?" completed":"")));
-      bar.max=r?.total||1;if(r?.total||!r)bar.value=r?.done||0;
-      box.append(bar,node("span",r?r.done.toLocaleString()+" / "+(r.total||"…")+
-        (r.workers?" · "+r.workers+(k==="cleaning"?" CPU":" GPU")+(r.workers===1?" worker":" workers"):"")+
-        (r.rate?" · "+r.rate+" img/s":"")+
-        (!complete&&r.eta!=null?" · "+r.eta+"s left":""):"Waiting"));return box;
+      const r=showStages&&p.stages?.[k],box=document.createElement("div"),bar=document.createElement("progress");
+      const complete=r&&r.total>0&&r.done>=r.total;
+      box.append(node("b",phaseName(k)+(complete?" completed":"")));
+      bar.max=r?.total||1;
+      if(r?.total||!r||s.job!=="prepare")bar.value=r?.done||0;
+      box.append(bar,node("span",r?fmt(r.done||0)+" / "+(r.total?fmt(r.total):"…")+
+        (r.workers?" · "+r.workers+" worker"+(r.workers===1?"":"s"):""):"Waiting"));return box;
     }));
   }
   $("review").hidden=!ready;
@@ -383,61 +445,91 @@ function pair(src,caption){
   img.loading="lazy";img.src=src;img.alt=caption;figure.className="card";
   figure.append(img,node("figcaption",caption));return figure;
 }
-async function poll(){
-  if(polling)return;polling=true;
+async function refreshCatalog(){
+  if(catalogBusy)return;
+  catalogBusy=true;
+  const epoch=catalogEpoch;
   try{
-    const d=await api("/api/status?cursor="+(s.cursor||0)+"&seen="+(s.seen||"")+"&charts="+(s.charts||""));
-    if(initial||datasets.some(r=>r.state==="scanning")){
-      datasets=await api("/api/datasets");
-      if(initial){
-        const defaults=d.plan?.sources?.length?d.plan.sources.map(r=>r.id):d.presets?.length?d.presets:d.prep.datasets;
-        defaults.forEach(id=>selected.add(id));
-        if(!selected.size&&datasets.length===1)selected.add(datasets[0].id);
-        if(d.plan){
-          preset=false;$("selectionMode").value=d.plan.mode;$("amount").value=d.plan.value;
-        }
-        if(!datasets.length)$("manual").open=true;
-        if(!d.running)show("data");
-        initial=false;
+    const rows=await api("/api/datasets");
+    if(epoch!==catalogEpoch)return;
+    datasets=rows;sourceError="";
+    if(initial){
+      const defaults=s.plan?.sources?.map(r=>r.id)||((s.presets||[]).length?s.presets:s.prep.datasets)||[];
+      if(!dirty)defaults.forEach(id=>selected.add(id));
+      if(!dirty&&!selected.size&&datasets.length===1)selected.add(datasets[0].id);
+      if(s.plan&&!dirty){
+        preset=false;$("selectionMode").value=s.plan.mode;$("amount").value=s.plan.value;
       }
-      renderData();
+      if(!datasets.length)$("manual").open=true;
+      initial=false;
     }
-    const key=d.plan?.id||JSON.stringify(d.prep.datasets);
+    suggestCount();renderData();
+  }catch(e){sourceError="Dataset list unavailable. "+e.message}
+  finally{catalogBusy=false;render()}
+}
+async function refreshPreview(key){
+  previewBusy=true;
+  try{
+    const rows=await api("/api/preview");
+    if(sampleRun!==key||s.prep.stage!=="ready")return;
+    $("preview").replaceChildren(...rows.map(([i,t])=>pair("/api/preview/"+encodeURIComponent(i),t)));
+    reviewKey=key;
+  }catch(e){log(e.message)}
+  finally{previewBusy=false}
+}
+async function poll(){
+  if(polling){repeatPoll=true;return}
+  clearTimeout(pollTimer);polling=true;
+  try{
+    const params=new URLSearchParams({cursor:s.cursor||0,seen:s.seen||"",charts:s.charts||""});
+    const d=await api("/api/status?"+params);
+    const key=[d.plan?.id,d.data_run_id,d.run_id].join("/");
     if(key!==sampleRun){
+      $("save").disabled=true;$("msg").textContent="";
+      $("out").width=$("out").height=d.image_size||256;
       $("samples").replaceChildren(node("p","Samples appear at each checkpoint."));
-      sampleRun=key;reviewKey="";
+      $("preview").replaceChildren();sampleRun=key;reviewKey="";
+      losses=[];clips=[];chartsDirty=true;
     }
-    d.logs.forEach(log);
+    if(!connected&&initial&&!d.running)show("data");
+    s=d;connected=true;failures=0;
+    log(d.logs||[]);
     if(d.samples)$("samples").replaceChildren(...d.samples.map((src,i)=>pair(src,d.prompts?.[i]||"EMA sample")));
-    s=d;connected=true;
-    suggestCount();
     if(d.history){
-      losses=d.history.slice(-500).map(x=>x.loss);
-      clips=d.history.filter(x=>x.score_step===x.step).slice(-500).map(x=>x.clip).filter(Number.isFinite);
+      losses=d.history.map(x=>x.loss).filter(Number.isFinite);
+      clips=d.history.filter(x=>x.score_step===x.step).map(x=>x.clip).filter(Number.isFinite);
       chartsDirty=true;
     }
-    if(d.plan&&d.prep.stage==="ready"&&reviewKey!==key){
-      const rows=await api("/api/preview");
-      $("preview").replaceChildren(...rows.map(([i,t])=>pair("/api/preview/"+i,t)));
-      reviewKey=key;
+    if(!d.resuming&&!d.recovery_failed){
+      if(initial||sourceError||datasets.some(r=>r.state==="scanning"))void refreshCatalog();
+      if(d.plan&&d.prep.stage==="ready"&&reviewKey!==key&&!previewBusy&&$("data").classList.contains("on"))void refreshPreview(key);
     }
-  }catch(e){if(connected||initial)log(e.message);connected=false}
-  finally{polling=false;render()}
+  }catch(e){if(connected||!failures)log(e.message);connected=false;failures++}
+  finally{
+    polling=false;
+    const active=s.busy||pending||initial||catalogBusy||datasets.some(r=>r.state==="scanning");
+    const delay=repeatPoll?0:failures?Math.min(15000,1000*2**failures):document.hidden?8000:active?1250:8000;
+    repeatPoll=false;pollTimer=setTimeout(poll,delay);render();
+  }
 }
 async function action(path,body={}){
-  pending=true;notice="";render();
+  if(pending)return;
+  pending=true;notice="";
+  actionLabel=({"datasets/confirm":"Checking selected sources…","prepare/start":"Starting preparation…","train/start":"Starting training…","prepare/stop":"Stopping preparation…","train/stop":"Saving and stopping…"})[path.split("?")[0]]||"";
+  render();void poll();
   try{
-    await api("/api/"+path,body);
-    if(path==="datasets/confirm")dirty=false;
+    const response=await api("/api/"+path,body);
+    if(path==="datasets/confirm"){dirty=false;s.plan=response}
     if(path==="datasets"||path==="datasets/refresh"){
-      datasets=await api("/api/datasets");dirty=true;
-      if(path==="datasets"){selected.add(body.id);$("newds").value=""}
+      catalogEpoch++;dirty=true;sourceError="";
+      if(path==="datasets"){
+        datasets=[...datasets.filter(d=>d.id!==response.id),response];
+        selected.add(response.id);$("newds").value="";
+      }else datasets=response;
       renderData();
     }
-    await poll();
-  }
-  catch(e){log(e.message);notice=e.message}
-  finally{pending=false;render()}
+  }catch(e){log(e.message);notice=e.message}
+  finally{pending=false;actionLabel="";render();await poll()}
 }
 function suggestCount(){
   const x=selection();
@@ -459,11 +551,18 @@ $("confirm").onclick=()=>{
   return action("datasets/confirm",{datasets:[...selected],mode,value,versions});
 };
 $("goTrain").onclick=()=>show("train");
-$("start").onclick=()=>{if(s.plan)return action("train/start",{datasets:[...selected],selection:s.plan.id})};
-$("prepare").onclick=()=>{if(s.plan)return action("prepare/start",{datasets:[...selected],selection:s.plan.id})};
-$("stop").onclick=()=>action("train/stop");
+function startJob(train){
+  if(!s.plan||!selection().same)return;
+  const image_size=selectedSize??s.image_size;
+  const body={datasets:[...selected],selection:s.plan.id,image_size};
+  if(train&&s.prep.stage==="ready"&&image_size===s.image_size)return action("train/start",body);
+  return action("prepare/start",{...body,train_when_ready:train});
+}
+$("start").onclick=()=>startJob(true);
+$("prepare").onclick=()=>startJob(false);
+$("stop").onclick=()=>action((s.job==="prepare"?"prepare":"train")+"/stop?attempt="+encodeURIComponent(s.attempt||""));
 $("backupRetry").onclick=()=>action("backup/retry");
-$("cancel").onclick=()=>action("prepare/stop");
+$("cancel").onclick=()=>action("prepare/stop?attempt="+encodeURIComponent(s.attempt||""));
 function renderData(){
   const list=$("list");
   for(const [index,d] of datasets.entries()){
@@ -507,7 +606,7 @@ $("gen").onclick=async()=>{
     const d=await api("/api/generate",{prompt,steps:+$("steps").value,cfg:+$("cfg").value,seed:+$("seed").value});
     const c=$("out"),img=new Image();img.src=d.image;await img.decode();
     c.width=img.naturalWidth;c.height=img.naturalHeight;c.getContext("2d").drawImage(img,0,0);
-    $("save").disabled=false;$("msg").textContent="Done.";
+    $("save").disabled=false;$("msg").textContent="Generated "+c.width+" × "+c.height+" px.";
   }catch(e){$("msg").textContent=e.message}
   finally{generating=false;render()}
 };
@@ -515,12 +614,14 @@ $("save").onclick=()=>{const a=document.createElement("a");a.download="sample.pn
 function show(p){
   document.querySelectorAll("section").forEach(e=>e.classList.toggle("on",e.id===p));
   document.querySelectorAll("nav button").forEach(e=>e.classList.toggle("on",e.dataset.p===p));
-  if(p==="train") render();
+  if(p==="train"){chartsDirty=true;render()}
+  if(p==="data"&&!initial)void poll();
 }
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>show(b.dataset.p));
 addEventListener("resize",()=>{chartsDirty=true;render()});
 
-poll();setInterval(poll,2000);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)void poll()});
+poll();
 </script>
 </body>
 </html>
