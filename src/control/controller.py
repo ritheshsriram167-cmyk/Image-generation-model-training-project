@@ -3,7 +3,7 @@ import gc
 import shutil
 import tempfile
 from filelock import FileLock, Timeout
-from src.config import session_budget
+from src.config import is_kaggle, session_budget
 from src.data.catalog import inventory_versions
 import os
 import secrets
@@ -18,7 +18,8 @@ from typing import Any
 import yaml
 
 from src.config import ROOT, TRAINING_SIZES, read_json, resolve_scratch, run_id, train_run_id, validate_config, write_json
-from src.control.backup import BackupManager
+from src.control.backup import BackupManager, scrub
+from src.control.models import export_final, model_info, model_path
 from src.control.monitor import HardwareMonitor
 from src.control.state import StateStore
 from src.data.catalog import Catalog, allowed_roots, make_plan, resolve_scan_workers, validate_source
@@ -71,6 +72,9 @@ class Controller:
 
     def __init__(self, c: dict):
         self.c = c
+        self._kaggle = is_kaggle()
+        if self._kaggle:
+            c["storage"].update(backup="none", restore_run_id="")
         self._default_size = c["data"]["image_size"]
         self._min_side = c["data"]["min_short_side"]
         self._sizes = sorted({self._default_size, *TRAINING_SIZES})
@@ -198,7 +202,7 @@ class Controller:
                 self._inventory_status = None
         for field,kind in (("data_run_id","data"),("train_run_id","model")):
             key = self.state.get().get(field)
-            if key and any((self.scratch/".backup_spool"/key).glob("job-*.json")):
+            if not self._kaggle and key and any((self.scratch/".backup_spool"/key).glob("job-*.json")):
                 self._ensure_backup(key,kind=kind)
         if self._watchdog_thread is None:
             self._watchdog_thread = threading.Thread(target=self._watchdog, daemon=True)
@@ -386,7 +390,7 @@ class Controller:
                 kind = self._active_kind
                 proc = self._active_proc
                 preps = list(self._prep_procs)
-            if kind is None:
+            if kind is None or kind == "export":
                 self._last_stall_hb = None
                 continue
             st = self.state.get()
@@ -657,6 +661,7 @@ class Controller:
                 self._last_progress_scan = 0.
             self.state.update(
                 stage="listing", force=force, stop_requested=False,
+                export_error=None, completed_step=None, final_model_id=None,
                 image_size=self.c["data"]["image_size"],
                 prep=dict(stage="listing",datasets=ids,total=0,counts={},reasons={},error=None),
                 datasets=ids,
@@ -1074,7 +1079,8 @@ class Controller:
                 raise RuntimeError("Recovery budget exhausted")
             self._new_attempt()
             self.state.update(stage="training",train_run_id=tr,error=None,stop_requested=False,
-                              force=force,restarts=count,train_when_ready=False)
+                              force=force,restarts=count,train_when_ready=False,export_error=None,
+                              completed_step=None,final_model_id=None)
             self._active_kind = "train"
             self._active_thread = threading.Thread(target=self._run_train_job,args=(data,train,force),daemon=True)
             try:
@@ -1167,6 +1173,53 @@ class Controller:
                 with self._lock:
                     self._active_proc = None
 
+    def _publish_model(self, data_dir, train_dir, step):
+        try:
+            self.log("Saving final model weights…")
+            info = export_final(self.c, data_dir, train_dir, step)
+            saved = dict(self.state.get().get("model_exports", {}))
+            saved[info["id"]] = info
+            self.state.update(stage="finished", completed_step=step, model_exports=saved,
+                              final_model_id=info["id"], export_error=None)
+            self.log(f"Final model ready: {info['name']} ({info['size_bytes']:,} bytes)")
+        except Exception as exc:
+            message = scrub(f"Could not export the final model: {exc}")
+            self.state.update(stage="finished", completed_step=step, final_model_id=None, export_error=message)
+            self.log(message)
+
+    def retry_export(self):
+        with self._lock:
+            self._claim()
+            st = self.state.get()
+            if self.is_busy() or st["stage"] != "finished":
+                raise RuntimeError("Wait for training to finish before exporting.")
+            data, train = self._data_dir(st), self._train_dir(st)
+            if not train or not data:
+                raise RuntimeError("The completed run is unavailable.")
+            result = read_json(train / "exit_status.json", {})
+            if result.get("status") != "finished" or not result.get("step"):
+                raise RuntimeError("No completed checkpoint is available for export.")
+            def publish():
+                try:
+                    self._publish_model(data, train, result["step"])
+                finally:
+                    with self._lock:
+                        self._active_kind = self._active_thread = None
+
+            self._active_kind = "export"
+            self._active_thread = threading.Thread(target=publish, daemon=True)
+            try:
+                self._active_thread.start()
+            except BaseException:
+                self._active_kind = self._active_thread = None
+                raise
+
+    def model_download(self, model_id):
+        saved = self.state.get().get("model_exports", {}).get(model_id)
+        if not saved or model_info(self.c, model_id) != saved:
+            raise FileNotFoundError("Model unavailable")
+        return model_path(self.c, model_id)
+
     def _run_train_job(self,data_dir,train_dir,force):
         try:
             backup = self._ensure_backup(train_dir.name,kind="model")
@@ -1190,6 +1243,10 @@ class Controller:
                         self._closing = True
                         raise RuntimeError("Prior trainer is still running. Recovery blocked.") from failure
                     restart = self._watchdog_restart_train or (failure and oom.get("pending_restart"))
+                    if (not failure and result["status"] == "finished" and
+                            self.state.get()["stage"] != "failed" and not self.c.get("benchmark")):
+                        self._active_kind = "export"
+                        break
                     if failure and self._stop_event.is_set() and self.state.get()["stage"] != "failed":
                         hb = read_json(train_dir / "heartbeats/train-rank0.json", {})
                         if (hb.get("attempt") == self._attempt and
@@ -1213,6 +1270,7 @@ class Controller:
                     self._new_attempt()
                     self.state.update(restarts=attempts)
                     self.log(f"Training retry {attempts} from committed checkpoint")
+            self._publish_model(data_dir, train_dir, result["step"])
         except Exception as exc:
             self.state.update(stage="failed",error=str(exc))
             self.log(f"Training failed: {exc}")
@@ -1223,7 +1281,7 @@ class Controller:
 
     def stop(self,kind=None,attempt=None):
         with self._lock:
-            if not self._active_kind or (kind and kind!=self._active_kind) or (attempt and attempt!=self._attempt):
+            if self._active_kind in (None,"export") or (kind and kind!=self._active_kind) or (attempt and attempt!=self._attempt):
                 return
             if self._stop_event.is_set():
                 return
@@ -1546,8 +1604,8 @@ class Controller:
 
         data_wait = float(stats.get("data_wait_pct", 0.0))
         bn = self.monitor.bottleneck(hw["gpu"], data_wait, hw["cpu_pct"], hw["free_gb"], st.get("stage", ""))
-        disk_train = read_json(self.scratch / "backup_train_status.json", None)
-        disk_data = read_json(self.scratch / "backup_data_status.json", None)
+        disk_train = None if self._kaggle else read_json(self.scratch / "backup_train_status.json", None)
+        disk_data = None if self._kaggle else read_json(self.scratch / "backup_data_status.json", None)
         if active_kind == "train" and self._train_backup is not None:
             backup_info = self._train_backup.info()
         elif active_kind == "prepare" and self._data_backup is not None:
@@ -1603,8 +1661,20 @@ class Controller:
         with self._prompt_lock:
             pending = list(self._pending_requests.values())
         ips_val = stats.get("images_per_sec", 0.0)
+        models = []
+        for model_id, info in st.get("model_exports", {}).items():
+            try:
+                path = model_path(self.c, model_id)
+                stat = path.stat()
+                if not path.is_symlink() and stat.st_size == info["size_bytes"] and stat.st_mtime == info["created"]:
+                    models.append(info)
+            except (OSError, KeyError, ValueError):
+                continue
+        models.sort(key=lambda row: row["created"], reverse=True)
         return {
             "run_id": st.get("train_run_id"), "data_run_id": st.get("data_run_id"),
+            "kaggle": self._kaggle, "models": models, "export_error": st.get("export_error"),
+            "completed_step": st.get("completed_step"), "final_model_id": st.get("final_model_id"),
             "attempt": self._attempt, "stop_requested": st.get("stop_requested",False),
             "backups": {"data":self._data_backup.info() if self._data_backup else disk_data,
                         "model":self._train_backup.info() if self._train_backup else disk_train},

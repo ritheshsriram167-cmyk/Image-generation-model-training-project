@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
+from safetensors import SafetensorError
 
 from src.config import ROOT, read_json, resolve_input_root
 from src.control.backup import scrub
@@ -271,6 +272,23 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     @app.post("/api/generate/{token}/cancel")
     async def cancel(token: str):
         return {"cancelled":ctrl.cancel_generation(token)}
+
+    @app.get("/api/models/{model_id}/download")
+    async def download_model(model_id: str):
+        try:
+            path = await asyncio.to_thread(ctrl.model_download, model_id)
+        except (OSError, ValueError, KeyError, RuntimeError, SafetensorError) as exc:
+            raise HTTPException(404, "This completed model is unavailable.") from exc
+        return FileResponse(path, media_type="application/octet-stream", filename=path.name,
+                            headers={"X-Content-Type-Options": "nosniff"})
+
+    @app.post("/api/models/export")
+    async def export_model():
+        try:
+            await asyncio.to_thread(ctrl.retry_export)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {}
 
     @app.post("/api/backup/retry")
     async def retry_backup():

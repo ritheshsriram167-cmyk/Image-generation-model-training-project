@@ -43,10 +43,14 @@ Local inputs must be inside `data.input_root` or the scratch data directory. You
 
 ## Storage and stopping
 
-Copy [the full YAML](configs/default.yaml) before tuning. Give each deployment a private `storage.scratch_dir`. Set `session.remaining_seconds` to the budget left after environment setup. A null value starts the configured timer at runtime setup. A stop request is acknowledged first. Wait for the final status and inspect both backup states before discarding scratch.
+On Kaggle, the lab keeps prepared datasets, caches, logs and recovery checkpoints under `/kaggle/temp`. It disables cloud backups and writes one SafeTensors file to `/kaggle/working` when training finishes. Open **Models** to see the file size and download the final EMA weights. The file includes the model settings and identifies the separate text encoder and VAE needed for generation. Save the output before ending the session. Temporary checkpoints expire with the session and cannot be recovered from the inference file.
+
+Copy [the full YAML](configs/default.yaml) before tuning. Set `session.remaining_seconds` to the budget left after environment setup. A null value starts the configured timer at runtime setup.
+
+Outside Kaggle, give each deployment a private `storage.scratch_dir`. The following backup settings apply.
 
 * `none` disables uploads. Tiny mode maps `auto` to `none`.
-* `working` uses `storage.output_dir` or the default output directory. On Kaggle save the working output before ending the session if you need it later.
+* `working` uses `storage.output_dir` or the default output directory.
 * `hf` requires the private data and model repository IDs plus HF_TOKEN. `kaggle` requires KAGGLE_API_TOKEN or the username and key pair. Supply credentials using the environment or Kaggle Secrets.
 * `auto` selects a configured destination independently for data and model, preferring HF, then Kaggle, then working. Failure keeps pending work at the original destination. Retry using the dashboard. A completed training run alone does not guarantee a durable upload.
 * For a fresh recovery set `storage.restore_run_id` to the exact data run ID. Retain the original helper revisions, training recipe, input paths and the original output destination. Stop if verification or source identity fails. See the [recovery guide](docs/VERIFICATION.md).

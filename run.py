@@ -1,12 +1,18 @@
 """Single entry point for Image Training Lab v2 (--tiny, --headless, --tunnel, --compare-beams, --bench-ngram)."""
 import argparse
 import os
+import sys
+
+if os.name == "posix" and os.path.isdir("/kaggle/working"):
+    sys.pycache_prefix = "/kaggle/temp/image-lab-v2/pycache"
+    os.environ["PYTHONPYCACHEPREFIX"] = sys.pycache_prefix
+
 from filelock import FileLock
 from src.config import read_json
 import threading
 from pathlib import Path
 
-from src.config import load_config, resolve_scratch, setup_runtime
+from src.config import is_kaggle, load_config, resolve_scratch, setup_runtime, temporary_path
 
 
 def _controller(config):
@@ -49,6 +55,10 @@ def main() -> None:
 
     if args.command in ("_prep_worker","_train_worker"):
         scratch = resolve_scratch(c)
+        if is_kaggle():
+            for folder in (args.data_dir, args.train_dir):
+                if folder and not folder.resolve().is_relative_to(scratch):
+                    raise SystemExit("Kaggle worker directories must be inside temporary scratch storage.")
         ident = f"{args.command}-{args.gpu}-{os.environ.get('LOCAL_RANK',0)}"
         with FileLock(str(scratch/f"child-{ident}.lock"),timeout=0):
             if c.get("supervised") and read_json(scratch/"owner.json",{}).get("attempt") != c["attempt"]:
@@ -71,7 +81,7 @@ def main() -> None:
         train_dir = args.train_dir or ctrl._train_dir(st)
         if not data_dir:
             raise SystemExit("No prepared dataset found to diagnose.")
-        out_dir = args.out_dir or (resolve_scratch(c) / "diagnosis")
+        out_dir = temporary_path(args.out_dir, resolve_scratch(c) / "diagnosis")
         rep = run_diagnosis(c, data_dir, train_dir, out_dir, overfit_steps=20 if c.get("tiny") else 80)
         print(format_table(rep), flush=True)
         print(f"Saved diagnostic images & JSON to: {out_dir}", flush=True)
@@ -114,6 +124,8 @@ def main() -> None:
                     if st["stage"] == "finished" and sorted(set(st.get("datasets",[]))) != sorted(set(datasets)):
                         raise RuntimeError("Completed run differs from requested dataset")
                     print(f"Headless run ended with stage={st['stage']} error={st.get('error')}", flush=True)
+                    if st.get("export_error"):
+                        raise SystemExit(st["export_error"])
                     raise SystemExit(0 if st["stage"] == "finished" else 1)
                 if st["stage"] == "ready" and not ctrl.is_busy() and ctrl.state.get()["stage"] == "ready":
                     raise RuntimeError("Preparation ended without starting training. Check the stop request and session budget.")

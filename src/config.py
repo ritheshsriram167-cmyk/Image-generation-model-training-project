@@ -23,7 +23,9 @@ def patch_grid(latent: int, patch: int) -> int:
 
 
 def is_kaggle() -> bool:
-    return os.name == "posix" and Path("/kaggle/input").is_dir() and Path("/kaggle/working").is_dir()
+    return os.name == "posix" and Path("/kaggle/working").is_dir() and (
+        Path("/kaggle/input").is_dir() or Path("/kaggle/temp").is_dir()
+        or bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE")))
 
 
 def cpu_count() -> int:
@@ -142,6 +144,8 @@ def load_config(path: Path | None = None, *, tiny: bool = False, overrides: dict
     c.setdefault("tiny", False)
     if tiny:
         c = apply_tiny_profile(c)
+    if is_kaggle():
+        c["storage"].update(backup="none", restore_run_id="")
     validate_config(c)
     return c
 
@@ -251,13 +255,18 @@ def validate_config(c: dict) -> None:
         raise ValueError("Probabilities and ema_decay must be in [0, 1]")
 
 
+def temporary_path(requested, default: Path) -> Path:
+    path = Path(requested).resolve() if requested and requested != "auto" else default.resolve()
+    if is_kaggle() and not path.is_relative_to(Path("/kaggle/temp").resolve()):
+        path = default.resolve()
+        if not path.is_relative_to(Path("/kaggle/temp").resolve()):
+            raise ValueError("Temporary files must stay under /kaggle/temp")
+    return path
+
+
 def resolve_scratch(c: dict) -> Path:
-    raw = c["storage"].get("scratch_dir", "auto")
-    if raw and raw != "auto":
-        return Path(raw).resolve()
-    if is_kaggle():
-        return Path("/kaggle/temp/image-lab-v2")
-    return ROOT / ".lab_scratch"
+    default = Path("/kaggle/temp/image-lab-v2") if is_kaggle() else ROOT / ".lab_scratch"
+    return temporary_path(c["storage"].get("scratch_dir"), default)
 
 
 def resolve_input_root(c: dict) -> Path:
@@ -270,11 +279,11 @@ def resolve_input_root(c: dict) -> Path:
 
 
 def resolve_output_dir(c: dict) -> Path:
+    if is_kaggle():
+        return Path("/kaggle/working")
     custom = c["storage"].get("output_dir")
     if custom:
         return Path(custom).resolve()
-    if is_kaggle():
-        return Path("/kaggle/working")
     return resolve_scratch(c) / "output"
 
 
@@ -370,13 +379,22 @@ def setup_runtime(c: dict) -> dict:
     scratch = resolve_scratch(c)
     scratch.mkdir(parents=True, exist_ok=True)
     if is_kaggle():
+        c["storage"].update(scratch_dir=str(scratch), output_dir=str(resolve_output_dir(c)),
+                            backup="none", restore_run_id="")
         for var, sub in {
             "HF_HOME": "hf",
             "HF_HUB_CACHE": "hf/hub",
+            "HUGGINGFACE_HUB_CACHE": "hf/hub",
+            "HF_MODULES_CACHE": "hf/modules",
+            "HF_XET_CACHE": "hf/xet",
             "HF_DATASETS_CACHE": "hf/datasets",
             "TORCH_HOME": "torch",
+            "TORCH_EXTENSIONS_DIR": "torch/extensions",
+            "TORCH_COMPILE_DEBUG_DIR": "torch/debug",
             "XDG_CACHE_HOME": "cache",
             "TMPDIR": "tmp",
+            "TEMP": "tmp",
+            "TMP": "tmp",
             "CUDA_CACHE_PATH": "cuda",
             "TRITON_CACHE_DIR": "triton",
             "TORCHINDUCTOR_CACHE_DIR": "inductor",

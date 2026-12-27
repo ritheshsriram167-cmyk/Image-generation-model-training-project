@@ -129,7 +129,7 @@ session:
   stop_margin_minutes: 30
 storage:
   scratch_dir: auto
-  backup: auto              # auto (hf -> kaggle -> working) | hf | kaggle | working | none
+  backup: auto              # Outside Kaggle only. Kaggle exports completed model weights only.
   backup_minutes: 0      # every checkpoint, try 30 for the experiment
   spool_gb: 8
   remote_gb: 32  # maximum submitted payload per run in this scratch, then pause

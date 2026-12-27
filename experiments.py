@@ -9,7 +9,7 @@ from pathlib import Path
 
 import torch
 
-from src.config import load_config, read_json, resolve_scratch, write_json
+from src.config import load_config, read_json, resolve_scratch, setup_runtime, temporary_path, write_json
 from src.data.coordinator import coordinate
 from src.data.verify import verify_run
 from src.data.worker import run_worker
@@ -159,7 +159,8 @@ def main() -> None:
     p.add_argument("--tiny", action="store_true")
     args = p.parse_args()
     base = load_config(args.config, tiny=args.tiny)
-    out_root = args.out_dir or (resolve_scratch(base) / "experiments")
+    setup_runtime(base)
+    out_root = temporary_path(args.out_dir, resolve_scratch(base) / "experiments")
     out_root.mkdir(parents=True, exist_ok=True)
     rows = []
     for name in args.runs:

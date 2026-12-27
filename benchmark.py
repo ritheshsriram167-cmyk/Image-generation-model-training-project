@@ -113,7 +113,7 @@ def run_benchmark(tiny=False, images=None, steps=None, dataset=None, *, compile_
     from collections import Counter
     from src.control.controller import Controller, _terminate_proc
     from src.data.catalog import scan_source,make_plan
-    from src.config import read_json,write_json,resolve_input_root
+    from src.config import read_json,write_json,resolve_input_root,temporary_path
     started=time.perf_counter()
     images = (40 if tiny else 1000) if images is None else images
     steps = (10 if tiny else 200) if steps is None else steps
@@ -121,7 +121,7 @@ def run_benchmark(tiny=False, images=None, steps=None, dataset=None, *, compile_
         raise ValueError("Need two images and one update")
     c=load_config(tiny=tiny)
     c.update(benchmark=True,offline_benchmark=True)
-    base=Path(scratch) if scratch else resolve_scratch(c)
+    base=temporary_path(scratch, resolve_scratch(c))
     base.mkdir(parents=True,exist_ok=True)
     bench=Path(tempfile.mkdtemp(prefix="benchmark-",dir=base)).resolve()
     c["data"]["input_root"]=str(resolve_input_root(c))

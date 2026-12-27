@@ -1,7 +1,7 @@
 """Single-cell Kaggle launcher for Image Training Lab v2.
 
 Paste this file into a Kaggle notebook cell (GPU T4 x2, Internet ON) or run Kaggle_Web_Launcher.ipynb.
-Optional Kaggle Secrets: HF_TOKEN, KAGGLE_API_TOKEN (or KAGGLE_USERNAME + KAGGLE_KEY).
+Optional Kaggle secret HF_TOKEN enables authenticated model downloads.
 """
 import os
 import shlex
@@ -10,7 +10,15 @@ import sys
 from pathlib import Path
 
 REPO_URL = os.environ.get("LAB_V2_REPO_URL", "").strip()
-APP_DIR = Path("/kaggle/temp/image-training-lab-v2") if Path("/kaggle/temp").exists() else Path.cwd()
+KAGGLE = Path("/kaggle/working").is_dir() or Path("/kaggle/temp").is_dir()
+APP_DIR = Path("/kaggle/temp/image-training-lab-v2") if KAGGLE else Path.cwd()
+if KAGGLE:
+    temporary_root = Path("/kaggle/temp/image-lab-v2")
+    (temporary_root / "tmp").mkdir(parents=True, exist_ok=True)
+    os.environ.update(TMPDIR=str(temporary_root / "tmp"), TMP=str(temporary_root / "tmp"),
+                      TEMP=str(temporary_root / "tmp"), PYTHONPYCACHEPREFIX=str(temporary_root / "pycache"),
+                      XDG_CACHE_HOME=str(temporary_root / "cache"), HF_HOME=str(temporary_root / "hf"),
+                      TORCH_HOME=str(temporary_root / "torch"))
 RUN_CHECKS = os.environ.get("LAB_V2_RUN_GPU_CHECK", "1") == "1"
 EXTRA_ARGS = shlex.split(os.environ.get("LAB_V2_ARGS", "--tunnel"))
 

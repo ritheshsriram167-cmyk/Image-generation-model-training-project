@@ -10,7 +10,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from src.config import record_timing, read_json, resolve_output_dir, write_json
+from src.config import is_kaggle, record_timing, read_json, resolve_output_dir, write_json
 
 
 def scrub(text: str, extra: tuple[str, ...] = ()) -> str:
@@ -402,6 +402,9 @@ class BackupManager:
                        "state":"error" if error else ("off" if self.backend is None else "ready"),
                        "last_uploaded":None,"error":error}
         self._jobs = {}
+        if self.backend_name == "none" and is_kaggle():
+            self.status.update(destination=self._destination(), submitted_bytes=0, pending_bytes=0)
+            return
         for p in sorted(self.spool_dir.glob("job-*.json")):
             doc = read_json(p)
             if (not doc or doc.get("run_key") != run_key or doc.get("id") != p.stem
@@ -431,7 +434,7 @@ class BackupManager:
     def _select_backend(c: dict, run_key: str, *, kind="data", mirror_root: Path | None = None):
         st = c["storage"]
         mode = st.get("backup", "auto")
-        if mode == "none":
+        if is_kaggle() or mode == "none":
             return "none", None
         if mode == "working":
             return "working", resolve_output_dir(c)

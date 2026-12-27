@@ -84,6 +84,7 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
 #list .ds[aria-disabled=true]{cursor:default}
 #data details summary{cursor:pointer;color:var(--blue);font-weight:600}
 @media(max-width:550px){
+  nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
   #data .stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
   #data .stat{padding:12px}
   #data .stat b{font-size:19px;overflow-wrap:anywhere}
@@ -94,6 +95,14 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
   nav button{gap:5px;font-size:13px}
 }
 .compact{margin-bottom:14px}
+.modelFile{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.modelFile>div{min-width:0;flex:1 1 240px}
+.modelFile strong{display:block;font-size:16px;overflow-wrap:anywhere}
+.modelFile p,#modelNote{color:var(--dim);margin:5px 0}
+.modelFile a{display:inline-flex;align-items:center;gap:8px;text-decoration:none}
+#modelAlert{color:#932935;overflow-wrap:anywhere}
+#modelAlert:empty{display:none}
+#modelSummary[hidden]{display:none}
 </style>
 </head>
 <body>
@@ -102,6 +111,7 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
   <nav>
     <button class="on" data-p="train"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Training</button>
     <button data-p="data"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>Datasets</button>
+    <button data-p="models"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>Models</button>
     <button data-p="test" disabled><svg viewBox="0 0 24 24"><path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 17v4M17 19h4"/></svg>Test Model</button>
   </nav>
 </aside>
@@ -120,7 +130,11 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
     </div>
     <small id="sizeRun"></small>
   </div>
-  <div class="card" id="backupPanel">
+  <div class="card compact modelFile" id="modelSummary" hidden>
+    <div><small>Final model</small><strong id="modelReady" role="status"></strong></div>
+    <button class="btn" id="openModels">View models</button>
+  </div>
+  <div class="card compact" id="backupPanel" hidden>
     <small>Private Kaggle backup</small>
     <p id="backupState" role="status"></p>
     <a id="backupLink" hidden target="_blank" rel="noopener noreferrer">Open finished model on Kaggle</a>
@@ -193,6 +207,22 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
   <div id="review" hidden><h3>Caption review</h3><div class="grid stats" id="preview"></div></div>
 </section>
 
+<section id="models">
+  <div class="top">
+    <div><h2>Models</h2><span class="badge" id="modelCount"></span></div>
+    <button class="btn" id="exportAgain" hidden>Export final model</button>
+  </div>
+  <div class="card compact">
+    <strong id="modelStatus" role="status">Waiting for the backend…</strong>
+    <p id="modelNote"></p>
+    <p role="alert" id="modelAlert"></p>
+  </div>
+  <div class="grid" id="modelList"></div>
+  <div class="card">
+    <small>What the download contains</small>
+    <p>The SafeTensors file contains the trained DiT weights and model settings. Generation also needs the text encoder and VAE named in the file. Recovery checkpoints stay separate.</p>
+  </div>
+</section>
 <section id="test">
   <div class="top"><div><h2>Test Model</h2><span class="badge" id="ckpt">No checkpoint yet</span></div></div>
   <div class="grid two">
@@ -223,6 +253,8 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
    POST /api/datasets        {id}
    POST /api/train/start     {datasets:[id],selection,image_size}
    POST /api/train/stop
+   GET  /api/models/{model_id}/download
+   POST /api/models/export
    POST /api/generate        {prompt,steps,cfg,seed} -> {image:"data:image/png;base64,..."}
 */
 const $=id=>document.getElementById(id);
@@ -352,10 +384,52 @@ function draw(id,data,a){
 }
 
 function format(n){return Number.isFinite(n)?n.toFixed(4):"–"}
+let modelListKey="";
+function renderModels(busy){
+  const files=s.models||[],saving=s.job==="export";
+  const current=files.find(m=>m.id===s.final_model_id&&m.run_id===s.run_id&&m.step===s.completed_step);
+  const complete=s.stage==="finished"&&!s.resuming&&!saving;
+  const ready=complete&&!!current&&!s.export_error;
+  $("modelCount").textContent=files.length===1?"1 completed model":fmt(files.length)+" completed models";
+  $("modelStatus").textContent=!connected?"Waiting for the backend…":saving?"Saving final weights…":
+    s.export_error?"Training finished. Export needs attention.":ready?"Your final model is ready to download.":
+    complete?"Training finished. Export the final model to download it.":s.running?"Training is in progress. The download will appear here when it finishes.":
+    files.length?"Completed models are available below.":"Complete a training run to download your first model.";
+  $("modelNote").textContent=s.kaggle?"Only completed models go to Kaggle Output. Checkpoints and prepared data expire with this session.":"Download an inference file directly from this session.";
+  $("modelAlert").textContent=s.export_error||($("models").classList.contains("on")?notice:"");
+  $("exportAgain").hidden=!complete||!!ready;
+  $("exportAgain").disabled=busy;
+  $("exportAgain").textContent=s.export_error?"Retry export":"Export final model";
+  $("modelSummary").hidden=!(saving||complete||s.kaggle);
+  $("modelReady").textContent=ready?sizeLabel(current.image_size)+" px · "+bytes(current.size_bytes):
+    saving?"Saving final weights…":s.export_error?"Export needs attention":complete?"Export available":
+    "Only completed models are saved in Kaggle Output.";
+  $("openModels").textContent=ready?"View & download":"View models";
+  const key=JSON.stringify(files);
+  if(modelListKey===key)return;
+  modelListKey=key;
+  $("modelList").replaceChildren(...files.map(m=>{
+    const card=document.createElement("article"),info=document.createElement("div");
+    card.className="card modelFile";
+    const link=node("a","Download model");
+    link.className="btn";
+    link.href="/api/models/"+encodeURIComponent(m.id)+"/download";
+    link.download=m.name;
+    link.setAttribute("aria-label","Download "+m.name);
+    const size=node("strong",bytes(m.size_bytes));
+    size.title=fmt(m.size_bytes)+" bytes";
+    info.append(node("small",(m.tiny?"Tiny model · ":"")+sizeLabel(m.image_size)+" px · Step "+fmt(m.step)),
+      size,node("p",m.name),node("small",new Date(m.created*1000).toLocaleString()));
+    card.append(info,link);
+    return card;
+  }));
+}
 let chartsDirty=true,stageKey="";
 function render(){
   const p=s.prep,busy=!!s.job||s.busy||pending||generating||!connected,same=renderSelection(busy);
   renderSize(busy);
+  renderModels(busy);
+  $("backupPanel").hidden=!connected||s.kaggle;
   const resized=selectedSize!=null&&selectedSize!==s.image_size;
   const ready=same&&!resized&&p.stage==="ready";
   const backup=s.backup||{};
@@ -382,7 +456,7 @@ function render(){
     p.stage==="stopped"?"Preparation paused":"Prepare selected images");
   const cpu=Number.isFinite(s.perf?.cpu_pct)?"CPU "+s.perf.cpu_pct+"%":"";
   const utilization=[cpu,s.gpu?.length?"GPU "+s.gpu.join("% / ")+"%":""].filter(Boolean).join(" · ");
-  const progress=checking||actionLabel||(s.running?[phaseName(s.training_phase),s.cycle!=null?"Cycle "+fmt(s.cycle)+(s.total_cycles?" / "+fmt(s.total_cycles):""):"",utilization,s.perf?.bottleneck].filter(Boolean).join(" · "):"");
+  const progress=checking||actionLabel||(s.job==="export"?"Saving final model…":s.running?[phaseName(s.training_phase),s.cycle!=null?"Cycle "+fmt(s.cycle)+(s.total_cycles?" / "+fmt(s.total_cycles):""):"",utilization,s.perf?.bottleneck].filter(Boolean).join(" · "):"");
   $("reason").textContent=!connected?"Waiting for the backend":notice||s.error||progress||(s.job==="prepare"?[title,utilization,p.eta?"ETA "+p.eta:""].filter(Boolean).join(" · "):!selected.size?"Choose images on the Datasets page.":!same?"Confirm this selection on the Datasets page.":p.error||title);
   $("mode").textContent=connected?s.profile+" · "+(s.gpu?.length?s.gpu.length+" GPU":"CPU / waiting for GPU data"):"Disconnected";
   $("prepTitle").textContent="3. "+title;
@@ -409,12 +483,12 @@ function render(){
   $("gpu").textContent=s.gpu?.length?s.gpu.join("% / ")+"%":"– / –";
   $("memory").textContent=s.memory?.join(" / ")||"–";
   $("speed").textContent=s.throughput!=null?s.throughput.toFixed(2):"–";
-  $("state").textContent=s.resuming?"Recovering":s.job==="backup"?"Uploading":s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
+  $("state").textContent=s.resuming?"Recovering":s.job==="export"?"Exporting":s.job==="backup"?"Uploading":s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
     s.error?"Stopped":s.step&&s.step>=s.total?"Finished":s.step?"Stopped":"Idle";
   $("state").classList.toggle("run",s.running);
   $("ckpt").textContent=s.checkpoint?s.checkpoint+(s.running?" · live EMA":""):"No checkpoint yet";
   testNav.disabled=!s.checkpoint||!connected||s.resuming||s.recovery_failed||s.job==="prepare";
-  $("gen").disabled=testNav.disabled||generating||s.job==="generate";
+  $("gen").disabled=testNav.disabled||generating||s.job==="generate"||s.job==="export";
   $("error").textContent=notice||sourceError||(same&&p.error)||s.error||(!connected?"Connecting to the lab…":"");
   const m=same&&!resized&&p.counts;
   $("counts").textContent=m?fmt(m.train)+" training · "+fmt(m.validation)+" validation · "+fmt(m.rejected)+" rejected"+
@@ -551,6 +625,8 @@ $("confirm").onclick=()=>{
   return action("datasets/confirm",{datasets:[...selected],mode,value,versions});
 };
 $("goTrain").onclick=()=>show("train");
+$("openModels").onclick=()=>show("models");
+$("exportAgain").onclick=()=>action("models/export");
 function startJob(train){
   if(!s.plan||!selection().same)return;
   const image_size=selectedSize??s.image_size;
@@ -615,7 +691,7 @@ function show(p){
   document.querySelectorAll("section").forEach(e=>e.classList.toggle("on",e.id===p));
   document.querySelectorAll("nav button").forEach(e=>e.classList.toggle("on",e.dataset.p===p));
   if(p==="train"){chartsDirty=true;render()}
-  if(p==="data"&&!initial)void poll();
+  if((p==="data"&&!initial)||p==="models")void poll();
 }
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>show(b.dataset.p));
 addEventListener("resize",()=>{chartsDirty=true;render()});
