@@ -46,8 +46,20 @@ def worker(c: dict, action: str) -> None:
         from src.train.evaluate import Evaluation
         from src.train.storage import checkpoints
         run = run_dir(c, ids)
+        files = checkpoints(run)
+        if not files:
+            raise RuntimeError("No checkpoint found for generation. Train and save a checkpoint first.")
         net = DiT(**c["network"])
-        net.load_state_dict(torch.load(checkpoints(run)[0], weights_only=True, map_location="cpu")["ema"])
+        loaded = False
+        for ckpt in files:
+            try:
+                net.load_state_dict(torch.load(ckpt, weights_only=True, map_location="cpu")["ema"])
+                loaded = True
+                break
+            except Exception as exc:
+                print(f"Skipping unreadable checkpoint {ckpt.name}: {exc}", flush=True)
+        if not loaded:
+            raise RuntimeError("No readable checkpoint found for generation.")
         torch.backends.cuda.enable_flash_sdp(False)
         Evaluation(c, Text(c, torch.device("cuda"))).serve(net.eval().requires_grad_(False).cuda(), run)
 

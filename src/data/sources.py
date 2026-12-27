@@ -2,11 +2,12 @@ import io
 import os
 import re
 import stat
+import struct
 import threading
 import zipfile
 import zlib
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from typing import Iterator
@@ -38,6 +39,9 @@ def discover(root: Path) -> list[str]:
 
 
 def source(name: str, root: Path) -> Path | None:
+    name = name.strip()
+    if not name or "\x00" in name:
+        raise ValueError(f"Choose a mounted folder or ZIP under {root}, or owner/dataset.")
     if re.fullmatch(r"[\w-]+/[\w.-]+", name) and ".." not in name:
         return None
     path = Path(name).resolve()
@@ -99,7 +103,10 @@ def inventory(path: Path) -> Iterator[tuple[str, int, int, str]]:
         try:
             with zipfile.ZipFile(f) as archive:
                 for i, info in enumerate(archive.infolist()):
-                    if not info.is_dir() and Path(info.filename).suffix.lower() in EXT:
+                    parts = info.filename.replace("\\", "/").split("/")
+                    if (not info.is_dir() and "__MACOSX" not in parts
+                            and not parts[-1].startswith("._")
+                            and Path(info.filename).suffix.lower() in EXT):
                         yield str(f), i, info.file_size, f"{info.CRC}/{info.filename}"
         except zipfile.BadZipFile as e:
             raise ValueError(f"Unreadable archive {f}. Select a valid folder or ZIP.") from e
@@ -128,20 +135,75 @@ def records(name: str, root: Path, scratch: Path, d: dict) -> Iterator[tuple[str
 
 
 _zip_lock = threading.Lock()
+_zip_local = threading.local()
+_zip_open: list[zipfile.ZipFile] = []
 
 
-@lru_cache(maxsize=2)
+def _clear_zip_cache() -> None:
+    with _zip_lock:
+        archives = list(_zip_open)
+        _zip_open.clear()
+        for archive in archives:
+            try:
+                archive.close()
+            except OSError:
+                pass
+        _zip_local.cache = OrderedDict()
+        _zip_local.gen = getattr(_zip_local, "gen", 0) + 1
+        globals()["_zip_gen"] = globals().get("_zip_gen", 0) + 1
+
+
+_zip_gen = 0
+
+
 def opened(file: str) -> zipfile.ZipFile:
-    return zipfile.ZipFile(file)
+    """Thread-local cached ZipFile handles so concurrent workers never share a file cursor."""
+    gen = _zip_gen
+    cache: OrderedDict[str, zipfile.ZipFile] | None = getattr(_zip_local, "cache", None)
+    if cache is None or getattr(_zip_local, "gen", -1) != gen:
+        cache = OrderedDict()
+        _zip_local.cache = cache
+        _zip_local.gen = gen
+    archive = cache.get(file)
+    if archive is not None and archive.fp is not None:
+        cache.move_to_end(file)
+        return archive
+    archive = zipfile.ZipFile(file)
+    cache[file] = archive
+    evicted = None
+    if len(cache) > 2:
+        _, evicted = cache.popitem(last=False)
+    with _zip_lock:
+        _zip_open.append(archive)
+        if evicted is not None:
+            try:
+                _zip_open.remove(evicted)
+            except ValueError:
+                pass
+    if evicted is not None:
+        try:
+            evicted.close()
+        except OSError:
+            pass
+    return archive
+
+
+opened.cache_clear = _clear_zip_cache
+
+
+def to_rgb(im: Image.Image) -> Image.Image:
+    if im.mode == "RGB":
+        return im
+    if im.mode == "P" and "transparency" in im.info:
+        return im.convert("RGBA").convert("RGB")
+    return im.convert("RGB")
 
 
 def clean(file: str, member: int, d: dict) -> Image.Image | str:
     limit = d["max_file_mb"] * 2**20
     try:
         if member >= 0:
-            # A cold ZIP cache miss can parse a million entries. Only do it once.
-            with _zip_lock:
-                archive = opened(file)
+            archive = opened(file)
             record = archive.infolist()[member]
             if record.file_size > limit or record.flag_bits & 1:
                 return "oversize_or_locked"
@@ -158,11 +220,20 @@ def clean(file: str, member: int, d: dict) -> Image.Image | str:
                 return "tiny"
             if max(im.size) / min(im.size) > d["max_ratio"]:
                 return "aspect"
-            ImageOps.exif_transpose(im, in_place=True)
-            return ImageOps.fit(im if im.mode == "RGB" else im.convert("RGB"),
-                                (d["size"],) * 2, method=Image.Resampling.LANCZOS)
+            im.load()
+            try:
+                ImageOps.exif_transpose(im, in_place=True)
+            except (OSError, ValueError, SyntaxError, EOFError, TypeError,
+                    KeyError, AttributeError, IndexError, struct.error):
+                pass
+            out = ImageOps.fit(to_rgb(im), (d["size"],) * 2, method=Image.Resampling.LANCZOS)
+            # Strip inherited metadata (e.g. >1 MiB ICC profiles) so saved PNG crops
+            # never trip PngImagePlugin.MAX_TEXT_CHUNK or write stale tRNS/APNG chunks.
+            out.info.clear()
+            return out
     except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError,
-            NotImplementedError, zipfile.BadZipFile, Image.DecompressionBombError):
+            NotImplementedError, zipfile.BadZipFile, Image.DecompressionBombError,
+            struct.error, OverflowError):
         return "corrupt"
 
 

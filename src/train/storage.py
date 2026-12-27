@@ -63,9 +63,13 @@ def export(c: dict, ema, step: int) -> Path:
     meta = dict(network=c["network"], models=c["models"], tokens=c["data"]["tokens"],
                 step=step, profile=c["profile"], flow="noise_to_data")
     partial = dest.with_suffix(".part")
-    save_file({k: v.detach().cpu().contiguous() for k, v in ema.state_dict().items()},
-              partial, metadata={"lab": json.dumps(meta)})
-    partial.replace(dest)
+    try:
+        save_file({k: v.detach().cpu().contiguous() for k, v in ema.state_dict().items()},
+                  partial, metadata={"lab": json.dumps(meta)})
+        partial.replace(dest)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
     return dest
 
 
@@ -94,10 +98,14 @@ def save(c: dict, run: Path, net, ema, optimizer, scaler, step: int, attempt: in
     check_space(c, sum(p.numel() for p in net.parameters()) * 17)
     dest = run / f"step-{step:09}.pt"
     partial = dest.with_suffix(".part")
-    torch.save(dict(model=net.state_dict(), ema=ema.state_dict(), optimizer=optimizer.state_dict(),
-                    scaler=scaler.state_dict(), step=step, attempt=attempt, run=run.name,
-                    fingerprint=fingerprint), partial)
-    partial.replace(dest)
+    try:
+        torch.save(dict(model=net.state_dict(), ema=ema.state_dict(), optimizer=optimizer.state_dict(),
+                        scaler=scaler.state_dict(), step=step, attempt=attempt, run=run.name,
+                        fingerprint=fingerprint), partial)
+        partial.replace(dest)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
     if publish:
         model = export(c, ema, step)
         # Preserve the matching weights if another selection later takes over /kaggle/working.

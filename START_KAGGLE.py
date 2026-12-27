@@ -92,6 +92,12 @@ def launch_lab():
                 state["error"] = "Package import failed. Try a fresh Kaggle GPU session."
             elif b"Tunnel startup failed" in line or b"No tunnel connection" in line:
                 state["error"] = "Tunnel unavailable. Check Internet and Cloudflare access."
+            elif any(tag in line for tag in (b"Error:", b"Traceback", b"Address already in use", b"OSError:")):
+                text = line.decode(errors="replace").strip()
+                text = re.sub(r"https?://\S+", "[URL]", text)
+                text = re.sub(r"(?i)(token|key|bearer)=[\w.-]+", r"\1=[REDACTED]", text)
+                if "error" not in state and text and "Traceback" not in text:
+                    state["last_error"] = text[:160]
 
     show("Connecting to GitHub…")
     git("clone", "-q", "--depth=1", "-b", "main", REPO, ".")
@@ -196,6 +202,10 @@ def launch_lab():
                         label, done, total = "Training", s["step"], s["total"]
                     elif s["job"]:
                         label = "Generating image…"
+                    elif s.get("prep", {}).get("stage") == "failed":
+                        label, total = "Preparation interrupted · retry in Datasets", 1
+                        if s["prep"].get("error"):
+                            note = str(s["prep"]["error"])[:140]
                     elif backup.get("pending"):
                         label = "Local save kept · retry Kaggle backup in Training"
                     elif backup.get("model"):
@@ -212,7 +222,8 @@ def launch_lab():
                     show(label, url, done, total, note)
                     time.sleep(3)
                 else:
-                    raise RuntimeError(state.get("error", "Lab stopped. Check GPU, disk and tunnel access."))
+                    fallback = state.get("last_error") or "Lab stopped. Check GPU, disk and tunnel access."
+                    raise RuntimeError(state.get("error", fallback))
             except Exception:
                 if previous is None or live:
                     raise
@@ -221,7 +232,11 @@ def launch_lab():
             finally:
                 if p and p.poll() is None:
                     p.send_signal(signal.SIGINT)
-                    p.wait()
+                    try:
+                        p.wait(timeout=30)
+                    except sp.TimeoutExpired:
+                        p.kill()
+                        p.wait(timeout=10)
             git("checkout", "-q", "--detach", new)
             previous, current = (None if failed == current else current), new
     finally:

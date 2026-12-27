@@ -1,5 +1,6 @@
 import base64
 import io
+import math
 from pathlib import Path
 
 import torch
@@ -113,11 +114,16 @@ class Evaluation:
             prompts = [text for _, text in data.pairs(data.train[:4].tolist())]
         images = self.generate(net, prompts, e["seed"], e["steps"], e["guidance"])
         write(run / "samples.json", dict(step=step, samples=list(map(png, images)), prompts=prompts))
-        result = dict(val=total / len(val))
+        val_loss = total / len(val)
+        result = dict(val=val_loss if math.isfinite(val_loss) else None)
         try:
-            result["clip"] = self.siglip(prompts, images)
+            clip_score = self.siglip(prompts, images)
+            if math.isfinite(clip_score):
+                result["clip"] = clip_score
             if e["kid_every"] and step % e["kid_every"] == 0:
-                result["kid"] = self.distribution(net, data)
+                kid_score = self.distribution(net, data)
+                if kid_score is not None and math.isfinite(kid_score):
+                    result["kid"] = kid_score
         except Exception as exc:
             print(f"Scoring unavailable: {exc}", flush=True)
         return result
@@ -130,5 +136,8 @@ class Evaluation:
                 result = dict(image=png(self.generate(net, [prompt], **body)[0]))
             except Exception as exc:
                 result = dict(error=str(exc))
+            finally:
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
             write(run / job.name.replace("request-", "reply-"), result)
             job.unlink(missing_ok=True)

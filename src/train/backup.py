@@ -9,17 +9,30 @@ from tempfile import TemporaryDirectory
 import torch
 
 from src.core import ROOT, read, write
+from src.train.kaggle_sync import scrub
 from src.train.storage import checkpoints, snapshot
 
 
 def invoke(folder, request):
     write(folder / "request.json", request)
     try:
-        subprocess.run([sys.executable, "-m", "src.train.kaggle_sync", str(folder)], cwd=ROOT,
-                       timeout=600, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return read(folder / "result.json", {"error": "Kaggle returned no confirmation."})
-    except (OSError, subprocess.SubprocessError):
-        return {"error": "Kaggle sync timed out or stopped. Check connectivity and retry."}
+        proc = subprocess.run(
+            [sys.executable, "-m", "src.train.kaggle_sync", str(folder)],
+            cwd=ROOT, timeout=900, capture_output=True, text=True, errors="replace",
+        )
+        result = read(folder / "result.json")
+        if isinstance(result, dict):
+            if "error" in result and result.get("detail"):
+                print(f"Kaggle backup detail: {scrub(result['detail'])}", flush=True)
+            return result
+        err_tail = scrub((proc.stderr or proc.stdout or "")[-400:])
+        detail = f"exit {proc.returncode}" + (f": {err_tail}" if err_tail else "")
+        return {"error": "Kaggle returned no confirmation.", "detail": detail}
+    except subprocess.TimeoutExpired:
+        return {"error": "Kaggle sync timed out. Check connectivity and retry."}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"error": "Kaggle sync stopped unexpectedly. Check connectivity and retry.",
+                "detail": scrub(f"{type(exc).__name__}: {exc}")}
 
 
 def recover(c, run, fingerprint):
@@ -35,11 +48,17 @@ def recover(c, run, fingerprint):
         folder = Path(tmp)
         result = invoke(folder, request)
         if "error" in result:
-            write(status, dict(state="error", step=step, **result))
-            if files:
-                print("Kaggle unavailable. Continuing from local checkpoint.", flush=True)
+            if result.get("code") == "unconfigured":
+                write(status, dict(state="unconfigured", step=step, error=result["error"]))
+                print("Kaggle backup secret not configured; continuing with local safety checkpoints only.", flush=True)
                 return
-            raise RuntimeError(result["error"] + " Refusing to restart at zero without checking the backup.")
+            detail = result.get("detail")
+            message = result["error"] + (f" ({detail})" if detail else "")
+            write(status, dict(state="error", step=step, error=message))
+            if files:
+                print(f"Kaggle unavailable ({message}). Continuing from local checkpoint.", flush=True)
+                return
+            raise RuntimeError(message + " Refusing to restart at zero without checking the backup.")
         if result.get("downloaded"):
             path = folder / "read" / "resume.pt"
             state = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
@@ -53,6 +72,8 @@ def recover(c, run, fingerprint):
 
 
 def push_one(run, job, kind, source):
+    if not source.is_file():
+        return dict(error=f"Saved file {source.name} is missing. Check scratch storage.")
     with TemporaryDirectory(dir=run) as tmp:
         folder = Path(tmp)
         stage = folder / "upload"
@@ -69,7 +90,7 @@ def push_one(run, job, kind, source):
 def retry(run):
     pending = run / "pending-backup.json"
     job = read(pending)
-    if not job:
+    if not isinstance(job, dict):
         return
     step = job["step"]
     status = run / "backup.json"
@@ -77,18 +98,28 @@ def retry(run):
     reports, errors = {}, []
     recovery = run / f"recovery-{step:09}.pt"
     targets = [("resume", recovery)]
-    if job["completed"]:
+    if job.get("completed"):
         targets.insert(0, ("model", run / "final.safetensors"))
+    unconfigured = False
     for kind, path in targets:
         try:
             result = push_one(run, job, kind, path)
-        except Exception:
-            result = dict(error="Cannot stage the saved file. Check scratch storage and checkpoint availability.")
+        except Exception as exc:
+            result = dict(error=f"Cannot stage the saved file ({scrub(type(exc).__name__)}). "
+                                "Check scratch storage and checkpoint availability.")
         if "error" in result:
-            errors.append(kind + " — " + result["error"])
+            if result.get("code") == "unconfigured":
+                unconfigured = True
+                errors.append(result["error"])
+                break
+            detail = result.get("detail")
+            errors.append(f"{kind} — {result['error']}" + (f" ({detail})" if detail else ""))
         else:
             reports[kind] = result["ref"]
-    write(status, dict(state="error" if errors else "verified", step=step, error=" ".join(errors), **reports))
+    if unconfigured:
+        write(status, dict(state="unconfigured", step=step, error=" ".join(errors)))
+    else:
+        write(status, dict(state="error" if errors else "verified", step=step, error=" ".join(errors), **reports))
     if not errors:
         pending.unlink(missing_ok=True)
         recovery.unlink(missing_ok=True)

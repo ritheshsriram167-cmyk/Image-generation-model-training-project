@@ -12,9 +12,11 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 
+from PIL import Image
+
 from src.core import check_space, cpu_count, digest, read, workspace, write
 from src.data.catalog import selected_records
-from src.data.encoding import Captioner, Encoder, caption_ok, lookahead
+from src.data.encoding import Captioner, Encoder, caption_ok, load_image, lookahead
 from src.data.sources import Dedup, clean, fingerprint, opened, records
 
 
@@ -24,7 +26,12 @@ class Progress:
         self.state = dict(datasets=ids, stages={}, error=None, cpus=cpu_count())
         self.last = 0.0
 
+    def check_stop(self) -> None:
+        if (self.folder / "stop").exists():
+            raise InterruptedError("Preparation stopped. Prepare again to resume.")
+
     def update(self, stage: str, done: int, total: int = 0, **extra) -> None:
+        self.check_stop()
         now = time.monotonic()
         if self.state.get("stage") != stage:
             self.start, self.offset, self.last = now, done, 0
@@ -32,8 +39,6 @@ class Progress:
             self.last_log = None
         if done != total and now - self.last < 0.6:
             return
-        if (self.folder / "stop").exists():
-            raise InterruptedError("Preparation stopped. Prepare again to resume.")
         self.last = now
         eta = round((total-done)*(now-self.start)/(done-self.offset)) if total and done > self.offset else None
         rate = round((done-self.offset) / max(now-self.start, 0.001), 2)
@@ -126,10 +131,32 @@ def decode(row, folder, settings):
 
 
 def store_crop(im, path):
+    im.info.clear()
     tmp = path.with_suffix(".part")
-    im.save(tmp, format="PNG", compress_level=1)
-    tmp.replace(path)
+    try:
+        im.save(tmp, format="PNG", compress_level=1, optimize=False)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return hashlib.sha256(im.tobytes()).hexdigest()
+
+
+def load_or_repair_crop(i: int, orig_path: str, member: int, folder: Path, settings: dict) -> tuple[Image.Image | None, str | None, str | None]:
+    """Load a cached crop PNG, or rebuild it cleanly if legacy metadata/corruption fails."""
+    path = picture(folder, i)
+    expected = (settings["size"], settings["size"])
+    try:
+        im = load_image(path)
+        if im.size != expected:
+            raise ValueError(f"Unexpected crop size {im.size}")
+        return im, None, None
+    except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+        rebuilt = clean(orig_path, member, settings)
+        if isinstance(rebuilt, str):
+            return None, rebuilt, None
+        digest_hex = store_crop(rebuilt, path)
+        return rebuilt, None, digest_hex
 
 
 def cleaning(db: sqlite3.Connection, c: dict, p: Progress, n: int) -> None:
@@ -176,7 +203,7 @@ def gpu_count(c):
     return min(c["performance"]["prep_gpus"], torch.cuda.device_count())
 
 
-def gpu_jobs(c, factory, jobs, process):
+def gpu_jobs(c, factory, jobs, process, check_stop=None):
     """Keep one model and at most one active task per GPU. Results carry their own IDs."""
     stream = iter(jobs)
     devices = gpu_count(c)
@@ -185,32 +212,53 @@ def gpu_jobs(c, factory, jobs, process):
         return
     if not devices:  # Allows offline pipeline tests with injected CPU models.
         model = factory(c)
-        yield process(model, initial[0])
-        for job in stream:
-            yield process(model, job)
+        try:
+            yield process(model, initial[0])
+            for job in stream:
+                if check_stop:
+                    check_stop()
+                yield process(model, job)
+        finally:
+            del model
         return
 
     # Load serially. Model loaders may temporarily change the process default dtype.
     models = []
-    for device in range(len(initial)):
-        with torch.cuda.device(device):
-            models.append(factory(c))
+    try:
+        for device in range(len(initial)):
+            with torch.cuda.device(device):
+                models.append(factory(c))
 
-    def run(device, job):
-        with torch.cuda.device(device):
-            return process(models[device], job)
+        def run(device, job):
+            with torch.cuda.device(device):
+                return process(models[device], job)
 
-    with ThreadPoolExecutor(len(initial)) as pool:
-        pending = {pool.submit(run, i, job): i for i, job in enumerate(initial)}
-        while pending:
-            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
-            for future in completed:
-                device = pending.pop(future)
-                result = future.result()
-                job = next(stream, None)
-                if job is not None:
-                    pending[pool.submit(run, device, job)] = device
-                yield result
+        with ThreadPoolExecutor(len(initial)) as pool:
+            pending = {pool.submit(run, i, job): i for i, job in enumerate(initial)}
+            while pending:
+                completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    device = pending.pop(future)
+                    result = future.result()
+                    if check_stop:
+                        check_stop()
+                    job = next(stream, None)
+                    if job is not None:
+                        pending[pool.submit(run, device, job)] = device
+                    yield result
+    finally:
+        models.clear()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def _check_unrecoverable_spike(corrupt_count: int, processed: int, consecutive: int) -> None:
+    if consecutive >= 25 or (processed >= 20 and corrupt_count / processed > 0.2):
+        raise RuntimeError(
+            f"Too many unreadable crops ({corrupt_count} of {processed}). "
+            "Check the mounted dataset under /kaggle/input and resume."
+        )
 
 
 def captioning(db: sqlite3.Connection, c: dict, p: Progress) -> None:
@@ -218,47 +266,85 @@ def captioning(db: sqlite3.Connection, c: dict, p: Progress) -> None:
     total = db.execute("SELECT count(*) FROM items WHERE bits IS NOT NULL").fetchone()[0]
     if total < 2:
         raise ValueError("Need at least two unique usable images after cleaning.")
-    done = total-todo
+    done = total - todo
     batch = c["data"]["caption_batch"]
     workers = min(gpu_count(c), todo)
     if workers:
-        batch = min(batch, (todo+workers-1)//workers)
+        batch = min(batch, (todo + workers - 1) // workers)
     p.update("captioning", done, total, workers=workers)
+    use_preload = hasattr(Captioner, "preload")
 
     def groups():
         last = 0
         while True:
-            rows = db.execute("SELECT id FROM items WHERE id>? AND reason IS NULL AND caption IS NULL "
-                              "ORDER BY id LIMIT 2048", (last,)).fetchall()
+            p.check_stop()
+            rows = db.execute(
+                "SELECT id,path,member FROM items WHERE id>? AND reason IS NULL AND caption IS NULL "
+                "ORDER BY id LIMIT 2048", (last,)).fetchall()
             if not rows:
                 return
             last = rows[-1][0]
             for j in range(0, len(rows), batch):
-                yield [i for i, in rows[j:j+batch]]
+                yield rows[j:j+batch]
 
-    def load(group):
-        paths = [picture(p.folder, i) for i in group]
-        return group, Captioner.preload(paths) if hasattr(Captioner, "preload") else paths
+    def load(rows):
+        if not use_preload:
+            return rows, [picture(p.folder, i) for i, _, _ in rows], [], []
+        items, images, repaired, bad = [], [], [], []
+        for i, orig_path, member in rows:
+            im, reason, new_hash = load_or_repair_crop(i, orig_path, member, p.folder, c["data"])
+            if reason is not None:
+                bad.append((reason, i))
+            else:
+                if new_hash is not None:
+                    repaired.append((new_hash, i))
+                items.append(i)
+                images.append(im)
+        return [(i, "", -1) for i in items], images, repaired, bad
 
     def process(model, task):
-        group, images = task
+        rows, images, repaired, bad = task
+        if not rows:
+            return [], [], 0, repaired, bad
         before = getattr(model, "recovered", 0)
         texts = model(images)
-        return group, texts, getattr(model, "recovered", 0) - before
+        return [i for i, _, _ in rows], texts, getattr(model, "recovered", 0) - before, repaired, bad
 
-    recovered = 0
+    recovered = repaired_total = corrupt_total = processed = consecutive_corrupt = 0
     with (closing(lookahead(groups(), load, max(1, workers))) as decoded,
-          closing(gpu_jobs(c, Captioner, decoded, process)) as results):
-        for group, texts, retries in results:
+          closing(gpu_jobs(c, Captioner, decoded, process, check_stop=p.check_stop)) as results):
+        for group, texts, retries, repaired, bad in results:
             with db:
-                db.executemany("UPDATE items SET caption=?,reason=? WHERE id=?",
-                               ((text, None if caption_ok(text) else "bad_caption", i)
-                                for i, text in zip(group, texts, strict=True)))
+                if repaired:
+                    db.executemany("UPDATE items SET hash=? WHERE id=?", repaired)
+                if bad:
+                    db.executemany(
+                        "UPDATE items SET reason=?,bits=NULL,rgb=NULL,hash=NULL,caption=NULL WHERE id=?",
+                        bad)
+                if group:
+                    db.executemany("UPDATE items SET caption=?,reason=? WHERE id=?",
+                                   ((text, None if caption_ok(text) else "bad_caption", i)
+                                    for i, text in zip(group, texts, strict=True)))
+            repaired_total += len(repaired)
+            corrupt_total += len(bad)
+            processed += len(group) + len(bad)
+            if group:
+                consecutive_corrupt = 0
+            else:
+                consecutive_corrupt += len(bad)
+            if bad:
+                _check_unrecoverable_spike(corrupt_total, processed, consecutive_corrupt)
             recovered += retries
-            done += len(group)
+            done += len(group) + len(bad)
             p.update("captioning", done, total)
-    if done != total:
+    remaining = db.execute("SELECT count(*) FROM items WHERE reason IS NULL AND caption IS NULL").fetchone()[0]
+    if remaining:
         raise ValueError("Incomplete caption queue. Resume preparation.")
+    if repaired_total:
+        p.state["repaired"] = p.state.get("repaired", 0) + repaired_total
+        print(f"Auto-repaired {repaired_total} crop PNG(s) with bad/legacy metadata.", flush=True)
+    if corrupt_total:
+        print(f"Skipped {corrupt_total} unrecoverable crop(s) during captioning.", flush=True)
     print("Captions recovered by retry:", recovered, flush=True)
 
 
@@ -278,7 +364,65 @@ def valid(file: Path, n: int, c: dict) -> bool:
         return False
 
 
+def _check_crop_readable(args):
+    i, folder, expected = args
+    path = picture(folder, i)
+    try:
+        with Image.open(path) as im:
+            if im.size != expected:
+                return False
+            im.load()
+        return True
+    except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+        return False
+
+
+def verify_crops_for_encoding(db: sqlite3.Connection, c: dict, p: Progress) -> None:
+    """Repair legacy poisoned/missing crop PNGs before freezing pairs.json and fingerprint."""
+    repaired, bad = [], []
+    last = 0
+    checked = corrupt_total = consecutive_corrupt = 0
+    expected = (c["data"]["size"], c["data"]["size"])
+    workers = min(4, cpu_count())
+    with ThreadPoolExecutor(workers) as pool:
+        while True:
+            p.check_stop()
+            rows = db.execute(
+                "SELECT id,path,member FROM items WHERE id>? AND reason IS NULL ORDER BY id LIMIT 2048",
+                (last,)).fetchall()
+            if not rows:
+                break
+            last = rows[-1][0]
+            ok_flags = list(pool.map(_check_crop_readable, ((i, p.folder, expected) for i, _, _ in rows)))
+            for (i, orig_path, member), ok in zip(rows, ok_flags, strict=True):
+                checked += 1
+                if ok:
+                    consecutive_corrupt = 0
+                    continue
+                _, reason, new_hash = load_or_repair_crop(i, orig_path, member, p.folder, c["data"])
+                if reason is not None:
+                    bad.append((reason, i))
+                    corrupt_total += 1
+                    consecutive_corrupt += 1
+                    _check_unrecoverable_spike(corrupt_total, checked, consecutive_corrupt)
+                elif new_hash is not None:
+                    repaired.append((new_hash, i))
+                    consecutive_corrupt = 0
+    if repaired or bad:
+        with db:
+            if repaired:
+                db.executemany("UPDATE items SET hash=? WHERE id=?", repaired)
+                p.state["repaired"] = p.state.get("repaired", 0) + len(repaired)
+                print(f"Auto-repaired {len(repaired)} crop PNG(s) before encoding.", flush=True)
+            if bad:
+                db.executemany(
+                    "UPDATE items SET reason=?,bits=NULL,rgb=NULL,hash=NULL,caption=NULL WHERE id=?",
+                    bad)
+                print(f"Skipped {len(bad)} unrecoverable crop(s) before encoding.", flush=True)
+
+
 def encoding(db: sqlite3.Connection, c: dict, p: Progress, n: int) -> None:
+    verify_crops_for_encoding(db, c, p)
     count = db.execute("SELECT count(*) FROM items WHERE reason IS NULL").fetchone()[0]
     if count < max(2, c["train"]["overfit"] + 1):
         raise ValueError("Too few accepted captions for this profile. Add more varied images.")
@@ -305,6 +449,7 @@ def encoding(db: sqlite3.Connection, c: dict, p: Progress, n: int) -> None:
     def missing():
         cursor = db.execute("SELECT id,caption,hash FROM items WHERE reason IS NULL ORDER BY id")
         for offset in range(0, count, step):
+            p.check_stop()
             group = cursor.fetchmany(step)
             if not group or not all(text and h for _, text, h in group):
                 raise ValueError("Incomplete preparation records.")
@@ -337,22 +482,31 @@ def encoding(db: sqlite3.Connection, c: dict, p: Progress, n: int) -> None:
         return file, part, len(group), x
 
     pieces = {}
-    with pairs_tmp.open("wb") as pairs, closing(gpu_jobs(c, Encoder, missing(), process)) as results:
-        pairs.write(b"[")
-        for file, part, size, x in results:
-            if count <= step and workers == 2:
-                pieces[part] = x
-                if len(pieces) < 2:
-                    continue
-                x = {key: torch.cat([pieces[0][key], pieces[1][key]]) for key in x}
-                size = count
-            tmp = file.with_suffix(".part")
-            save_file(x, tmp)
-            if not valid(tmp, size, c):
-                raise ValueError("Invalid shapes or non-finite VAE latents.")
-            tmp.replace(file)
-            record(file, size)
-        pairs.write(b"]")
+    try:
+        with (pairs_tmp.open("wb") as pairs,
+              closing(gpu_jobs(c, Encoder, missing(), process, check_stop=p.check_stop)) as results):
+            pairs.write(b"[")
+            for file, part, size, x in results:
+                if count <= step and workers == 2:
+                    pieces[part] = x
+                    if len(pieces) < 2:
+                        continue
+                    x = {key: torch.cat([pieces[0][key], pieces[1][key]]) for key in x}
+                    size = count
+                tmp = file.with_suffix(".part")
+                try:
+                    save_file(x, tmp)
+                    if not valid(tmp, size, c):
+                        raise ValueError("Invalid shapes or non-finite VAE latents.")
+                    tmp.replace(file)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                record(file, size)
+            pairs.write(b"]")
+    except BaseException:
+        pairs_tmp.unlink(missing_ok=True)
+        raise
     if encoded != count:
         raise ValueError("Incomplete encoded selection.")
     fingerprint.update(b"]")
@@ -364,6 +518,8 @@ def encoding(db: sqlite3.Connection, c: dict, p: Progress, n: int) -> None:
                     train=training, validation=count-training,
                     reasons=rejects, captioned=count, encoded=encoded, shards=shards,
                     pair_offsets=offsets, fingerprint=fingerprint.hexdigest()[:20])
+    if p.state.get("repaired"):
+        manifest["repaired"] = p.state["repaired"]
     write(p.folder / "manifest.json", manifest)
     p.update("ready", count, count, counts={k: v for k, v in manifest.items() if k not in ("shards", "pair_offsets")})
 
@@ -386,11 +542,13 @@ def prepare(c: dict, ids: list[str]) -> None:
             torch.set_num_threads(max(1, cpu_count() // gpu_count(c)))
         captioning(db, c, p)
         gc.collect()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         encoding(db, c, p, n)
     except Exception as e:
-        p.state.update(stage="failed", error=str(e), done=0, total=0, eta=None)
+        p.state.update(stage="failed", error=str(e), eta=None)
         write(folder / "status.json", p.state)
         raise
     finally:
+        opened.cache_clear()
         db.close()

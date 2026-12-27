@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -78,9 +79,13 @@ def read(file: Path, default: Any = None) -> Any:
 
 def write(file: Path, obj: Any) -> None:
     file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = file.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(obj, allow_nan=False), encoding="utf8")
-    tmp.replace(file)
+    tmp = file.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(obj, allow_nan=False), encoding="utf8")
+        tmp.replace(file)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def check_space(c: dict, extra: int = 0) -> None:
@@ -138,7 +143,9 @@ def setup(c: dict) -> None:
         os.environ["LAB_SECRETS_CHECKED"] = "1"
         try:
             from kaggle_secrets import UserSecretsClient
-            os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN")
+            secret = UserSecretsClient().get_secret("HF_TOKEN")
+            if secret and secret.strip():
+                os.environ["HF_TOKEN"] = secret.strip()
         except Exception:
             if c["train"]["private_repo"]:
                 raise RuntimeError("Enable the HF_TOKEN Kaggle secret for private resume.") from None

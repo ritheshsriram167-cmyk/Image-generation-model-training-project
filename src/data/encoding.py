@@ -37,17 +37,38 @@ def flippable(text: str) -> bool:
     return not re.search(r"""\b(left|right|letters?|words?|text|signs?|writing|written|logos?|labels?|numbers?|reads?|says?|clock|printed|watermark|typography|font|headlines?|banners?|license plate|jersey)\b|["“”0-9]""", text, re.I)
 
 
-def adaptive_batches(files, batch: int, process, label: str):
+def is_oom(exc: BaseException) -> bool:
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return ("out of memory" in msg or "cublas_status_alloc_failed" in msg
+                or "cuda error: out of memory" in msg)
+    return False
+
+
+def adaptive_batches(files, batch: int, process, label: str, *, isolate_errors: bool = False):
     """Release the failed traceback before retrying. Never skip or duplicate a row."""
     start = 0
     while start < len(files):
         group = files[start:start+batch]
         try:
             result = process(group)
-        except torch.cuda.OutOfMemoryError:
-            if len(group) == 1:
-                raise RuntimeError(f"{label} ran out of memory on one image. Free GPU memory and resume.") from None
-            result = None
+        except Exception as exc:
+            if is_oom(exc):
+                if len(group) == 1:
+                    raise RuntimeError(f"{label} ran out of memory on one image. Free GPU memory and resume.") from None
+                result = None
+            elif isolate_errors:
+                if len(group) == 1:
+                    print(f"{label} skipped one failing item: {type(exc).__name__}: {exc}", flush=True)
+                    result = [""]
+                else:
+                    batch = max(1, len(group)//2)
+                    print(f"{label} hit {type(exc).__name__}; isolating with batch size {batch}", flush=True)
+                    continue
+            else:
+                raise
         if result is None:
             batch = max(1, len(group)//2)
             gc.collect()
@@ -71,12 +92,16 @@ def lookahead(items, loader, workers=1):
             yield result
 
 
+def load_image(path: Path) -> Image.Image:
+    with Image.open(path) as im:
+        im.load()
+        out = im.convert("RGB") if im.mode != "RGB" else im.copy()
+        out.info.clear()
+        return out
+
+
 def load_images(paths: list[Path]) -> list[Image.Image]:
-    images = []
-    for path in paths:
-        with Image.open(path) as im:
-            images.append(im.convert("RGB"))
-    return images
+    return [load_image(path) for path in paths]
 
 
 class Captioner:
@@ -85,9 +110,15 @@ class Captioner:
     def __init__(self, c: dict):
         from transformers import AutoProcessor, Florence2ForConditionalGeneration
         name = c["models"]["caption"]
+        self.device = torch.device("cuda", torch.cuda.current_device())
         self.processor = AutoProcessor.from_pretrained(name)
-        self.net = Florence2ForConditionalGeneration.from_pretrained(
-            name, dtype=torch.float16, attn_implementation="eager").eval().requires_grad_(False).cuda()
+        try:
+            net = Florence2ForConditionalGeneration.from_pretrained(
+                name, dtype=torch.float16, attn_implementation="eager")
+        except TypeError:
+            net = Florence2ForConditionalGeneration.from_pretrained(
+                name, torch_dtype=torch.float16, attn_implementation="eager")
+        self.net = net.eval().requires_grad_(False).to(self.device)
         self.tokens = c["data"]["caption_tokens"]
         self.beams = c["data"]["caption_beams"]
         self.retry = c["data"]["retry_captions"]
@@ -97,28 +128,34 @@ class Captioner:
     @torch.inference_mode()
     def generate(self, files, task: str) -> list[str]:
         images = files if isinstance(files[0], Image.Image) else load_images(files)
+        device = getattr(self, "device", torch.device("cuda"))
         inputs = self.processor(text=[task] * len(files), images=images,
-                                padding=True, return_tensors="pt").to("cuda", torch.float16)
+                                padding=True, return_tensors="pt").to(device, dtype=torch.float16)
         result = self.net.generate(**inputs, max_new_tokens=self.tokens, num_beams=self.beams,
                                    do_sample=False, no_repeat_ngram_size=4)
         return [normalize_caption(s) for s in self.processor.batch_decode(result.cpu(), skip_special_tokens=True)]
 
     def __call__(self, files: list[Path] | list[Image.Image]) -> list[str]:
+        if not files:
+            return []
         captions = []
         for result, self.batch in adaptive_batches(
-                files, self.batch, lambda part: self.generate(part, "<DETAILED_CAPTION>"), "Florence"):
+                files, self.batch, lambda part: self.generate(part, "<DETAILED_CAPTION>"),
+                "Florence", isolate_errors=True):
             captions.extend(result)
         if self.retry:
             bad = [i for i, text in enumerate(captions) if not caption_ok(text)]
-            cursor = 0
-            for group, self.batch in adaptive_batches(
-                    [files[i] for i in bad], self.batch, lambda part: self.generate(part, "<CAPTION>"), "Florence"):
-                for second in group:
-                    i = bad[cursor]
-                    cursor += 1
-                    if caption_ok(second):
-                        captions[i] = second
-                        self.recovered += 1
+            if bad:
+                cursor = 0
+                for group, self.batch in adaptive_batches(
+                        [files[i] for i in bad], self.batch, lambda part: self.generate(part, "<CAPTION>"),
+                        "Florence", isolate_errors=True):
+                    for second in group:
+                        i = bad[cursor]
+                        cursor += 1
+                        if caption_ok(second):
+                            captions[i] = second
+                            self.recovered += 1
         return captions
 
 
@@ -131,15 +168,17 @@ class Encoder:
     def __init__(self, c: dict):
         from diffusers import AutoencoderKL
         from transformers import AutoTokenizer
+        self.device = torch.device("cuda", torch.cuda.current_device())
         self.tok = AutoTokenizer.from_pretrained(c["models"]["text"])
         self.vae = AutoencoderKL.from_pretrained(c["models"]["vae"], use_safetensors=True)
-        self.vae.eval().requires_grad_(False).cuda()
+        self.vae.eval().requires_grad_(False).to(self.device)
         self.d = c["data"]
         self.batch = self.d["vae_batch"]
 
     @torch.inference_mode()
     def encode(self, part: torch.Tensor) -> torch.Tensor:
-        x = part.permute(0, 3, 1, 2).cuda(non_blocking=True).float() / 127.5 - 1
+        device = getattr(self, "device", torch.device("cuda"))
+        x = part.permute(0, 3, 1, 2).to(device, non_blocking=True).float() / 127.5 - 1
         z = self.vae.encode(x).latent_dist.mode() * self.vae.config.scaling_factor
         return z.half().cpu()
 
@@ -149,13 +188,19 @@ class Encoder:
         short = tokenize(self.tok, list(map(short_caption, texts)), self.d["tokens"])
         latents = []
         device = torch.cuda.current_device()
+        expected = self.d.get("size")
 
         def pixels(paths):
-            x = np.stack([np.asarray(im) for im in load_images(paths)])
+            loaded = load_images(paths)
+            if expected:
+                for im, p in zip(loaded, paths):
+                    if im.size != (expected, expected):
+                        raise ValueError(f"Unexpected crop dimensions {im.size} for {p}")
+            x = np.stack([np.asarray(im) for im in loaded])
             with torch.cuda.device(device):
                 return torch.from_numpy(x).pin_memory()
 
-        size = self.batch
+        size = max(1, self.batch)
         groups = (files[i:i+size] for i in range(0, len(files), size))
         with closing(lookahead(groups, pixels)) as decoded:
             for images in decoded:

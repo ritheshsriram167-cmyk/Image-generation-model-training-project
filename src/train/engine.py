@@ -79,6 +79,8 @@ def train(c: dict, ids: list[str], device: torch.device, rank: int) -> None:
     cloud = main and safety.get("active")
     if main:
         recover(c, run, data.fingerprint)
+        if cloud and read(run / "backup.json", {}).get("state") == "unconfigured":
+            cloud = False
         if not checkpoints(run):
             remote(c, run)
     if multi:

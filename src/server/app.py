@@ -19,6 +19,7 @@ from src.data.prepare import picture, status
 from src.data.catalog import Catalog, make_plan
 from src.data.sources import discover, source
 from src.server.jobs import start_job
+from src.train.kaggle_sync import credentials_available
 from src.train.storage import checkpoints
 
 
@@ -70,6 +71,7 @@ class Jobs:
         self.last_gpu, self.gpu = 0., None
         self.gpu_task = None
         self.ready_tag, self.ready_until = None, 0.
+        self.backup_cfg, self.backup_cfg_until = None, 0.
         self.generating = False
         if self.ids:
             for path in self.run.glob("request-*.json"):
@@ -79,12 +81,34 @@ class Jobs:
     def run(self) -> Path:
         return run_dir(self.c, self.ids)
 
+    def invalidate_ready(self) -> None:
+        self.ready_tag, self.ready_until = None, 0.
+
+    def backup_info(self, run: Path) -> dict:
+        if not self.c["backup"].get("active"):
+            backup = dict(state="off")
+        else:
+            backup = read(run / "backup.json", {})
+            if not backup or backup.get("state") == "unconfigured":
+                if self.backup_cfg is None or time.monotonic() >= self.backup_cfg_until:
+                    self.backup_cfg = credentials_available()
+                    self.backup_cfg_until = time.monotonic() + 30
+                backup["configured"] = self.backup_cfg
+                if not backup.get("state"):
+                    backup["state"] = "configured" if self.backup_cfg else "unconfigured"
+        backup["pending"] = (run / "pending-backup.json").exists()
+        return backup
+
     def refresh(self) -> None:
         if self.child is not None and self.child.poll() is not None:
             if self.child.returncode:
                 self.error = f"{self.kind} exited with code {self.child.returncode}. See logs."
+                # Clear auto-resume intent on terminal failure to prevent crash loops on restart.
+                if self.kind in ("train", "prepare"):
+                    self.intent.unlink(missing_ok=True)
             elif self.kind in ("train", "prepare"):
                 self.intent.unlink(missing_ok=True)
+            self.invalidate_ready()
             self.child, self.kind = None, None
 
     def stop(self, deliberate=False) -> None:
@@ -94,13 +118,15 @@ class Jobs:
             folder = workspace(self.c, self.ids) if self.kind == "prepare" else self.run
             (folder / "stop").touch()
 
-    def require_idle(self) -> None:
+    def require_idle(self, *, allow_resuming: bool = False) -> None:
         self.refresh()
-        if self.kind or self.generating or self.confirming or self.updating or self.resuming:
+        if (self.kind or self.generating or self.confirming or self.updating
+                or (self.resuming and not allow_resuming)):
             raise HTTPException(409, "Another job is active.")
 
-    def begin(self, kind: str, ids: list[str], selection: str, catalog: Catalog) -> None:
-        self.require_idle()
+    def begin(self, kind: str, ids: list[str], selection: str, catalog: Catalog,
+              *, allow_resuming: bool = False) -> None:
+        self.require_idle(allow_resuming=allow_resuming)
         if not self.plan or ids != self.ids or selection != self.plan["id"]:
             raise HTTPException(409, "Confirm this exact dataset selection first.")
         try:
@@ -111,13 +137,16 @@ class Jobs:
         if kind == "train" and status(self.c, ids)["stage"] != "ready":
             raise HTTPException(409, "Prepare the selected datasets first.")
         write(self.intent, dict(run=self.run.name, kind=kind, selection=selection, steps=self.c["train"]["steps"]))
+        self.invalidate_ready()
         self.child = start_job(self.c, ids, kind)
         self.ids, self.kind, self.error = ids, kind, None
 
-    def retry_backup(self):
-        self.require_idle()
+    def retry_backup(self, *, allow_resuming: bool = False):
+        self.require_idle(allow_resuming=allow_resuming)
         if not self.c["backup"].get("active") or not (self.run / "pending-backup.json").exists():
             raise HTTPException(409, "No pending Kaggle backup for this run.")
+        self.backup_cfg = None
+        self.backup_cfg_until = 0.
         self.child = start_job(self.c, self.ids, "backup")
         self.kind, self.error = "backup", None
 
@@ -137,11 +166,9 @@ class Jobs:
                     and intent.get("kind") in ("train", "prepare")):
                 while any(row["state"] == "scanning" for row in catalog.schedule(self.ids)):
                     await asyncio.sleep(.5)
-                self.resuming = False
-                self.begin(intent["kind"], self.ids, self.plan["id"], catalog)
+                self.begin(intent["kind"], self.ids, self.plan["id"], catalog, allow_resuming=True)
             elif self.c["backup"].get("active") and (self.run / "pending-backup.json").exists():
-                self.resuming = False
-                self.retry_backup()
+                self.retry_backup(allow_resuming=True)
         except (ValueError, OSError, HTTPException):
             self.error = "Automatic recovery paused. Check the mounted inputs and reconfirm the selection."
         finally:
@@ -263,7 +290,10 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
     @app.post("/api/datasets")
     async def add(body: Dataset):
         jobs.require_idle()
-        ids = checked([body.id])
+        cleaned = body.id.strip()
+        if cleaned != "/":
+            cleaned = cleaned.rstrip("/")
+        ids = checked([cleaned])
         file = root / "added.json"
         write(file, sorted(set(read(file, []) + ids)))
         additions.extend(i for i in ids if i not in additions)
@@ -327,16 +357,20 @@ def create_app(c: dict, token: str, secure: bool = False) -> FastAPI:
     async def current(cursor: int = 0, seen: str = "", compact: bool = False, charts: str = ""):
         jobs.refresh()
         run = jobs.run
-        backup = read(run / "backup.json", {}) if c["backup"].get("active") else dict(state="off")
-        backup["pending"] = (run / "pending-backup.json").exists()
+        backup = jobs.backup_info(run)
         busy = jobs.confirming or jobs.generating or jobs.resuming or jobs.updating
         if compact:
             # Notebook polling shouldn't read sample images, logs, shard metadata or history.
             prep_state = read(workspace(c, jobs.ids) / "status.json", {})
             stats = read(run / "stats.json", {})
+            prep_stage = prep_state.get("stage", "not_started")
+            prep_error = prep_state.get("error")
+            if jobs.kind != "prepare" and prep_stage not in ("ready", "failed", "not_started"):
+                prep_stage = "failed"
+                prep_error = prep_error or "Interrupted. Prepare again to resume."
             return dict(job=jobs.kind, busy=busy, backup=backup, resuming=jobs.resuming,
                         error=jobs.error, step=stats.get("step", 0), total=c["train"]["steps"],
-                        prep=dict(stage=prep_state.get("stage", "not_started"),
+                        prep=dict(stage=prep_stage, error=prep_error,
                                   done=prep_state.get("done", 0), total=prep_state.get("total", 0)))
         prep = jobs.preparation()
         if jobs.kind != "prepare" and prep["stage"] not in ("ready", "failed", "not_started"):

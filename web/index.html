@@ -173,6 +173,7 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
     <p id="prepCompute" hidden></p>
     <div class="grid two" id="stages"></div><p id="counts"></p>
     <button class="btn ghost" id="goTrain" hidden>Continue to training →</button>
+    <details id="prepLogBox" hidden style="margin-top:14px"><summary>Recent preparation logs</summary><pre id="prepLogs" style="margin-top:8px;max-height:200px;overflow:auto;font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap;background:var(--field);border:1px solid var(--line);border-radius:6px;padding:10px"></pre></details>
   </div></div>
   <div id="review" hidden><h3>Caption review</h3><div class="grid stats" id="preview"></div></div>
 </section>
@@ -268,9 +269,16 @@ async function api(path,body){
 }
 function log(t){
   const l=$("logs");
+  const stick=l.scrollHeight-l.scrollTop-l.clientHeight<40;
   l.append(new Date().toLocaleTimeString()+"  "+t+"\n");
   while(l.childNodes.length>500) l.firstChild.remove();
-  l.scrollTop=l.scrollHeight;
+  if(stick) l.scrollTop=l.scrollHeight;
+  const pl=$("prepLogs");
+  if(pl){
+    const pstick=pl.scrollHeight-pl.scrollTop-pl.clientHeight<40;
+    pl.textContent=l.textContent.split("\n").slice(-60).join("\n");
+    if(pstick) pl.scrollTop=pl.scrollHeight;
+  }
 }
 function draw(id,data,a){
   const c=$(id),w=c.clientWidth,h=c.clientHeight,d=devicePixelRatio||1;
@@ -294,12 +302,15 @@ let chartsDirty=true,stageKey="";
 function render(){
   const p=s.prep,busy=!!s.job||s.busy||pending||generating||!connected,same=renderSelection(busy),ready=same && p.stage==="ready";
   const backup=s.backup||{};
-  const states={off:"Disabled · temporary checkpoints only",checking:"Checking for a saved training state…",
+  const states={off:"Disabled · local safety checkpoints only",
+    configured:"Ready · Kaggle backup secret detected (verified when training starts)",
+    unconfigured:"Local checkpoints active · enable KAGGLE_API_TOKEN (or KAGGLE_USERNAME + KAGGLE_KEY) in Kaggle Secrets for cloud backup",
+    checking:"Checking for a saved training state…",
     checked:"No newer cloud checkpoint found",restored:"Checkpoint available at step "+backup.step,
     uploading:"Uploading step "+backup.step+"…",verified:"Verified step "+backup.step+
       (backup.model?" · Image Generation Model 1 Test 1":" · training checkpoint")};
   $("backupState").textContent=backup.error||(backup.pending&&!s.job?"Saved locally · upload pending":
-    states[backup.state]||"Enable KAGGLE_API_TOKEN in Kaggle Secrets before starting training.");
+    states[backup.state]||"Local checkpoints active · enable KAGGLE_API_TOKEN in Kaggle Secrets for cloud backup.");
   $("backupRetry").hidden=!backup.pending||backup.state==="off";
   $("backupRetry").disabled=busy;
   $("backupLink").hidden=!backup.model;
@@ -322,7 +333,10 @@ function render(){
   $("start").disabled=!connected||busy||!ready||s.step>=s.total;
   $("stop").disabled=!s.running||pending;
   $("prepare").disabled=busy||!same||ready;
+  $("prepare").textContent=p.stage==="failed"&&same?"Resume & retry preparation":"Start captioning & encoding";
   $("goTrain").hidden=!ready;
+  $("prepLogBox").hidden=!(same&&p.stage==="failed"||s.error);
+  if(same&&p.stage==="failed"&&$("prepLogs").textContent)$("prepLogBox").open=true;
   $("cancel").disabled=s.job!=="prepare"||pending;
   $("add").disabled=busy||!connected;
   $("step").textContent=s.step+" / "+s.total;
@@ -340,7 +354,9 @@ function render(){
   $("gen").disabled=testNav.disabled||generating||s.job==="generate";
   $("error").textContent=notice||(same&&p.error)||s.error||(!connected?"Connecting to the lab…":"");
   const m=same&&p.counts;
-  $("counts").textContent=m?fmt(m.train)+" training · "+fmt(m.validation)+" validation · "+fmt(m.rejected)+" rejected · "+Object.entries(m.reasons).map(([k,v])=>k+" "+v).join(" · "):"";
+  $("counts").textContent=m?fmt(m.train)+" training · "+fmt(m.validation)+" validation · "+fmt(m.rejected)+" rejected"+
+    (m.repaired?" · "+fmt(m.repaired)+" auto-repaired":"")+
+    (Object.keys(m.reasons||{}).length?" · "+Object.entries(m.reasons).map(([k,v])=>k+" "+v).join(" · "):""):"";
   const nextStageKey=JSON.stringify(same&&p.stages);
   if(nextStageKey!==stageKey){
     stageKey=nextStageKey;
@@ -374,7 +390,7 @@ async function poll(){
     if(initial||datasets.some(r=>r.state==="scanning")){
       datasets=await api("/api/datasets");
       if(initial){
-        const defaults=d.plan?d.prep.datasets:d.presets?.length?d.presets:d.prep.datasets;
+        const defaults=d.plan?.sources?.length?d.plan.sources.map(r=>r.id):d.presets?.length?d.presets:d.prep.datasets;
         defaults.forEach(id=>selected.add(id));
         if(!selected.size&&datasets.length===1)selected.add(datasets[0].id);
         if(d.plan){
@@ -443,8 +459,8 @@ $("confirm").onclick=()=>{
   return action("datasets/confirm",{datasets:[...selected],mode,value,versions});
 };
 $("goTrain").onclick=()=>show("train");
-$("start").onclick=()=>action("train/start",{datasets:[...selected],selection:s.plan.id});
-$("prepare").onclick=()=>action("prepare/start",{datasets:[...selected],selection:s.plan.id});
+$("start").onclick=()=>{if(s.plan)return action("train/start",{datasets:[...selected],selection:s.plan.id})};
+$("prepare").onclick=()=>{if(s.plan)return action("prepare/start",{datasets:[...selected],selection:s.plan.id})};
 $("stop").onclick=()=>action("train/stop");
 $("backupRetry").onclick=()=>action("backup/retry");
 $("cancel").onclick=()=>action("prepare/stop");
@@ -468,7 +484,7 @@ function renderData(){
     b.textContent=name.charAt(0).toUpperCase()+name.slice(1);i.textContent=d.id;
     el.dataset.id=d.id;
     txt.append(b,i,node("strong",details));el.append(ico,txt);el.title=d.info||"";
-    el.onclick=()=>{if(s.job||pending||generating||!connected)return;selected.has(d.id)?selected.delete(d.id):selected.add(d.id);
+    el.onclick=()=>{if(s.job||s.busy||pending||generating||!connected)return;selected.has(d.id)?selected.delete(d.id):selected.add(d.id);
       dirty=true;notice="";suggestCount();renderData();render()};
     el.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();el.click()}};
     if(old)old.replaceWith(el);else list.append(el);
