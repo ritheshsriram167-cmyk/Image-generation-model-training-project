@@ -224,7 +224,9 @@ class Controller:
         if not dr and self.c["storage"].get("restore_run_id"):
             dr = self.c["storage"]["restore_run_id"]
             tr = train_run_id(self.c,dr)
-        if not dr and self._presets:
+        # In headless mode with empty state.json, derive data_run_id from explicit --dataset sources.
+        # In interactive UI mode, NEVER hash huge preset folders (e.g. 82k images) before port 8000 binds.
+        if not dr and self._presets and "requested_sources" in self.c:
             cand_dr = run_id(dict(self.c,inventory=inventory_versions(self.c,self._presets)),self._presets)
             dr = cand_dr
             tr = train_run_id(self.c, cand_dr)

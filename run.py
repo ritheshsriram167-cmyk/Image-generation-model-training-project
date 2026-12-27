@@ -125,11 +125,21 @@ def main() -> None:
     stop_event = threading.Event()
     tunnel_thread = None
     if args.tunnel:
-        tunnel_thread = threading.Thread(
-            target=start_tunnel,
-            args=(resolve_scratch(c), url, token, stop_event),
-            daemon=True,
-        )
+        def _tunnel_after_bind() -> None:
+            import socket
+            deadline = threading.Event()
+            for _ in range(240):
+                if stop_event.is_set():
+                    return
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                        break
+                except OSError:
+                    deadline.wait(0.25)
+            if not stop_event.is_set():
+                start_tunnel(resolve_scratch(c), url, token, stop_event)
+
+        tunnel_thread = threading.Thread(target=_tunnel_after_bind, daemon=True)
         tunnel_thread.start()
     else:
         print(f"Local lab link: {url}/?token={token}", flush=True)
