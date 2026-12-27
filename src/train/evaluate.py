@@ -68,8 +68,9 @@ class Evaluation:
         inputs = self.processor(text=prompts, images=images, padding="max_length", max_length=64,
                                 truncation=True, return_tensors="pt").to(self.device)
         try:
-            logits = self.score.to(self.device)(**inputs).logits_per_image
-            return logits.diagonal().sigmoid().mean().item()
+            with torch.autocast("cuda", enabled=self.device.type == "cuda", dtype=torch.float16):
+                logits = self.score.to(self.device)(**inputs).logits_per_image
+            return logits.float().diagonal().sigmoid().mean().item()
         finally:
             self.score.cpu()
 
@@ -92,8 +93,9 @@ class Evaluation:
             self.inception.fc = torch.nn.Identity()
 
         def features(images):
-            return torch.cat([self.inception(torch.stack([self.transform(im) for im in images[i:i+8]])
-                                             .to(self.device)).cpu() for i in range(0, len(images), 8)])
+            with torch.autocast("cuda", enabled=self.device.type == "cuda", dtype=torch.float16):
+                return torch.cat([self.inception(torch.stack([self.transform(im) for im in images[i:i+8]])
+                                                 .to(self.device)).float().cpu() for i in range(0, len(images), 8)])
         try:
             self.inception.to(self.device)
             return kid(features(real), features(fake))
@@ -108,7 +110,8 @@ class Evaluation:
         total = 0.
         for i in range(0, len(val), 4):
             group = val[i:i+4]
-            total += objective(net, *data.get(group, self.text), rng).item() * len(group)
+            with torch.autocast("cuda", enabled=self.device.type == "cuda", dtype=torch.float16):
+                total += objective(net, *data.get(group, self.text), rng).item() * len(group)
         prompts = e["prompts"]
         if self.c["train"]["overfit"]:
             prompts = [text for _, text in data.pairs(data.train[:4].tolist())]

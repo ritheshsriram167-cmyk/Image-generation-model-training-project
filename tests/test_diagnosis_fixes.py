@@ -375,3 +375,94 @@ def test_kaggle_sync_handles_obfuscated_403_safely(monkeypatch):
         kaggle_sync.lookup(api_mismatch, "alice/image-lab-resume-abc")
 
 
+def test_captioner_prepared_slicing_and_retry_beams():
+    model = Captioner.__new__(Captioner)
+    model.batch, model.beams, model.retry_beams, model.retry, model.recovered = 4, 1, 3, True, 0
+    seen_beams = []
+
+    def fake_gen_inputs(inputs, beams):
+        seen_beams.append((inputs["pixel_values"].shape[0], beams))
+        if inputs["pixel_values"].shape[0] > 2:
+            raise torch.cuda.OutOfMemoryError("sim")
+        return ["", "good caption text"] if inputs["pixel_values"][0].item() == 0 else ["nice blue sky", "green meadow view"]
+
+    def fake_gen(files, task, *, beams=None):
+        seen_beams.append(("retry", len(files), beams))
+        return ["recovered detailed caption"]
+
+    model._generate_inputs = fake_gen_inputs
+    model.generate = fake_gen
+    prepared = {"pixel_values": torch.tensor([0., 1., 2., 3.]), "input_ids": torch.ones(4, 3)}
+    out = model([0, 1, 2, 3], prepared=prepared)
+    assert out == ["recovered detailed caption", "good caption text", "nice blue sky", "green meadow view"]
+    assert model.recovered == 1
+    assert (4, 1) in seen_beams and (2, 1) in seen_beams
+    assert ("retry", 1, 3) in seen_beams
+
+
+def test_text_cache_deduplicates_within_batch_and_tracks_hits():
+    from collections import OrderedDict
+    from src.train.batches import Text
+
+    class DummyEnc:
+        device = "cpu"
+        calls = 0
+
+        def __call__(self, input_ids, attention_mask):
+            self.calls += 1
+            return SimpleNamespace(last_hidden_state=input_ids.float().unsqueeze(-1))
+
+    text = Text.__new__(Text)
+    text.encoder, text.device = DummyEnc(), torch.device("cpu")
+    text.tok = SimpleNamespace(pad_token_id=0)
+    text.cache, text.capacity, text.used = OrderedDict(), 4096, 0
+    text.cache_hits = text.cache_misses = 0
+    # Batch contains 3 copies of the same caption -> encoder should run once on 1 row.
+    ids = torch.tensor([[5, 6, 1, 0], [5, 6, 1, 0], [5, 6, 1, 0]])
+    h, mask = text(ids)
+    assert text.encoder.calls == 1
+    assert text.cache_misses == 1 and text.cache_hits == 2
+    assert h.shape == (3, 3, 1) and mask.shape == (3, 3)
+    text(ids)
+    assert text.encoder.calls == 1 and text.cache_hits == 5
+
+
+def test_snapshot_state_is_immutable_copy(lab):
+    from src.train.storage import save_snapshot, snapshot_state
+
+    c, _ = lab
+    c["data"]["reserve_gib"] = 0
+    run = temp(c) / "snap-run"
+    run.mkdir(parents=True)
+    net = torch.nn.Linear(2, 2)
+    ema = torch.nn.Linear(2, 2)
+    opt = torch.optim.AdamW(net.parameters())
+    scaler = torch.amp.GradScaler("cuda", enabled=False)
+    before = net.weight.detach().clone()
+    state = snapshot_state(net, ema, opt, scaler, 1, 1, run.name, "fp")
+    with torch.no_grad():
+        net.weight.fill_(999.0)
+    dest = save_snapshot(c, run, state, publish=False)
+    loaded = torch.load(dest, weights_only=True)
+    assert torch.equal(loaded["model"]["weight"], before)
+
+
+def test_cpu_adamw_foreach_matches_pytorch_exact():
+    import copy
+    from src.train.offload import CPUAdamW
+
+    a = torch.nn.Linear(16, 8)
+    b = copy.deepcopy(a)
+    ref = torch.optim.AdamW(a.parameters(), lr=1e-3, foreach=False)
+    off = CPUAdamW(b.parameters(), lr=1e-3, foreach=True)
+    for _ in range(5):
+        x = torch.randn(6, 16)
+        for m, o in ((a, ref), (b, off)):
+            o.zero_grad(set_to_none=True)
+            m(x).square().mean().backward()
+            o.step()
+    for p, q in zip(a.parameters(), b.parameters()):
+        torch.testing.assert_close(p, q, atol=0, rtol=0)
+
+
+

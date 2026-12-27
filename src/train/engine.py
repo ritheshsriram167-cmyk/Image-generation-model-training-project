@@ -1,8 +1,10 @@
 import copy
+import inspect
 import math
 import os
 import signal
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import timedelta
@@ -20,7 +22,7 @@ from src.train.batches import Batches, Text
 from src.train.backup import Backups, recover
 from src.train.evaluate import Evaluation
 from src.train.offload import CPUAdamW
-from src.train.storage import checkpoints, export, load_export, remote, restore, save, snapshot
+from src.train.storage import checkpoints, export, load_export, remote, restore, save_snapshot, snapshot, snapshot_state
 
 
 def schedule(t: dict, step: int) -> float:
@@ -67,11 +69,47 @@ class EMAUpdate:
         torch._foreach_lerp_(target, source, 1 - decay)
 
 
+def build_optimizer(net, t: dict, amp: bool):
+    if t["optimizer_cpu"]:
+        return CPUAdamW(net.parameters(), lr=t["lr"], weight_decay=t["weight_decay"],
+                        betas=(0.9, 0.99), foreach=True)
+    if amp:
+        try:
+            return torch.optim.AdamW(net.parameters(), lr=t["lr"], weight_decay=t["weight_decay"],
+                                     betas=(0.9, 0.99), fused=True)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.AdamW(net.parameters(), lr=t["lr"], weight_decay=t["weight_decay"],
+                             betas=(0.9, 0.99), foreach=amp)
+
+
+def _stage_microbatch(take, micro: int, copy_stream, compute_stream):
+    if copy_stream is None:
+        return take(micro)
+    with torch.cuda.stream(copy_stream):
+        batch = take(micro)
+    return batch
+
+
+def _consume_microbatch(batch, copy_stream, compute_stream):
+    if copy_stream is not None:
+        compute_stream.wait_stream(copy_stream)
+        for tensor in batch:
+            if torch.is_tensor(tensor) and tensor.is_cuda:
+                tensor.record_stream(compute_stream)
+    return batch
+
+
 def train(c: dict, ids: list[str], device: torch.device, rank: int) -> None:
     t, run = c["train"], run_dir(c, ids)
     run.mkdir(parents=True, exist_ok=True)
     multi, main = t["gpus"] > 1, rank == 0
     amp = device.type == "cuda"
+    if amp:
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
     if status(c, ids)["stage"] != "ready":
         raise ValueError("Complete preparation for this selection first.")
     data = Batches(c, workspace(c, ids))
@@ -103,13 +141,15 @@ def train(c: dict, ids: list[str], device: torch.device, rank: int) -> None:
     if main:
         print(f"{sum(p.numel() for p in net.parameters()):,} parameters, "
               f"{len(data.train)} train / {len(data.val)} validation, "
-              f"effective batch {t['batch']*t['gpus']*t['accumulate']}", flush=True)
-    wrapped = DDP(net, device_ids=[rank] if amp else None, gradient_as_bucket_view=True) if multi else net
-    opt = CPUAdamW if t["optimizer_cpu"] else torch.optim.AdamW
-    optimizer = opt(net.parameters(), lr=t["lr"], weight_decay=t["weight_decay"],
-                    betas=(0.9, 0.99), foreach=amp and not t["optimizer_cpu"])
+              f"effective batch {t['batch']*t['gpus']*t['accumulate']} "
+              f"(batch={t['batch']} x gpus={t['gpus']} x accum={t['accumulate']}, "
+              f"ckpt_blocks={t['checkpoint_blocks']})", flush=True)
+    wrapped = DDP(net, device_ids=[rank] if amp else None, gradient_as_bucket_view=True,
+                  static_graph=False) if multi else net
+    optimizer = build_optimizer(net, t, amp)
     if main:
-        print(f"Optimizer {opt.__name__}, EMA {ema_device}, T5 CPU {t['text_cpu']}", flush=True)
+        print(f"Optimizer {type(optimizer).__name__}, EMA {ema_device}, T5 CPU {t['text_cpu']}, "
+              f"text cache {t['text_cache_mb']} MiB", flush=True)
     scaler = torch.amp.GradScaler("cuda", enabled=amp, init_scale=4096)
     step, attempt = restore(run, net, ema, optimizer, scaler, data.fingerprint)
     if main:
@@ -131,33 +171,40 @@ def train(c: dict, ids: list[str], device: torch.device, rank: int) -> None:
     evaluation = Evaluation(c, text) if main else None
     started, initial, skips = time.monotonic(), step, 0
     effective = t["gpus"] * t["batch"] * t["accumulate"]
+    gen = torch.Generator(device=device)
+    copy_stream = torch.cuda.Stream(device=device) if amp else None
+    compute_stream = torch.cuda.current_stream(device=device) if amp else None
     if amp:
         torch.cuda.reset_peak_memory_stats(device)
     with (data.prefetch(rank, text) as take, ThreadPoolExecutor(1) as ema_pool,
-          ThreadPoolExecutor(1) as sync_pool):
+          ThreadPoolExecutor(1) as save_pool, ThreadPoolExecutor(1) as sync_pool):
         backups = Backups(run, data.fingerprint, sync_pool)
+        pending_save = None
+        next_batch = _stage_microbatch(take, attempt * t["accumulate"], copy_stream, compute_stream)
+        optimizer.zero_grad(set_to_none=True)
         while step < t["steps"]:
             lr = schedule(t, step + 1)
             optimizer.param_groups[0]["lr"] = lr
-            optimizer.zero_grad(set_to_none=True)
             total = torch.zeros((), device=device)
-            for j in range(t["accumulate"]):
-                micro = attempt * t["accumulate"] + j
+            accum = t["accumulate"]
+            base_micro = attempt * accum
+            for j in range(accum):
+                micro = base_micro + j
                 seed = t["seed"] + micro * t["gpus"] + rank
-                batch = take(micro)
-                sync = not multi or j + 1 == t["accumulate"]
+                batch = _consume_microbatch(next_batch, copy_stream, compute_stream)
+                # Overlap H2D DMA of the upcoming microbatch with forward/backward of this one.
+                next_batch = _stage_microbatch(take, micro + 1, copy_stream, compute_stream)
+                sync = not multi or j + 1 == accum
                 with nullcontext() if sync else wrapped.no_sync():
                     with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
-                        loss = objective(wrapped, *batch, torch.Generator(device=device).manual_seed(seed))
-                        loss = loss / t["accumulate"]
+                        loss = objective(wrapped, *batch, gen.manual_seed(seed))
+                        loss = loss / accum
                     total += loss.detach()
                     scaler.scale(loss).backward()
             attempt += 1
             if multi:
                 dist.all_reduce(total)
                 total /= t["gpus"]
-            if not torch.isfinite(total):
-                raise FloatingPointError("Non-finite loss. Check latents and lower the learning rate.")
             scaler.unscale_(optimizer)
             norm = torch.nn.utils.clip_grad_norm_(net.parameters(), t["grad_clip"], error_if_nonfinite=not amp)
             old = scaler.get_scale()
@@ -165,6 +212,7 @@ def train(c: dict, ids: list[str], device: torch.device, rank: int) -> None:
             scaler.update()
             if scaler.get_scale() < old:
                 skips += 1
+                optimizer.zero_grad(set_to_none=True)
                 if main:
                     print("Skipped overflowing update, new FP16 scale", scaler.get_scale(), flush=True)
                 if skips > 12:
@@ -174,8 +222,11 @@ def train(c: dict, ids: list[str], device: torch.device, rank: int) -> None:
             step += 1
             optimizer.zero_grad(set_to_none=True)
             del batch, loss
+            logging = step == 1 or step % t["log_every"] == 0 or step == t["steps"]
+            if logging and not torch.isfinite(total):
+                raise FloatingPointError("Non-finite loss. Check latents and lower the learning rate.")
             flag = torch.zeros((), dtype=torch.int32, device=device)
-            if amp and (step == 1 or step % t["log_every"] == 0 or step == t["steps"]):
+            if amp and logging:
                 peaks = torch.zeros(t["gpus"], device=device)
                 peaks[rank] = torch.cuda.max_memory_allocated(device) / 2**30
                 if multi:
@@ -194,11 +245,19 @@ def train(c: dict, ids: list[str], device: torch.device, rank: int) -> None:
                 if evaluate or local:
                     update_ema.finish()
                 if local:
-                    save(c, run, net, ema, optimizer, scaler, step, attempt, data.fingerprint, publish=saving)
-                    if syncing:
-                        backups.schedule(step, step == t["steps"], final)
+                    if pending_save is not None:
+                        pending_save.result()
+                        pending_save = None
+                    state_cpu = snapshot_state(net, ema, optimizer, scaler, step, attempt, run.name, data.fingerprint)
+                    if syncing or final:
+                        save_snapshot(c, run, state_cpu, publish=saving)
+                        if syncing:
+                            backups.schedule(step, step == t["steps"], final)
+                    else:
+                        pending_save = save_pool.submit(save_snapshot, c, run, state_cpu, publish=saving)
                 if evaluate:
-                    ema.to(device)
+                    if ema_device != device:
+                        ema.to(device)
                     try:
                         if saving and not stop:
                             scores = evaluation.report(ema, data, run, step)
@@ -207,14 +266,26 @@ def train(c: dict, ids: list[str], device: torch.device, rank: int) -> None:
                             metrics.update(scores)
                         evaluation.serve(ema, run)
                     finally:
-                        ema.to(ema_device)
-                        if amp:
-                            torch.cuda.empty_cache()
-                if saving or step == 1 or step % t["log_every"] == 0:
+                        if ema_device != device:
+                            ema.to(ema_device)
+                        if amp and ema_device != device:
+                            free_mem, _ = torch.cuda.mem_get_info(device)
+                            if free_mem < 2 * 2**30:
+                                torch.cuda.empty_cache()
+                if saving or logging:
                     elapsed = max(1e-6, time.monotonic() - started)
                     metrics["throughput"] = round((step - initial) * effective / elapsed, 3)
                     eta = round(elapsed * (t["steps"] - step) / (step - initial))
-                    metrics.update(step=step, loss=total.item(), lr=lr, grad_norm=norm.item())
+                    loss_val = total.item()
+                    if not math.isfinite(loss_val):
+                        raise FloatingPointError("Non-finite loss. Check latents and lower the learning rate.")
+                    norm_val = norm.item()
+                    metrics.update(step=step, loss=loss_val, lr=lr,
+                                   grad_norm=norm_val if math.isfinite(norm_val) else None)
+                    hits = getattr(text, "cache_hits", 0)
+                    misses = getattr(text, "cache_misses", 0)
+                    if hits + misses:
+                        metrics["text_cache_hit"] = round(hits / (hits + misses), 3)
                     history.append(metrics.copy())
                     write(run / "history.json", history)
                     write(run / "stats.json", dict(metrics, eta=f"{eta//60}m {eta%60}s"))
@@ -225,6 +296,8 @@ def train(c: dict, ids: list[str], device: torch.device, rank: int) -> None:
                 dist.broadcast(flag, src=0)
             if flag.item():
                 break
+        if pending_save is not None:
+            pending_save.result()
 
 
 def launch(c: dict, ids: list[str]) -> None:
@@ -232,8 +305,12 @@ def launch(c: dict, ids: list[str]) -> None:
     world = int(os.environ.get("WORLD_SIZE", 1))
     if world != c["train"]["gpus"] or torch.cuda.device_count() < world:
         raise RuntimeError(f"Select GPU T4 x{c['train']['gpus']} in Kaggle, then restart.")
+    os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+    os.environ.setdefault("NCCL_ASYNC_ERROR_HANDLING", "1")
     torch.cuda.set_device(rank)
     torch.backends.cuda.enable_flash_sdp(False)
+    props = torch.cuda.get_device_properties(rank)
+    print(f"Rank {rank}/{world}: {props.name} ({props.total_memory/2**30:.1f} GiB)", flush=True)
     run = run_dir(c, ids)
     run.mkdir(exist_ok=True, parents=True)
     def stop(*_):
@@ -241,7 +318,18 @@ def launch(c: dict, ids: list[str]) -> None:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     if world > 1:
-        dist.init_process_group("nccl", timeout=timedelta(minutes=45), device_id=torch.device("cuda", rank))
+        kwargs = dict(timeout=timedelta(minutes=45))
+        try:
+            params = inspect.signature(dist.init_process_group).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "device_id" in params:
+            kwargs["device_id"] = torch.device("cuda", rank)
+        try:
+            dist.init_process_group("nccl", **kwargs)
+        except TypeError:
+            kwargs.pop("device_id", None)
+            dist.init_process_group("nccl", **kwargs)
     try:
         train(c, ids, torch.device("cuda", rank), rank)
     except torch.cuda.OutOfMemoryError as exc:
@@ -249,6 +337,9 @@ def launch(c: dict, ids: list[str]) -> None:
             f"GPU {rank} ran out of memory. Switch to lean or lower train.batch and "
             "increase train.accumulate proportionally. Check for another GPU process."
         ) from exc
+    except Exception:
+        traceback.print_exc()
+        raise
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()

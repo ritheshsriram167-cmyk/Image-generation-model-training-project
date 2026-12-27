@@ -22,9 +22,14 @@ class Text:
         self.encoder = T5EncoderModel.from_pretrained(name, use_safetensors=True)
         self.encoder.eval().requires_grad_(False).to("cpu" if c["train"]["text_cpu"] else device)
         self.empty = self.ids([""])[0]
-        self.capacity = c["train"]["text_cache_mb"] * 2**20 if c["train"]["text_cpu"] else 0
+        # Enable bounded LRU embedding cache for BOTH CPU and GPU T5 so repeated captions
+        # across epochs stop consuming encoder compute after their first pass.
+        self.capacity = c["train"]["text_cache_mb"] * 2**20
+        self.cache_dtype = torch.float16 if device.type == "cuda" else None
         self.used = 0
         self.cache = OrderedDict()
+        self.cache_hits = 0
+        self.cache_misses = 0
 
     def ids(self, texts: list[str]) -> torch.Tensor:
         return tokenize(self.tok, texts, self.length)
@@ -32,32 +37,53 @@ class Text:
     @torch.no_grad()
     def __call__(self, ids: torch.Tensor) -> tuple:
         # T5 uses right padding. Keep EOS for the empty CFG sequence.
-        lengths = ids.ne(self.tok.pad_token_id).sum(1).clamp_min(1)
-        ids = ids[:, :int(lengths.max())].to(self.encoder.device, dtype=torch.long, non_blocking=True)
-        mask = ids.ne(self.tok.pad_token_id)
+        cpu_ids = ids if ids.device.type == "cpu" else ids.cpu()
+        lengths = cpu_ids.ne(self.tok.pad_token_id).sum(1).clamp_min(1)
+        max_len = int(lengths.max())
+        cpu_ids = cpu_ids[:, :max_len]
+        mask_cpu = cpu_ids.ne(self.tok.pad_token_id)
         if not self.capacity:
-            hidden = self.encoder(input_ids=ids, attention_mask=mask).last_hidden_state
-            return hidden.to(self.device), mask.to(self.device)
-        keys = [row[:int(n)].numpy().tobytes() for row, n in zip(ids, lengths)]
+            enc_ids = cpu_ids.to(self.encoder.device, dtype=torch.long, non_blocking=True)
+            enc_mask = mask_cpu.to(self.encoder.device, non_blocking=True)
+            hidden = self.encoder(input_ids=enc_ids, attention_mask=enc_mask).last_hidden_state
+            return hidden.to(self.device, non_blocking=True), enc_mask.to(self.device, non_blocking=True)
+        keys = [row[:int(n)].numpy().tobytes() for row, n in zip(cpu_ids, lengths)]
         values = {}
         missing = {}
         for i, key in enumerate(keys):
             if key in self.cache:
                 self.cache.move_to_end(key)
                 values[key] = self.cache[key]
-            else:
+                self.cache_hits = getattr(self, "cache_hits", 0) + 1
+            elif key not in missing:
                 missing[key] = i
+                self.cache_misses = getattr(self, "cache_misses", 0) + 1
+            else:
+                self.cache_hits = getattr(self, "cache_hits", 0) + 1
         if missing:
             idx = list(missing.values())
-            h = self.encoder(input_ids=ids[idx], attention_mask=mask[idx]).last_hidden_state
+            enc_ids = cpu_ids[idx].to(self.encoder.device, dtype=torch.long, non_blocking=True)
+            enc_mask = mask_cpu[idx].to(self.encoder.device, non_blocking=True)
+            h = self.encoder(input_ids=enc_ids, attention_mask=enc_mask).last_hidden_state
+            cache_dtype = getattr(self, "cache_dtype", None)
+            if h.device.type == "cuda":
+                h = h.cpu()
             for key, row, i in zip(missing, h, idx):
-                value = row[:int(lengths[i])].clone()
+                trimmed = row[:int(lengths[i])]
+                if cache_dtype is not None and torch.isfinite(trimmed).all():
+                    value = trimmed.to(cache_dtype).contiguous()
+                else:
+                    value = trimmed.clone()
                 values[key] = self.cache[key] = value
                 self.used += value.nbytes
                 while self.used > self.capacity:
                     self.used -= self.cache.popitem(last=False)[1].nbytes
         hidden = torch.nn.utils.rnn.pad_sequence([values[k] for k in keys], batch_first=True)
-        return hidden.to(self.device), mask.to(self.device)
+        dev = torch.device(self.device)
+        if dev.type == "cuda":
+            return (hidden.pin_memory().to(dev, non_blocking=True),
+                    mask_cpu.pin_memory().to(dev, non_blocking=True))
+        return hidden.to(dev), mask_cpu.to(dev)
 
 
 class Batches:
@@ -112,18 +138,22 @@ class Batches:
 
     def load(self, indices: list[int], text: Text, seed: int | None = None) -> tuple:
         rng = torch.Generator().manual_seed(seed) if seed is not None else None
+        draws = torch.rand((len(indices), 3), generator=rng).tolist() if rng else None
         latents, tokens = [], []
-        for i in indices:
+        flip_prob = self.t["flip_prob"]
+        null_prob = self.t["null_prob"]
+        short_prob = self.t["short_prob"]
+        for pos, i in enumerate(indices):
             file, row = divmod(i, self.stride)
             data = self.shard(file)
             z, token = data["latent"][row], data["ids"][row]
-            if rng:
-                flip, drop, short = torch.rand(3, generator=rng).tolist()
-                if flip < self.t["flip_prob"] and data["flip"][row]:
+            if draws is not None:
+                flip, drop, short = draws[pos]
+                if flip < flip_prob and data["flip"][row]:
                     z = z.flip(-1)
-                if drop < self.t["null_prob"]:
+                if drop < null_prob:
                     token = text.empty
-                elif short < self.t["short_prob"]:
+                elif short < short_prob:
                     token = data["short"][row]
             latents.append(z)
             tokens.append(token)
@@ -132,7 +162,11 @@ class Batches:
     @staticmethod
     def transfer(batch, text):
         z, ids = batch
-        return z.to(text.device, dtype=torch.float32, non_blocking=True), *text(ids)
+        dev = torch.device(text.device)
+        # Transfer FP16 latents asynchronously over PCIe, then cast on GPU to avoid CPU stalls.
+        if dev.type == "cuda":
+            return z.to(dev, non_blocking=True).float(), *text(ids)
+        return z.to(dev, dtype=torch.float32), *text(ids)
 
     def get(self, indices: list[int], text: Text, seed: int | None = None) -> tuple:
         return self.transfer(self.load(indices, text, seed), text)

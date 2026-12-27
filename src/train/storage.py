@@ -93,6 +93,67 @@ def snapshot(source: Path, dest: Path):
     partial.replace(dest)
 
 
+def _cpu_copy(obj):
+    if torch.is_tensor(obj):
+        return obj.detach().to("cpu", copy=True)
+    if isinstance(obj, dict):
+        return {k: _cpu_copy(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_cpu_copy(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_cpu_copy(v) for v in obj)
+    return obj
+
+
+def snapshot_state(net, ema, optimizer, scaler, step: int, attempt: int, run_name: str, fingerprint: str) -> dict:
+    """Capture an immutable CPU copy of training state so serialization runs off the GPU critical path."""
+    return dict(
+        model=_cpu_copy(net.state_dict()),
+        ema=_cpu_copy(ema.state_dict()),
+        optimizer=_cpu_copy(optimizer.state_dict()),
+        scaler=_cpu_copy(scaler.state_dict()),
+        step=step,
+        attempt=attempt,
+        run=run_name,
+        fingerprint=fingerprint,
+    )
+
+
+def save_snapshot(c: dict, run: Path, state: dict, *, publish=True) -> Path:
+    step = state["step"]
+    check_space(c, sum(t.numel() * t.element_size() for t in state["model"].values()) * 5)
+    dest = run / f"step-{step:09}.pt"
+    partial = dest.with_suffix(".part")
+    try:
+        torch.save(state, partial)
+        partial.replace(dest)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    if publish:
+        output = Path(c["paths"]["output"])
+        output.mkdir(exist_ok=True, parents=True)
+        export_dest = output / "image-lab.safetensors"
+        meta = dict(network=c["network"], models=c["models"], tokens=c["data"]["tokens"],
+                    step=step, profile=c["profile"], flow="noise_to_data")
+        export_part = export_dest.with_suffix(".part")
+        try:
+            save_file({k: v.detach().cpu().contiguous() for k, v in state["ema"].items()},
+                      export_part, metadata={"lab": json.dumps(meta)})
+            export_part.replace(export_dest)
+        except BaseException:
+            export_part.unlink(missing_ok=True)
+            raise
+        if c["backup"].get("active") and step == c["train"]["steps"]:
+            snapshot(export_dest, run / "final.safetensors")
+    for file in checkpoints(run)[c["train"]["keep"]:]:
+        file.unlink(missing_ok=True)
+    print(f"Saved {dest.name}", flush=True)
+    if publish:
+        remote(c, run, dest)
+    return dest
+
+
 def save(c: dict, run: Path, net, ema, optimizer, scaler, step: int, attempt: int, fingerprint: str,
          *, publish=True) -> Path:
     check_space(c, sum(p.numel() for p in net.parameters()) * 17)

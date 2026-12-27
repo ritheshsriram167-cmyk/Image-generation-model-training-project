@@ -16,10 +16,10 @@ data:
   limit: 0
   sample_seed: 42
   shard: 256
-  caption_batch: 8
-  vae_batch: 16
-  caption_tokens: 120
-  caption_beams: 3
+  caption_batch: 16
+  vae_batch: 32
+  caption_tokens: 80
+  caption_beams: 1
   retry_captions: true
   tokens: 77
   hf_split: train
@@ -28,14 +28,14 @@ data:
   reserve_gib: 2
 backup:
   enabled: true        # named Kaggle Secrets, private datasets only
-  local_every: 100     # recovery-only saves between evaluation checkpoints
+  local_every: 250     # recovery-only saves between evaluation checkpoints
   cloud_every: 500
   first_save: 50
 performance:
   clean_workers: 0   # auto from CPU affinity and container quota, up to 8
   prep_gpus: 2       # independent replicas, limited to available devices
-  prefetch: 2        # CPU microbatches per training rank, 0 disables
-  shard_cache_mb: 256  # mapped tensor payload per rank
+  prefetch: 4        # CPU microbatches per training rank, 0 disables
+  shard_cache_mb: 512  # mapped tensor payload per rank
 network:
   width: 384
   depth: 12
@@ -47,17 +47,17 @@ train:
   seed: 42
   steps: 30000
   gpus: 2
-  batch: 8
-  accumulate: 4
+  batch: 32
+  accumulate: 1
   lr: 0.0002
   warmup: 1000
   weight_decay: 0.01
   grad_clip: 1.0
-  checkpoint_blocks: true
+  checkpoint_blocks: false
   ema: 0.999
   ema_cpu: true
   text_cpu: false
-  text_cache_mb: 128
+  text_cache_mb: 512
   optimizer_cpu: false
   null_prob: 0.10
   short_prob: 0.25
@@ -89,12 +89,12 @@ server:
 profiles:
   smoke:
     data: {limit: 200}
-    train: {steps: 50, warmup: 10, save_every: 50, accumulate: 1}
+    train: {steps: 50, warmup: 10, save_every: 50, batch: 8, accumulate: 1}
     eval: {steps: 10, kid_every: 0}
   overfit:
     data: {limit: 200}
-    train: {overfit: 100, steps: 3000, warmup: 100, null_prob: 0.0, short_prob: 0.0, flip_prob: 0.0, save_every: 250}
+    train: {overfit: 100, steps: 3000, warmup: 100, batch: 8, accumulate: 4, null_prob: 0.0, short_prob: 0.0, flip_prob: 0.0, save_every: 250}
     eval: {kid_every: 0}
   lean:
-    train: {batch: 4, accumulate: 8, text_cpu: true, optimizer_cpu: true}
-    data: {caption_batch: 1, vae_batch: 2}
+    train: {batch: 4, accumulate: 8, checkpoint_blocks: true, text_cpu: true, optimizer_cpu: true, text_cache_mb: 256}
+    data: {caption_batch: 2, vae_batch: 4}

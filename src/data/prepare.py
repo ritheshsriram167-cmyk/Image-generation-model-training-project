@@ -4,6 +4,7 @@ import json
 import random
 import sqlite3
 import time
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from itertools import islice
@@ -165,16 +166,26 @@ def cleaning(db: sqlite3.Connection, c: dict, p: Progress, n: int) -> None:
     workers = min(cpu_count(), c["performance"]["clean_workers"] or 8, n)
     p.update("cleaning", 0, n, workers=workers)
     # Only the coordinator touches SQLite or decides which duplicate wins.
-    # Never submit a whole dataset to an executor. At most 64 crops are live.
+    # Pipeline the next 64 decodes while writing and committing the current 64 crops
+    # so CPU workers never sit idle at batch boundaries.
     with ThreadPoolExecutor(workers) as pool:
+        def fetch_batch(after_id: int):
+            rows = db.execute("SELECT id,path,member,bits,rgb,reason FROM items "
+                              "WHERE id>? ORDER BY id LIMIT 64", (after_id,)).fetchall()
+            if not rows:
+                return None, None
+            return rows, [pool.submit(decode, row, p.folder, c["data"]) for row in rows]
+
         last = 0
+        pending_saves = None
+        rows, results = fetch_batch(last)
         while last < n:
             check_space(c)
-            rows = db.execute("SELECT id,path,member,bits,rgb,reason FROM items "
-                              "WHERE id>? ORDER BY id LIMIT 64", (last,)).fetchall()
+            p.check_stop()
             if not rows:
                 raise ValueError("Incomplete image index. Rebuild the selection.")
-            results = [pool.submit(decode, row, p.folder, c["data"]) for row in rows]
+            next_after = rows[-1][0]
+            next_rows, next_results = fetch_batch(next_after) if next_after < n else (None, None)
             saving, rejected = [], []
             for (i, _, _, bits, rgb, _), future in zip(rows, results):
                 result = future.result()
@@ -190,21 +201,34 @@ def cleaning(db: sqlite3.Connection, c: dict, p: Progress, n: int) -> None:
                     rejected.append(("duplicate", i))
                 else:
                     saving.append((str(code), color, pool.submit(store_crop, im, picture(p.folder, i)), i))
+            # Commit the previous batch's finished PNG writes before waiting on this batch.
+            if pending_saves is not None:
+                prev_saving, prev_rejected, prev_last = pending_saves
+                with db:
+                    db.executemany("UPDATE items SET bits=?,rgb=?,hash=? WHERE id=?",
+                                   ((code, color, job.result(), i) for code, color, job, i in prev_saving))
+                    db.executemany("UPDATE items SET reason=?,bits=NULL,rgb=NULL,hash=NULL,caption=NULL WHERE id=?",
+                                   prev_rejected)
+                p.update("cleaning", prev_last, n)
+            pending_saves = (saving, rejected, next_after)
+            last = next_after
+            rows, results = next_rows, next_results
+        if pending_saves is not None:
+            prev_saving, prev_rejected, prev_last = pending_saves
             with db:
                 db.executemany("UPDATE items SET bits=?,rgb=?,hash=? WHERE id=?",
-                               ((code, color, job.result(), i) for code, color, job, i in saving))
+                               ((code, color, job.result(), i) for code, color, job, i in prev_saving))
                 db.executemany("UPDATE items SET reason=?,bits=NULL,rgb=NULL,hash=NULL,caption=NULL WHERE id=?",
-                               rejected)
-            last = rows[-1][0]
-            p.update("cleaning", last, n)
+                               prev_rejected)
+            p.update("cleaning", prev_last, n)
 
 
 def gpu_count(c):
     return min(c["performance"]["prep_gpus"], torch.cuda.device_count())
 
 
-def gpu_jobs(c, factory, jobs, process, check_stop=None):
-    """Keep one model and at most one active task per GPU. Results carry their own IDs."""
+def gpu_jobs(c, factory, jobs, process, check_stop=None, *, prepare=None):
+    """Keep one model per GPU with dispatch-first scheduling and optional CPU preprocessing overlap."""
     stream = iter(jobs)
     devices = gpu_count(c)
     initial = list(islice(stream, max(1, devices)))
@@ -229,23 +253,53 @@ def gpu_jobs(c, factory, jobs, process, check_stop=None):
             with torch.cuda.device(device):
                 models.append(factory(c))
 
-        def run(device, job):
+        def run(device, job, prepped=None):
             with torch.cuda.device(device):
+                if prepped is not None:
+                    return process(models[device], job, prepped)
                 return process(models[device], job)
 
-        with ThreadPoolExecutor(len(initial)) as pool:
-            pending = {pool.submit(run, i, job): i for i, job in enumerate(initial)}
-            while pending:
-                completed, _ = wait(pending, return_when=FIRST_COMPLETED)
-                for future in completed:
-                    device = pending.pop(future)
-                    result = future.result()
-                    if check_stop:
-                        check_stop()
-                    job = next(stream, None)
-                    if job is not None:
-                        pending[pool.submit(run, device, job)] = device
-                    yield result
+        prep_pools = [ThreadPoolExecutor(1) for _ in range(len(initial))] if prepare else None
+        prep_next: dict[int, tuple] = {}
+        try:
+            with ThreadPoolExecutor(len(initial)) as pool:
+                pending = {}
+                for i, job in enumerate(initial):
+                    if prep_pools is not None:
+                        prepped = prepare(models[i], job)
+                        pending[pool.submit(run, i, job, prepped)] = i
+                        queued = next(stream, None)
+                        if queued is not None:
+                            prep_next[i] = (queued, prep_pools[i].submit(prepare, models[i], queued))
+                    else:
+                        pending[pool.submit(run, i, job)] = i
+                while pending:
+                    completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in completed:
+                        device = pending.pop(future)
+                        result = future.result()
+                        if check_stop:
+                            check_stop()
+                        # Dispatch the next batch to the freed GPU BEFORE yielding so SQLite/IO
+                        # runs in parallel with GPU compute instead of stalling the device.
+                        if prep_pools is not None:
+                            entry = prep_next.pop(device, None)
+                            if entry is not None:
+                                next_job, prep_future = entry
+                                next_prepped = prep_future.result()
+                                pending[pool.submit(run, device, next_job, next_prepped)] = device
+                                queued = next(stream, None)
+                                if queued is not None:
+                                    prep_next[device] = (queued, prep_pools[device].submit(prepare, models[device], queued))
+                        else:
+                            next_job = next(stream, None)
+                            if next_job is not None:
+                                pending[pool.submit(run, device, next_job)] = device
+                        yield result
+        finally:
+            if prep_pools is not None:
+                for p_pool in prep_pools:
+                    p_pool.shutdown(wait=True, cancel_futures=True)
     finally:
         models.clear()
         gc.collect()
@@ -302,17 +356,27 @@ def captioning(db: sqlite3.Connection, c: dict, p: Progress) -> None:
                 images.append(im)
         return [(i, "", -1) for i in items], images, repaired, bad
 
-    def process(model, task):
+    def preprocess_task(model, task):
+        rows, images, _, _ = task
+        if not rows or not hasattr(model, "preprocess"):
+            return None
+        if not isinstance(images[0], Image.Image):
+            return None
+        return model.preprocess(images, "<DETAILED_CAPTION>")
+
+    def process(model, task, prepped=None):
         rows, images, repaired, bad = task
         if not rows:
             return [], [], 0, repaired, bad
         before = getattr(model, "recovered", 0)
-        texts = model(images)
+        texts = model(images, prepared=prepped) if prepped is not None else model(images)
         return [i for i, _, _ in rows], texts, getattr(model, "recovered", 0) - before, repaired, bad
 
     recovered = repaired_total = corrupt_total = processed = consecutive_corrupt = 0
-    with (closing(lookahead(groups(), load, max(1, workers))) as decoded,
-          closing(gpu_jobs(c, Captioner, decoded, process, check_stop=p.check_stop)) as results):
+    prefetch_workers = max(2, workers * 2)
+    prep_fn = preprocess_task if use_preload and gpu_count(c) else None
+    with (closing(lookahead(groups(), load, prefetch_workers)) as decoded,
+          closing(gpu_jobs(c, Captioner, decoded, process, check_stop=p.check_stop, prepare=prep_fn)) as results):
         for group, texts, retries, repaired, bad in results:
             with db:
                 if repaired:
@@ -348,11 +412,8 @@ def captioning(db: sqlite3.Connection, c: dict, p: Progress) -> None:
     print("Captions recovered by retry:", recovered, flush=True)
 
 
-def valid(file: Path, n: int, c: dict) -> bool:
-    if not file.is_file():
-        return False
+def valid_tensors(x: dict, n: int, c: dict) -> bool:
     try:
-        x = load_file(file)
         s = c["network"]["latent"]
         return (x["latent"].shape == (n, 4, s, s) and x["flip"].shape == (n,)
                 and x["ids"].shape == x["short"].shape == (n, c["data"]["tokens"])
@@ -360,6 +421,15 @@ def valid(file: Path, n: int, c: dict) -> bool:
                 and all(x[k].dtype == torch.int32 and x[k].min() >= 0 and x[k].max() < 32128
                         for k in ("ids", "short"))
                 and bool(torch.isfinite(x["latent"]).all()))
+    except Exception:
+        return False
+
+
+def valid(file: Path, n: int, c: dict) -> bool:
+    if not file.is_file():
+        return False
+    try:
+        return valid_tensors(load_file(file), n, c)
     except Exception:
         return False
 
@@ -383,7 +453,7 @@ def verify_crops_for_encoding(db: sqlite3.Connection, c: dict, p: Progress) -> N
     last = 0
     checked = corrupt_total = consecutive_corrupt = 0
     expected = (c["data"]["size"], c["data"]["size"])
-    workers = min(4, cpu_count())
+    workers = min(8, cpu_count())
     with ThreadPoolExecutor(workers) as pool:
         while True:
             p.check_stop()
@@ -482,8 +552,22 @@ def encoding(db: sqlite3.Connection, c: dict, p: Progress, n: int) -> None:
         return file, part, len(group), x
 
     pieces = {}
+    def write_shard(file, x, size):
+        if not valid_tensors(x, size, c):
+            raise ValueError("Invalid shapes or non-finite VAE latents.")
+        tmp = file.with_suffix(".part")
+        try:
+            save_file(x, tmp)
+            tmp.replace(file)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        return file, size
+
+    inflight = deque()
     try:
         with (pairs_tmp.open("wb") as pairs,
+              ThreadPoolExecutor(1) as writer,
               closing(gpu_jobs(c, Encoder, missing(), process, check_stop=p.check_stop)) as results):
             pairs.write(b"[")
             for file, part, size, x in results:
@@ -493,16 +577,17 @@ def encoding(db: sqlite3.Connection, c: dict, p: Progress, n: int) -> None:
                         continue
                     x = {key: torch.cat([pieces[0][key], pieces[1][key]]) for key in x}
                     size = count
-                tmp = file.with_suffix(".part")
-                try:
-                    save_file(x, tmp)
-                    if not valid(tmp, size, c):
-                        raise ValueError("Invalid shapes or non-finite VAE latents.")
-                    tmp.replace(file)
-                except BaseException:
-                    tmp.unlink(missing_ok=True)
-                    raise
-                record(file, size)
+                # Drain completed background writes without blocking GPU dispatch.
+                while inflight and inflight[0].done():
+                    done_file, done_size = inflight.popleft().result()
+                    record(done_file, done_size)
+                if len(inflight) >= 4:
+                    done_file, done_size = inflight.popleft().result()
+                    record(done_file, done_size)
+                inflight.append(writer.submit(write_shard, file, x, size))
+            while inflight:
+                done_file, done_size = inflight.popleft().result()
+                record(done_file, done_size)
             pairs.write(b"]")
     except BaseException:
         pairs_tmp.unlink(missing_ok=True)

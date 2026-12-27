@@ -17,7 +17,7 @@ class CPUAdamW(torch.optim.Optimizer):
             host.copy_(p.detach())
             self.masters.append(torch.nn.Parameter(host))
             self.buffers.append(torch.empty_like(host, pin_memory=self.pinned))
-        self.inner = torch.optim.AdamW(self.masters, **options)
+        self.inner = torch.optim.AdamW(self.masters, foreach=options.pop("foreach", True), **options)
 
     @torch.no_grad()
     def step(self, closure=None):
