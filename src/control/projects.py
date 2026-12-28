@@ -1,0 +1,213 @@
+"""Project-scoped persistent memory: one project always trains the SAME model again and again."""
+from __future__ import annotations
+
+import hashlib
+import re
+import secrets
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from src.config import read_json, write_json
+
+ALLOWED_IMAGE_SIZES = (128, 192, 256, 384, 512)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _slugify(name: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+    return s[:28] or "project"
+
+
+class ProjectStore:
+    """Persists projects, locked fixed resolution/architecture, and append-only checkpoint versions."""
+
+    def __init__(self, scratch_dir: Path):
+        self.scratch = Path(scratch_dir)
+        self.root = self.scratch / "projects"
+        self.index_path = self.scratch / "projects_index.json"
+        self._lock = threading.RLock()
+
+    def _index(self) -> dict[str, Any]:
+        raw = read_json(self.index_path, {}) or {}
+        if not isinstance(raw.get("projects"), dict):
+            raw = {"active_id": None, "projects": {}}
+        return raw
+
+    def _save_index(self, idx: dict[str, Any]) -> None:
+        self.scratch.mkdir(parents=True, exist_ok=True)
+        write_json(self.index_path, idx)
+
+    def list_projects(self) -> dict[str, Any]:
+        with self._lock:
+            idx = self._index()
+            items = []
+            for pid, meta in idx["projects"].items():
+                versions = self.list_versions(pid)
+                items.append({
+                    **meta,
+                    "version_count": len(versions),
+                    "latest_version": versions[0]["version"] if versions else 0,
+                    "latest_step": versions[0]["step"] if versions else 0,
+                    "latest_drive_synced": bool(versions and versions[0].get("drive_file_id")),
+                })
+            items.sort(key=lambda r: float(r.get("updated_at", 0.0)), reverse=True)
+            return {"active_id": idx.get("active_id"), "projects": items}
+
+    def get_active(self) -> dict[str, Any] | None:
+        with self._lock:
+            idx = self._index()
+            aid = idx.get("active_id")
+            if not aid or aid not in idx["projects"]:
+                return None
+            return dict(idx["projects"][aid])
+
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            idx = self._index()
+            row = idx["projects"].get(project_id)
+            return dict(row) if row else None
+
+    def model_dir(self, project_id: str) -> Path:
+        if not re.fullmatch(r"[a-z0-9-]+", project_id):
+            raise ValueError("Invalid project ID.")
+        return self.root / project_id / "model"
+
+    def create_project(
+        self,
+        name: str,
+        *,
+        image_size: int = 256,
+        arch_preset: str = "t4_dit_v2",
+        loss_type: str = "l3_dual_space",
+        model_config: dict[str, Any] | None = None,
+        set_active: bool = True,
+    ) -> dict[str, Any]:
+        clean = name.strip()
+        if not clean or len(clean) > 80:
+            raise ValueError("Project name must be 1–80 characters.")
+        size = int(image_size)
+        if size not in ALLOWED_IMAGE_SIZES and size != 32:
+            raise ValueError(f"Choose a fixed image size from {ALLOWED_IMAGE_SIZES}.")
+        with self._lock:
+            idx = self._index()
+            pid = f"{_slugify(clean)}-{secrets.token_hex(3)}"
+            mdir = self.model_dir(pid)
+            (mdir / "checkpoints").mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            rec = {
+                "id": pid,
+                "name": clean,
+                "image_size": size,
+                "arch_preset": str(arch_preset),
+                "loss_type": str(loss_type),
+                "model_config": dict(model_config or {}),
+                "model_dir": str(mdir),
+                "gdrive_folder_id": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+            idx["projects"][pid] = rec
+            if set_active:
+                idx["active_id"] = pid
+            self._save_index(idx)
+            write_json(self.root / pid / "project.json", rec)
+            return dict(rec)
+
+    def select_project(self, project_id: str) -> dict[str, Any]:
+        with self._lock:
+            idx = self._index()
+            if project_id not in idx["projects"]:
+                raise ValueError(f"Unknown project: {project_id}")
+            idx["active_id"] = project_id
+            idx["projects"][project_id]["updated_at"] = time.time()
+            self._save_index(idx)
+            return dict(idx["projects"][project_id])
+
+    def update_project(self, project_id: str, **fields) -> dict[str, Any]:
+        with self._lock:
+            idx = self._index()
+            if project_id not in idx["projects"]:
+                raise ValueError(f"Unknown project: {project_id}")
+            rec = idx["projects"][project_id]
+            for k, v in fields.items():
+                if k in ("gdrive_folder_id", "model_config", "last_dataset_ids", "last_subset_id", "loss_type", "arch_preset"):
+                    rec[k] = v
+            rec["updated_at"] = time.time()
+            self._save_index(idx)
+            write_json(self.root / project_id / "project.json", rec)
+            return dict(rec)
+
+    def _versions_path(self, project_id: str) -> Path:
+        return self.model_dir(project_id) / "versions.json"
+
+    def list_versions(self, project_id: str) -> list[dict[str, Any]]:
+        rows = read_json(self._versions_path(project_id), [])
+        if not isinstance(rows, list):
+            return []
+        return sorted(rows, key=lambda r: (int(r.get("version", 0)), int(r.get("step", 0))), reverse=True)
+
+    def register_version(
+        self,
+        project_id: str,
+        ckpt_path: Path,
+        *,
+        step: int,
+        metrics: dict[str, Any] | None = None,
+        drive_file_id: str | None = None,
+        version_override: int | None = None,
+    ) -> dict[str, Any]:
+        """Append a new immutable version record (never deletes prior version entries)."""
+        with self._lock:
+            rows = self.list_versions(project_id)
+            next_v = int(version_override) if version_override else ((rows[0]["version"] + 1) if rows else 1)
+            # Reuse existing record if exact same filename/step already registered.
+            sha = _sha256_file(ckpt_path) if ckpt_path.is_file() else ""
+            size_b = ckpt_path.stat().st_size if ckpt_path.is_file() else 0
+            for existing in rows:
+                if existing.get("step") == int(step) and existing.get("sha256") == sha and sha:
+                    if drive_file_id and not existing.get("drive_file_id"):
+                        existing["drive_file_id"] = drive_file_id
+                        existing["synced_at"] = time.time()
+                        write_json(self._versions_path(project_id), rows)
+                    return dict(existing)
+            entry = {
+                "version": next_v,
+                "label": f"v{next_v:04d}",
+                "step": int(step),
+                "filename": ckpt_path.name,
+                "drive_filename": f"v{next_v:04d}_step-{int(step):09d}.pt",
+                "sha256": sha,
+                "size_bytes": size_b,
+                "created_at": time.time(),
+                "drive_file_id": drive_file_id,
+                "synced_at": time.time() if drive_file_id else None,
+                "metrics": {
+                    k: (metrics or {}).get(k)
+                    for k in ("loss", "val", "cqi", "l_cqi", "clip", "kid", "prompt_top1_pct")
+                    if (metrics or {}).get(k) is not None
+                },
+            }
+            rows.append(entry)
+            rows.sort(key=lambda r: (int(r.get("version", 0)), int(r.get("step", 0))), reverse=True)
+            write_json(self._versions_path(project_id), rows)
+            self.update_project(project_id)
+            return dict(entry)
+
+    def mark_version_synced(self, project_id: str, version: int, drive_file_id: str) -> None:
+        with self._lock:
+            rows = self.list_versions(project_id)
+            for row in rows:
+                if int(row.get("version", 0)) == int(version):
+                    row["drive_file_id"] = drive_file_id
+                    row["synced_at"] = time.time()
+                    break
+            write_json(self._versions_path(project_id), rows)

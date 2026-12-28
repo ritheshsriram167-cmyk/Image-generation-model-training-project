@@ -34,6 +34,24 @@ class TinyCaptioner:
             out.append(f"The image shows a {brightness} {hue} scene pattern {seed_tag}. Clean minimalist composition.")
         return out
 
+    def caption_multi_batch(self, images: list[Image.Image], *, num_beams: int = 1) -> list[tuple[str, str, str]]:
+        """Return deterministic (short, medium, long) caption triples per image."""
+        longs = self.caption_batch(images, num_beams=num_beams)
+        triples: list[tuple[str, str, str]] = []
+        for raw in longs:
+            # raw: "The image shows a {brightness} {hue} scene pattern {seed_tag}. Clean minimalist composition."
+            body = raw.replace("The image shows ", "", 1)
+            parts = body.split(". ")
+            medium = parts[0].strip()
+            words = medium.split()
+            short = " ".join(w for w in words if w.lower() not in ("a", "an", "the", "pattern"))[:48].strip()
+            # Keep short focused on core subject/color: e.g. "bright red scene"
+            toks = [w for w in words if w.lower() not in ("a", "an", "the", "pattern")]
+            if len(toks) > 3:
+                short = " ".join(toks[:3])
+            triples.append((short or medium, medium, raw))
+        return triples
+
 
 class TinyTextEncoder:
     """Maps strings to deterministic embeddings of shape [len, text_dim] in FP32."""

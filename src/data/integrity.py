@@ -23,7 +23,9 @@ def tensors_ok(c, path, n):
         latent = ["mean","logvar"] + (["flip_mean","flip_logvar"] if c["data"]["flips"] else [])
         want_dino = bool(c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0)
         dino_keys = ["dino_patch", "dino_cls"] if want_dino else []
-        if set(f.keys()) != set(latent + dino_keys + ["flip_ok","det_emb","det_off","short_emb","short_off"]):
+        present = set(f.keys())
+        med_keys = ["med_emb", "med_off"] if "med_emb" in present or "med_off" in present else []
+        if present != set(latent + dino_keys + med_keys + ["flip_ok","det_emb","det_off","short_emb","short_off"]):
             raise ValueError("Invalid shard keys")
         for k in latent:
             x = f.get_tensor(k)

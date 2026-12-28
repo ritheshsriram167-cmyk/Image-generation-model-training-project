@@ -22,15 +22,20 @@ def zero_init(layer: nn.Linear) -> nn.Linear:
 
 
 class RMSNorm(nn.Module):
+    """FP32-accumulated RMSNorm preventing Turing FP16 overflow (u^2 > 65504 -> Inf -> 0.0)."""
+
     def __init__(self, dim: int, *, elementwise_affine: bool = True, eps: float = 1e-6):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim)) if elementwise_affine else None
 
     def forward(self, x: Tensor) -> Tensor:
-        normed = x.float() * torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        out = normed.to(x.dtype)
-        return out * self.weight if self.weight is not None else out
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            xf = x.float()
+            normed = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            if self.weight is not None:
+                normed = normed * self.weight.float()
+        return normed.to(x.dtype)
 
 
 def _make_norm(dim: int, *, rmsnorm: bool, elementwise_affine: bool = False, eps: float = 1e-6) -> nn.Module:
@@ -96,12 +101,18 @@ class TextAdapterBlock(nn.Module):
 
 
 class Attention(nn.Module):
-    def __init__(self, width: int, heads: int, *, cross: bool = False, qk_norm: bool = False):
+    def __init__(self, width: int, heads: int, *, cross: bool = False, qk_norm: bool = False, fused_qkv: bool = False):
         super().__init__()
         self.heads = heads
         self.head_dim = width // heads
-        self.q = nn.Linear(width, width)
-        self.kv = nn.Linear(width, 2 * width)
+        self.fused_qkv = bool(fused_qkv and not cross)
+        if self.fused_qkv:
+            self.qkv = nn.Linear(width, 3 * width, bias=False)
+            self.q = self.kv = None
+        else:
+            self.qkv = None
+            self.q = nn.Linear(width, width)
+            self.kv = nn.Linear(width, 2 * width)
         self.out = nn.Linear(width, width)
         self.q_norm = RMSNorm(self.head_dim, elementwise_affine=True) if qk_norm else None
         self.k_norm = RMSNorm(self.head_dim, elementwise_affine=True) if qk_norm else None
@@ -117,17 +128,26 @@ class Attention(nn.Module):
         context: Tensor,
         mask: Tensor | None = None,
         rope: tuple[Tensor, Tensor] | None = None,
+        n_registers: int = 0,
     ) -> Tensor:
-        q = self._split(self.q(x))
-        k, v = self.kv(context).chunk(2, dim=-1)
-        k = self._split(k)
-        v = self._split(v)
+        if self.fused_qkv and self.qkv is not None:
+            q, k, v = self.qkv(x).chunk(3, dim=-1)
+            q, k, v = self._split(q), self._split(k), self._split(v)
+        else:
+            q = self._split(self.q(x))
+            k, v = self.kv(context).chunk(2, dim=-1)
+            k = self._split(k)
+            v = self._split(v)
         if self.q_norm is not None:
             q = self.q_norm(q)
             k = self.k_norm(k)
         if rope is not None:
-            q = _apply_rope(q, rope[0], rope[1])
-            k = _apply_rope(k, rope[0], rope[1])
+            if n_registers > 0:
+                q = torch.cat([q[:, :, :n_registers], _apply_rope(q[:, :, n_registers:], rope[0], rope[1])], dim=2)
+                k = torch.cat([k[:, :, :n_registers], _apply_rope(k[:, :, n_registers:], rope[0], rope[1])], dim=2)
+            else:
+                q = _apply_rope(q, rope[0], rope[1])
+                k = _apply_rope(k, rope[0], rope[1])
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         return self.out(out.transpose(1, 2).reshape_as(x))
 
@@ -143,19 +163,27 @@ class DiTBlock(nn.Module):
         qk_norm: bool = False,
         dual_stream: bool = False,
         update_text: bool = True,
+        adaln_single: bool = False,
+        fused_qkv: bool = False,
     ):
         super().__init__()
         self.dual_stream = dual_stream
         self.update_text = bool(update_text)
+        self.adaln_single = bool(adaln_single)
         self.norm = _make_norm(width, rmsnorm=rmsnorm, elementwise_affine=False)
-        self.self_attn = Attention(width, heads, cross=False, qk_norm=qk_norm)
+        self.self_attn = Attention(width, heads, cross=False, qk_norm=qk_norm, fused_qkv=(fused_qkv and not dual_stream))
         self.cross = None if dual_stream else Attention(width, heads, cross=True, qk_norm=qk_norm)
         self.mlp = SwiGLU(width) if swiglu else nn.Sequential(
             nn.Linear(width, 4 * width),
             nn.GELU(approximate="tanh"),
             nn.Linear(4 * width, width),
         )
-        self.modulate = nn.Sequential(nn.SiLU(), zero_init(nn.Linear(width, 6 * width)))
+        if self.adaln_single:
+            self.modulate = None
+            self.adaln_table = nn.Parameter(torch.zeros(6, width))
+        else:
+            self.modulate = nn.Sequential(nn.SiLU(), zero_init(nn.Linear(width, 6 * width)))
+            self.adaln_table = None
         if dual_stream:
             self.txt_norm = _make_norm(width, rmsnorm=rmsnorm, elementwise_affine=False)
             if self.update_text:
@@ -176,15 +204,21 @@ class DiTBlock(nn.Module):
         text: Tensor,
         mask: Tensor,
         rope: tuple[Tensor, Tensor] | None = None,
+        n_registers: int = 0,
     ) -> Tensor | tuple[Tensor, Tensor]:
-        a, b, gate, c, d, gain = self.modulate(t_emb).unsqueeze(1).chunk(6, dim=-1)
+        if self.adaln_single and self.adaln_table is not None:
+            mods = t_emb + self.adaln_table.unsqueeze(0)
+            a, b, gate, c, d, gain = mods.unsqueeze(2).unbind(dim=1)
+        else:
+            a, b, gate, c, d, gain = self.modulate(t_emb).unsqueeze(1).chunk(6, dim=-1)
         y = self.norm(x) * (1.0 + a) + b
         if not self.dual_stream:
-            x = x + gate * self.self_attn(y, y, rope=rope)
+            x = x + gate * self.self_attn(y, y, rope=rope, n_registers=n_registers)
             x = x + self.cross(self.norm(x), text, mask)
             return x + gain * self.mlp(self.norm(x) * (1.0 + c) + d)
         if self.update_text and self.txt_modulate is not None and self.txt_mlp is not None:
-            ta, tb, tgate, tc, td, tgain = self.txt_modulate(t_emb).unsqueeze(1).chunk(6, dim=-1)
+            t_in = t_emb.mean(dim=1) if (self.adaln_single and t_emb.ndim == 3) else t_emb
+            ta, tb, tgate, tc, td, tgain = self.txt_modulate(t_in).unsqueeze(1).chunk(6, dim=-1)
             ty = self.txt_norm(text) * (1.0 + ta) + tb
             q_txt = self.self_attn._split(self.self_attn.q(ty))
         else:
@@ -203,8 +237,12 @@ class DiTBlock(nn.Module):
             k_img = self.self_attn.k_norm(k_img)
             k_txt = self.self_attn.k_norm(k_txt)
         if rope is not None:
-            q_img = _apply_rope(q_img, rope[0], rope[1])
-            k_img = _apply_rope(k_img, rope[0], rope[1])
+            if n_registers > 0:
+                q_img = torch.cat([q_img[:, :, :n_registers], _apply_rope(q_img[:, :, n_registers:], rope[0], rope[1])], dim=2)
+                k_img = torch.cat([k_img[:, :, :n_registers], _apply_rope(k_img[:, :, n_registers:], rope[0], rope[1])], dim=2)
+            else:
+                q_img = _apply_rope(q_img, rope[0], rope[1])
+                k_img = _apply_rope(k_img, rope[0], rope[1])
         q = torch.cat([q_img, q_txt], dim=2) if q_txt is not None else q_img
         k = torch.cat([k_img, k_txt], dim=2)
         v = torch.cat([v_img, v_txt], dim=2)
@@ -260,28 +298,44 @@ class DiT(nn.Module):
         repa: bool = False,
         repa_block: int = 4,
         repa_dim: int = 768,
+        adaln_single: bool = False,
+        fused_qkv: bool = False,
+        registers: int = 0,
+        pad_text_mult: int = 0,
     ):
         super().__init__()
         self.patch = patch
         self.width = width
+        self.heads = heads
         self.latent = latent
         self.depth = depth
         self.rope_2d = bool(rope_2d)
         self.long_skip = bool(long_skip)
         self.dual_stream = bool(dual_stream)
+        self.adaln_single = bool(adaln_single)
+        self.registers = max(0, int(registers))
+        self.pad_text_mult = max(0, int(pad_text_mult))
         self.repa_enabled = bool(repa)
         self.repa_block = max(1, min(int(repa_block), depth))
         self.grad_checkpointing = False
+        self._rope_cache: dict[tuple[int, int, str], tuple[Tensor, Tensor]] = {}
 
         grid_size = patch_grid(latent, patch)
+        self.grid_size = grid_size
         self.edge_pad = grid_size * patch - latent
         self.patches = nn.Conv2d(4, width, kernel_size=patch, stride=patch)
+        if self.registers > 0:
+            self.reg_tokens = nn.Parameter(torch.randn(1, self.registers, width) * 0.02)
+        else:
+            self.reg_tokens = None
         grid = torch.arange(grid_size)
         pos = torch.cat(
             [sinusoid(axis.flatten(), width // 2) for axis in torch.meshgrid(grid, grid, indexing="ij")],
             dim=-1,
         )
         self.register_buffer("position", pos, persistent=False)
+        inv_freq = torch.arange(width // 2, dtype=torch.float32) * (-math.log(10000.0) * 2.0 / width)
+        self.register_buffer("time_inv_freq", torch.exp(inv_freq), persistent=False)
         if self.rope_2d:
             cos, sin = _rope_2d_freqs(grid_size, width // heads)
             self.register_buffer("rope_cos", cos, persistent=False)
@@ -299,6 +353,7 @@ class DiT(nn.Module):
             DiTBlock(
                 width, heads, swiglu=swiglu, rmsnorm=rmsnorm, qk_norm=qk_norm,
                 dual_stream=dual_stream, update_text=(idx < depth - 1),
+                adaln_single=self.adaln_single, fused_qkv=fused_qkv,
             )
             for idx in range(depth)
         )
@@ -310,8 +365,38 @@ class DiT(nn.Module):
             self.skip_projs = None
         self.repa_proj = REPAProjector(width, int(repa_dim)) if self.repa_enabled else None
         self.norm = _make_norm(width, rmsnorm=rmsnorm, elementwise_affine=False)
-        self.final_mod = nn.Sequential(nn.SiLU(), zero_init(nn.Linear(width, 2 * width)))
+        if self.adaln_single:
+            self.adaln_shared = nn.Sequential(nn.SiLU(), zero_init(nn.Linear(width, 6 * width)))
+            self.final_table = nn.Parameter(torch.zeros(2, width))
+            self.final_mod = None
+        else:
+            self.adaln_shared = None
+            self.final_table = None
+            self.final_mod = nn.Sequential(nn.SiLU(), zero_init(nn.Linear(width, 2 * width)))
         self.out = zero_init(nn.Linear(width, 4 * patch * patch))
+
+    def _get_rope(self, grid_h: int, grid_w: int, device: torch.device) -> tuple[Tensor, Tensor]:
+        if grid_h == grid_w == self.grid_size:
+            return self.rope_cos, self.rope_sin
+        key = (grid_h, grid_w, str(device))
+        cached = self._rope_cache.get(key)
+        if cached is not None:
+            return cached
+        head_dim = self.width // self.heads
+        quarter = head_dim // 4
+        inv = 1.0 / (10000.0 ** (torch.arange(quarter, device=device, dtype=torch.float32) / max(1, quarter)))
+        yy, xx = torch.meshgrid(
+            torch.arange(grid_h, device=device, dtype=torch.float32),
+            torch.arange(grid_w, device=device, dtype=torch.float32),
+            indexing="ij",
+        )
+        ang = torch.cat([yy.flatten()[:, None] * inv[None, :], xx.flatten()[:, None] * inv[None, :]], dim=-1)
+        ang = torch.cat([ang, ang], dim=-1)
+        pair = (ang.cos(), ang.sin())
+        if len(self._rope_cache) > 16:
+            self._rope_cache.clear()
+        self._rope_cache[key] = pair
+        return pair
 
     def forward(
         self,
@@ -329,10 +414,24 @@ class DiT(nn.Module):
         x = self.patches(z).flatten(2).transpose(1, 2)
         if not self.rope_2d:
             x = x + self.position.to(z.dtype)
-        rope = (self.rope_cos, self.rope_sin) if self.rope_2d else None
-        t_emb = self.time(sinusoid(t * 1000.0, self.width).to(z.dtype))
-        ctx = self.text(hidden.to(z.dtype))
-        attn_mask = mask[:, None, None, :].bool()
+        ph, pw = z.shape[-2:]
+        rope = self._get_rope(ph // p, pw // p, z.device) if self.rope_2d else None
+        if self.reg_tokens is not None:
+            x = torch.cat([self.reg_tokens.to(z.dtype).expand(b, -1, -1), x], dim=1)
+        angles = (t.float() * 1000.0).unsqueeze(-1) * self.time_inv_freq
+        t_feat = torch.cat([angles.cos(), angles.sin()], dim=-1).to(z.dtype)
+        t_emb = self.time(t_feat)
+        mod_in = self.adaln_shared(t_emb).reshape(b, 6, self.width) if (self.adaln_single and self.adaln_shared is not None) else t_emb
+
+        # Pad text length to a multiple of pad_text_mult (e.g. 8) for Turing Cutlass mem_efficient_sdp.
+        h_in = hidden
+        m_in = mask.bool()
+        if self.pad_text_mult > 1 and h_in.shape[1] % self.pad_text_mult != 0:
+            pad_len = self.pad_text_mult - (h_in.shape[1] % self.pad_text_mult)
+            h_in = F.pad(h_in, (0, 0, 0, pad_len))
+            m_in = F.pad(m_in, (0, pad_len), value=False)
+        ctx = self.text(h_in.to(z.dtype))
+        attn_mask = m_in[:, None, None, :]
         if self.text_adapter is not None:
             for ablk in self.text_adapter:
                 ctx = ablk(ctx, attn_mask)
@@ -340,28 +439,35 @@ class DiT(nn.Module):
         skips: list[Tensor] = []
         proj: Tensor | None = None
         half = self.depth // 2
+        n_reg = self.registers
         for idx, blk in enumerate(self.blocks):
             if self.long_skip and idx >= self.depth - half and skips:
                 skip = skips.pop()
                 x = self.skip_projs[idx - (self.depth - half)](torch.cat([x, skip], dim=-1))
             if self.dual_stream:
                 if self.training and self.grad_checkpointing:
-                    x, ctx = checkpoint(blk, x, t_emb, ctx, attn_mask, rope, use_reentrant=False)
+                    x, ctx = checkpoint(blk, x, mod_in, ctx, attn_mask, rope, n_reg, use_reentrant=False)
                 else:
-                    x, ctx = blk(x, t_emb, ctx, attn_mask, rope=rope)
+                    x, ctx = blk(x, mod_in, ctx, attn_mask, rope=rope, n_registers=n_reg)
             else:
                 if self.training and self.grad_checkpointing:
-                    x = checkpoint(blk, x, t_emb, ctx, attn_mask, rope, use_reentrant=False)
+                    x = checkpoint(blk, x, mod_in, ctx, attn_mask, rope, n_reg, use_reentrant=False)
                 else:
-                    x = blk(x, t_emb, ctx, attn_mask, rope=rope)
+                    x = blk(x, mod_in, ctx, attn_mask, rope=rope, n_registers=n_reg)
             if self.long_skip and idx < half:
                 skips.append(x)
             if (idx + 1) == self.repa_block and self.repa_proj is not None and return_proj:
-                proj = self.repa_proj(x)
+                x_sp = x[:, n_reg:] if n_reg > 0 else x
+                proj = self.repa_proj(x_sp)
 
-        scale, shift = self.final_mod(t_emb).unsqueeze(1).chunk(2, dim=-1)
+        if n_reg > 0:
+            x = x[:, n_reg:]
+        if self.adaln_single and self.final_table is not None:
+            fm = mod_in[:, :2] + self.final_table.unsqueeze(0)
+            scale, shift = fm[:, 0:1], fm[:, 1:2]
+        else:
+            scale, shift = self.final_mod(t_emb).unsqueeze(1).chunk(2, dim=-1)
         y = self.out(self.norm(x) * (1.0 + scale) + shift)
-        ph, pw = z.shape[-2:]
         y = y.reshape(b, ph // p, pw // p, 4, p, p)
         vel = y.permute(0, 3, 1, 4, 2, 5).reshape(b, 4, ph, pw)
         if self.edge_pad:
@@ -390,6 +496,10 @@ def build_dit(m: dict, *, repa: bool = False) -> DiT:
         repa=bool(repa or m.get("repa", False)),
         repa_block=int(m.get("repa_block", 4)),
         repa_dim=int(m.get("repa_dim", 768)),
+        adaln_single=bool(m.get("adaln_single", False)),
+        fused_qkv=bool(m.get("fused_qkv", False)),
+        registers=int(m.get("registers", 0)),
+        pad_text_mult=int(m.get("pad_text_mult", 0)),
     )
 
 

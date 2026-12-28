@@ -4,164 +4,268 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Image Training Lab</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%2040%2040%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%271%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%2345b4ff%27/%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%230753c4%27/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect%20width%3D%2740%27%20height%3D%2740%27%20rx%3D%2711%27%20fill%3D%27url%28%23g%29%27/%3E%3Cpath%20d%3D%27M7%2030l9-12%206%207%204-5%207%2010z%27%20fill%3D%27%23fff%27/%3E%3Cpath%20d%3D%27M28%206c.8%203.6%201.9%204.700%205.500%205.500-3.600.8-4.700%201.900-5.500%205.500-.8-3.600-1.900-4.700-5.500-5.500%203.6-.8%204.7-1.9%205.500-5.500z%27%20fill%3D%27%23fff%27/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%2040%2040%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%271%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%2345b4ff%27/%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%230753c4%27/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect%20width%3D%2740%27%20height%3D%2740%27%20rx%3D%2711%27%20fill%3D%27url%28%23g%29%27/%3E%3Cpath%20d%3D%27M7%2030l9-12%206%207%204-5%207%2010z%27%20fill%3D%27%23fff%27/%3E%3Cpath%20d%3D%27M28%206c.8%203.6%201.9%204.7%205.5%205.5-3.6.8-4.7%201.9-5.5%205.5-.8-3.6-1.9-4.7-5.5-5.5%203.6-.8%204.7-1.9%205.5-5.5z%27%20fill%3D%27%23fff%27/%3E%3C/svg%3E">
 <style>
-:root{--text:#0b2545;--dim:#44638c;--line:#b9d6f3;--blue:#0b72e7;--field:#f7fbff;
---shine:linear-gradient(180deg,#2e93fb,#0a6ce0);
---glass:linear-gradient(180deg,#ffffffc7,#f4faffad);
---edge:0 1px 2px #1c5a9a12,0 12px 32px #2a6fb81f}
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:#d3eaff;color:var(--text);font:14px/1.5 Inter,"Segoe UI",system-ui,sans-serif;display:flex;min-height:100vh;-webkit-font-smoothing:antialiased}
-body::before{content:"";position:fixed;inset:0;z-index:-1;background:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .1 0 0 0 0 .35 0 0 0 0 .65 0 0 0 .14 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>"),url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='1600' height='1000' viewBox='0 0 1600 1000' preserveAspectRatio='xMidYMid slice'><defs><linearGradient id='a' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='white' stop-opacity='.95'/><stop offset='1' stop-color='white' stop-opacity='0'/></linearGradient><linearGradient id='b' x1='1' y1='0' x2='0' y2='1'><stop offset='0' stop-color='rgb(90,170,245)' stop-opacity='.55'/><stop offset='1' stop-color='rgb(90,170,245)' stop-opacity='.04'/></linearGradient></defs><path d='M0 0H900C700 180 520 120 330 300S80 520 0 500Z' fill='url(%23a)'/><path d='M1600 80C1350 130 1240 330 1010 390S690 380 560 560S300 900 0 860V1000H1600Z' fill='url(%23b)'/><path d='M1600 300C1380 330 1250 560 1000 600S650 640 500 820S260 1000 180 1000H760C900 820 1100 860 1260 740S1460 560 1600 540Z' fill='url(%23a)'/><g fill='none' stroke='white' stroke-width='1.5'><path d='M1600 80C1350 130 1240 330 1010 390S690 380 560 560S300 900 0 860'/><path d='M1600 300C1380 330 1250 560 1000 600S650 640 500 820S260 1000 180 1000'/><path d='M900 0C700 180 520 120 330 300S80 520 0 500'/></g></svg>") center/cover,linear-gradient(150deg,#eef7ff,#c4e1ff 55%,#def0ff)}
-aside{width:232px;flex-shrink:0;padding:24px 14px;background:var(--glass);border-right:1px solid #ffffff;box-shadow:var(--edge);backdrop-filter:blur(16px);position:sticky;top:0;height:100vh}
-.logo{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px;letter-spacing:-.01em;margin:0 4px 28px;white-space:nowrap}
-.logo img{width:36px;height:36px;flex-shrink:0}
-nav button{display:flex;align-items:center;gap:12px;width:100%;background:none;border:1px solid transparent;color:var(--dim);padding:11px 12px;border-radius:8px;cursor:pointer;font-family:inherit;font-size:14px;font-weight:600;margin-bottom:4px}
-nav button.on{color:#fff;background:var(--shine);box-shadow:0 6px 16px #0a6ce040}
-svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-main{flex:1;min-width:0;padding:32px;max-width:1280px;margin:0 auto}
-section{display:none}section.on{display:block}
-.top{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:22px}
-h2{font-size:26px;line-height:1.2;margin-bottom:4px}
-.badge{display:inline-block;color:var(--dim);font-size:13px;margin-right:14px}
-#state.run{color:var(--blue);font-weight:700}
-.btn{background:var(--shine);border:1px solid transparent;color:#fff;box-shadow:0 6px 16px #0a6ce040;font-family:inherit;font-size:14px;font-weight:700;padding:10px 20px;border-radius:8px;cursor:pointer}
-.btn.ghost{background:#ffffffd9;color:var(--text);border-color:var(--line);box-shadow:none}
-.btn:disabled{opacity:.4;cursor:not-allowed}
-button:focus-visible,.ds:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
-.grid{display:grid;gap:14px;margin-bottom:14px}
-.stats{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}
-.two{grid-template-columns:repeat(2,minmax(0,1fr))}
-.card{min-width:0;padding:18px;border-radius:16px;border:1px solid #ffffffd9;background:var(--glass);box-shadow:var(--edge);backdrop-filter:blur(16px)}
-.card small{display:block;color:var(--dim);font-size:13px;font-weight:500;margin-bottom:8px}
-.stat b{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums}
-.bar{height:4px;background:#cfe4f9;margin-top:10px}
-.bar i{display:block;height:100%;width:0;background:var(--blue)}
-canvas.chart{width:100%;height:210px;display:block}
-#samples{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
-#samples img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px;border:1px solid var(--line);display:block}
-#samples p{color:var(--dim);grid-column:1/-1}
-#logs{height:220px;overflow:auto;font:12px/1.8 ui-monospace,Consolas,monospace;color:var(--text);white-space:pre-wrap;background:var(--field);border:1px solid var(--line);border-radius:6px;padding:12px}
-.ds{cursor:pointer;display:flex;align-items:center;gap:14px}
-.ds b{display:block;font-size:15px;overflow-wrap:anywhere}
-.ds span{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
-.ds .ico{width:42px;height:42px;flex-shrink:0;border-radius:8px;display:grid;place-items:center;border:1px solid var(--line);background:var(--field);color:var(--blue)}
-.ds.sel{border-color:var(--blue);box-shadow:0 10px 26px #2a6fb830}
-.ds.sel .ico{background:var(--shine);color:#fff;border-color:transparent}
-label{color:var(--dim);font-size:13px;display:block}
-input,textarea{width:100%;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:11px;margin:6px 0 14px;font-family:inherit;font-size:14px}
-input:focus,textarea:focus{outline:1px solid var(--blue);border-color:var(--blue)}
-.row{display:flex;gap:10px}.row>*{flex:1;min-width:0}
-#out{width:auto;max-width:100%;height:auto;aspect-ratio:1;border-radius:6px;border:1px solid var(--line);display:block;margin:0 auto 14px;background:var(--field)}
-#msg{color:var(--dim);margin-top:12px}
-@media(max-width:850px){body{display:block}aside{width:auto;height:auto;padding:8px;z-index:2;border-right:0;border-bottom:1px solid var(--line)}.logo{display:none}nav{display:flex;gap:4px}nav button{justify-content:center;margin:0;padding:10px 4px}main{padding:18px}.two{grid-template-columns:minmax(0,1fr)}#samples{grid-template-columns:repeat(2,minmax(0,1fr))}}
-button:disabled{cursor:not-allowed;opacity:.55}
-#start:disabled{background:#93a5ba;opacity:1;box-shadow:none}
-#reason,#error,#counts{margin:6px 0 16px;overflow-wrap:anywhere}
-#error{color:#932935}
-#review h3{margin:24px 0 14px}
-figure img{width:100%;border-radius:8px;display:block}
-figcaption{font-size:13px;margin-top:8px;overflow-wrap:anywhere}
-progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px 0}
-.ds>div{min-width:0}
-#stages span{font-size:13px;color:var(--dim)}
-#list{grid-template-columns:repeat(auto-fit,minmax(min(100%,285px),1fr));max-height:350px;overflow:auto;padding:2px}
-#list .ds strong{display:block;margin-top:5px;font-weight:600;color:var(--blue)}
-.controls{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:12px 0}
-.controls .btn{padding:9px 14px}
-.controls input,.controls select{margin:0;max-width:165px;font:inherit;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--text)}
-.controls #newds{max-width:none;flex:1;min-width:175px}
-.controls .resolution{max-width:100%;font-weight:600}
-.resolutionHint{color:var(--dim);flex:1;min-width:min(100%,250px);line-height:1.5}
-#portion .btn[aria-pressed=true]{background:var(--blue);color:white}
-#selectionText,#scanNote{color:var(--dim);overflow-wrap:anywhere}
-#selectionText.confirmed{color:#126047;font-weight:600}
-#selectionBar{height:7px;background:#c8e1fa;overflow:hidden;border-radius:8px;margin:14px 0}
-#selectionBar i{display:block;height:100%;background:var(--blue)}
-.sectionTitle{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
-#error:empty,#counts:empty{display:none}
-#data .stat b{font-size:23px}
-#list .ds[aria-disabled=true]{cursor:default}
-#data details summary{cursor:pointer;color:var(--blue);font-weight:600}
-@media(max-width:550px){
-  nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
-  #data .stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-  #data .stat{padding:12px}
-  #data .stat b{font-size:19px;overflow-wrap:anywhere}
-  #data .stat small{min-height:38px}
-  #portion select,#portion input{flex:1;min-width:95px}
-  #portion #confirm{width:100%}
-  #prepare{margin-bottom:5px}
-  nav button{gap:5px;font-size:13px}
+:root{
+  --text:#0b2545;--dim:#44638c;--line:#b9d6f3;--blue:#0b72e7;--blue-deep:#0753c4;
+  --ok:#0f6c4f;--ok-bg:#e5f7f0;--warn:#8a5300;--warn-bg:#fff5e0;--bad:#932935;--bad-bg:#fdecef;
+  --field:#f7fbff;--shine:linear-gradient(180deg,#2e93fb,#0a6ce0);
+  --glass:linear-gradient(180deg,#ffffffd4,#f4faffb5);
+  --edge:0 1px 2px #1c5a9a14,0 14px 36px #2a6fb824;
+  --radius:16px;--radius-sm:9px;
 }
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#d3eaff;color:var(--text);font:14px/1.5 Inter,"Segoe UI",system-ui,-apple-system,sans-serif;display:flex;min-height:100vh;-webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;inset:0;z-index:-1;background:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .1 0 0 0 0 .35 0 0 0 0 .65 0 0 0 .12 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>"),url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='1600' height='1000' viewBox='0 0 1600 1000' preserveAspectRatio='xMidYMid slice'><defs><linearGradient id='a' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='white' stop-opacity='.95'/><stop offset='1' stop-color='white' stop-opacity='0'/></linearGradient><linearGradient id='b' x1='1' y1='0' x2='0' y2='1'><stop offset='0' stop-color='rgb(90,170,245)' stop-opacity='.55'/><stop offset='1' stop-color='rgb(90,170,245)' stop-opacity='.04'/></linearGradient></defs><path d='M0 0H900C700 180 520 120 330 300S80 520 0 500Z' fill='url(%23a)'/><path d='M1600 80C1350 130 1240 330 1010 390S690 380 560 560S300 900 0 860V1000H1600Z' fill='url(%23b)'/><path d='M1600 300C1380 330 1250 560 1000 600S650 640 500 820S260 1000 180 1000H760C900 820 1100 860 1260 740S1460 560 1600 540Z' fill='url(%23a)'/><g fill='none' stroke='white' stroke-width='1.5'><path d='M1600 80C1350 130 1240 330 1010 390S690 380 560 560S300 900 0 860'/><path d='M1600 300C1380 330 1250 560 1000 600S650 640 500 820S260 1000 180 1000'/><path d='M900 0C700 180 520 120 330 300S80 520 0 500'/></g></svg>") center/cover,linear-gradient(150deg,#eef7ff,#c4e1ff 55%,#def0ff)}
+aside{width:252px;flex-shrink:0;padding:22px 14px;background:var(--glass);border-right:1px solid #fff;box-shadow:var(--edge);backdrop-filter:blur(18px);position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:14px}
+.logo{display:flex;align-items:center;gap:10px;font-weight:750;font-size:15px;letter-spacing:-.01em;margin:0 4px}
+.logo img{width:34px;height:34px;flex-shrink:0}
+.projPill{padding:11px 12px;border-radius:12px;background:#edf6ff;border:1px solid var(--line);cursor:pointer;transition:.15s border-color}
+.projPill:hover{border-color:var(--blue)}
+.projPill small{display:block;font-size:11px;font-weight:600;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
+.projPill strong{display:block;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:2px 0}
+.projPill span{font-size:12px;color:var(--blue-deep);font-weight:600}
+nav{display:flex;flex-direction:column;gap:4px;flex:1}
+nav button{display:flex;align-items:center;gap:11px;width:100%;background:none;border:1px solid transparent;color:var(--dim);padding:10px 12px;border-radius:10px;cursor:pointer;font-family:inherit;font-size:14px;font-weight:600;text-align:left;transition:.14s background,.14s color}
+nav button:hover:not(:disabled){background:#ffffff88;color:var(--text)}
+nav button.on{color:#fff;background:var(--shine);box-shadow:0 6px 16px #0a6ce040}
+nav button:disabled{opacity:.42;cursor:not-allowed}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+.sideFoot{font-size:11px;color:var(--dim);padding:8px 6px 0;border-top:1px solid #d5e8fa;line-height:1.45}
+main{flex:1;min-width:0;padding:28px 32px;max-width:1320px;margin:0 auto}
+section{display:none}section.on{display:block}
+.top{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+h2{font-size:26px;line-height:1.2;letter-spacing:-.02em;margin-bottom:5px}
+h3{font-size:16px;font-weight:700;letter-spacing:-.01em}
+.badge{display:inline-flex;align-items:center;gap:6px;color:var(--dim);font-size:12.5px;font-weight:600;padding:3px 10px;border-radius:999px;background:#ffffffb8;border:1px solid #d0e4f8;margin-right:8px}
+.badge.ok{background:var(--ok-bg);border-color:#a5e0cb;color:var(--ok)}
+.badge.warn{background:var(--warn-bg);border-color:#f2d292;color:var(--warn)}
+.badge.bad{background:var(--bad-bg);border-color:#f2bdc7;color:var(--bad)}
+.badge.blue{background:#e4f1ff;border-color:#9cc8f7;color:var(--blue-deep)}
+#state.run{color:var(--blue);border-color:#8ac0f8;background:#e8f3ff;font-weight:700}
+.btn{background:var(--shine);border:1px solid transparent;color:#fff;box-shadow:0 6px 16px #0a6ce038;font-family:inherit;font-size:13.5px;font-weight:700;padding:9px 18px;border-radius:var(--radius-sm);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;text-decoration:none;transition:.12s transform,.12s opacity}
+.btn:hover:not(:disabled){transform:translateY(-1px)}
+.btn.ghost{background:#ffffffe0;color:var(--text);border-color:var(--line);box-shadow:none}
+.btn.danger{background:#fff0f2;color:var(--bad);border-color:#f1bec8;box-shadow:none}
+.btn.sm{padding:6px 12px;font-size:12.5px}
+.btn:disabled{opacity:.45;cursor:not-allowed;transform:none}
+#start:disabled{background:#93a5ba;opacity:1;box-shadow:none}
+button:focus-visible,.ds:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.grid{display:grid;gap:14px;margin-bottom:14px}
+.stats{grid-template-columns:repeat(auto-fit,minmax(165px,1fr))}
+.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+.card{min-width:0;padding:18px;border-radius:var(--radius);border:1px solid #ffffffe0;background:var(--glass);box-shadow:var(--edge);backdrop-filter:blur(16px)}
+.card small{display:block;color:var(--dim);font-size:12px;font-weight:600;margin-bottom:6px}
 .compact{margin-bottom:14px}
-.modelFile{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.stat b{font-size:23px;font-weight:750;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.stat .sub{font-size:11.5px;color:var(--dim);margin-top:3px}
+.bar{height:5px;background:#cfe4f9;border-radius:99px;overflow:hidden;margin-top:9px}
+.bar i{display:block;height:100%;width:0;background:var(--shine);transition:width .25s}
+canvas.chart{width:100%;height:200px;display:block}
+#samples{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+#samples img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;border:1px solid var(--line);display:block}
+#samples p{color:var(--dim);grid-column:1/-1}
+#logs{height:210px;overflow:auto;font:12px/1.75 ui-monospace,Consolas,monospace;color:var(--text);white-space:pre-wrap;background:var(--field);border:1px solid var(--line);border-radius:8px;padding:12px}
+.ds{cursor:pointer;display:flex;align-items:center;gap:14px;padding:14px}
+.ds>div{min-width:0}
+.ds b{display:block;font-size:14.5px;overflow-wrap:anywhere}
+.ds span{color:var(--dim);font-size:12.5px;overflow-wrap:anywhere}
+.ds .ico{width:40px;height:40px;flex-shrink:0;border-radius:9px;display:grid;place-items:center;border:1px solid var(--line);background:var(--field);color:var(--blue)}
+.ds.sel{border-color:var(--blue);box-shadow:0 10px 26px #2a6fb830;background:#f4fafff0}
+.ds.sel .ico{background:var(--shine);color:#fff;border-color:transparent}
+.ds[aria-disabled=true]{cursor:default}
+label{color:var(--dim);font-size:12.5px;font-weight:600;display:block}
+input,textarea,select{width:100%;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:9px 11px;margin:5px 0 12px;font-family:inherit;font-size:13.5px}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1;min-width:110px}
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:10px 0}
+.controls input,.controls select{margin:0;width:auto;min-width:130px;padding:8px 10px}
+.controls #newds{flex:1;min-width:190px}
+.resolutionHint{color:var(--dim);font-size:12.5px;flex:1;min-width:min(100%,240px)}
+#portion .btn[aria-pressed=true]{background:var(--blue);color:#fff;border-color:transparent}
+#selectionText,#scanNote{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
+#selectionText.confirmed{color:var(--ok);font-weight:650}
+#selectionBar{height:7px;background:#c8e1fa;overflow:hidden;border-radius:99px;margin:12px 0}
+#selectionBar i{display:block;height:100%;background:var(--shine)}
+.sectionTitle{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+#list{grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));max-height:330px;overflow:auto;padding:2px}
+#list .ds strong{display:block;margin-top:4px;font-weight:650;color:var(--blue);font-size:12.5px}
+#reason,#error,#counts{margin:4px 0 12px;overflow-wrap:anywhere;font-size:13.5px}
+#error{color:var(--bad);font-weight:600}
+#error:empty,#counts:empty,#modelAlert:empty,#driveMsg:empty,#projMsg:empty{display:none}
+#stages span{font-size:12.5px;color:var(--dim)}
+progress{display:block;width:100%;height:8px;accent-color:var(--blue);margin:6px 0}
+figure img{width:100%;border-radius:8px;display:block;aspect-ratio:1;object-fit:cover;border:1px solid var(--line)}
+.tierList{display:flex;flex-direction:column;gap:5px;margin-top:9px}
+.tier{font-size:12px;line-height:1.4;padding:5px 8px;border-radius:7px;background:#f4f9ff;border:1px solid #d5e6f8;overflow-wrap:anywhere}
+.tier b{display:inline-block;font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;padding:1px 6px;border-radius:4px;margin-right:6px;color:#fff}
+.tier.short b{background:#0b72e7}
+.tier.med b{background:#2d8a68}
+.tier.long b{background:#52618c}
+.modelFile{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
 .modelFile>div{min-width:0;flex:1 1 240px}
-.modelFile strong{display:block;font-size:16px;overflow-wrap:anywhere}
-.modelFile p,#modelNote{color:var(--dim);margin:5px 0}
-.modelFile a{display:inline-flex;align-items:center;gap:8px;text-decoration:none}
-#modelAlert{color:#932935;overflow-wrap:anywhere}
-#modelAlert:empty{display:none}
-#modelSummary[hidden]{display:none}
+.modelFile strong{display:block;font-size:15px;overflow-wrap:anywhere}
+.modelFile p,#modelNote{color:var(--dim);font-size:12.5px;margin:4px 0}
+#modelAlert{color:var(--bad);font-weight:600}
+#modelSummary[hidden],#backupPanel[hidden]{display:none}
+.banner{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:13px 16px;border-radius:12px;background:linear-gradient(120deg,#e4f2ff,#f2f8ff);border:1px solid #a9cef6;margin-bottom:14px}
+.banner strong{display:block;font-size:14.5px}
+.banner span{font-size:12.5px;color:var(--dim)}
+.tableWrap{overflow:auto;border:1px solid var(--line);border-radius:10px;background:#f9fcff}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{padding:9px 11px;text-align:left;border-bottom:1px solid #dcebf9;white-space:nowrap}
+th{background:#edf5ff;color:var(--dim);font-weight:700;font-size:11.5px;text-transform:uppercase;letter-spacing:.03em}
+tr:last-child td{border-bottom:none}
+.outWrap{overflow:auto;text-align:center;background:#eef5fc;border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:12px}
+#out{width:auto;height:auto;max-width:none;border-radius:6px;border:1px solid #9cc3eb;background:#fff;display:inline-block;image-rendering:auto}
+#out.fit{width:100%;max-width:512px;aspect-ratio:1;image-rendering:auto}
+.checkRow{display:flex;align-items:center;gap:8px;margin:6px 0 12px}
+.checkRow input[type=checkbox]{width:auto;margin:0}
+#msg{color:var(--dim);margin-top:10px;font-size:13px}
+#driveMsg,#projMsg{margin-top:8px;font-size:13px;font-weight:600;color:var(--blue-deep)}
+.projCard{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px;border-radius:12px;border:1px solid var(--line);background:#f7fbff}
+.projCard.active{border-color:var(--blue);background:#eaf4ff;box-shadow:0 8px 22px #2a6fb824}
+.codeBox{font:12px/1.5 ui-monospace,Consolas,monospace;background:#eef5ff;border:1px solid var(--line);border-radius:7px;padding:7px 10px;word-break:break-all;margin:6px 0 10px}
+@media(max-width:900px){
+  body{display:block}
+  aside{width:auto;height:auto;padding:10px;border-right:0;border-bottom:1px solid var(--line);position:relative;gap:8px}
+  .logo,.sideFoot,.projPill{display:none}
+  nav{flex-direction:row;flex-wrap:wrap}
+  nav button{flex:1 1 120px;justify-content:center;padding:8px 10px;font-size:13px}
+  main{padding:16px}
+  .two,.three{grid-template-columns:minmax(0,1fr)}
+  #samples{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
 </style>
 </head>
 <body>
 <aside>
-  <div class="logo"><img src="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%2040%2040%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%271%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%2345b4ff%27/%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%230753c4%27/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect%20width%3D%2740%27%20height%3D%2740%27%20rx%3D%2711%27%20fill%3D%27url%28%23g%29%27/%3E%3Cpath%20d%3D%27M7%2030l9-12%206%207%204-5%207%2010z%27%20fill%3D%27%23fff%27/%3E%3Cpath%20d%3D%27M28%206c.8%203.6%201.9%204.700%205.500%205.500-3.600.8-4.700%201.900-5.500%205.500-.8-3.600-1.900-4.700-5.500-5.500%203.6-.8%204.7-1.9%205.500-5.500z%27%20fill%3D%27%23fff%27/%3E%3C/svg%3E" alt=""><span>Image Training Lab</span></div>
+  <div class="logo">
+    <img src="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%2040%2040%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%271%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%2345b4ff%27/%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%230753c4%27/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect%20width%3D%2740%27%20height%3D%2740%27%20rx%3D%2711%27%20fill%3D%27url%28%23g%29%27/%3E%3Cpath%20d%3D%27M7%2030l9-12%206%207%204-5%207%2010z%27%20fill%3D%27%23fff%27/%3E%3Cpath%20d%3D%27M28%206c.8%203.6%201.9%204.7%205.5%205.5-3.6.8-4.7%201.9-5.5%205.5-.8-3.6-1.9-4.7-5.5-5.5%203.6-.8%204.7-1.9%205.5-5.5z%27%20fill%3D%27%23fff%27/%3E%3C/svg%3E" alt="">
+    <span>Image Training Lab</span>
+  </div>
+  <div class="projPill" id="sideProj" title="Switch or create a project">
+    <small>Active Project (Single Model)</small>
+    <strong id="sideProjName">No project yet</strong>
+    <span id="sideProjMeta">Click to configure</span>
+  </div>
   <nav>
     <button class="on" data-p="train"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Training</button>
     <button data-p="data"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>Datasets</button>
+    <button data-p="projects"><svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects &amp; Drive</button>
     <button data-p="models"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>Models</button>
     <button data-p="test" disabled><svg viewBox="0 0 24 24"><path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 17v4M17 19h4"/></svg>Test Model</button>
   </nav>
+  <div class="sideFoot">T4-DiT-v2 · L3 Dual-Space<br>3-Tier Labels · Fixed Size<br>Append-Only Drive Sync</div>
 </aside>
+
 <main>
+<!-- =================== TAB 1: TRAINING =================== -->
 <section id="train" class="on">
   <div class="top">
-    <div><h2>Training</h2><span class="badge" id="mode">Connecting…</span><span class="badge" id="state">Idle</span></div>
-    <div><button class="btn" id="start" disabled>Start training</button> <button class="btn ghost" id="stop" disabled>Stop</button></div>
+    <div>
+      <h2>Training</h2>
+      <span class="badge" id="mode">Connecting…</span>
+      <span class="badge" id="state">Idle</span>
+      <span class="badge blue" id="fixedSizeBadge">Fixed 256 × 256</span>
+    </div>
+    <div>
+      <button class="btn" id="start" disabled>Start training</button>
+      <button class="btn ghost" id="stop" disabled>Stop</button>
+    </div>
+  </div>
+  <div class="banner" id="activeProjectBanner">
+    <div>
+      <strong id="bannerProjTitle">Persistent Model: Default Run</strong>
+      <span id="bannerProjDesc">Create a project in Projects &amp; Drive to keep training one single model again and again with versioned Google Drive sync.</span>
+    </div>
+    <div>
+      <span class="badge blue" id="bannerVersion">v0000</span>
+      <button class="btn ghost sm" id="bannerDriveBtn">Projects &amp; Drive</button>
+    </div>
   </div>
   <p id="reason" role="status">Select a dataset to begin.</p>
+
   <div class="card compact">
     <div class="controls">
-      <label for="trainSize">Training resolution</label>
+      <label for="trainSize" style="margin:0">Fixed image size</label>
       <select class="resolution" id="trainSize" disabled aria-describedby="sizeHint"></select>
-      <span class="resolutionHint" id="sizeHint" aria-live="polite"></span>
+      <label for="lossPreset" style="margin:0">Loss</label>
+      <select id="lossPreset" aria-label="Research loss function">
+        <option value="l3_dual_space">L3 Dual-Space (Research Best)</option>
+        <option value="l6_norm_adaptive">L6 Norm-Adaptive (DDP-Safe)</option>
+        <option value="mse">Baseline MSE (L0)</option>
+      </select>
+      <label for="lrSched" style="margin:0">Schedule</label>
+      <select id="lrSched" aria-label="LR schedule">
+        <option value="wsd">WSD (70% Stable / 30% Cosine)</option>
+        <option value="hold_cosine">Hold + Cosine (80/20)</option>
+        <option value="cosine">Full Cosine</option>
+      </select>
+      <label for="emaK" style="margin:0">EMA K</label>
+      <select id="emaK" aria-label="Zero-Sync EMA interval">
+        <option value="1">1 (Exact)</option>
+        <option value="4">4 (Balanced)</option>
+        <option value="8">8 (Zero-Sync T4)</option>
+        <option value="16">16 (Fastest)</option>
+      </select>
     </div>
-    <small id="sizeRun"></small>
+    <span class="resolutionHint" id="sizeHint" aria-live="polite"></span>
+    <small id="sizeRun" style="margin-top:4px"></small>
   </div>
+
+  <div class="card compact modelFile" id="driveMiniCard">
+    <div>
+      <small>Google Drive Append-Only Model Backup (every weight update / 10 min)</small>
+      <strong id="driveMiniStatus">Not connected · Configure Client ID in Projects &amp; Drive</strong>
+      <p id="driveMiniMeta">Old versions are never deleted. Restart recovers the highest valid version number.</p>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn ghost sm" id="driveSyncTop" disabled>Sync Now</button>
+      <button class="btn ghost sm" id="driveRestoreTop" disabled>Restore Latest</button>
+    </div>
+  </div>
+
   <div class="card compact modelFile" id="modelSummary" hidden>
     <div><small>Final model</small><strong id="modelReady" role="status"></strong></div>
-    <button class="btn" id="openModels">View models</button>
+    <button class="btn sm" id="openModels">View models</button>
   </div>
   <div class="card compact" id="backupPanel" hidden>
-    <small>Private Kaggle backup</small>
+    <small>Background dataset / checkpoint backup</small>
     <p id="backupState" role="status"></p>
     <a id="backupLink" hidden target="_blank" rel="noopener noreferrer">Open finished model on Kaggle</a>
-    <button class="btn ghost" id="backupRetry" hidden>Retry upload</button>
+    <button class="btn ghost sm" id="backupRetry" hidden>Retry upload</button>
   </div>
+
   <div class="grid stats">
-    <div class="card stat"><small>Step</small><b id="step">0</b><div class="bar"><i id="prog"></i></div></div>
-    <div class="card stat"><small>Loss (lower is better)</small><b id="loss">–</b></div>
-    <div class="card stat"><small>SigLIP score (prompt match)</small><b id="clip">–</b></div>
+    <div class="card stat"><small>Step / Cycle</small><b id="step">0</b><div class="bar"><i id="prog"></i></div></div>
+    <div class="card stat"><small>Training loss</small><b id="loss">–</b><div class="sub" id="lossName">L3 Dual-Space</div></div>
     <div class="card stat"><small>Validation loss</small><b id="val">–</b></div>
-    <div class="card stat"><small>KID</small><b id="kid">–</b></div>
+    <div class="card stat"><small>CQI (0–100%)</small><b id="cqi">–</b><div class="sub">Pixel composite quality</div></div>
+    <div class="card stat"><small>L-CQI (0–100%)</small><b id="lcqi">–</b><div class="sub">Latent composite quality</div></div>
+    <div class="card stat"><small>SigLIP prompt match</small><b id="clip">–</b></div>
+    <div class="card stat"><small>Top-1 retrieval</small><b id="top1">–</b></div>
+    <div class="card stat"><small>KID (lower is better)</small><b id="kid">–</b></div>
     <div class="card stat"><small>Time left</small><b id="eta">–</b></div>
     <div class="card stat"><small>GPU 0 / GPU 1</small><b id="gpu">– / –</b></div>
-    <div class="card stat"><small>Peak GPU memory (GiB)</small><b id="memory">–</b></div>
-    <div class="card stat"><small>Images per second</small><b id="speed">–</b></div>
+    <div class="card stat"><small>Peak VRAM (GiB)</small><b id="memory">–</b></div>
+    <div class="card stat"><small>Images / sec</small><b id="speed">–</b></div>
+    <div class="card stat"><small>CPU / Data wait</small><b id="cpuWait">–</b></div>
   </div>
   <div class="grid two">
-    <div class="card"><small>Training loss</small><canvas class="chart" id="c1"></canvas></div>
-    <div class="card"><small>SigLIP score</small><canvas class="chart" id="c2"></canvas></div>
+    <div class="card"><small>Training loss curve</small><canvas class="chart" id="c1"></canvas></div>
+    <div class="card"><small>SigLIP score curve</small><canvas class="chart" id="c2"></canvas></div>
   </div>
-  <div class="grid"><div class="card"><small>Latest samples</small><div id="samples"><p>Samples appear at each checkpoint.</p></div></div></div>
-  <div class="card"><small>Logs</small><div id="logs"></div></div>
+  <div class="grid"><div class="card"><small>Latest EMA samples</small><div id="samples"><p>Samples appear at each checkpoint.</p></div></div></div>
+  <div class="card"><small>Live logs</small><div id="logs"></div></div>
 </section>
 
+<!-- =================== TAB 2: DATASETS =================== -->
 <section id="data">
-  <div class="top"><div><h2>Datasets</h2><span class="badge" id="picked">Scanning inputs…</span><span class="badge" id="space"></span></div>
-    <button id="refresh" class="btn ghost" disabled>Rescan inputs</button></div>
+  <div class="top">
+    <div><h2>Datasets</h2><span class="badge" id="picked">Scanning inputs…</span><span class="badge" id="space"></span></div>
+    <button id="refresh" class="btn ghost" disabled>Rescan inputs</button>
+  </div>
   <div class="grid stats">
     <div class="card stat"><small>Images in selected sources</small><b id="totalImages">–</b></div>
     <div class="card stat"><small>Total image size</small><b id="totalBytes">–</b></div>
@@ -172,18 +276,26 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
   <div id="scanBox" class="compact" hidden><progress aria-label="Scanning dataset image metadata"></progress></div>
   <div class="grid" id="list"></div>
   <details class="card compact" id="manual">
-    <summary>Add a mounted folder, ZIP or Hugging Face dataset</summary>
-    <div class="controls"><input id="newds" aria-label="Input path or dataset ID" placeholder="/kaggle/input/… or owner/dataset">
-      <button class="btn" id="add">Add and scan</button></div>
+    <summary style="cursor:pointer;color:var(--blue);font-weight:700">Add a mounted folder, ZIP or Hugging Face dataset</summary>
+    <div class="controls">
+      <input id="newds" aria-label="Input path or dataset ID" placeholder="/kaggle/input/… or owner/dataset">
+      <button class="btn" id="add">Add and scan</button>
+    </div>
     <small>Adding a Hugging Face ID loads its split into temporary storage to measure the images.</small>
   </details>
   <div class="card compact">
-    <div class="sectionTitle"><h3>2. Choose how many images to use</h3><span class="badge" id="seedNote"></span></div>
+    <div class="sectionTitle"><h3>2. Subset &amp; fixed image size</h3><span class="badge" id="seedNote"></span></div>
     <div class="controls" id="portion">
-      <select id="selectionMode" aria-label="Selection method"><option value="count">Image count</option><option value="percent">Percentage</option><option value="all">All images</option></select>
+      <select id="selectionMode" aria-label="Selection method">
+        <option value="count">Image count</option>
+        <option value="percent">Percentage</option>
+        <option value="all">All images</option>
+      </select>
       <input id="amount" type="number" aria-label="Number of images or percent" value="10000" min="1" step="1">
-      <button class="btn ghost" data-percent="10">10%</button><button class="btn ghost" data-percent="20">20%</button>
-      <button class="btn ghost" data-percent="50">50%</button><button class="btn ghost" data-percent="100">All</button>
+      <button class="btn ghost sm" data-percent="10">10%</button>
+      <button class="btn ghost sm" data-percent="20">20%</button>
+      <button class="btn ghost sm" data-percent="50">50%</button>
+      <button class="btn ghost sm" data-percent="100">All</button>
       <button class="btn" id="confirm" disabled>Confirm selection</button>
     </div>
     <div id="selectionBar"><i></i></div>
@@ -191,25 +303,140 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
   </div>
   <p id="error" role="alert"></p>
   <div class="grid"><div class="card">
-    <div class="sectionTitle"><h3 id="prepTitle">3. Prepare selected images</h3>
-    <div><button class="btn" id="prepare" disabled>Start captioning &amp; encoding</button> <button class="btn ghost" id="cancel" disabled>Stop</button></div></div>
+    <div class="sectionTitle">
+      <h3 id="prepTitle">3. Convert to fixed size, generate 3-tier labels &amp; encode</h3>
+      <div>
+        <button class="btn" id="prepare" disabled>Start captioning &amp; encoding</button>
+        <button class="btn ghost" id="cancel" disabled>Stop</button>
+      </div>
+    </div>
     <div class="controls">
-      <label for="prepSize">Training resolution</label>
+      <label for="prepSize" style="margin:0">Fixed conversion size</label>
       <select class="resolution" id="prepSize" disabled aria-describedby="prepSizeHint"></select>
       <span class="resolutionHint" id="prepSizeHint"></span>
     </div>
     <small id="profileNote"></small>
-    <p id="prepCompute" hidden></p>
-    <div class="grid two" id="stages"></div><p id="counts"></p>
+    <p id="prepCompute" hidden style="font-size:12.5px;color:var(--dim);margin:6px 0"></p>
+    <div class="grid two" id="stages"></div>
+    <p id="counts"></p>
     <button class="btn ghost" id="goTrain" hidden>Continue to training →</button>
-    <details id="prepLogBox" hidden style="margin-top:14px"><summary>Recent preparation logs</summary><pre id="prepLogs" style="margin-top:8px;max-height:200px;overflow:auto;font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap;background:var(--field);border:1px solid var(--line);border-radius:6px;padding:10px"></pre></details>
+    <details id="prepLogBox" hidden style="margin-top:12px">
+      <summary style="cursor:pointer;color:var(--blue);font-weight:700">Recent preparation logs</summary>
+      <pre id="prepLogs" style="margin-top:8px;max-height:200px;overflow:auto;font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap;background:var(--field);border:1px solid var(--line);border-radius:8px;padding:10px"></pre>
+    </details>
   </div></div>
-  <div id="review" hidden><h3>Caption review</h3><div class="grid stats" id="preview"></div></div>
+  <div id="review" hidden>
+    <div class="sectionTitle">
+      <h3>3-Tier Caption Review (Short · Medium · Long)</h3>
+      <span class="badge blue">Every image gets 3 labels encoded for training</span>
+    </div>
+    <div class="grid stats" style="grid-template-columns:repeat(auto-fit,minmax(240px,1fr))" id="preview"></div>
+  </div>
 </section>
 
+<!-- =================== TAB 3: PROJECTS & DRIVE =================== -->
+<section id="projects">
+  <div class="top">
+    <div><h2>Projects &amp; Google Drive</h2><span class="badge blue">Single-Model Persistent Memory</span></div>
+  </div>
+  <div class="banner">
+    <div>
+      <strong>One project always trains the SAME model again and again</strong>
+      <span>Every weight update (default every 10 min) appends a new numbered version (v0001, v0002, …) to Google Drive. Old versions are never deleted. Session restart automatically recovers the highest valid version number.</span>
+    </div>
+  </div>
+  <div class="grid two">
+    <div class="card">
+      <h3 style="margin-bottom:10px">Create New Project</h3>
+      <label for="projName">Project name</label>
+      <input id="projName" placeholder="e.g. Sports Cars 256">
+      <div class="row">
+        <label>Fixed image size
+          <select id="projSize">
+            <option value="128">128 × 128</option>
+            <option value="192">192 × 192</option>
+            <option value="256" selected>256 × 256</option>
+            <option value="384">384 × 384</option>
+            <option value="512">512 × 512</option>
+          </select>
+        </label>
+        <label>Loss method
+          <select id="projLoss">
+            <option value="l3_dual_space">L3 Dual-Space</option>
+            <option value="l6_norm_adaptive">L6 Norm-Adaptive</option>
+            <option value="mse">Baseline MSE</option>
+          </select>
+        </label>
+      </div>
+      <button class="btn" id="createProj">Create &amp; activate project</button>
+      <p id="projMsg" role="status"></p>
+      <h3 style="margin:18px 0 10px">Saved Projects</h3>
+      <div class="grid" id="projectList" style="margin-bottom:0"></div>
+    </div>
+
+    <div class="card">
+      <div class="sectionTitle">
+        <h3>Google Drive OAuth (Client ID)</h3>
+        <span class="badge" id="driveBadge">Disconnected</span>
+      </div>
+      <p style="font-size:12.5px;color:var(--dim);margin-bottom:10px">
+        Uses least-privilege scope <code>drive.file</code> (only files created by this app). Tokens stay strictly in local <code>0o600</code> storage and are never returned to the browser.
+      </p>
+      <label for="driveClientId">Google OAuth Client ID</label>
+      <input id="driveClientId" placeholder="123456789-abc.apps.googleusercontent.com" autocomplete="off">
+      <label for="driveClientSecret">Client Secret (optional for Web OAuth clients; leave blank to keep saved)</label>
+      <input id="driveClientSecret" type="password" placeholder="Optional — never shown back" autocomplete="new-password">
+      <div class="row">
+        <label>Redirect URI
+          <input id="driveRedirect" value="http://localhost">
+        </label>
+        <label>Drive folder name
+          <input id="driveFolder" value="ImageTrainingLab">
+        </label>
+      </div>
+      <div class="checkRow">
+        <input id="driveAutoSync" type="checkbox" checked>
+        <label for="driveAutoSync" style="margin:0">Auto-upload append-only version on every weight update (never delete old versions)</label>
+      </div>
+      <div class="controls">
+        <button class="btn" id="saveDriveCfg">Save Client ID</button>
+        <button class="btn ghost" id="startDriveAuth" disabled>Open Google Sign-In</button>
+        <button class="btn danger sm" id="disconnectDrive" hidden>Disconnect</button>
+      </div>
+      <div id="driveAuthBox" hidden>
+        <small style="margin-top:8px">After approving in Google, paste the redirected URL or <code>code</code> value below (works cleanly on Kaggle Quick Tunnels):</small>
+        <div class="codeBox" id="driveAuthUrlDisplay"></div>
+        <div class="controls">
+          <input id="driveAuthCode" placeholder="Paste authorization code or full http://localhost?code=... URL" style="flex:1">
+          <button class="btn" id="completeDriveAuth">Connect Drive</button>
+        </div>
+      </div>
+      <div class="controls">
+        <button class="btn ghost sm" id="driveSyncBtn" disabled>Upload latest checkpoint now</button>
+        <button class="btn ghost sm" id="driveRestoreBtn" disabled>Recover highest version from Drive</button>
+      </div>
+      <p id="driveMsg" role="status"></p>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="sectionTitle">
+      <h3>Preserved Version History (Append-Only · Zero Deletes)</h3>
+      <span class="badge" id="verCount">0 versions</span>
+    </div>
+    <div class="tableWrap">
+      <table>
+        <thead><tr><th>Version</th><th>Step</th><th>File</th><th>Size</th><th>Metrics</th><th>Drive Status</th><th>Download</th></tr></thead>
+        <tbody id="versionRows"><tr><td colspan="7" style="color:var(--dim)">No versions saved yet for this project.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- =================== TAB 4: MODELS =================== -->
 <section id="models">
   <div class="top">
-    <div><h2>Models</h2><span class="badge" id="modelCount"></span></div>
+    <div><h2>Models &amp; Downloads</h2><span class="badge" id="modelCount">0 models</span></div>
     <button class="btn" id="exportAgain" hidden>Export final model</button>
   </div>
   <div class="card compact">
@@ -217,90 +444,158 @@ progress{display:block;width:100%;height:9px;accent-color:var(--blue);margin:6px
     <p id="modelNote"></p>
     <p role="alert" id="modelAlert"></p>
   </div>
+  <h3 style="margin:6px 0 10px">Exported Inference Models (.safetensors)</h3>
   <div class="grid" id="modelList"></div>
-  <div class="card">
-    <small>What the download contains</small>
-    <p>The SafeTensors file contains the trained DiT weights and model settings. Generation also needs the text encoder and VAE named in the file. Recovery checkpoints stay separate.</p>
+  <h3 style="margin:18px 0 10px">Project Recovery Checkpoints (.pt · Versioned)</h3>
+  <div class="tableWrap">
+    <table>
+      <thead><tr><th>Version</th><th>Step</th><th>Size</th><th>SHA-256</th><th>Drive Backup</th><th>Action</th></tr></thead>
+      <tbody id="modelCkptRows"><tr><td colspan="6" style="color:var(--dim)">Create a project and train to record downloadable versions.</td></tr></tbody>
+    </table>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <small>What the downloads contain</small>
+    <p style="font-size:13px;color:var(--dim)">Exported <code>.safetensors</code> files hold trained DiT EMA weights and architecture/flow metadata. Versioned <code>.pt</code> checkpoints hold full model + EMA + optimizer + RNG state so training can resume safely from the newest version.</p>
   </div>
 </section>
+
+<!-- =================== TAB 5: TEST MODEL =================== -->
 <section id="test">
-  <div class="top"><div><h2>Test Model</h2><span class="badge" id="ckpt">No checkpoint yet</span></div></div>
+  <div class="top">
+    <div>
+      <h2>Test Model</h2>
+      <span class="badge" id="ckpt">No checkpoint yet</span>
+      <span class="badge blue" id="testSizeLock">Locked size: 256 × 256</span>
+    </div>
+  </div>
   <div class="grid two">
     <div class="card">
       <small>Prompt</small>
-      <textarea id="prompt" rows="5" placeholder="a mountain lake at sunset"></textarea>
+      <textarea id="prompt" rows="4" placeholder="a red sports car parked along a coastal highway at sunset"></textarea>
       <div class="row">
-        <label>Steps<input id="steps" type="number" value="30" min="1" max="100"></label>
-        <label>Guidance<input id="cfg" type="number" value="5" step="0.5"></label>
-        <label>Seed<input id="seed" type="number" value="42"></label>
+        <label>Sampler
+          <select id="sampler">
+            <option value="ab2">AB2 (Fast 1-NFE)</option>
+            <option value="heun">Heun (2-NFE)</option>
+            <option value="euler">Euler (1-NFE)</option>
+          </select>
+        </label>
+        <label>Decoder
+          <select id="decoder">
+            <option value="sd">SD-VAE (FP32 exact)</option>
+            <option value="taesd">TAESD (Fast preview)</option>
+          </select>
+        </label>
       </div>
-      <button class="btn" id="gen" disabled>Generate image</button>
+      <div class="row">
+        <label>Steps<input id="steps" type="number" value="16" min="1" max="100"></label>
+        <label>Guidance (CFG)<input id="cfg" type="number" value="4" step="0.5" min="0" max="20"></label>
+        <label>Rescale-CFG (φ)<input id="rescaleCfg" type="number" value="0.5" step="0.05" min="0" max="1"></label>
+      </div>
+      <div class="row">
+        <label>Seed<input id="seed" type="number" value="42"></label>
+        <label>Best-of-N
+          <select id="bestOf">
+            <option value="1">1 (Direct)</option>
+            <option value="4">4 (SigLIP ranked)</option>
+          </select>
+        </label>
+        <label>Autoguidance<input id="agWeight" type="number" value="0" step="0.1" min="0" max="10"></label>
+      </div>
+      <button class="btn" id="gen" disabled>Generate fixed-size image</button>
       <p id="msg"></p>
     </div>
-    <div class="card"><small id="outputSize">Output</small><canvas id="out" width="256" height="256"></canvas><button class="btn ghost" id="save" disabled>Download PNG</button></div>
+    <div class="card">
+      <div class="sectionTitle">
+        <small id="outputSize" style="margin:0">Output</small>
+        <button class="btn ghost sm" id="nativeSize" type="button" aria-pressed="true">Native pixel size</button>
+      </div>
+      <div class="outWrap"><canvas id="out" width="256" height="256"></canvas></div>
+      <p id="displayNote" style="font-size:12px;color:var(--dim);margin-bottom:10px">Shown at native pixel resolution without browser upscaling.</p>
+      <button class="btn ghost" id="save" disabled>Download PNG</button>
+    </div>
   </div>
 </section>
 </main>
 
 <script>
-/* BACKEND CONTRACT
-   GET  /api/status   -> {running,step,total,loss,clip,eta,gpu:[n,n],logs:[new lines],checkpoint,
-                          samples:["data:image/png;base64,..."]}   (clip, samples may be null)
-   POST /api/datasets/confirm {datasets:[id],mode,value,versions}
-   POST /api/prepare/start {datasets:[id],selection,image_size,train_when_ready}
-   POST /api/prepare/stop
-   GET  /api/datasets -> [{id,info}]
-   POST /api/datasets        {id}
-   POST /api/train/start     {datasets:[id],selection,image_size}
-   POST /api/train/stop
-   GET  /api/models/{model_id}/download
-   POST /api/models/export
-   POST /api/generate        {prompt,steps,cfg,seed} -> {image:"data:image/png;base64,..."}
-*/
 const $=id=>document.getElementById(id);
 let s={prep:{datasets:[],stage:"not_started",done:0,total:0},total:0,step:0},datasets=[],losses=[],clips=[];
 let polling=false,connected=false,initial=true,generating=false,reviewKey="",sampleRun="",pending=false;
-const selected=new Set(), stages=["loading","cleaning","decoding","captioning","image_encoding","encoding","writing","verifying"];
-const labels={loading:"Loading inputs",cleaning:"Checking images",decoding:"Decoding images",captioning:"Captions",image_encoding:"VAE image encoding",encoding:"Text encoding",writing:"Saved rows",verifying:"Verifying shards",loading_captioner:"Loading Florence",loading_vae:"Loading VAE",loading_text_encoder:"Loading T5",initializing:"Initializing workers",processing:"Preparing",starting:"Starting",checking_data:"Checking shards",batch_probe:"Selecting batch size",restoring:"Loading checkpoint",loading_batches:"Loading training batches",training:"Training",saving:"Saving checkpoint",eval:"Validating",kid:"Calculating KID",results:"Evaluating prompts",samples:"Generating samples",generating:"Generating",helpers:"Loading evaluation models"};
-Object.assign(labels,{text_encoding:"Text encoding",loading_dino:"Loading DINOv2",dino:"Extracting DINOv2 features"});
+const selected=new Set(),stages=["loading","cleaning","decoding","captioning","image_encoding","encoding","writing","verifying"];
+const labels={
+  loading:"Loading inputs",cleaning:"Checking images",decoding:"Decoding to fixed size",
+  captioning:"3-tier captions (Short/Med/Long)",image_encoding:"VAE image encoding",
+  encoding:"T5 text encoding",writing:"Saved rows",verifying:"Verifying shards",
+  loading_captioner:"Loading Florence-2",loading_vae:"Loading VAE",loading_text_encoder:"Loading T5",
+  initializing:"Initializing workers",processing:"Preparing",starting:"Starting",
+  checking_data:"Checking shards",batch_probe:"Selecting batch size",restoring:"Loading checkpoint",
+  loading_batches:"Loading training batches",training:"Training",saving:"Saving checkpoint",
+  eval:"Validating",kid:"Calculating KID",results:"Evaluating prompts",samples:"Generating samples",
+  generating:"Generating",helpers:"Loading evaluation models",text_encoding:"T5 text encoding",
+  loading_dino:"Loading DINOv2",dino:"Extracting DINOv2 features"
+};
 const phaseName=k=>labels[k]||k;
 let catalogBusy=false,previewBusy=false,pollTimer,repeatPoll=false,failures=0,sourceError="",actionLabel="",catalogEpoch=0;
 const testNav=document.querySelector('nav [data-p="test"]');
-let dirty=false,notice="",preset=true;
-let selectedSize=null;
+let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,driveLoaded=false,modelListKey="",verKey="",projKey="",stageKey="",chartsDirty=true;
 const sizeLabel=n=>n+" × "+n;
 const sizeControls=[$("trainSize"),$("prepSize")];
+const fmt=n=>Number.isFinite(n)?n.toLocaleString("en-US"):"–";
+function bytes(n){
+  if(!Number.isFinite(n)||n<0)return "–";
+  const unit=Math.min(4,Math.floor(Math.log(Math.max(n,1))/Math.log(1024)));
+  return (n/1024**unit).toLocaleString("en-US",{maximumFractionDigits:2})+" "+["B","KiB","MiB","GiB","TiB"][unit];
+}
+function node(tag,text,cls){
+  const el=document.createElement(tag);
+  if(text!=null)el.textContent=text;
+  if(cls)el.className=cls;
+  return el;
+}
+function format(n,d=4){return Number.isFinite(n)?n.toFixed(d):"–"}
+function parseCode(raw){
+  const v=String(raw||"").trim();
+  if(!v)return {code:"",state:null};
+  try{
+    if(v.includes("code=")){
+      const u=new URL(v.startsWith("http")?v:"http://localhost/?"+v.replace(/^\?/,""));
+      return {code:u.searchParams.get("code")||"",state:u.searchParams.get("state")};
+    }
+  }catch{}
+  return {code:v,state:null};
+}
+function lockedSize(){return s.project?.image_size||null}
 for(const control of sizeControls)control.onchange=()=>{
-  selectedSize=Number(control.value);
-  notice="";
-  render();
+  if(lockedSize()){control.value=String(lockedSize());return}
+  selectedSize=Number(control.value);notice="";render();
 };
 function renderSize(busy){
   if(!s.image_size)return;
   if(s.job==="prepare"||s.running)selectedSize=null;
-  const sizes=s.training_sizes||[s.image_size];
+  const lock=lockedSize();
+  const sizes=lock?[lock]:(s.training_sizes||[s.image_size]);
   if(!sizes.includes(selectedSize))selectedSize=null;
-  const size=selectedSize??s.image_size;
+  const size=lock??selectedSize??s.image_size;
   for(const control of sizeControls){
     if(control.dataset.sizes!==sizes.join()){
       control.replaceChildren(...sizes.map(n=>new Option(sizeLabel(n)+(n===s.default_image_size?" · Default":""),n)));
       control.dataset.sizes=sizes.join();
     }
     control.value=String(size);
-    control.disabled=busy;
+    control.disabled=busy||!!lock;
   }
   const min=size<s.default_image_size?Math.min(size,s.minimum_source_side):s.minimum_source_side;
-  $("sizeHint").textContent="Generates "+sizeLabel(size)+" px. Smaller sizes use less memory. Larger sizes take longer per image.";
-  $("prepSizeHint").textContent="Center crop to "+sizeLabel(size)+" px. Both source dimensions must be at least "+min+" px.";
-  const batch=s.perf?.effective_batch?" · "+fmt(s.perf.effective_batch)+" images per optimizer step":"";
-  $("sizeRun").textContent=(s.data_run_id?"Current run · "+sizeLabel(s.image_size)+" px"+batch+". ":"")+
-    (size!==s.image_size?"This size uses separate data and checkpoints. Your current run is kept.":"Training and generation use the same square resolution.");
+  $("fixedSizeBadge").textContent="Fixed "+sizeLabel(size)+" px";
+  $("testSizeLock").textContent="Locked size: "+sizeLabel(s.image_size)+" px";
+  $("sizeHint").textContent=lock
+    ?"Locked to active project '"+s.project.name+"' ("+sizeLabel(lock)+" px). Dataset conversion, training and generation all use this exact fixed size."
+    :"Dataset conversion, training and generation all use the exact fixed "+sizeLabel(size)+" px size (never random).";
+  $("prepSizeHint").textContent="Center-crop & convert every image to fixed "+sizeLabel(size)+" px (min source side "+min+" px).";
+  const batch=s.perf?.effective_batch?" · "+fmt(s.perf.effective_batch)+" imgs/step":"";
+  $("sizeRun").textContent=(s.data_run_id?"Run "+s.data_run_id+" · "+sizeLabel(s.image_size)+" px"+batch+". ":"")
+    +(s.three_tier_captions?"3-tier labels (Short / Medium / Long) enabled.":"");
   $("outputSize").textContent="Model output · "+sizeLabel(s.image_size)+" px";
-}
-const fmt=n=>Number.isFinite(n)?n.toLocaleString("en-US"):"–";
-function bytes(n){
-  const unit=Math.min(4,Math.floor(Math.log(Math.max(n,1))/Math.log(1024)));
-  return (n/1024**unit).toLocaleString("en-US",{maximumFractionDigits:2})+" "+["B","KiB","MiB","GiB","TiB"][unit];
 }
 function selection(){
   const rows=datasets.filter(d=>selected.has(d.id));
@@ -325,7 +620,7 @@ function renderSelection(busy){
   $("selectionText").classList.toggle("confirmed",!!x.same);
   $("selectionText").textContent=!x.rows.length?"Select one or more sources above.":!x.ready?"Wait for scanning to finish and deselect failed or empty inputs.":
     !x.valid?"Enter a whole percentage from 1 to 100 or a count between "+fmt(x.min)+" and "+fmt(x.total)+" images.":
-    (x.same?"Confirmed · ":"")+fmt(x.count)+" of "+fmt(x.total)+" images. Cleaning and the validation split reduce the final training count.";
+    (x.same?"Confirmed · ":"")+fmt(x.count)+" of "+fmt(x.total)+" images.";
   $("seedNote").textContent=s.seed!=null?"Random sample · seed "+s.seed:"";
   $("scanBox").hidden=!scanning;
   $("scanNote").textContent=scanning?"Scanning · "+fmt(datasets.reduce((n,d)=>n+d.images,0))+" images found":
@@ -336,18 +631,15 @@ function renderSelection(busy){
   $("amount").hidden=x.mode==="all";
   $("amount").max=x.mode==="percent"?100:x.total;
   for(const el of document.querySelectorAll("#portion select,#portion input,[data-percent],#newds"))el.disabled=busy;
-  for(const el of document.querySelectorAll("[data-percent]"))el.setAttribute("aria-pressed",x.mode!=="count"&& +el.dataset.percent===x.value);
+  for(const el of document.querySelectorAll("[data-percent]"))el.setAttribute("aria-pressed",x.mode!=="count"&&+el.dataset.percent===x.value);
   for(const el of document.querySelectorAll(".ds"))el.setAttribute("aria-disabled",busy);
   return x.same;
-}
-function node(tag,text){
-  const el=document.createElement(tag);el.textContent=text;return el;
 }
 async function api(path,body){
   const controller=new AbortController();
   const timer=body?null:setTimeout(()=>controller.abort(),12000);
   try{
-    const r=await fetch(path,{signal:controller.signal,...(body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{})});
+    const r=await fetch(path,{signal:controller.signal,...(body!==undefined?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{})});
     const x=await r.json().catch(()=>null);
     if(!r.ok||x==null)throw new Error(x?.error||x?.detail||"Request failed ("+r.status+")");
     return x;
@@ -361,87 +653,154 @@ function log(t){
   recentLogs.push(...rows.slice(-500).map(row=>stamp+"  "+row));
   if(recentLogs.length>500)recentLogs.splice(0,recentLogs.length-500);
   for(const [id,n] of [["logs",500],["prepLogs",60]]){
-    const l=$(id),stick=l.scrollHeight-l.scrollTop-l.clientHeight<40;
+    const l=$(id);if(!l)continue;
+    const stick=l.scrollHeight-l.scrollTop-l.clientHeight<40;
     l.textContent=recentLogs.slice(-n).join("\n")+"\n";
     if(stick)l.scrollTop=l.scrollHeight;
   }
 }
 function draw(id,data,a){
   const c=$(id),w=c.clientWidth,h=c.clientHeight,d=devicePixelRatio||1;
-  if(!w) return;
+  if(!w)return;
   c.width=Math.round(w*d);c.height=Math.round(h*d);
   const x=c.getContext("2d");x.scale(d,d);x.font="11px system-ui";x.fillStyle="#44638c";
-  if(!data.length){x.fillText("Press Start training to see this graph",10,h/2);return}
-  const min=Math.min(...data),max=Math.max(...data),range=max-min||1,L=44;
+  if(!data.length){x.fillText("Start training to populate this curve",12,h/2);return}
+  const min=Math.min(...data),max=Math.max(...data),range=max-min||1,L=46;
   x.strokeStyle="#c3dbf4";x.lineWidth=1;
   for(let i=0;i<5;i++){const y=10+i*(h-20)/4;x.beginPath();x.moveTo(L,y);x.lineTo(w,y);x.stroke();x.fillText((max-i*range/4).toFixed(3),2,y+4)}
   const p=data.map((v,i)=>[L+i*(w-L-6)/Math.max(data.length-1,1),10+(max-v)/range*(h-20)]);
   const line=()=>{x.beginPath();p.forEach(q=>x.lineTo(q[0],q[1]))};
-  let g=x.createLinearGradient(0,0,0,h);g.addColorStop(0,a+"33");g.addColorStop(1,a+"00");
+  let g=x.createLinearGradient(0,0,0,h);g.addColorStop(0,a+"36");g.addColorStop(1,a+"00");
   line();x.lineTo(p[p.length-1][0],h-10);x.lineTo(L,h-10);x.fillStyle=g;x.fill();
   line();x.strokeStyle=a;x.lineWidth=2;x.lineJoin="round";x.stroke();
   const e=p[p.length-1];x.fillStyle=a;x.beginPath();x.arc(e[0],e[1],3.5,0,7);x.fill();
 }
+function renderProjectsAndDrive(busy){
+  const active=s.project,gd=s.gdrive||{},vers=s.versions||[],plist=s.projects?.projects||[];
+  $("sideProjName").textContent=active?active.name:"No project selected";
+  $("sideProjMeta").textContent=active?sizeLabel(active.image_size)+" · "+(gd.latest_version||"v0000")+(gd.connected?" · Drive ON":" · Local"):"Click to create project";
+  $("bannerProjTitle").textContent=active?"Persistent Model: "+active.name:"Persistent Model: No Project Active";
+  $("bannerProjDesc").textContent=active
+    ?"Always trains the SAME model inside this project (fixed "+sizeLabel(active.image_size)+" px · "+(s.checkpoint_minutes||10)+"-min append-only Drive saves)."
+    :"Create a project in Projects & Drive so every session keeps training the exact same model.";
+  $("bannerVersion").textContent=gd.latest_version||"v0000";
 
-function format(n){return Number.isFinite(n)?n.toFixed(4):"–"}
-let modelListKey="";
+  $("driveBadge").textContent=gd.connected?"Connected"+(gd.email?" · "+gd.email:""):gd.configured?"Client ID saved · Sign in":"Disconnected";
+  $("driveBadge").className="badge "+(gd.connected?"ok":gd.configured?"warn":"");
+  $("driveMiniStatus").textContent=gd.connected
+    ?"Connected to Google Drive ("+(gd.email||"OAuth")+") · "+(gd.version_count||0)+" version(s) preserved"
+    :gd.configured?"Client ID saved · Click Open Google Sign-In in Projects & Drive":"Not connected · Add your Google OAuth Client ID in Projects & Drive";
+  $("driveMiniMeta").textContent=gd.error?gd.error:(gd.last_upload_at?"Last uploaded: "+new Date(gd.last_upload_at*1000).toLocaleString()+" · Append-only (zero deletes)":"Append-only v0001, v0002, … — old versions are never deleted.");
+  $("startDriveAuth").disabled=busy||!gd.configured;
+  $("disconnectDrive").hidden=!gd.connected;
+  for(const b of [$("driveSyncBtn"),$("driveSyncTop"),$("driveRestoreBtn"),$("driveRestoreTop")]){
+    b.disabled=busy||!gd.connected||!active;
+  }
+  if(connected&&!driveLoaded&&gd.client_id){
+    $("driveClientId").value=gd.client_id;
+    $("driveRedirect").value=gd.redirect_uri||"http://localhost";
+    $("driveFolder").value=gd.folder_name||"ImageTrainingLab";
+    $("driveAutoSync").checked=gd.auto_sync!==false;
+    driveLoaded=true;
+  }
+
+  const nextProjKey=JSON.stringify([active?.id,plist.map(p=>[p.id,p.version_count,p.latest_step,p.updated_at])]);
+  if(nextProjKey!==projKey){
+    projKey=nextProjKey;
+    if(!plist.length){
+      $("projectList").replaceChildren(node("p","No projects yet. Create your first project above to lock a single persistent model.","resolutionHint"));
+    }else{
+      $("projectList").replaceChildren(...plist.map(p=>{
+        const card=document.createElement("div");
+        card.className="projCard"+(active?.id===p.id?" active":"");
+        const left=document.createElement("div");
+        left.append(node("strong",p.name),node("small",sizeLabel(p.image_size)+" px · "+(p.loss_type||"l3_dual_space")+" · "+p.version_count+" version(s) · step "+fmt(p.latest_step)));
+        const btn=node("button",active?.id===p.id?"Active":"Switch");
+        btn.className="btn sm "+(active?.id===p.id?"ghost":"");
+        btn.disabled=busy||active?.id===p.id;
+        btn.onclick=()=>action("projects/"+encodeURIComponent(p.id)+"/select",{});
+        card.append(left,btn);return card;
+      }));
+    }
+  }
+
+  $("verCount").textContent=vers.length+" version"+(vers.length===1?"":"s")+" preserved";
+  const nextVerKey=JSON.stringify([active?.id,vers.map(v=>[v.version,v.step,v.drive_file_id,v.size_bytes])]);
+  if(nextVerKey!==verKey){
+    verKey=nextVerKey;
+    if(!vers.length){
+      const tr=document.createElement("tr"),td=node("td","No versions saved yet for this project.");td.colSpan=7;td.style.color="var(--dim)";tr.append(td);
+      $("versionRows").replaceChildren(tr);
+      const tr2=document.createElement("tr"),td2=node("td","Create a project and train to record downloadable versions.");td2.colSpan=6;td2.style.color="var(--dim)";tr2.append(td2);
+      $("modelCkptRows").replaceChildren(tr2);
+    }else{
+      $("versionRows").replaceChildren(...vers.map(v=>{
+        const tr=document.createElement("tr");
+        const met=Object.entries(v.metrics||{}).map(([k,val])=>k+"="+val).join(" · ")||"–";
+        const dBadge=node("span",v.drive_file_id?"Synced to Drive":"Local only","badge "+(v.drive_file_id?"ok":"warn"));
+        const dl=node("a","Download .pt","btn ghost sm");
+        dl.href="/api/projects/"+encodeURIComponent(active.id)+"/checkpoints/"+encodeURIComponent(v.filename)+"/download";
+        dl.download=v.drive_filename||v.filename;
+        const tdS=document.createElement("td");tdS.append(dBadge);
+        const tdD=document.createElement("td");tdD.append(dl);
+        tr.append(node("td",v.label),node("td",fmt(v.step)),node("td",v.drive_filename||v.filename),node("td",bytes(v.size_bytes)),node("td",met),tdS,tdD);
+        return tr;
+      }));
+      $("modelCkptRows").replaceChildren(...vers.map(v=>{
+        const tr=document.createElement("tr");
+        const dl=node("a","Download .pt","btn sm");
+        dl.href="/api/projects/"+encodeURIComponent(active.id)+"/checkpoints/"+encodeURIComponent(v.filename)+"/download";
+        dl.download=v.drive_filename||v.filename;
+        const tdD=document.createElement("td");tdD.append(dl);
+        const tdB=document.createElement("td");tdB.append(node("span",v.drive_file_id?"Preserved in Drive":"Local only","badge "+(v.drive_file_id?"ok":"warn")));
+        tr.append(node("td",v.label),node("td",fmt(v.step)),node("td",bytes(v.size_bytes)),node("td",(v.sha256||"").slice(0,12)||"–"),tdB,tdD);
+        return tr;
+      }));
+    }
+  }
+}
 function renderModels(busy){
   const files=s.models||[],saving=s.job==="export";
   const current=files.find(m=>m.id===s.final_model_id&&m.run_id===s.run_id&&m.step===s.completed_step);
   const complete=s.stage==="finished"&&!s.resuming&&!saving;
   const ready=complete&&!!current&&!s.export_error;
-  $("modelCount").textContent=files.length===1?"1 completed model":fmt(files.length)+" completed models";
+  $("modelCount").textContent=files.length===1?"1 exported model":fmt(files.length)+" exported models";
   $("modelStatus").textContent=!connected?"Waiting for the backend…":saving?"Saving final weights…":
     s.export_error?"Training finished. Export needs attention.":ready?"Your final model is ready to download.":
-    complete?"Training finished. Export the final model to download it.":s.running?"Training is in progress. The download will appear here when it finishes.":
-    files.length?"Completed models are available below.":"Complete a training run to download your first model.";
-  $("modelNote").textContent=s.kaggle?"Only completed models go to Kaggle Output. Checkpoints and prepared data expire with this session.":"Download an inference file directly from this session.";
+    complete?"Training finished. Export the final model to download it.":s.running?"Training in progress. Versioned checkpoints update automatically below.":
+    files.length?"Exported models are ready to download below.":"Complete a training run or download a versioned checkpoint below.";
+  $("modelNote").textContent=s.kaggle?"Exported models live in Kaggle Output; versioned checkpoints also sync to Google Drive when connected.":"Download exported .safetensors or versioned .pt checkpoints directly.";
   $("modelAlert").textContent=s.export_error||($("models").classList.contains("on")?notice:"");
   $("exportAgain").hidden=!complete||!!ready;
   $("exportAgain").disabled=busy;
   $("exportAgain").textContent=s.export_error?"Retry export":"Export final model";
   $("modelSummary").hidden=!(saving||complete||s.kaggle);
   $("modelReady").textContent=ready?sizeLabel(current.image_size)+" px · "+bytes(current.size_bytes):
-    saving?"Saving final weights…":s.export_error?"Export needs attention":complete?"Export available":
-    "Only completed models are saved in Kaggle Output.";
-  $("openModels").textContent=ready?"View & download":"View models";
+    saving?"Saving final weights…":s.export_error?"Export needs attention":complete?"Export available":"Exported models appear after training.";
   const key=JSON.stringify(files);
   if(modelListKey===key)return;
   modelListKey=key;
+  if(!files.length){$("modelList").replaceChildren(node("p","No exported .safetensors files yet.","resolutionHint"));return}
   $("modelList").replaceChildren(...files.map(m=>{
     const card=document.createElement("article"),info=document.createElement("div");
     card.className="card modelFile";
-    const link=node("a","Download model");
-    link.className="btn";
-    link.href="/api/models/"+encodeURIComponent(m.id)+"/download";
-    link.download=m.name;
-    link.setAttribute("aria-label","Download "+m.name);
+    const link=node("a","Download .safetensors","btn");
+    link.href="/api/models/"+encodeURIComponent(m.id)+"/download";link.download=m.name;
     const size=node("strong",bytes(m.size_bytes));
     size.title=fmt(m.size_bytes)+" bytes";
-    info.append(node("small",(m.tiny?"Tiny model · ":"")+sizeLabel(m.image_size)+" px · Step "+fmt(m.step)),
+    info.append(node("small",(m.tiny?"Tiny · ":"")+sizeLabel(m.image_size)+" px · Step "+fmt(m.step)),
       size,node("p",m.name),node("small",new Date(m.created*1000).toLocaleString()));
-    card.append(info,link);
-    return card;
+    card.append(info,link);return card;
   }));
 }
-let chartsDirty=true,stageKey="";
 function render(){
   const p=s.prep,busy=!!s.job||s.busy||pending||generating||!connected,same=renderSelection(busy);
-  renderSize(busy);
-  renderModels(busy);
-  $("backupPanel").hidden=!connected||s.kaggle;
-  const resized=selectedSize!=null&&selectedSize!==s.image_size;
+  renderSize(busy);renderProjectsAndDrive(busy);renderModels(busy);
+  $("backupPanel").hidden=!connected||s.kaggle||s.backup?.backend==="none";
+  const resized=selectedSize!=null&&selectedSize!==s.image_size&&!lockedSize();
   const ready=same&&!resized&&p.stage==="ready";
   const backup=s.backup||{};
-  const states={off:"Disabled · local safety checkpoints only",
-    configured:"Ready · Kaggle backup secret detected (verified when training starts)",
-    unconfigured:"Local checkpoints active · enable KAGGLE_API_TOKEN (or KAGGLE_USERNAME + KAGGLE_KEY) in Kaggle Secrets for cloud backup",
-    checking:"Checking for a saved training state…",
-    checked:"No newer cloud checkpoint found",restored:"Checkpoint available at step "+backup.step,
-    uploading:"Uploading step "+backup.step+"…",verified:"Verified step "+backup.step+
-      (backup.model?" · Image Generation Model 1 Test 1":" · training checkpoint")};
-  $("backupState").textContent=backup.error||(backup.pending&&!s.job?"Saved locally · upload pending":
-    states[backup.state]||"Local checkpoints active · enable KAGGLE_API_TOKEN in Kaggle Secrets for cloud backup.");
+  $("backupState").textContent=backup.error||(backup.pending&&!s.job?"Saved locally · upload pending":"Backup state: "+(backup.state||"idle"));
   $("backupRetry").hidden=!backup.pending||backup.state==="off";
   $("backupRetry").disabled=busy;
   $("backupLink").hidden=!backup.model;
@@ -452,47 +811,52 @@ function render(){
   const phase=(p.phases||[]).map(phaseName).join(" · ");
   const title=checking||(!same?"Prepare selected images":resized?"Prepare for "+sizeLabel(selectedSize):ready?"Dataset ready":
     p.stage==="failed"?"Preparation interrupted":s.job==="prepare"?
-    (p.stage==="verifying"?"Verifying shards":phase||"Listing images")+" · "+count+" processed":
-    p.stage==="stopped"?"Preparation paused":"Prepare selected images");
+    (p.stage==="verifying"?"Verifying shards":phase||"Listing images")+" · "+count:
+    p.stage==="stopped"?"Preparation paused":"Convert to fixed size, label & encode");
   const cpu=Number.isFinite(s.perf?.cpu_pct)?"CPU "+s.perf.cpu_pct+"%":"";
-  const utilization=[cpu,s.gpu?.length?"GPU "+s.gpu.join("% / ")+"%":""].filter(Boolean).join(" · ");
-  const progress=checking||actionLabel||(s.job==="export"?"Saving final model…":s.running?[phaseName(s.training_phase),s.cycle!=null?"Cycle "+fmt(s.cycle)+(s.total_cycles?" / "+fmt(s.total_cycles):""):"",utilization,s.perf?.bottleneck].filter(Boolean).join(" · "):"");
-  $("reason").textContent=!connected?"Waiting for the backend":notice||s.error||progress||(s.job==="prepare"?[title,utilization,p.eta?"ETA "+p.eta:""].filter(Boolean).join(" · "):!selected.size?"Choose images on the Datasets page.":!same?"Confirm this selection on the Datasets page.":p.error||title);
-  $("mode").textContent=connected?s.profile+" · "+(s.gpu?.length?s.gpu.length+" GPU":"CPU / waiting for GPU data"):"Disconnected";
+  const util=[cpu,s.gpu?.length?"GPU "+s.gpu.join("% / ")+"%":""].filter(Boolean).join(" · ");
+  const prog=checking||actionLabel||(s.job==="export"?"Saving final model…":s.running?[phaseName(s.training_phase),s.cycle!=null?"Cycle "+fmt(s.cycle)+(s.total_cycles?" / "+fmt(s.total_cycles):""):"",util,s.perf?.bottleneck].filter(Boolean).join(" · "):"");
+  $("reason").textContent=!connected?"Waiting for backend…":notice||s.error||prog||(s.job==="prepare"?[title,util,p.eta?"ETA "+p.eta:""].filter(Boolean).join(" · "):!selected.size?"Choose images on the Datasets page.":!same?"Confirm your selection on the Datasets page.":p.error||title);
+  $("mode").textContent=connected?s.profile+" · "+(s.gpu?.length?s.gpu.length+" GPU":"CPU"):"Disconnected";
   $("prepTitle").textContent="3. "+title;
   $("prepCompute").hidden=!check&&!actionLabel&&s.job!=="prepare";
-  $("prepCompute").textContent=[checking?check.source:actionLabel,p.cpus?p.cpus+" CPU cores available":"",utilization,p.eta?"ETA "+p.eta:""].filter(Boolean).join(" · ");
-  $("space").textContent=s.free!=null?s.free+" GiB free in temporary storage":"";
-  const schedule=s.default_cycles==="max"?"Train until progress stalls":s.default_cycles?fmt(s.default_cycles)+" cycles":fmt(s.total)+" training steps";
-  $("profileNote").textContent=s.profile?s.profile+" profile · "+schedule+" · "+
-    (s.overfit?"100 training examples, remaining accepted images held out":(s.validation_fraction*100).toFixed(0)+"% reserved for validation"):"";
+  $("prepCompute").textContent=[checking?check.source:actionLabel,p.cpus?p.cpus+" CPU cores":"",util,p.eta?"ETA "+p.eta:""].filter(Boolean).join(" · ");
+  $("space").textContent=s.free!=null?s.free+" GiB free":"";
+  $("profileNote").textContent=s.profile?s.profile+" profile · 3-tier captions (Short/Medium/Long) · checkpoint every "+(s.checkpoint_minutes||10)+" min":"";
   $("start").textContent=same&&!ready?"Prepare & train":"Start training";
-  $("start").disabled=busy||!same||(ready&&s.stage==="finished"&&s.default_cycles!=="max"&&s.step>=s.total);
+  $("start").disabled=busy||!same||(ready&&s.stage==="finished"&&!s.project&&s.default_cycles!=="max"&&s.step>=s.total);
   $("stop").disabled=(!s.running&&s.job!=="prepare")||pending;
   $("prepare").disabled=busy||!same||ready;
   $("prepare").textContent=p.stage==="failed"&&same&&!resized?"Resume & retry preparation":"Start captioning & encoding";
   $("goTrain").hidden=!ready;
   $("prepLogBox").hidden=!(s.job==="prepare"||same&&p.stage==="failed"||s.error);
-  if(same&&p.stage==="failed"&&$("prepLogs").textContent)$("prepLogBox").open=true;
   $("cancel").disabled=s.job!=="prepare"||pending;
   $("add").disabled=busy||!connected;
-  $("step").textContent=s.step+" / "+s.total;
+  $("step").textContent=fmt(s.step)+" / "+fmt(s.total);
   $("prog").style.width=Math.min(100,100*s.step/(s.total||1))+"%";
-  for(const k of ["loss","val","kid","clip"]) $(k).textContent=format(s[k]);
+  $("loss").textContent=format(s.loss);
+  $("lossName").textContent=$("lossPreset").selectedOptions[0]?.textContent||"L3 Dual-Space";
+  $("val").textContent=format(s.val);
+  $("clip").textContent=format(s.clip);
+  $("kid").textContent=format(s.kid);
+  const res=s.results||{};
+  $("cqi").textContent=Number.isFinite(res.cqi)?res.cqi.toFixed(1)+"%":"–";
+  $("lcqi").textContent=Number.isFinite(res.l_cqi)?res.l_cqi.toFixed(1)+"%":"–";
+  $("top1").textContent=Number.isFinite(res.prompt_top1_pct)?res.prompt_top1_pct.toFixed(1)+"%":"–";
   $("eta").textContent=s.eta||"–";
   $("gpu").textContent=s.gpu?.length?s.gpu.join("% / ")+"%":"– / –";
   $("memory").textContent=s.memory?.join(" / ")||"–";
   $("speed").textContent=s.throughput!=null?s.throughput.toFixed(2):"–";
-  $("state").textContent=s.resuming?"Recovering":s.job==="export"?"Exporting":s.job==="backup"?"Uploading":s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
+  $("cpuWait").textContent=(Number.isFinite(s.perf?.cpu_pct)?s.perf.cpu_pct+"%":"–")+" / "+(Number.isFinite(s.perf?.data_wait_pct)?s.perf.data_wait_pct.toFixed(1)+"%":"–");
+  $("state").textContent=s.resuming?"Recovering":s.job==="export"?"Exporting":s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
     s.error?"Stopped":s.step&&s.step>=s.total?"Finished":s.step?"Stopped":"Idle";
-  $("state").classList.toggle("run",s.running);
+  $("state").classList.toggle("run",!!s.running);
   $("ckpt").textContent=s.checkpoint?s.checkpoint+(s.running?" · live EMA":""):"No checkpoint yet";
   testNav.disabled=!s.checkpoint||!connected||s.resuming||s.recovery_failed||s.job==="prepare";
   $("gen").disabled=testNav.disabled||generating||s.job==="generate"||s.job==="export";
-  $("error").textContent=notice||sourceError||(same&&p.error)||s.error||(!connected?"Connecting to the lab…":"");
+  $("error").textContent=notice||sourceError||(same&&p.error)||s.error||(!connected?"Connecting to backend…":"");
   const m=same&&!resized&&p.counts;
-  $("counts").textContent=m?fmt(m.train)+" training · "+fmt(m.validation)+" validation · "+fmt(m.rejected)+" rejected"+
-    (m.repaired?" · "+fmt(m.repaired)+" auto-repaired":"")+
+  $("counts").textContent=m?fmt(m.train)+" train · "+fmt(m.validation)+" val · "+fmt(m.rejected)+" rejected"+
     (Object.keys(m.reasons||{}).length?" · "+Object.entries(m.reasons).map(([k,v])=>k+" "+v).join(" · "):""):"";
   const showStages=(same&&!resized)||s.job==="prepare";
   const nextStageKey=JSON.stringify(showStages&&p.stages);
@@ -501,28 +865,37 @@ function render(){
     $("stages").replaceChildren(...stages.map(k=>{
       const r=showStages&&p.stages?.[k],box=document.createElement("div"),bar=document.createElement("progress");
       const complete=r&&r.total>0&&r.done>=r.total;
-      box.append(node("b",phaseName(k)+(complete?" completed":"")));
+      box.append(node("b",phaseName(k)+(complete?" ✓":"")));
       bar.max=r?.total||1;
       if(r?.total||!r||s.job!=="prepare")bar.value=r?.done||0;
-      box.append(bar,node("span",r?fmt(r.done||0)+" / "+(r.total?fmt(r.total):"…")+
-        (r.workers?" · "+r.workers+" worker"+(r.workers===1?"":"s"):""):"Waiting"));return box;
+      box.append(bar,node("span",r?fmt(r.done||0)+" / "+(r.total?fmt(r.total):"…")+(r.workers?" · "+r.workers+" worker"+(r.workers===1?"":"s"):""):"Waiting"));
+      return box;
     }));
   }
   $("review").hidden=!ready;
   if(chartsDirty&&$("train").classList.contains("on")){
-    draw("c1",losses,"#0b72e7");draw("c2",clips,"#0a4ea8");
-    chartsDirty=false;
+    draw("c1",losses,"#0b72e7");draw("c2",clips,"#0a4ea8");chartsDirty=false;
   }
 }
-function pair(src,caption){
+function pairSample(src,caption){
   const figure=document.createElement("figure"),img=new Image();
   img.loading="lazy";img.src=src;img.alt=caption;figure.className="card";
   figure.append(img,node("figcaption",caption));return figure;
 }
+function pairCard(row){
+  const id=row[0],longCap=row[1]||"",medCap=row[3]||"",shortCap=row[4]||"";
+  const figure=document.createElement("figure"),img=new Image();
+  img.loading="lazy";img.src="/api/preview/"+encodeURIComponent(id);img.alt=longCap;
+  figure.className="card";figure.style.padding="12px";
+  const tiers=node("div",null,"tierList");
+  if(shortCap){const d=node("div",null,"tier short");d.append(node("b","Short"),document.createTextNode(shortCap));tiers.append(d)}
+  if(medCap){const d=node("div",null,"tier med");d.append(node("b","Medium"),document.createTextNode(medCap));tiers.append(d)}
+  const dl=node("div",null,"tier long");dl.append(node("b","Long"),document.createTextNode(longCap));tiers.append(dl);
+  figure.append(img,tiers);return figure;
+}
 async function refreshCatalog(){
   if(catalogBusy)return;
-  catalogBusy=true;
-  const epoch=catalogEpoch;
+  catalogBusy=true;const epoch=catalogEpoch;
   try{
     const rows=await api("/api/datasets");
     if(epoch!==catalogEpoch)return;
@@ -531,9 +904,7 @@ async function refreshCatalog(){
       const defaults=s.plan?.sources?.map(r=>r.id)||((s.presets||[]).length?s.presets:s.prep.datasets)||[];
       if(!dirty)defaults.forEach(id=>selected.add(id));
       if(!dirty&&!selected.size&&datasets.length===1)selected.add(datasets[0].id);
-      if(s.plan&&!dirty){
-        preset=false;$("selectionMode").value=s.plan.mode;$("amount").value=s.plan.value;
-      }
+      if(s.plan&&!dirty){preset=false;$("selectionMode").value=s.plan.mode;$("amount").value=s.plan.value}
       if(!datasets.length)$("manual").open=true;
       initial=false;
     }
@@ -546,8 +917,7 @@ async function refreshPreview(key){
   try{
     const rows=await api("/api/preview");
     if(sampleRun!==key||s.prep.stage!=="ready")return;
-    $("preview").replaceChildren(...rows.map(([i,t])=>pair("/api/preview/"+encodeURIComponent(i),t)));
-    reviewKey=key;
+    $("preview").replaceChildren(...rows.map(pairCard));reviewKey=key;
   }catch(e){log(e.message)}
   finally{previewBusy=false}
 }
@@ -557,7 +927,7 @@ async function poll(){
   try{
     const params=new URLSearchParams({cursor:s.cursor||0,seen:s.seen||"",charts:s.charts||""});
     const d=await api("/api/status?"+params);
-    const key=[d.plan?.id,d.data_run_id,d.run_id].join("/");
+    const key=[d.plan?.id,d.data_run_id,d.run_id,d.project?.id].join("/");
     if(key!==sampleRun){
       $("save").disabled=true;$("msg").textContent="";
       $("out").width=$("out").height=d.image_size||256;
@@ -565,10 +935,19 @@ async function poll(){
       $("preview").replaceChildren();sampleRun=key;reviewKey="";
       losses=[];clips=[];chartsDirty=true;
     }
-    if(!connected&&initial&&!d.running)show("data");
+    if(!connected&&initial){
+      if(d.default_loss_type)$("lossPreset").value=d.default_loss_type;
+      if(d.default_lr_schedule)$("lrSched").value=d.default_lr_schedule;
+      if(d.default_ema_update_every)$("emaK").value=String(d.default_ema_update_every);
+      if(d.default_sampler)$("sampler").value=d.default_sampler;
+      if(d.default_steps)$("steps").value=String(d.default_steps);
+      if(d.default_guidance!=null)$("cfg").value=String(d.default_guidance);
+      if(d.default_rescale_cfg!=null)$("rescaleCfg").value=String(d.default_rescale_cfg);
+      if(!d.running)show("data");
+    }
     s=d;connected=true;failures=0;
     log(d.logs||[]);
-    if(d.samples)$("samples").replaceChildren(...d.samples.map((src,i)=>pair(src,d.prompts?.[i]||"EMA sample")));
+    if(d.samples)$("samples").replaceChildren(...d.samples.map((src,i)=>pairSample(src,d.prompts?.[i]||"EMA sample")));
     if(d.history){
       losses=d.history.map(x=>x.loss).filter(Number.isFinite);
       clips=d.history.filter(x=>x.score_step===x.step).map(x=>x.clip).filter(Number.isFinite);
@@ -589,100 +968,151 @@ async function poll(){
 async function action(path,body={}){
   if(pending)return;
   pending=true;notice="";
-  actionLabel=({"datasets/confirm":"Checking selected sources…","prepare/start":"Starting preparation…","train/start":"Starting training…","prepare/stop":"Stopping preparation…","train/stop":"Saving and stopping…"})[path.split("?")[0]]||"";
+  actionLabel=({"datasets/confirm":"Checking sources…","prepare/start":"Starting preparation…","train/start":"Starting training…","prepare/stop":"Stopping preparation…","train/stop":"Saving and stopping…"})[path.split("?")[0]]||"";
   render();void poll();
   try{
     const response=await api("/api/"+path,body);
     if(path==="datasets/confirm"){dirty=false;s.plan=response}
     if(path==="datasets"||path==="datasets/refresh"){
       catalogEpoch++;dirty=true;sourceError="";
-      if(path==="datasets"){
-        datasets=[...datasets.filter(d=>d.id!==response.id),response];
-        selected.add(response.id);$("newds").value="";
-      }else datasets=response;
+      if(path==="datasets"){datasets=[...datasets.filter(d=>d.id!==response.id),response];selected.add(response.id);$("newds").value=""}
+      else datasets=response;
       renderData();
     }
-  }catch(e){log(e.message);notice=e.message}
+    return response;
+  }catch(e){log(e.message);notice=e.message;return null}
   finally{pending=false;actionLabel="";render();await poll()}
 }
-function suggestCount(){
-  const x=selection();
-  if(preset&&x.ready)$("amount").value=Math.min(x.total,s.limit||10000);
-}
+function suggestCount(){const x=selection();if(preset&&x.ready)$("amount").value=Math.min(x.total,s.limit||10000)}
 function changed(){dirty=true;notice="";preset=false;render()}
-$("selectionMode").onchange=()=>{
-  $("amount").value=$("selectionMode").value==="percent"?10:Math.min(selection().total||10000,s.limit||10000);
-  changed();
-};
+$("selectionMode").onchange=()=>{$("amount").value=$("selectionMode").value==="percent"?10:Math.min(selection().total||10000,s.limit||10000);changed()};
 $("amount").oninput=changed;
-for(const el of document.querySelectorAll("[data-percent]"))el.onclick=()=>{
-  $("selectionMode").value=el.dataset.percent==="100"?"all":"percent";
-  $("amount").value=el.dataset.percent;changed();
-};
+for(const el of document.querySelectorAll("[data-percent]"))el.onclick=()=>{$("selectionMode").value=el.dataset.percent==="100"?"all":"percent";$("amount").value=el.dataset.percent;changed()};
 $("refresh").onclick=()=>action("datasets/refresh");
-$("confirm").onclick=()=>{
-  const {mode,value,versions}=selection();
-  return action("datasets/confirm",{datasets:[...selected],mode,value,versions});
-};
+$("confirm").onclick=()=>{const {mode,value,versions}=selection();return action("datasets/confirm",{datasets:[...selected],mode,value,versions})};
 $("goTrain").onclick=()=>show("train");
 $("openModels").onclick=()=>show("models");
+$("bannerDriveBtn").onclick=$("sideProj").onclick=()=>show("projects");
 $("exportAgain").onclick=()=>action("models/export");
 function startJob(train){
   if(!s.plan||!selection().same)return;
-  const image_size=selectedSize??s.image_size;
+  const image_size=lockedSize()??selectedSize??s.image_size;
   const body={datasets:[...selected],selection:s.plan.id,image_size};
-  if(train&&s.prep.stage==="ready"&&image_size===s.image_size)return action("train/start",body);
+  if(train&&s.prep.stage==="ready"&&image_size===s.image_size){
+    return action("train/start",{...body,loss_type:$("lossPreset").value,lr_schedule:$("lrSched").value,ema_update_every:Number($("emaK").value)});
+  }
   return action("prepare/start",{...body,train_when_ready:train});
 }
 $("start").onclick=()=>startJob(true);
 $("prepare").onclick=()=>startJob(false);
 $("stop").onclick=()=>action((s.job==="prepare"?"prepare":"train")+"/stop?attempt="+encodeURIComponent(s.attempt||""));
-$("backupRetry").onclick=()=>action("backup/retry");
 $("cancel").onclick=()=>action("prepare/stop?attempt="+encodeURIComponent(s.attempt||""));
+$("backupRetry").onclick=()=>action("backup/retry");
 function renderData(){
   const list=$("list");
   for(const [index,d] of datasets.entries()){
     const details=d.state==="failed"?d.error:(d.state==="scanning"?"Scanning · ":"")+fmt(d.images)+" images · "+bytes(d.bytes);
     const old=list.children[index];
     if(old?.dataset.id===d.id){
-      old.classList.toggle("sel",selected.has(d.id));
-      old.setAttribute("aria-pressed",selected.has(d.id));
-      const info=old.querySelector("strong");
-      if(info.textContent!==details)info.textContent=details;
-      continue;
+      old.classList.toggle("sel",selected.has(d.id));old.setAttribute("aria-pressed",selected.has(d.id));
+      const info=old.querySelector("strong");if(info.textContent!==details)info.textContent=details;continue;
     }
     const el=document.createElement("div"),ico=document.createElement("div"),txt=document.createElement("div"),b=document.createElement("b"),i=document.createElement("span");
-    el.className="card ds"+(selected.has(d.id)?" sel":"");el.tabIndex=0;el.setAttribute("role","button");
-    el.setAttribute("aria-pressed",selected.has(d.id));
+    el.className="card ds"+(selected.has(d.id)?" sel":"");el.tabIndex=0;el.setAttribute("role","button");el.setAttribute("aria-pressed",selected.has(d.id));
     ico.className="ico";ico.innerHTML=document.querySelector('nav [data-p="data"] svg').outerHTML;
     const name=d.id.split("/").pop().replace(/[-_]+/g," ");
-    b.textContent=name.charAt(0).toUpperCase()+name.slice(1);i.textContent=d.id;
-    el.dataset.id=d.id;
+    b.textContent=name.charAt(0).toUpperCase()+name.slice(1);i.textContent=d.id;el.dataset.id=d.id;
     txt.append(b,i,node("strong",details));el.append(ico,txt);el.title=d.info||"";
-    el.onclick=()=>{if(s.job||s.busy||pending||generating||!connected)return;selected.has(d.id)?selected.delete(d.id):selected.add(d.id);
-      dirty=true;notice="";suggestCount();renderData();render()};
+    el.onclick=()=>{if(s.job||s.busy||pending||generating||!connected)return;selected.has(d.id)?selected.delete(d.id):selected.add(d.id);dirty=true;notice="";suggestCount();renderData();render()};
     el.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();el.click()}};
     if(old)old.replaceWith(el);else list.append(el);
   }
   while(list.children.length>datasets.length)list.lastElementChild.remove();
 }
 $("add").onclick=async()=>{
-  const id=$("newds").value.trim();
-  if(!id) return;
+  const id=$("newds").value.trim();if(!id)return;
   if(datasets.some(d=>d.id===id)){selected.add(id);dirty=true;suggestCount();renderData();render();return}
   await action("datasets",{id});suggestCount();render();
 };
 $("newds").onkeydown=e=>{if(e.key==="Enter")$("add").click()};
 
+// Projects & Google Drive handlers
+$("createProj").onclick=async()=>{
+  const name=$("projName").value.trim();
+  if(!name){$("projMsg").textContent="Enter a project name.";return}
+  const res=await action("projects",{name,image_size:Number($("projSize").value),loss_type:$("projLoss").value});
+  if(res){$("projName").value="";$("projMsg").textContent="Created & activated project '"+res.name+"' (fixed "+sizeLabel(res.image_size)+" px)."}
+  else $("projMsg").textContent=notice;
+};
+$("saveDriveCfg").onclick=async()=>{
+  const client_id=$("driveClientId").value.trim();
+  if(!client_id){$("driveMsg").textContent="Enter your Google OAuth Client ID.";return}
+  const res=await action("gdrive/config",{
+    client_id,client_secret:$("driveClientSecret").value.trim()||null,
+    redirect_uri:$("driveRedirect").value.trim()||"http://localhost",
+    folder_name:$("driveFolder").value.trim()||"ImageTrainingLab",
+    auto_sync:$("driveAutoSync").checked
+  });
+  $("driveClientSecret").value="";
+  $("driveMsg").textContent=res?"Client ID saved securely. Click Open Google Sign-In.":notice;
+};
+$("startDriveAuth").onclick=async()=>{
+  const res=await api("/api/gdrive/auth-url",{}).catch(e=>{notice=e.message;return null});
+  if(!res){$("driveMsg").textContent=notice;return}
+  $("driveAuthUrlDisplay").textContent=res.url;
+  $("driveAuthBox").hidden=false;
+  $("driveMsg").textContent="Opened Google Sign-In. Paste the redirected URL or code below after approving.";
+  window.open(res.url,"_blank","noopener,noreferrer");
+};
+$("completeDriveAuth").onclick=async()=>{
+  const parsed=parseCode($("driveAuthCode").value);
+  if(!parsed.code){$("driveMsg").textContent="Paste a valid authorization code or redirect URL.";return}
+  const res=await action("gdrive/exchange",{code:parsed.code,state:parsed.state});
+  if(res?.connected){$("driveAuthCode").value="";$("driveAuthBox").hidden=true;$("driveMsg").textContent="Connected to Google Drive ("+(res.email||"verified")+")."}
+  else $("driveMsg").textContent=notice;
+};
+$("disconnectDrive").onclick=async()=>{
+  await action("gdrive/disconnect",{});$("driveMsg").textContent="Google Drive disconnected. Preserved Drive versions remain safe.";
+};
+async function triggerSync(){
+  $("driveMsg").textContent="Uploading latest version to Google Drive…";
+  const res=await action("gdrive/sync",{});
+  $("driveMsg").textContent=res?"Uploaded "+res.label+" (step "+fmt(res.step)+") to Google Drive.":notice;
+}
+async function triggerRestore(){
+  $("driveMsg").textContent="Finding highest valid version on Google Drive…";
+  const res=await action("gdrive/restore",{});
+  $("driveMsg").textContent=res?.restored?"Restored "+res.restored.name+" (step "+fmt(res.restored.step)+").":(res?"No Drive versions found yet.":notice);
+}
+$("driveSyncBtn").onclick=$("driveSyncTop").onclick=triggerSync;
+$("driveRestoreBtn").onclick=$("driveRestoreTop").onclick=triggerRestore;
+
+// Test Model display (native pixel size default + fit/upscale toggle)
+function updateCanvasDisplay(){
+  const c=$("out");
+  c.classList.toggle("fit",fitPanel);
+  $("nativeSize").textContent=fitPanel?"Fit panel (upscaled)":"Native pixel size";
+  $("nativeSize").setAttribute("aria-pressed",String(!fitPanel));
+  $("displayNote").textContent=fitPanel
+    ?"Upscaled to fit panel for inspection. Download saves exact native "+c.width+" × "+c.height+" px."
+    :"Shown at exact native "+c.width+" × "+c.height+" px resolution without upscaling.";
+}
+$("nativeSize").onclick=()=>{fitPanel=!fitPanel;updateCanvasDisplay()};
 $("gen").onclick=async()=>{
   const prompt=$("prompt").value.trim();
   if(!prompt){$("msg").textContent="Type a prompt first.";return}
-  generating=true;render();$("msg").textContent="Generating…";
+  generating=true;render();$("msg").textContent="Generating fixed-size image…";
   try{
-    const d=await api("/api/generate",{prompt,steps:+$("steps").value,cfg:+$("cfg").value,seed:+$("seed").value});
+    const d=await api("/api/generate",{
+      prompt,steps:Math.max(1,+$("steps").value||16),cfg:+$("cfg").value,
+      seed:+$("seed").value,sampler:$("sampler").value,
+      rescale_cfg:+$("rescaleCfg").value,preview_decoder:$("decoder").value,
+      autoguidance_weight:+$("agWeight").value||0,best_of:+$("bestOf").value||1
+    });
     const c=$("out"),img=new Image();img.src=d.image;await img.decode();
     c.width=img.naturalWidth;c.height=img.naturalHeight;c.getContext("2d").drawImage(img,0,0);
-    $("save").disabled=false;$("msg").textContent="Generated "+c.width+" × "+c.height+" px.";
+    updateCanvasDisplay();
+    $("save").disabled=false;$("msg").textContent="Generated "+c.width+" × "+c.height+" px (fixed size).";
   }catch(e){$("msg").textContent=e.message}
   finally{generating=false;render()}
 };
@@ -691,12 +1121,13 @@ function show(p){
   document.querySelectorAll("section").forEach(e=>e.classList.toggle("on",e.id===p));
   document.querySelectorAll("nav button").forEach(e=>e.classList.toggle("on",e.dataset.p===p));
   if(p==="train"){chartsDirty=true;render()}
-  if((p==="data"&&!initial)||p==="models")void poll();
+  if((p==="data"&&!initial)||p==="models"||p==="projects")void poll();
 }
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>show(b.dataset.p));
 addEventListener("resize",()=>{chartsDirty=true;render()});
-
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)void poll()});
+if(location.hash==="#projects")show("projects");
+updateCanvasDisplay();
 poll();
 </script>
 </body>

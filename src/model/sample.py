@@ -1,5 +1,5 @@
-"""Deterministic Euler / Heun samplers (t=1 noise -> t=0 data) with limited-interval CFG,
-autoguidance, optional best-of-N SigLIP selection, and FP32 VAE decoding."""
+"""Deterministic Euler / Heun / AB2 samplers (t=1 noise -> t=0 data) with K1 single-pass
+CFG bypass, Rescale-CFG, limited-interval CFG, autoguidance, best-of-N, and TAESD/SD-VAE decode."""
 import base64
 import io
 
@@ -26,17 +26,29 @@ def _pad_pair(
     return torch.cat([hidden_empty, hidden_text], dim=0), torch.cat([mask_empty, mask_text], dim=0)
 
 
+def _apply_rescale_cfg(v_cfg: Tensor, v_cond: Tensor, phi: float) -> Tensor:
+    if phi <= 0.0:
+        return v_cfg
+    std_cfg = v_cfg.flatten(1).std(dim=1, keepdim=True).view(-1, 1, 1, 1).clamp_min(1e-6)
+    std_cond = v_cond.flatten(1).std(dim=1, keepdim=True).view(-1, 1, 1, 1)
+    v_scaled = v_cfg * (std_cond / std_cfg)
+    return phi * v_scaled + (1.0 - phi) * v_cfg
+
+
 def _predict_velocity(
     net,
     x: Tensor,
     t_val: float,
     hidden: Tensor,
     mask: Tensor,
+    hidden_empty: Tensor,
+    mask_empty: Tensor,
     hidden_text: Tensor,
     mask_text: Tensor,
     *,
     guidance: float,
     guidance_interval: tuple[float, float],
+    rescale_cfg: float = 0.0,
     guide_net=None,
     autoguidance_weight: float = 0.0,
 ) -> Tensor:
@@ -45,16 +57,22 @@ def _predict_velocity(
         t = torch.full((batch,), t_val, device=x.device, dtype=torch.float32)
         v_final = net(x, t, hidden_text, mask_text).float()
         v_early = guide_net(x, t, hidden_text, mask_text).float()
-        return v_early + float(autoguidance_weight) * (v_final - v_early)
+        v_ag = v_early + float(autoguidance_weight) * (v_final - v_early)
+        return _apply_rescale_cfg(v_ag, v_final, float(rescale_cfg))
 
+    # K1 fix: single-pass bypass at guidance=1.0 (conditional-only) and guidance=0.0 (unconditional-only).
     lo, hi = float(guidance_interval[0]), float(guidance_interval[1])
+    if guidance == 0.0:
+        t = torch.full((batch,), t_val, device=x.device, dtype=torch.float32)
+        return net(x, t, hidden_empty, mask_empty).float()
     use_cfg = (guidance != 1.0) and (lo <= t_val <= hi)
     if not use_cfg:
         t = torch.full((batch,), t_val, device=x.device, dtype=torch.float32)
         return net(x, t, hidden_text, mask_text).float()
     t = torch.full((2 * batch,), t_val, device=x.device, dtype=torch.float32)
     v_empty, v_text = net(torch.cat([x, x], dim=0), t, hidden, mask).float().chunk(2, dim=0)
-    return v_empty + guidance * (v_text - v_empty)
+    v_cfg = v_empty + guidance * (v_text - v_empty)
+    return _apply_rescale_cfg(v_cfg, v_text, float(rescale_cfg))
 
 
 @torch.no_grad()
@@ -69,20 +87,21 @@ def euler_sample(
     guidance: float = 5.0,
     *,
     guidance_interval: tuple[float, float] = (0.0, 1.0),
+    rescale_cfg: float = 0.0,
     guide_net=None,
     autoguidance_weight: float = 0.0,
 ) -> Tensor:
     """Integrate dx/dt = v(x, t) from t=1 down to t=0 using Euler steps."""
-    if steps < 1:
-        raise ValueError("steps must be >= 1")
+    if type(steps) is not int or steps < 1:
+        raise ValueError("steps must be a positive integer >= 1")
     x = noise.float()
     dt = 1.0 / steps
     hidden, mask = _pad_pair(hidden_empty, mask_empty, hidden_text, mask_text)
     for i in range(steps):
         t_val = 1.0 - i * dt
         v = _predict_velocity(
-            net, x, t_val, hidden, mask, hidden_text, mask_text,
-            guidance=guidance, guidance_interval=guidance_interval,
+            net, x, t_val, hidden, mask, hidden_empty, mask_empty, hidden_text, mask_text,
+            guidance=guidance, guidance_interval=guidance_interval, rescale_cfg=rescale_cfg,
             guide_net=guide_net, autoguidance_weight=autoguidance_weight,
         )
         x = x - v * dt
@@ -103,12 +122,13 @@ def heun_sample(
     guidance: float = 5.0,
     *,
     guidance_interval: tuple[float, float] = (0.0, 1.0),
+    rescale_cfg: float = 0.0,
     guide_net=None,
     autoguidance_weight: float = 0.0,
 ) -> Tensor:
     """2nd-order Heun predictor-corrector sampler from t=1 (noise) to t=0 (data)."""
-    if steps < 1:
-        raise ValueError("steps must be >= 1")
+    if type(steps) is not int or steps < 1:
+        raise ValueError("steps must be a positive integer >= 1")
     x = noise.float()
     dt = 1.0 / steps
     hidden, mask = _pad_pair(hidden_empty, mask_empty, hidden_text, mask_text)
@@ -116,8 +136,8 @@ def heun_sample(
         t_val = 1.0 - i * dt
         t_next = max(0.0, t_val - dt)
         v1 = _predict_velocity(
-            net, x, t_val, hidden, mask, hidden_text, mask_text,
-            guidance=guidance, guidance_interval=guidance_interval,
+            net, x, t_val, hidden, mask, hidden_empty, mask_empty, hidden_text, mask_text,
+            guidance=guidance, guidance_interval=guidance_interval, rescale_cfg=rescale_cfg,
             guide_net=guide_net, autoguidance_weight=autoguidance_weight,
         )
         x_pred = x - v1 * dt
@@ -125,11 +145,51 @@ def heun_sample(
             x = x_pred
         else:
             v2 = _predict_velocity(
-                net, x_pred, t_next, hidden, mask, hidden_text, mask_text,
-                guidance=guidance, guidance_interval=guidance_interval,
+                net, x_pred, t_next, hidden, mask, hidden_empty, mask_empty, hidden_text, mask_text,
+                guidance=guidance, guidance_interval=guidance_interval, rescale_cfg=rescale_cfg,
                 guide_net=guide_net, autoguidance_weight=autoguidance_weight,
             )
             x = x - 0.5 * (v1 + v2) * dt
+    if not torch.isfinite(x).all():
+        raise ValueError("Non-finite sample encountered. Lower guidance or check checkpoint health.")
+    return x
+
+
+@torch.no_grad()
+def ab2_sample(
+    net,
+    noise: Tensor,
+    hidden_empty: Tensor,
+    mask_empty: Tensor,
+    hidden_text: Tensor,
+    mask_text: Tensor,
+    steps: int = 16,
+    guidance: float = 4.0,
+    *,
+    guidance_interval: tuple[float, float] = (0.0, 1.0),
+    rescale_cfg: float = 0.0,
+    guide_net=None,
+    autoguidance_weight: float = 0.0,
+) -> Tensor:
+    """Adams-Bashforth 2nd-order multistep ODE solver (1 NFE/step; Euler startup)."""
+    if type(steps) is not int or steps < 1:
+        raise ValueError("steps must be a positive integer >= 1")
+    x = noise.float()
+    dt = 1.0 / steps
+    hidden, mask = _pad_pair(hidden_empty, mask_empty, hidden_text, mask_text)
+    v_prev: Tensor | None = None
+    for i in range(steps):
+        t_val = 1.0 - i * dt
+        v_cur = _predict_velocity(
+            net, x, t_val, hidden, mask, hidden_empty, mask_empty, hidden_text, mask_text,
+            guidance=guidance, guidance_interval=guidance_interval, rescale_cfg=rescale_cfg,
+            guide_net=guide_net, autoguidance_weight=autoguidance_weight,
+        )
+        if v_prev is None:
+            x = x - v_cur * dt
+        else:
+            x = x - (1.5 * v_cur - 0.5 * v_prev) * dt
+        v_prev = v_cur
     if not torch.isfinite(x).all():
         raise ValueError("Non-finite sample encountered. Lower guidance or check checkpoint health.")
     return x
@@ -148,10 +208,16 @@ def sample_latents(
     guidance: float = 5.0,
     sampler: str = "euler",
     guidance_interval: tuple[float, float] = (0.0, 1.0),
+    rescale_cfg: float = 0.0,
     guide_net=None,
     autoguidance_weight: float = 0.0,
 ) -> Tensor:
-    fn = heun_sample if sampler == "heun" else euler_sample
+    if sampler == "heun":
+        fn = heun_sample
+    elif sampler == "ab2":
+        fn = ab2_sample
+    else:
+        fn = euler_sample
     return fn(
         net,
         noise,
@@ -162,6 +228,7 @@ def sample_latents(
         steps=steps,
         guidance=guidance,
         guidance_interval=guidance_interval,
+        rescale_cfg=rescale_cfg,
         guide_net=guide_net,
         autoguidance_weight=autoguidance_weight,
     )
@@ -169,9 +236,12 @@ def sample_latents(
 
 @torch.no_grad()
 def decode_latents(vae, latents: Tensor) -> list[Image.Image]:
-    """Divide by VAE scaling_factor, decode to RGB images in [0, 255]."""
-    scale = float(vae.config.scaling_factor)
-    z = latents / scale
+    """Decode scaled latents with SD-VAE (divides by scaling_factor) or TAESD (direct)."""
+    if getattr(vae, "is_taesd", False):
+        z = latents
+    else:
+        scale = float(vae.config.scaling_factor)
+        z = latents / scale
     raw = vae.decode(z)
     sample = raw.sample if hasattr(raw, "sample") else raw
     if not torch.isfinite(sample).all():
@@ -193,6 +263,7 @@ def generate_images(
     guidance: float = 5.0,
     sampler: str | None = None,
     guidance_interval: tuple[float, float] | None = None,
+    rescale_cfg: float | None = None,
     guide_net=None,
     autoguidance_weight: float | None = None,
     best_of: int = 1,
@@ -203,6 +274,7 @@ def generate_images(
     s_cfg = c.get("sample", {})
     use_sampler = sampler or s_cfg.get("sampler", "euler")
     iv = guidance_interval if guidance_interval is not None else tuple(s_cfg.get("guidance_interval", (0.0, 1.0)))
+    r_cfg = float(s_cfg.get("rescale_cfg", 0.0) if rescale_cfg is None else rescale_cfg)
     ag_w = float(s_cfg.get("autoguidance_weight", 0.0) if autoguidance_weight is None else autoguidance_weight)
     batch = len(prompts)
     size = int(c["model"]["latent"])
@@ -231,7 +303,8 @@ def generate_images(
             z = sample_latents(
                 net, noise, h_empty, m_empty, h_text, m_text,
                 steps=steps, guidance=guidance, sampler=use_sampler,
-                guidance_interval=iv, guide_net=guide_net, autoguidance_weight=ag_w,
+                guidance_interval=iv, rescale_cfg=r_cfg,
+                guide_net=guide_net, autoguidance_weight=ag_w,
             )
         candidates.append(decode_latents(vae, z))
 

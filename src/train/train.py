@@ -32,7 +32,7 @@ from src.train.optim import CPUAdamW, CombinedOptimizer, EMAUpdater, build_optim
 
 
 def lr_at_step(t: dict, step: int, lr_factor: float = 1.0, *, total_override: int | None = None, no_decay: bool = False) -> float:
-    """Linear warmup -> hold -> cosine decay to final_lr (or hold flat when cycles='max')."""
+    """Linear warmup -> hold/WSD stable -> cosine decay to final_lr (or hold flat when cycles='max')."""
     total = max(1, int(total_override if total_override is not None else t["total_steps"]))
     warmup = min(int(t["warmup_steps"]), max(1, total // 2))
     peak = float(t["lr"]) * lr_factor
@@ -41,7 +41,13 @@ def lr_at_step(t: dict, step: int, lr_factor: float = 1.0, *, total_override: in
         return peak * step / max(1, warmup)
     if no_decay:
         return peak
-    decay_start = warmup if t.get("lr_schedule") == "cosine" else int(total * 0.8)
+    sched = str(t.get("lr_schedule", "hold_cosine")).lower()
+    if sched == "cosine":
+        decay_start = warmup
+    elif sched == "wsd":
+        decay_start = max(warmup, int(total * 0.70))
+    else:
+        decay_start = max(warmup, int(total * 0.80))
     if step < decay_start:
         return peak
     frac = (step - decay_start) / max(1, total - decay_start)
@@ -86,6 +92,7 @@ class _StepShardDataset(Dataset):
         self.flips = bool(c["data"]["flips"])
         self.drop_prob = float(c["train"]["caption_dropout"])
         self.short_prob = float(c["train"]["short_caption_ratio"])
+        self.med_prob = float(c["train"].get("medium_caption_ratio", 0.0))
         self.rank = rank
         self.world = world
         self.start_pos = int(start_pos)
@@ -142,7 +149,14 @@ class _StepShardDataset(Dataset):
         repa_on = self.repa and store.has_dino(shard)
         # Keep latents unflipped whenever aligning against unflipped cached DINOv2 patch tokens.
         do_flip = (not repa_on) and self.flips and flip_ok and u_flip < 0.5 and store.has_flips(shard)
-        rec = store.get_item(shard, row, use_short=(u_short < self.short_prob), flipped=do_flip, with_dino=repa_on)
+        # 3-tier caption sampling: short_prob -> "short", next med_prob -> "medium", remainder -> "long".
+        if u_short < self.short_prob:
+            tier = "short"
+        elif u_short < self.short_prob + self.med_prob and store.has_medium(shard):
+            tier = "medium"
+        else:
+            tier = "long"
+        rec = store.get_item(shard, row, caption_tier=tier, flipped=do_flip, with_dino=repa_on)
         emb = store.empty_emb if u_drop < self.drop_prob else rec["emb"]
         out = {"mean": rec["mean"], "logvar": rec["logvar"], "emb": emb}
         if "dino_patch" in rec:
@@ -431,7 +445,8 @@ def train_loop(
     if amp:
         torch.set_float32_matmul_precision("high")
         torch.backends.cudnn.benchmark = True
-        torch.backends.cuda.enable_flash_sdp(False)
+        cap = torch.cuda.get_device_capability(dev)
+        torch.backends.cuda.enable_flash_sdp(cap[0] >= 8)
 
     oom_batch_file = train_dir / "oom_batch.json"
     if main:
@@ -510,7 +525,9 @@ def train_loop(
     def topology():
         fields = (
             "seed", "lr", "lr_schedule", "final_lr", "warmup_steps", "weight_decay", "grad_clip",
-            "caption_dropout", "short_caption_ratio", "ema_decay", "ema_decay_fast", "ema_cpu",
+            "loss_type", "min_snr_gamma", "time_shift",
+            "caption_dropout", "short_caption_ratio", "medium_caption_ratio",
+            "ema_decay", "ema_decay_fast", "ema_update_every", "ema_cpu",
             "optimizer", "optimizer_cpu", "muon_lr", "muon_momentum",
             "direction_loss_weight", "repa_weight", "repa_off_after", "autoguidance_frac", "dual_ema",
         )
@@ -727,10 +744,14 @@ def train_loop(
                     for g in optimizer.muon.param_groups:
                         g["lr"] = muon_lr
                 else:
-                    optimizer.param_groups[0]["lr"] = lr
+                    for g in optimizer.param_groups:
+                        g["lr"] = lr
                 loss_acc = torch.zeros((), device=dev, dtype=torch.float32)
                 oom_hit = False
                 use_repa_step = (repa_weight > 0.0) and (max_cycles_mode or (step + 1) <= float(t.get("repa_off_after", 0.8)) * total_steps)
+                loss_type = str(t.get("loss_type", "mse"))
+                min_snr_g = float(t.get("min_snr_gamma", 0.0))
+                t_shift = float(t.get("time_shift", 0.0))
 
                 if not replay_final:
                     attempts += 1
@@ -754,6 +775,9 @@ def train_loop(
                                 loss, _parts = flow_losses(
                                     wrapped, latents, hidden, mask,
                                     dino_feats=dino_feats, rng=gen,
+                                    loss_type=loss_type,
+                                    min_snr_gamma=min_snr_g,
+                                    time_shift=t_shift,
                                     direction_weight=dir_weight,
                                     repa_weight=repa_weight,
                                     use_repa=use_repa_step,
@@ -936,11 +960,14 @@ def train_loop(
                     trained_images += effective
                     cycle = trained_images // rows_per_cycle
                 if not replay_final and main and ema is not None:
-                    decay = min(float(t["ema_decay"]), (1.0 + step) / (10.0 + step))
-                    ema_updater(decay, pool=ema_pool)
-                    if ema_fast_updater is not None:
-                        decay_f = min(float(t.get("ema_decay_fast", 0.999)), (1.0 + step) / (10.0 + step))
-                        ema_fast_updater(decay_f, pool=ema_pool)
+                    ema_k = max(1, int(t.get("ema_update_every", 1)))
+                    if ema_k == 1 or step % ema_k == 0 or (not max_cycles_mode and step >= total_steps):
+                        eff_k = 1 if ema_k == 1 else (step % ema_k or ema_k)
+                        decay = min(float(t["ema_decay"]), (1.0 + step) / (10.0 + step)) ** eff_k
+                        ema_updater(decay, pool=ema_pool)
+                        if ema_fast_updater is not None:
+                            decay_f = min(float(t.get("ema_decay_fast", 0.999)), (1.0 + step) / (10.0 + step)) ** eff_k
+                            ema_fast_updater(decay_f, pool=ema_pool)
 
                 # Save early autoguidance checkpoint once at ~1/8 of training.
                 ag_target = max(1, int(total_steps * float(t.get("autoguidance_frac", 0.125))))
@@ -1152,6 +1179,7 @@ def train_loop(
                         imgs = evaluator.samples(
                             selected_ema, prompts, int(c["score"]["seed"]),
                             int(c["sample"]["steps"] if do_score else (t.get("preview_steps") or c["sample"]["steps"])), float(c["sample"]["guidance"]),
+                            use_preview_decoder=(do_preview and not do_score),
                         )
                     finally:
                         if moved_ema:

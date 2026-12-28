@@ -11,6 +11,7 @@ from PIL import Image
 
 from src.config import read_json, write_json
 from src.data.shards import ShardStore
+from src.metrics import compute_cqi, compute_latent_cqi
 from src.model.dino import RealDINOv2, TinyDINOv2, laplacian_variance
 from src.model.flow import flow_loss
 from src.model.sample import decode_latents, generate_images, image_to_data_url, sample_latents
@@ -160,15 +161,26 @@ class Evaluator:
         *,
         sampler: str | None = None,
         guidance_interval: tuple[float, float] | None = None,
+        rescale_cfg: float | None = None,
         guide_net=None,
         autoguidance_weight: float | None = None,
         best_of: int = 1,
+        use_preview_decoder: bool = False,
     ) -> list[Image.Image]:
         was_training = net.training
         net.eval()
+        taesd = None
+        active_vae = self.vae
         try:
             _move_to(self.text_enc, self.device)
-            _move_to(self.vae, self.device)
+            if use_preview_decoder and not self.c.get("tiny") and str(self.c.get("sample", {}).get("preview_decoder", "sd")) == "taesd":
+                try:
+                    from src.data.worker import RealTAESD
+                    taesd = RealTAESD(self.c, self.device)
+                    active_vae = taesd
+                except Exception:
+                    active_vae = self.vae
+            _move_to(active_vae, self.device)
             rank_fn = None
             if int(best_of) > 1:
                 rank_fn = lambda ps, imgs: self.siglip_logits(ps, imgs).diagonal().tolist()
@@ -176,16 +188,20 @@ class Evaluator:
             batch = _sample_batch(self.c, 8)
             for start in range(0, len(prompts), batch):
                 images.extend(generate_images(
-                    self.c, net, self.text_enc, self.vae, prompts[start:start+batch],
+                    self.c, net, self.text_enc, active_vae, prompts[start:start+batch],
                     seed=seed+start, steps=steps, guidance=guidance,
-                    sampler=sampler, guidance_interval=guidance_interval,
+                    sampler=sampler, guidance_interval=guidance_interval, rescale_cfg=rescale_cfg,
                     guide_net=guide_net, autoguidance_weight=autoguidance_weight,
                     best_of=best_of, rank_fn=rank_fn, device=self.device,
                 ))
             return images
         finally:
             _move_cpu(self.text_enc)
-            _move_cpu(self.vae)
+            if taesd is not None:
+                _move_cpu(taesd)
+                del taesd
+            else:
+                _move_cpu(self.vae)
             if was_training:
                 net.train()
             _maybe_empty_cache(self.device)
@@ -220,6 +236,7 @@ class Evaluator:
                 guidance=guidance,
                 sampler=s_cfg.get("sampler", "euler"),
                 guidance_interval=tuple(s_cfg.get("guidance_interval", (0.0, 1.0))),
+                rescale_cfg=float(s_cfg.get("rescale_cfg", 0.0)),
             )
         return decode_latents(vae, z)
 
@@ -345,6 +362,8 @@ class Evaluator:
             "sharpness_pct": None,
             "gen_sharpness": None,
             "vae_real_sharpness": None,
+            "cqi": None,
+            "l_cqi": None,
             "copy_check": None,
             "best_of_disabled": True,
         }
@@ -378,6 +397,7 @@ class Evaluator:
                 vae_real_sharp.extend(laplacian_variance(im) for im in decode_latents(self.vae,z_real))
 
             # Generate 1 image per held-out prompt (best_of=1 strictly forced!).
+            rescale_val = float(self.c.get("sample", {}).get("rescale_cfg", 0.0))
             for start in range(0, len(prompts), sample_batch):
                 if progress:
                     progress(len(items)+start,2*len(items))
@@ -385,9 +405,28 @@ class Evaluator:
                 imgs = generate_images(
                     self.c, net, self.text_enc, self.vae, chunk_p,
                     seed=seed + start, steps=steps, guidance=guidance,
+                    rescale_cfg=rescale_val,
                     best_of=1, device=self.device,
                 )
                 gen_imgs.extend(imgs)
+            # Compute Latent CQI (L-CQI) by re-encoding generated images against validation latents.
+            lcqi_vals: list[float] = []
+            for idx in range(0, len(items), decode_batch):
+                chunk_items = items[idx : idx + decode_batch]
+                chunk_gen = gen_imgs[idx : idx + decode_batch]
+                try:
+                    ref_z = torch.stack([
+                        store.get_item(it["shard"], it["row"], use_short=False, flipped=False)["mean"]
+                        for it in chunk_items
+                    ]).to(self.device, dtype=torch.float32) * self.scaling_factor
+                    arr = np.stack([np.asarray(im.convert("RGB"), dtype=np.float32) / 127.5 - 1.0 for im in chunk_gen])
+                    x_gen = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
+                    gm, _ = self.vae.encode(x_gen)
+                    gen_z = gm.to(self.device, dtype=torch.float32) * self.scaling_factor
+                    for gz, rz in zip(gen_z, ref_z):
+                        lcqi_vals.append(compute_latent_cqi(gz, rz))
+                except Exception:
+                    break
         finally:
             _move_cpu(self.text_enc)
             _move_cpu(self.vae)
@@ -402,6 +441,11 @@ class Evaluator:
         out["gen_sharpness"] = round(med_gen, 2)
         out["vae_real_sharpness"] = round(med_real, 2)
         out["sharpness_pct"] = round(100.0 * med_gen / max(med_real, 1e-6), 2)
+        cqi_vals = [compute_cqi(g_im, r_im) for g_im, r_im in zip(gen_imgs, real_imgs)]
+        if cqi_vals:
+            out["cqi"] = round(sum(cqi_vals) / len(cqi_vals), 2)
+        if lcqi_vals:
+            out["l_cqi"] = round(sum(lcqi_vals) / len(lcqi_vals), 2)
 
         def _topk_pct(mat: torch.Tensor) -> tuple[float, float]:
             n = mat.shape[0]
@@ -686,9 +730,11 @@ class Evaluator:
                     float(body.get("cfg", s_cfg["guidance"])),
                     sampler=body.get("sampler") or s_cfg.get("sampler", "euler"),
                     guidance_interval=tuple(body.get("guidance_interval") or s_cfg.get("guidance_interval", (0.0, 1.0))),
+                    rescale_cfg=body.get("rescale_cfg"),
                     guide_net=guide_net,
                     autoguidance_weight=ag_w,
                     best_of=int(body.get("best_of", s_cfg.get("best_of", 1))),
+                    use_preview_decoder=(body.get("preview_decoder") == "taesd"),
                 )
                 if req_file.exists():
                     write_json(reply_file, {"image": image_to_data_url(imgs[0])})

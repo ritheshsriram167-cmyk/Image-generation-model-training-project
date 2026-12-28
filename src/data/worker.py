@@ -40,6 +40,57 @@ def short_caption(text: str) -> str:
     return first or text.strip()
 
 
+_CLAUSE_STOP = re.compile(
+    r",|\b(?:on|in|at|with|by|near|under|over|behind|beside|against|across|between|through|from|during|"
+    r"parked|sitting|standing|walking|running|driving|flying|lying|wearing|holding|surrounded|featuring|"
+    r"looking|facing|placed|resting|next|which|that|who|where)\b",
+    re.I,
+)
+
+
+def extract_short_label(text: str) -> str:
+    """Derive concise subject label (e.g. 'red sports car') from a caption."""
+    base = short_caption(normalize_caption(text)).rstrip(".!?,;:")
+    lead = re.sub(
+        r"^(?:a|an|the|close[- ]up(?:\s+shot)?\s+of|wide(?:\s+shot)?\s+of|view\s+of|shot\s+of|scene\s+of)\s+",
+        "",
+        base,
+        flags=re.I,
+    )
+    head = _CLAUSE_STOP.split(lead, maxsplit=1)[0].strip()
+    words = [w.strip(".,;:!?'\"") for w in head.split() if w.strip(".,;:!?'\"")]
+    while words and words[0].lower() in ("a", "an", "the"):
+        words.pop(0)
+    if not words:
+        words = [w.strip(".,;:!?'\"") for w in base.split() if w.lower() not in ("a", "an", "the")][:3]
+    return " ".join(words[:4]) or base
+
+
+def medium_caption(long_text: str, native_medium: str | None = None) -> str:
+    """Concise subject + background/context caption (between short label and full description)."""
+    if native_medium:
+        cand = normalize_caption(native_medium)
+        if caption_ok(cand):
+            return cand
+    norm = normalize_caption(long_text)
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", norm) if s.strip()]
+    if not sents:
+        return norm
+    med = sents[0]
+    if len(med.split()) < 8 and len(sents) > 1:
+        med = f"{sents[0]} {sents[1]}"
+    words = med.split()
+    return " ".join(words[:28]).rstrip(",;:") if len(words) > 28 else med
+
+
+def build_caption_tiers(long_raw: str, native_medium: str | None = None) -> tuple[str, str, str]:
+    """Return normalized (short, medium, long) caption triple for a single image."""
+    long_cap = normalize_caption(long_raw)
+    med_cap = medium_caption(long_cap, native_medium=native_medium)
+    short_cap = extract_short_label(med_cap)
+    return short_cap, med_cap, long_cap
+
+
 def caption_ok(text: str) -> bool:
     words = re.findall(r"\w+", text.lower())
     if len(words) < 3 or len(set(words)) < 3 or "\ufffd" in text:
@@ -311,6 +362,33 @@ class RealVAE:
             return self.vae.decode(z.to(self.device, dtype=torch.float32)).sample
 
 
+class RealTAESD:
+    """Optional fast preview decoder (madebyollin/taesd); never used for reference KID/eval."""
+
+    is_taesd = True
+
+    def __init__(self, c: dict, device: torch.device):
+        from diffusers import AutoencoderTiny
+        name = c.get("sample", {}).get("taesd_model", "madebyollin/taesd")
+        self.device = device
+        self.taesd = AutoencoderTiny.from_pretrained(name).eval().requires_grad_(False).to(device)
+        self.config = type("Cfg", (), {"scaling_factor": 1.0})()
+
+    def to_device(self, device: torch.device) -> None:
+        self.device = device
+        self.taesd.to(device)
+
+    def to_cpu(self) -> None:
+        self.taesd.cpu()
+        self.device = torch.device("cpu")
+
+    @torch.inference_mode()
+    def decode(self, z: torch.Tensor) -> torch.Tensor:
+        # TAESD expects scaled latents directly (per 04_chatgpt-research paired decoder audit).
+        with torch.autocast("cuda", enabled=False):
+            return self.taesd.decode(z.to(self.device, dtype=torch.float32)).sample
+
+
 def _shrink_batch(size: int) -> int:
     return max(1, int(size * 0.75)) if size > 1 else 1
 
@@ -454,7 +532,8 @@ def process_unit(
     kept_fmeans, kept_flogvars = [], []
     kept_dino_patch, kept_dino_cls = [], []
     kept_flip_ok = []
-    det_seqs, short_seqs = [], []
+    three_tier = bool(c["caption"].get("three_tier", True))
+    det_seqs, med_seqs, short_seqs = [], [], []
     min_sharp = float(c["data"].get("min_sharpness", 0.0))
     kept_png_jobs: list[tuple[str, np.ndarray]] = []
     meta_rows = []
@@ -544,9 +623,24 @@ def process_unit(
                     )
                     captioner.batch_size = cap_bs
 
+                native_meds: list[str | None] = [None] * len(good)
+                if three_tier and bool(c["caption"].get("dual_florence_pass", False)) and hasattr(captioner, "task"):
+                    orig_task = captioner.task
+                    try:
+                        captioner.task = "<CAPTION>"
+                        m_caps, _ = _run_adaptive(
+                            [g["cap_im"] for g in good],
+                            cap_bs,
+                            lambda imgs: captioner.caption_batch(imgs, num_beams=1),
+                            "Captioner-medium",
+                        )
+                        native_meds = list(m_caps)
+                    finally:
+                        captioner.task = orig_task
+
                 valid_entries = []
-                for entry, raw in zip(good, raw_caps, strict=True):
-                    norm = normalize_caption(raw)
+                for entry, raw, nat_m in zip(good, raw_caps, native_meds, strict=True):
+                    short_cap, med_cap, norm = build_caption_tiers(raw, native_medium=nat_m)
                     if not caption_ok(norm):
                         rejected_count += 1
                         meta_rows.append({
@@ -558,11 +652,11 @@ def process_unit(
                             "reason": "bad_caption",
                         })
                     else:
-                        valid_entries.append((entry, norm, short_caption(norm), flippable(norm)))
+                        valid_entries.append((entry, norm, med_cap, short_cap, flippable(norm)))
 
                 if valid_entries:
                     report("image_encoding",before,decoded=processed,captioned=processed)
-                    arr = np.stack([e["vae_arr"] for e, _, _, _ in valid_entries])
+                    arr = np.stack([e["vae_arr"] for e, _, _, _, _ in valid_entries])
                     x = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
                     if torch.cuda.is_available() and not c.get("tiny"):
                         x = x.pin_memory()
@@ -576,10 +670,10 @@ def process_unit(
                     means = [m.to(torch.float16) for m, _ in vae_out]
                     logvars = [lv.to(torch.float16) for _, lv in vae_out]
 
-                    # Encode flipped latents ONLY for flip_ok rows (aligned per index).
+                    # Encode flipped latents ONLY for flip_ok rows (aligned per index; pre-encoding RGB flip per K4!).
                     flip_map: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
                     if flips:
-                        flip_indices = [i for i, (_, _, _, f_ok) in enumerate(valid_entries) if f_ok]
+                        flip_indices = [i for i, (_, _, _, _, f_ok) in enumerate(valid_entries) if f_ok]
                         if flip_indices:
                             fx = x[flip_indices].flip(-1)
                             f_out, vae_bs = _run_adaptive(
@@ -593,8 +687,11 @@ def process_unit(
                                 fm, flv = f_out[local_k]
                                 flip_map[orig_k] = (fm.to(torch.float16), flv.to(torch.float16))
 
-                    # Adaptive length-sorted T5 encoding (both detailed and short together).
-                    all_texts = [norm for _, norm, _, _ in valid_entries] + [short for _, _, short, _ in valid_entries]
+                    # Adaptive length-sorted, deduplicated T5 encoding for all 3 label tiers (long + medium + short).
+                    long_texts = [norm for _, norm, _, _, _ in valid_entries]
+                    med_texts = [med for _, _, med, _, _ in valid_entries]
+                    short_texts = [short for _, _, _, short, _ in valid_entries]
+                    all_texts = long_texts + (med_texts if three_tier else []) + short_texts
                     t5_bs = getattr(text_enc, "safe_batch", max(16, cap_bs * 2))
                     report("text_encoding",before,decoded=processed,captioned=processed,latents=processed)
                     unique = list(dict.fromkeys(all_texts))
@@ -602,10 +699,10 @@ def process_unit(
                         unique.sort(key=len)
                     packed, text_enc.safe_batch = _run_adaptive(unique,t5_bs,text_enc.encode,"T5")
                     by_text = dict(zip(unique,packed,strict=True))
-                    enc_out = [by_text[text] for text in all_texts]
-                    half = len(valid_entries)
-                    det_embs = enc_out[:half]
-                    short_embs = enc_out[half:]
+                    n_val = len(valid_entries)
+                    det_embs = [by_text[t] for t in long_texts]
+                    med_embs = [by_text[t] for t in med_texts] if three_tier else det_embs
+                    short_embs = [by_text[t] for t in short_texts]
 
                     dino_patches = dino_clss = None
                     if dino is not None:
@@ -623,9 +720,9 @@ def process_unit(
                         dino_patches = [p.to(torch.float16).cpu() for p, _ in d_out]
                         dino_clss = [cls.to(torch.float16).cpu() for _, cls in d_out]
 
-                    for idx, (entry, norm, short, f_ok) in enumerate(valid_entries):
+                    for idx, (entry, norm, med, short, f_ok) in enumerate(valid_entries):
                         m, lv = means[idx], logvars[idx]
-                        de, se = det_embs[idx], short_embs[idx]
+                        de, me, se = det_embs[idx], med_embs[idx], short_embs[idx]
                         if not (torch.isfinite(m).all() and torch.isfinite(lv).all()):
                             rejected_count += 1
                             meta_rows.append({
@@ -635,8 +732,9 @@ def process_unit(
                             })
                             continue
                         de16 = de.to(torch.float16)
+                        me16 = me.to(torch.float16)
                         se16 = se.to(torch.float16)
-                        if not (torch.isfinite(de16).all() and torch.isfinite(se16).all()):
+                        if not (torch.isfinite(de16).all() and torch.isfinite(me16).all() and torch.isfinite(se16).all()):
                             rejected_count += 1
                             meta_rows.append({
                                 "id": entry["item"]["id"], "sha256": entry["item"]["sha256"],
@@ -670,6 +768,8 @@ def process_unit(
                             kept_dino_cls.append(dino_clss[idx])
                         kept_flip_ok.append(f_ok)
                         det_seqs.append(de16)
+                        if three_tier:
+                            med_seqs.append(me16)
                         short_seqs.append(se16)
                         img_id = entry["item"]["id"]
                         kept_png_jobs.append((img_id, entry["vae_arr"]))
@@ -682,6 +782,7 @@ def process_unit(
                             "thumb": entry["thumb"],
                             "sharpness": entry.get("sharpness", 0.0),
                             "caption": norm,
+                            "medium": med,
                             "short": short,
                             "flip_ok": f_ok,
                             "kept": True,
@@ -711,6 +812,10 @@ def process_unit(
             "short_emb": short_emb,
             "short_off": short_off,
         }
+        if three_tier and med_seqs:
+            med_emb, med_off = pack_embeddings(med_seqs)
+            tensors["med_emb"] = med_emb
+            tensors["med_off"] = med_off
         if flips and len(kept_fmeans) == len(kept_means):
             tensors["flip_mean"] = torch.stack(kept_fmeans, dim=0).contiguous()
             tensors["flip_logvar"] = torch.stack(kept_flogvars, dim=0).contiguous()

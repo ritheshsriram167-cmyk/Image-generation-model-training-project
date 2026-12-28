@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -19,8 +20,10 @@ import yaml
 
 from src.config import ROOT, TRAINING_SIZES, read_json, resolve_scratch, run_id, train_run_id, validate_config, write_json
 from src.control.backup import BackupManager, scrub
-from src.control.models import export_final, model_info, model_path
+from src.control.gdrive import GoogleDriveSync
+from src.control.models import export_final, list_exported_models, model_info, model_path
 from src.control.monitor import HardwareMonitor
+from src.control.projects import ALLOWED_IMAGE_SIZES, ProjectStore
 from src.control.state import StateStore
 from src.data.catalog import Catalog, allowed_roots, make_plan, resolve_scan_workers, validate_source
 from src.data.coordinator import coordinate
@@ -122,6 +125,10 @@ class Controller:
         self._generating = False
         self._data_backup: BackupManager | None = None
         self._train_backup: BackupManager | None = None
+        self.projects = ProjectStore(self.scratch)
+        self.gdrive = GoogleDriveSync(self.scratch)
+        self._drive_pool = ThreadPoolExecutor(1, thread_name_prefix="gdrive-sync")
+        self._drive_sync_lock = threading.Lock()
         self._presets: list[str] = list(c["data"].get("sources", []))
         self._added_file = self.scratch / "added.json"
         self._added: list[str] = read_json(self._added_file, [])
@@ -200,6 +207,17 @@ class Controller:
                 self._try_startup_restore()
             finally:
                 self._inventory_status = None
+        # Auto-recover highest valid model version from Google Drive when active project has no local checkpoints.
+        active_proj = self.projects.get_active()
+        if active_proj and not self.expired() and self.gdrive.is_connected():
+            proj_ckpts = self.projects.model_dir(active_proj["id"]) / "checkpoints"
+            if not list_checkpoints(self.projects.model_dir(active_proj["id"])) and not (proj_ckpts / "last.pt").is_file():
+                try:
+                    restored = self.restore_project_drive(active_proj["id"])
+                    if restored:
+                        self.log(f"Auto-recovered project {active_proj['name']} from Google Drive {restored.get('name')} (step {restored.get('step')}).")
+                except Exception as exc:
+                    self.log(f"Google Drive auto-recovery skipped: {scrub(str(exc))}")
         for field,kind in (("data_run_id","data"),("train_run_id","model")):
             key = self.state.get().get(field)
             if not self._kaggle and key and any((self.scratch/".backup_spool"/key).glob("job-*.json")):
@@ -375,6 +393,10 @@ class Controller:
             bk.close(wait=True)
             if bk._future is not None and not bk._future.done():
                 raise RuntimeError("Backup worker is still active. Retaining controller lease.")
+        try:
+            self._drive_pool.shutdown(wait=True, cancel_futures=False)
+        except TypeError:
+            self._drive_pool.shutdown(wait=True)
         if self._lease.is_locked:
             self._lease.release()
 
@@ -560,8 +582,145 @@ class Controller:
 
     def _train_dir(self, st: dict | None = None) -> Path | None:
         st = st or self.state.get()
+        pid = st.get("project_id")
+        if pid and self.projects.get_project(pid):
+            return self.projects.model_dir(pid)
+        active = self.projects.get_active()
+        if active and not st.get("train_run_id"):
+            return self.projects.model_dir(active["id"])
         tr = st.get("train_run_id")
         return (self.scratch / "runs" / tr) if tr else None
+
+    def create_project(self, name: str, *, image_size: int = 256, arch_preset: str = "t4_dit_v2", loss_type: str = "l3_dual_space") -> dict:
+        with self._lock:
+            self._claim()
+            if self.is_busy():
+                raise RuntimeError("Stop the active job before creating a new project.")
+            size = int(image_size)
+            if not self.c.get("tiny") and size not in ALLOWED_IMAGE_SIZES:
+                raise ValueError(f"Choose a fixed image size from {ALLOWED_IMAGE_SIZES}.")
+            if self.c.get("tiny"):
+                size = int(self.c["data"]["image_size"])
+            rec = self.projects.create_project(
+                name,
+                image_size=size,
+                arch_preset=arch_preset,
+                loss_type=loss_type,
+                model_config=dict(self.c["model"], latent=size // 8),
+                set_active=True,
+            )
+            cfg = self._size_config(size)
+            self.c.update(data=cfg["data"], model=cfg["model"], project_id=rec["id"])
+            self.c["train"]["loss_type"] = loss_type
+            self.state.update(project_id=rec["id"], image_size=size, train_run_id=f"project-{rec['id']}")
+            self.log(f"Created project '{rec['name']}' (fixed size {size}x{size}, persistent single model).")
+            return rec
+
+    def select_project(self, project_id: str) -> dict:
+        with self._lock:
+            self._claim()
+            if self.is_busy():
+                raise RuntimeError("Stop the active job before switching projects.")
+            rec = self.projects.select_project(project_id)
+            size = int(rec["image_size"])
+            if not self.c.get("tiny") and size in self._sizes:
+                cfg = self._size_config(size)
+                self.c.update(data=cfg["data"], model=cfg["model"])
+            self.c["project_id"] = rec["id"]
+            if rec.get("loss_type") in ("mse", "l3_dual_space", "l6_norm_adaptive"):
+                self.c["train"]["loss_type"] = rec["loss_type"]
+            self.state.update(project_id=rec["id"], image_size=size, train_run_id=f"project-{rec['id']}")
+            self.log(f"Switched to project '{rec['name']}' (fixed size {size}x{size}).")
+            return rec
+
+    def _sync_checkpoint_version(self, project_id: str | None, train_dir: Path, ckpt_path: Path, step: int, stats: dict | None = None) -> dict | None:
+        if not project_id or not ckpt_path.is_file():
+            return None
+        with self._drive_sync_lock:
+            entry = self.projects.register_version(project_id, ckpt_path, step=int(step), metrics=stats or {})
+            if self.gdrive.is_connected() and self.gdrive.load_config().get("auto_sync", True):
+                proj = self.projects.get_project(project_id)
+                try:
+                    uploaded = self.gdrive.upload_model_version(
+                        project_id,
+                        ckpt_path,
+                        version=int(entry["version"]),
+                        step=int(step),
+                        sha256=entry.get("sha256") or None,
+                        folder_id=(proj or {}).get("gdrive_folder_id"),
+                        manifest_entry={"metrics": entry.get("metrics", {})},
+                    )
+                    if uploaded.get("drive_file_id"):
+                        self.projects.mark_version_synced(project_id, int(entry["version"]), str(uploaded["drive_file_id"]))
+                        entry["drive_file_id"] = uploaded["drive_file_id"]
+                        self.log(f"Google Drive synced {entry['label']} (step {step:,}, append-only).")
+                except Exception as exc:
+                    self.log(f"Google Drive upload warning for {entry['label']}: {scrub(str(exc))}")
+            return entry
+
+    def sync_project_drive(self, project_id: str | None = None) -> dict:
+        proj = self.projects.get_project(project_id) if project_id else self.projects.get_active()
+        if not proj:
+            raise ValueError("Create or select a project first.")
+        if not self.gdrive.is_connected():
+            raise RuntimeError("Connect Google Drive first (Client ID sign-in).")
+        mdir = self.projects.model_dir(proj["id"])
+        ckpts = list_checkpoints(mdir)
+        ckpt = ckpts[0] if ckpts else (mdir / "checkpoints" / "last.pt")
+        if not ckpt.is_file():
+            raise FileNotFoundError("No local checkpoint exists yet for this project.")
+        stats = read_json(mdir / "stats.json", {}) or {}
+        step = int(stats.get("step", 0))
+        if step <= 0 and ckpt.stem.startswith("step-"):
+            try:
+                step = int(ckpt.stem.split("-", 1)[1])
+            except ValueError:
+                step = 0
+        entry = self.projects.register_version(proj["id"], ckpt, step=max(1, step), metrics=stats)
+        uploaded = self.gdrive.upload_model_version(
+            proj["id"],
+            ckpt,
+            version=int(entry["version"]),
+            step=max(1, step),
+            sha256=entry.get("sha256") or None,
+            folder_id=proj.get("gdrive_folder_id"),
+            manifest_entry={"metrics": entry.get("metrics", {})},
+        )
+        if uploaded.get("drive_file_id"):
+            self.projects.mark_version_synced(proj["id"], int(entry["version"]), str(uploaded["drive_file_id"]))
+            entry["drive_file_id"] = uploaded["drive_file_id"]
+        self.log(f"Synced project '{proj['name']}' {entry['label']} to Google Drive (append-only).")
+        return entry
+
+    def restore_project_drive(self, project_id: str | None = None) -> dict | None:
+        proj = self.projects.get_project(project_id) if project_id else self.projects.get_active()
+        if not proj:
+            raise ValueError("Create or select a project first.")
+        if not self.gdrive.is_connected():
+            raise RuntimeError("Connect Google Drive first.")
+        dest = self.projects.model_dir(proj["id"]) / "checkpoints"
+        restored = self.gdrive.restore_latest_version(proj["id"], dest, folder_id=proj.get("gdrive_folder_id"))
+        if not restored:
+            return None
+        local_pt = Path(restored["local_path"])
+        self.projects.register_version(
+            proj["id"],
+            local_pt,
+            step=int(restored["step"]),
+            drive_file_id=restored.get("drive_file_id"),
+            version_override=int(restored["version"]),
+        )
+        self.log(f"Restored newest valid Drive version {restored['name']} (step {restored['step']:,}) for '{proj['name']}'.")
+        return restored
+
+    def checkpoint_download(self, project_id: str, filename: str) -> Path:
+        if not filename or "\x00" in filename or "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".pt"):
+            raise ValueError("Invalid checkpoint filename.")
+        ckpt_root = (self.projects.model_dir(project_id) / "checkpoints").resolve()
+        path = (ckpt_root / filename).resolve()
+        if not path.is_relative_to(ckpt_root) or not path.is_file() or path.is_symlink():
+            raise FileNotFoundError("Checkpoint file not found.")
+        return path
 
     def _ensure_backup(self, key: str, *, kind: str = "data") -> BackupManager:
         attr = "_train_backup" if kind == "model" else "_data_backup"
@@ -1012,14 +1171,20 @@ class Controller:
         except BaseException as exc:
             bucket.append(exc)
 
-    def start_train(self,dataset_ids,*,force=False,_recover=False,selection=None,_verified_inventory=None,cycles=None,add_cycles=None,image_size=None):
+    def start_train(self,dataset_ids,*,force=False,_recover=False,selection=None,_verified_inventory=None,cycles=None,add_cycles=None,image_size=None,loss_type=None,lr_schedule=None,ema_update_every=None):
         with self._lock:
             self._claim()
             if self.is_busy():
                 raise RuntimeError("Another GPU job is already active.")
             st = self.state.get()
+            active_proj = self.projects.get_active()
             if image_size is not None and self._size_config(image_size)["data"]["image_size"] != self.c["data"]["image_size"]:
                 raise ValueError("Prepare the dataset at the selected resolution before training.")
+            if active_proj and int(active_proj["image_size"]) != int(self.c["data"]["image_size"]):
+                raise ValueError(
+                    f"Project '{active_proj['name']}' is locked to {active_proj['image_size']}x{active_proj['image_size']}. "
+                    f"Prepare the dataset at {active_proj['image_size']}x{active_proj['image_size']} or switch projects."
+                )
             allowed = ("training",) if _recover else ("ready","stopped","finished","failed")
             if st["stage"] not in allowed:
                 raise RuntimeError("Prepare the selected dataset before starting training.")
@@ -1051,10 +1216,44 @@ class Controller:
             binding = read_json(data/"binding.json",{})
             if run_id(self.c,ids,self.plan) != binding.get("id"):
                 raise RuntimeError("Dataset fingerprint changed. Prepare the new selection.")
-            tr = train_run_id(self.c,data.name)
-            if _recover and st.get("train_run_id") and tr != st["train_run_id"]:
-                raise RuntimeError("Recovery configuration changed")
-            train = self.scratch/"runs"/tr
+            if loss_type is not None:
+                if loss_type not in ("mse", "l3_dual_space", "l6_norm_adaptive"):
+                    raise ValueError("Unsupported loss_type.")
+                self.c["train"]["loss_type"] = loss_type
+            if lr_schedule is not None:
+                if lr_schedule not in ("wsd", "hold_cosine", "cosine"):
+                    raise ValueError("Unsupported lr_schedule.")
+                self.c["train"]["lr_schedule"] = lr_schedule
+            if ema_update_every is not None:
+                self.c["train"]["ema_update_every"] = max(1, int(ema_update_every))
+            if active_proj:
+                tr = f"project-{active_proj['id']}"
+                train = self.projects.model_dir(active_proj["id"])
+                self.c["project_id"] = active_proj["id"]
+                self.projects.update_project(
+                    active_proj["id"],
+                    last_dataset_ids=ids,
+                    last_subset_id=st.get("subset_id"),
+                    loss_type=str(self.c["train"].get("loss_type", "l3_dual_space")),
+                )
+                # Enforce single-model persistent memory: continue same checkpoint even if dataset manifest changed.
+                manifest_hash = read_json(data / "manifest.json", {}).get("manifest_hash", "")
+                existing_last = train / "checkpoints" / "last.pt"
+                if existing_last.is_file() and not force:
+                    try:
+                        import torch
+                        meta = torch.load(existing_last, weights_only=True, map_location="cpu", mmap=True)
+                        if meta.get("manifest_hash") and meta["manifest_hash"] != manifest_hash:
+                            force = True
+                            self.log(f"Continuing project '{active_proj['name']}' model weights on newly prepared dataset.")
+                        del meta
+                    except Exception:
+                        pass
+            else:
+                tr = train_run_id(self.c,data.name)
+                if _recover and st.get("train_run_id") and tr != st["train_run_id"]:
+                    raise RuntimeError("Recovery configuration changed")
+                train = self.scratch/"runs"/tr
             train.mkdir(parents=True,exist_ok=True)
             if add_cycles is not None:
                 prev_stats = read_json(train / "stats.json", {})
@@ -1078,7 +1277,8 @@ class Controller:
             if count > self.c["server"]["max_worker_restarts"]:
                 raise RuntimeError("Recovery budget exhausted")
             self._new_attempt()
-            self.state.update(stage="training",train_run_id=tr,error=None,stop_requested=False,
+            self.state.update(stage="training",train_run_id=tr,project_id=active_proj["id"] if active_proj else None,
+                              error=None,stop_requested=False,
                               force=force,restarts=count,train_when_ready=False,export_error=None,
                               completed_step=None,final_model_id=None)
             self._active_kind = "train"
@@ -1089,7 +1289,7 @@ class Controller:
                 self._active_kind = self._active_thread = None
                 self.state.update(stage="failed",error="Cannot start training thread")
                 raise
-            return {"ok":True,"train_run_id":tr}
+            return {"ok":True,"train_run_id":tr,"project_id":active_proj["id"] if active_proj else None}
 
     def _queue_model(self,backup,train,ckpt,final=False):
         if not backup.backend:
@@ -1115,13 +1315,21 @@ class Controller:
 
     def _run_attempt(self,data,train,force,backup):
         import torch
+        project_id = self.state.get().get("project_id")
         if self.c.get("tiny"):
             from src.train.train import train_loop
             cyc_mode = self.c["train"].get("cycles")
+            def _on_ckpt(ckpt_p, step_val):
+                self._queue_model(
+                    backup, train, ckpt_p,
+                    (cyc_mode is None and step_val == self.c["train"]["total_steps"])
+                    or self._stop_event.is_set() or self.expired(),
+                )
+                if project_id:
+                    stats_now = read_json(train / "stats.json", {}) or {}
+                    self._drive_pool.submit(self._sync_checkpoint_version, project_id, train, ckpt_p, int(step_val), stats_now)
             res = train_loop(self.c,data,train,force=force,session_deadline=self.budget["stop"],
-                             backup_cb=lambda p,s:self._queue_model(backup,train,p,
-                                     (cyc_mode is None and s==self.c["train"]["total_steps"])
-                                     or self._stop_event.is_set() or self.expired()),
+                             backup_cb=_on_ckpt,
                              is_pending_upload=backup.is_pending)
             return res
         world = torch.cuda.device_count()
@@ -1151,10 +1359,18 @@ class Controller:
                         if self.budget["end"] and time.monotonic()>=self.budget["end"]:
                             raise TimeoutError("Session deadline exceeded")
                         files = list_checkpoints(train)
-                        if (files and files[0]!=last and not self._stop_event.is_set()
-                                and files[0].stem != f"step-{self.c['train']['total_steps']:09d}"):
+                        if files and files[0] != last and not self._stop_event.is_set():
                             last = files[0]
-                            self._queue_model(backup,train,last)
+                            if files[0].stem != f"step-{self.c['train']['total_steps']:09d}":
+                                self._queue_model(backup, train, last)
+                            if project_id:
+                                step_num = 0
+                                try:
+                                    step_num = int(last.stem.split("-", 1)[1])
+                                except (ValueError, IndexError):
+                                    pass
+                                stats_now = read_json(train / "stats.json", {}) or {}
+                                self._drive_pool.submit(self._sync_checkpoint_version, project_id, train, last, step_num or int(stats_now.get("step", 0)), stats_now)
                 result = read_json(train/"exit_status.json",{})
                 cyc_mode = self.c["train"].get("cycles")
                 bad_total = (result.get("total") != self.c["train"]["total_steps"]) if cyc_mode is None else (result.get("total", 0) < 1)
@@ -1167,6 +1383,9 @@ class Controller:
                 if not ckpt.is_file():
                     raise RuntimeError("No final recovery point")
                 self._queue_model(backup,train,ckpt,True)
+                if project_id:
+                    stats_now = read_json(train / "stats.json", {}) or {}
+                    self._drive_pool.submit(self._sync_checkpoint_version, project_id, train, ckpt, int(result["step"]), stats_now)
                 return result
             finally:
                 _terminate_proc(proc)
@@ -1215,8 +1434,8 @@ class Controller:
                 raise
 
     def model_download(self, model_id):
-        saved = self.state.get().get("model_exports", {}).get(model_id)
-        if not saved or model_info(self.c, model_id) != saved:
+        info = model_info(self.c, model_id)
+        if not info:
             raise FileNotFoundError("Model unavailable")
         return model_path(self.c, model_id)
 
@@ -1301,7 +1520,7 @@ class Controller:
                 return True
             return False
 
-    def generate(self, prompt: str, steps: int, cfg: float, seed: int, request_id=None, *, sampler=None, guidance_interval=None, autoguidance_weight=None, best_of=1) -> str:
+    def generate(self, prompt: str, steps: int, cfg: float, seed: int, request_id=None, *, sampler=None, guidance_interval=None, rescale_cfg=None, autoguidance_weight=None, best_of=1, preview_decoder=None) -> str:
         if self._closing or self.expired() or (self._active_kind and self._stop_event.is_set()):
             raise RuntimeError("Not accepting generation during shutdown")
         st = self.state.get()
@@ -1328,6 +1547,8 @@ class Controller:
             try:
                 write_json(req_file,dict(prompt=prompt,steps=steps,cfg=cfg,seed=seed,attempt=attempt,
                                          sampler=sampler,guidance_interval=guidance_interval,
+                                         rescale_cfg=rescale_cfg,
+                                         preview_decoder=preview_decoder,
                                          autoguidance_weight=autoguidance_weight,
                                          best_of=int(best_of),expires=time.time()+timeout))
                 deadline = time.monotonic()+timeout
@@ -1356,7 +1577,7 @@ class Controller:
         net = guide_net = text_enc = vae = ev = None
         try:
             import torch
-            from src.data.worker import RealTextEncoder, RealVAE
+            from src.data.worker import RealTAESD, RealTextEncoder, RealVAE
             dev = torch.device("cuda", 0) if torch.cuda.is_available() and not self.c.get("tiny") else torch.device("cpu")
             m = self.c["model"]
             repa_flag = bool(m.get("repa") or float(self.c["train"].get("repa_weight", 0.0)) > 0.0)
@@ -1383,7 +1604,16 @@ class Controller:
                 load_checkpoint(self.c, train_dir, guide_net, guide_net, None, None, manifest["manifest_hash"], path=ag_pt)
                 guide_net.eval()
             text_enc = TinyTextEncoder(self.c, dev) if self.c.get("tiny") else RealTextEncoder(self.c, dev)
-            vae = TinyVAE(self.c, dev) if self.c.get("tiny") else RealVAE(self.c, dev)
+            if self.c.get("tiny"):
+                vae = TinyVAE(self.c, dev)
+            elif preview_decoder == "taesd":
+                try:
+                    vae = RealTAESD(self.c, dev)
+                except Exception:
+                    vae = RealVAE(self.c, dev)
+            else:
+                vae = RealVAE(self.c, dev)
+            r_cfg = float(self.c["sample"].get("rescale_cfg", 0.0) if rescale_cfg is None else rescale_cfg)
             if int(best_of) > 1:
                 # Generate candidates first, then free gen models before loading SigLIP so T4 VRAM stays safe.
                 cands = []
@@ -1392,6 +1622,7 @@ class Controller:
                         self.c, net, text_enc, vae, [prompt],
                         seed=seed + k * 9973, steps=steps, guidance=cfg,
                         sampler=sampler, guidance_interval=tuple(guidance_interval) if guidance_interval else None,
+                        rescale_cfg=r_cfg,
                         guide_net=guide_net, autoguidance_weight=ag_w, best_of=1, device=dev,
                     )[0])
                 del net, guide_net, text_enc, vae
@@ -1407,6 +1638,7 @@ class Controller:
                 self.c, net, text_enc, vae, [prompt],
                 seed=seed, steps=steps, guidance=cfg,
                 sampler=sampler, guidance_interval=tuple(guidance_interval) if guidance_interval else None,
+                rescale_cfg=r_cfg,
                 guide_net=guide_net, autoguidance_weight=ag_w, best_of=1, device=dev,
             )
             return image_to_data_url(imgs[0])
@@ -1661,18 +1893,27 @@ class Controller:
         with self._prompt_lock:
             pending = list(self._pending_requests.values())
         ips_val = stats.get("images_per_sec", 0.0)
-        models = []
+        models_by_id: dict[str, dict] = {row["id"]: row for row in list_exported_models(self.c)}
         for model_id, info in st.get("model_exports", {}).items():
             try:
                 path = model_path(self.c, model_id)
                 stat = path.stat()
                 if not path.is_symlink() and stat.st_size == info["size_bytes"] and stat.st_mtime == info["created"]:
-                    models.append(info)
+                    models_by_id[model_id] = info
             except (OSError, KeyError, ValueError):
                 continue
-        models.sort(key=lambda row: row["created"], reverse=True)
+        models = sorted(models_by_id.values(), key=lambda row: row.get("created", 0), reverse=True)
+        proj_listing = self.projects.list_projects()
+        active_proj = self.projects.get_active()
+        proj_versions = self.projects.list_versions(active_proj["id"]) if active_proj else []
+        drive_pub = self.gdrive.public_status()
+        drive_pub["version_count"] = len(proj_versions)
+        drive_pub["latest_version"] = proj_versions[0]["label"] if proj_versions else None
+        drive_pub["latest_step"] = proj_versions[0]["step"] if proj_versions else 0
         return {
             "run_id": st.get("train_run_id"), "data_run_id": st.get("data_run_id"),
+            "project": active_proj, "projects": proj_listing, "versions": proj_versions,
+            "gdrive": drive_pub,
             "kaggle": self._kaggle, "models": models, "export_error": st.get("export_error"),
             "completed_step": st.get("completed_step"), "final_model_id": st.get("final_model_id"),
             "attempt": self._attempt, "stop_requested": st.get("stop_requested",False),
@@ -1708,7 +1949,14 @@ class Controller:
             "default_cycles": self.c["train"].get("cycles"),
             "default_steps": int(self.c["sample"]["steps"]),
             "default_guidance": float(self.c["sample"]["guidance"]),
-            "default_sampler": self.c["sample"].get("sampler", "euler"),
+            "default_sampler": self.c["sample"].get("sampler", "ab2"),
+            "default_rescale_cfg": float(self.c["sample"].get("rescale_cfg", 0.0)),
+            "default_preview_decoder": str(self.c["sample"].get("preview_decoder", "sd")),
+            "default_loss_type": str(self.c["train"].get("loss_type", "l3_dual_space")),
+            "default_lr_schedule": str(self.c["train"].get("lr_schedule", "wsd")),
+            "default_ema_update_every": int(self.c["train"].get("ema_update_every", 1)),
+            "checkpoint_minutes": float(self.c["train"].get("checkpoint_minutes", 10)),
+            "three_tier_captions": bool(self.c["caption"].get("three_tier", True)),
             "loss": stats.get("loss"),
             "clip": stats.get("clip"),
             "val": stats.get("val"),

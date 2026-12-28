@@ -11,9 +11,9 @@ import torch
 from PIL import Image
 
 from src.config import ROOT, load_config, setup_runtime
-from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE
-from src.model.dit import DiT, count_parameters
-from src.model.flow import flow_loss
+from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, build_caption_tiers
+from src.model.dit import build_dit, count_parameters
+from src.model.flow import flow_losses
 from src.train.evaluate import Evaluator
 
 
@@ -42,10 +42,11 @@ def _ddp_smoke(world: int) -> None:
 
 
 def _batches(c, dev, m):
-    net = DiT(m["width"], m["depth"], m["heads"], m["patch"], m["text_dim"], m["latent"]).to(dev)
-    print(f"DiT parameters: {count_parameters(net):,}")
+    net = build_dit(m, repa=bool(m.get("repa") or float(c["train"].get("repa_weight", 0.0)) > 0.0)).to(dev)
+    print(f"T4-DiT-v2 parameters: {count_parameters(net):,}")
     opt = torch.optim.AdamW(net.parameters(), lr=1e-4, fused=True)
     seq_len = int(c["text"]["max_tokens"])
+    loss_type = str(c["train"].get("loss_type", "l3_dual_space"))
     feasible = []
     for bs in (32, 64, 96, 128, 192):
         try:
@@ -56,7 +57,7 @@ def _batches(c, dev, m):
             mask = torch.ones((bs, seq_len), device=dev, dtype=torch.bool)
             opt.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.float16):
-                loss = flow_loss(net, z, h, mask)
+                loss, _ = flow_losses(net, z, h, mask, loss_type=loss_type)
             loss.backward()
             norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, error_if_nonfinite=True)
             opt.step()
@@ -66,7 +67,7 @@ def _batches(c, dev, m):
             passed = peak <= total * 0.90 and torch.isfinite(loss).item()
             if passed:
                 feasible.append(bs)
-            print(f"  DiT batch={bs} (seq={seq_len}): {'PASS' if passed else 'REJECT'} (peak {peak:.2f} / {total:.1f} GiB, free {(1 - peak/total)*100:.1f}%)")
+            print(f"  DiT batch={bs} (seq={seq_len}, loss={loss_type}): {'PASS' if passed else 'REJECT'} (peak {peak:.2f} / {total:.1f} GiB, free {(1 - peak/total)*100:.1f}%)")
         except torch.cuda.OutOfMemoryError:
             print(f"  DiT batch={bs}: OOM")
             torch.cuda.empty_cache()
@@ -111,7 +112,8 @@ def main() -> None:
     sample_im = Image.new("RGB", (256, 256), (90, 140, 210))
     cap = RealCaptioner(c, dev)
     caps = cap.caption_batch([sample_im], num_beams=1)
-    print(f"  Captioner PASS: {caps[0][:80]!r}")
+    short_l, med_l, long_l = build_caption_tiers(caps[0])
+    print(f"  Captioner 3-tier PASS: short={short_l!r} | med={med_l[:50]!r} | long={long_l[:50]!r}")
     del cap
     torch.cuda.empty_cache()
 

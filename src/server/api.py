@@ -6,15 +6,36 @@ from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from safetensors import SafetensorError
 
 from src.config import ROOT, read_json, resolve_input_root
 from src.control.backup import scrub
 from src.control.controller import Controller
+from src.control.models import list_exported_models
 from src.data.catalog import discover_inputs
 from src.server.auth import SESSION_COOKIE, install_auth_middleware
+
+
+class CreateProjectBody(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    image_size: int = Field(default=256, gt=0, strict=True)
+    arch_preset: str = Field(default="t4_dit_v2", max_length=40)
+    loss_type: Literal["mse", "l3_dual_space", "l6_norm_adaptive"] = "l3_dual_space"
+
+
+class DriveConfigBody(BaseModel):
+    client_id: str = Field(min_length=1, max_length=256)
+    client_secret: str | None = Field(default=None, max_length=256)
+    redirect_uri: str | None = Field(default=None, max_length=512)
+    folder_name: str | None = Field(default=None, max_length=100)
+    auto_sync: bool = True
+
+
+class DriveExchangeBody(BaseModel):
+    code: str = Field(min_length=1, max_length=2048)
+    state: str | None = Field(default=None, max_length=256)
 
 
 class AddDatasetBody(BaseModel):
@@ -42,16 +63,21 @@ class TrainStartBody(BaseModel):
     selection: str | None = None
     cycles: int | Literal["max"] | None = None
     add_cycles: int | None = Field(default=None, ge=1)
+    loss_type: Literal["mse", "l3_dual_space", "l6_norm_adaptive"] | None = None
+    lr_schedule: Literal["wsd", "hold_cosine", "cosine"] | None = None
+    ema_update_every: int | None = Field(default=None, ge=1, le=64)
 
 
 class GenerateBody(BaseModel):
     request_id: str | None = Field(default=None,pattern=r"^[A-Za-z0-9_-]{1,64}$")
     prompt: str = Field(min_length=1, max_length=1000)
-    steps: int = Field(default=40, ge=1, le=100)
-    cfg: float = Field(default=5.0, ge=0.0, le=20.0, allow_inf_nan=False)
+    steps: int = Field(default=16, ge=1, le=100)
+    cfg: float = Field(default=4.0, ge=0.0, le=20.0, allow_inf_nan=False)
     seed: int = Field(default=42, ge=0, le=2**53 - 1)
-    sampler: Literal["euler", "heun"] | None = None
+    sampler: Literal["euler", "heun", "ab2"] | None = None
     guidance_interval: list[float] | None = None
+    rescale_cfg: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    preview_decoder: Literal["sd", "taesd"] | None = None
     autoguidance_weight: float | None = Field(default=None, ge=0.0, le=10.0, allow_inf_nan=False)
     best_of: int = Field(default=1, ge=1, le=8)
 
@@ -151,10 +177,10 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     @app.get("/api/history")
     async def history(after: int = -1):
         st = ctrl.state.get()
-        tr = st.get("train_run_id")
-        if not tr:
+        tdir = ctrl._train_dir(st)
+        if not tdir:
             return {"step": [], "loss": [], "clip": [], "val": [], "kid": []}
-        path = ctrl.scratch / "runs" / tr / "eval" / "history.json"
+        path = tdir / "eval" / "history.json"
         data = await asyncio.to_thread(ctrl._cached,path)
         if not data:
             return {"step":[],"loss":[],"clip":[],"val":[],"kid":[]}
@@ -231,10 +257,10 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     @app.get("/api/results")
     async def results():
         st = ctrl.state.get()
-        tr = st.get("train_run_id")
-        if not tr:
+        tdir = ctrl._train_dir(st)
+        if not tdir:
             return {}
-        return await asyncio.to_thread(ctrl._cached, ctrl.scratch / "runs" / tr / "eval" / "results.json")
+        return await asyncio.to_thread(ctrl._cached, tdir / "eval" / "results.json")
 
     @app.post("/api/train/start")
     async def train_start(body: TrainStartBody):
@@ -244,6 +270,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             return await asyncio.to_thread(
                 ctrl.start_train, body.datasets, force=body.force, selection=body.selection,
                 cycles=body.cycles, add_cycles=body.add_cycles, image_size=body.image_size,
+                loss_type=body.loss_type, lr_schedule=body.lr_schedule, ema_update_every=body.ema_update_every,
             )
         except (ValueError, RuntimeError, InterruptedError) as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -263,6 +290,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             image = await asyncio.to_thread(
                 ctrl.generate, body.prompt, body.steps, body.cfg, body.seed, body.request_id,
                 sampler=body.sampler, guidance_interval=body.guidance_interval,
+                rescale_cfg=body.rescale_cfg, preview_decoder=body.preview_decoder,
                 autoguidance_weight=body.autoguidance_weight, best_of=body.best_of,
             )
             return {"image": image}
@@ -272,6 +300,13 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     @app.post("/api/generate/{token}/cancel")
     async def cancel(token: str):
         return {"cancelled":ctrl.cancel_generation(token)}
+
+    @app.get("/api/models")
+    async def list_models():
+        active = ctrl.projects.get_active()
+        exported = await asyncio.to_thread(list_exported_models, ctrl.c)
+        versions = await asyncio.to_thread(ctrl.projects.list_versions, active["id"]) if active else []
+        return {"models": exported, "project": active, "versions": versions}
 
     @app.get("/api/models/{model_id}/download")
     async def download_model(model_id: str):
@@ -289,6 +324,102 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from exc
         return {}
+
+    @app.get("/api/projects")
+    async def get_projects():
+        return await asyncio.to_thread(ctrl.projects.list_projects)
+
+    @app.post("/api/projects")
+    async def create_project(body: CreateProjectBody):
+        try:
+            return await asyncio.to_thread(
+                ctrl.create_project, body.name,
+                image_size=body.image_size, arch_preset=body.arch_preset, loss_type=body.loss_type,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/select")
+    async def select_project(project_id: str):
+        try:
+            return await asyncio.to_thread(ctrl.select_project, project_id)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/checkpoints/{filename}/download")
+    async def download_project_checkpoint(project_id: str, filename: str):
+        try:
+            path = await asyncio.to_thread(ctrl.checkpoint_download, project_id, filename)
+        except (OSError, ValueError, FileNotFoundError) as exc:
+            raise HTTPException(404, "Checkpoint unavailable.") from exc
+        return FileResponse(path, media_type="application/octet-stream", filename=path.name,
+                            headers={"X-Content-Type-Options": "nosniff"})
+
+    @app.get("/api/gdrive/status")
+    async def gdrive_status():
+        info = await asyncio.to_thread(ctrl.gdrive.public_status)
+        active = ctrl.projects.get_active()
+        versions = await asyncio.to_thread(ctrl.projects.list_versions, active["id"]) if active else []
+        info["version_count"] = len(versions)
+        info["latest_version"] = versions[0]["label"] if versions else None
+        return info
+
+    @app.post("/api/gdrive/config")
+    async def gdrive_config(body: DriveConfigBody):
+        try:
+            return await asyncio.to_thread(
+                ctrl.gdrive.save_config,
+                client_id=body.client_id,
+                client_secret=body.client_secret,
+                redirect_uri=body.redirect_uri,
+                folder_name=body.folder_name,
+                auto_sync=body.auto_sync,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/gdrive/auth-url")
+    async def gdrive_auth_url():
+        try:
+            return await asyncio.to_thread(ctrl.gdrive.build_auth_url)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/gdrive/exchange")
+    async def gdrive_exchange(body: DriveExchangeBody):
+        try:
+            return await asyncio.to_thread(ctrl.gdrive.exchange_code, body.code, state=body.state)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(400, scrub(str(exc))) from exc
+
+    @app.get("/api/gdrive/callback")
+    async def gdrive_callback(code: str = "", state: str = "", error: str = ""):
+        if error:
+            return HTMLResponse(f"<h3>Google sign-in cancelled: {scrub(error)}</h3><a href='/'>Return to lab</a>", status_code=400)
+        try:
+            await asyncio.to_thread(ctrl.gdrive.exchange_code, code, state=state or None)
+            return RedirectResponse(url="/#projects", status_code=302)
+        except Exception as exc:
+            return HTMLResponse(f"<h3>Google Drive connection failed: {scrub(str(exc))}</h3><a href='/'>Return to lab</a>", status_code=400)
+
+    @app.post("/api/gdrive/disconnect")
+    async def gdrive_disconnect():
+        return await asyncio.to_thread(ctrl.gdrive.disconnect)
+
+    @app.post("/api/gdrive/sync")
+    async def gdrive_sync(project_id: str | None = None):
+        try:
+            return await asyncio.to_thread(ctrl.sync_project_drive, project_id)
+        except (ValueError, FileNotFoundError, RuntimeError) as exc:
+            raise HTTPException(409, scrub(str(exc))) from exc
+
+    @app.post("/api/gdrive/restore")
+    async def gdrive_restore(project_id: str | None = None):
+        try:
+            res = await asyncio.to_thread(ctrl.restore_project_drive, project_id)
+            return {"restored": res}
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, scrub(str(exc))) from exc
 
     @app.post("/api/backup/retry")
     async def retry_backup():

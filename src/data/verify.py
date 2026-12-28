@@ -129,6 +129,7 @@ def _verify(c, run_dir, force, progress):
                 "source": row["source"],
                 "license": row["license"],
                 "caption": row["caption"],
+                "medium": row.get("medium", row["short"]),
                 "short": row["short"],
                 "flip_ok": bool(row.get("flip_ok", False)),
                 "sharpness": float(row.get("sharpness", 0.0)) if "sharpness" in row else None,
@@ -141,14 +142,15 @@ def _verify(c, run_dir, force, progress):
     if len(kept_entries) < 2:
         raise ValueError(f"Need at least 2 usable images after verification (got {len(kept_entries)}).")
 
-    # Deterministic hash-based validation split; apply 100-min only when N >= 200 (never starve train).
+    # K3 fix: freeze validation split strictly on data.split_seed (independent of train.seed).
     val_frac = float(c["data"]["val_fraction"])
+    split_seed = int(c["data"].get("split_seed", 42))
     n_kept = len(kept_entries)
     if n_kept >= 200:
         target_val = min(n_kept // 2, max(100, round(n_kept * val_frac)))
     else:
         target_val = min(n_kept - 1, max(1, round(n_kept * val_frac)))
-    scored = sorted(kept_entries, key=lambda e: hashlib.sha256(e["sha256"].encode("utf8")).hexdigest())
+    scored = sorted(kept_entries, key=lambda e: hashlib.sha256(f"{split_seed}:{e['sha256']}".encode("utf8")).hexdigest())
     val_ids = {e["id"] for e in scored[:target_val]}
     train_items = [e for e in kept_entries if e["id"] not in val_ids]
     val_items = [e for e in kept_entries if e["id"] in val_ids]
@@ -174,7 +176,7 @@ def _verify(c, run_dir, force, progress):
         if src_png.is_file():
             _link_or_copy(src_png, dst_png)
         if dst_png.is_file():
-            pairs_json.append([e["id"], e["caption"], e["source"]])
+            pairs_json.append([e["id"], e["caption"], e["source"], e.get("medium", e["short"]), e["short"]])
     write_json(pairs_dir / "pairs.json", pairs_json)
 
     sf_doc = read_json(run_dir / "scaling_factor.json", {})
@@ -194,6 +196,9 @@ def _verify(c, run_dir, force, progress):
         "datasets": sorted(coord["datasets"]),
         "sources": coord.get("sources", {}),
         "subset_id": coord.get("subset_id"),
+        "image_size": int(c["data"]["image_size"]),
+        "split_seed": split_seed,
+        "three_tier_captions": bool(c["caption"].get("three_tier", True)),
         "scaling_factor": scaling_factor,
         "has_dino": has_dino_flag,
         "sharpness": sharp_stats,

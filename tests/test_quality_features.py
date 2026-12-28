@@ -35,11 +35,15 @@ def _make_dataset(tmp_path, n=12, size=32):
 
 
 def test_dit_all_quality_arch_flags_and_repa_projector():
-    # Default baseline remains exact 39,818,000 params.
+    # Explicit legacy baseline keeps exact 39,818,000 params; default config is T4-DiT-v2 (29,790,224 params).
     c_base = load_config()
+    legacy_m = dict(c_base["model"], swiglu=False, rmsnorm=False, rope_2d=False, qk_norm=False,
+                    adaln_single=False, fused_qkv=False, registers=0, pad_text_mult=0)
     with torch.device("meta"):
+        legacy_net = build_dit(legacy_m)
         base_net = build_dit(c_base["model"])
-    assert count_parameters(base_net) == 39_818_000
+    assert count_parameters(legacy_net) == 39_818_000
+    assert count_parameters(base_net) == 29_790_224
 
     z = torch.randn(2, 4, 4, 4)
     t = torch.tensor([0.2, 0.8])
@@ -176,10 +180,10 @@ def test_cycles_dual_ema_repa_dino_results_and_diagnose(tmp_path):
     res2 = train_loop(c, data_dir, train_dir)
     assert res2["status"] == "finished" and res2["cycle"] == 3 and res2["step"] > res1["step"]
 
-    # Diagnose runs all 9 §1 checks and saves PNG grids; v1 web/index.html is kept verbatim so display check honestly reports FAIL.
+    # Diagnose runs all 9 §1 checks and saves PNG grids; redesigned web/index.html displays native pixel size with fit toggle -> PASS.
     diag = run_diagnosis(c, data_dir, train_dir, tmp_path / "diag", overfit_steps=10, overfit_limit=8)
     assert len(diag["checks"]) == 9
-    assert any(ch["name"] == "Test page display" and ch["status"] == "FAIL" for ch in diag["checks"])
+    assert any(ch["name"] == "Test page display" and ch["status"] == "PASS" for ch in diag["checks"])
     assert {"vae_roundtrip.png", "training_sharpness_50.png", "raw_vs_ema.png", "sampler_steps.png", "cfg_sweep.png"} <= set(diag["images"])
     assert "| Test | Status | Detail |" in format_table(diag)
 

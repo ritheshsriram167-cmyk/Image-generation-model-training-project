@@ -434,7 +434,7 @@ class BackupManager:
     def _select_backend(c: dict, run_key: str, *, kind="data", mirror_root: Path | None = None):
         st = c["storage"]
         mode = st.get("backup", "auto")
-        if is_kaggle() or mode == "none":
+        if is_kaggle() or mode in ("none", "gdrive"):
             return "none", None
         if mode == "working":
             return "working", resolve_output_dir(c)

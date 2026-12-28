@@ -151,6 +151,10 @@ def snapshot_checkpoint(
         "rng": capture_rng_states(gen),
         "model_config_hash": digest(c["model"], 20),
         "manifest_hash": manifest_hash,
+        "flow_convention": "noise_t1_data_t0",
+        "loss_type": str(c["train"].get("loss_type", "mse")),
+        "image_size": int(c["data"]["image_size"]),
+        "project_id": c.get("project_id"),
         "lr_factor": float(lr_factor),
     }
     if ema_fast is not None:
@@ -377,6 +381,8 @@ def load_checkpoint(
             state = torch.load(file, weights_only=True, map_location="cpu")
             if path is None and file.name.startswith("step-") and file.stem != f"step-{state['step']:09d}":
                 raise ValueError("Checkpoint filename and saved step disagree")
+            if state.get("flow_convention") and state["flow_convention"] != "noise_t1_data_t0":
+                raise ValueError(f"Incompatible flow convention in checkpoint: {state['flow_convention']}")
             if state["model_config_hash"] != expected_model_hash:
                 raise ValueError("Model config changed since the last checkpoint")
             if not force and state["manifest_hash"] != manifest_hash:

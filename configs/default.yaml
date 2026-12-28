@@ -7,8 +7,9 @@ data:
   work_unit_images: 1000
   prefetch_batches: 6       # decoded batches queued ahead per GPU worker
   scan_workers: auto        # auto uses 4x CPU cores (min 8, max 32) to hide FUSE I/O latency
-  val_fraction: 0.02        # chosen by file hash; at least 100 images when dataset allows
-  flips: false
+  val_fraction: 0.02        # chosen by frozen split_seed hash; at least 100 images when dataset allows
+  split_seed: 42            # K3 fix: frozen validation split independent of train.seed
+  flips: false              # K4 fix: disabled by default (-7.08 dB penalty if latents mirrored after VAE)
   sample_seed: 42
   hf_split: train
   hf_column: image
@@ -20,7 +21,9 @@ data:
   revision: 1
 caption:
   model: florence-community/Florence-2-base
-  task: "<DETAILED_CAPTION>"
+  task: "<MORE_DETAILED_CAPTION>"
+  three_tier: true          # generate short (subject), medium (scene), and long (full) labels per image
+  dual_florence_pass: false # true runs a second <CAPTION> pass for native medium label
   max_new_tokens: 128
   num_beams: 1
   batch_size: auto
@@ -58,10 +61,14 @@ model:
   heads: 6
   text_dim: 512
   latent: 32
-  swiglu: false
-  rmsnorm: false
-  rope_2d: false
-  qk_norm: false
+  swiglu: true
+  rmsnorm: true
+  rope_2d: true
+  qk_norm: true
+  adaln_single: true        # T4-DiT-v2: -25.3% params & PCIe AllReduce bytes
+  fused_qkv: true           # T4-DiT-v2: fused self-attn QKV projection
+  registers: 4              # unrotated global attention sink tokens (skipped by 2D RoPE)
+  pad_text_mult: 8          # aligns L_txt for Turing sm_75 Cutlass mem_efficient_sdp
   text_adapter_layers: 0
   long_skip: false
   dual_stream: false
@@ -88,21 +95,26 @@ train:
   warmup_steps: 1000
   weight_decay: 0.01
   grad_clip: 1.0            # 0 or null disables clipping
+  loss_type: l3_dual_space  # mse | l3_dual_space (winning T4 loss) | l6_norm_adaptive
+  min_snr_gamma: 0.0        # optional Min-SNR-gamma weight (e.g. 5.0; 0 disables)
+  time_shift: 0.0           # corrected SD3 resolution time shift (>0 shifts toward noise)
   direction_loss_weight: 0.0  # E1 test: 1.0 adds (1 - cosine(pred, target))
   repa_weight: 0.0          # E2 test: 0.5 aligns block 4 with clean DINOv2 features
   repa_off_after: 0.8
   perceptual_weight: 0.0    # last-phase experiment only (requires VAE decode)
   perceptual_start_frac: 0.9
   caption_dropout: 0.1
-  short_caption_ratio: 0.5
+  medium_caption_ratio: 0.25 # 3-tier mix: 25% short, 25% medium, 50% long (minus dropout)
+  short_caption_ratio: 0.25
   ema_decay: 0.9999
   ema_decay_fast: 0.999
+  ema_update_every: 1       # Zero-Sync EMA interval K (use 8 with d^K for large CPU EMA)
   ema_cpu: false            # v1 offload option: keep EMA in CPU RAM via pinned staging
   dual_ema: false           # true tracks both 0.999 and 0.9999 and picks whichever evaluates best
   autoguidance_frac: 0.125  # save early autoguidance checkpoint at ~1/8 of training
   log_every: 50
   checkpoint_every: 1000
-  checkpoint_minutes: 20
+  checkpoint_minutes: 10    # save & push new versioned weights to Google Drive every 10 min
   eval_every: 1000
   score_every: 5000
   kid_every: 25000
@@ -115,14 +127,17 @@ train:
   first_save: 0           # zero disables the extra early save
   preview_every: 0        # zero follows validation, including cycle-based validation
   preview_steps: 0        # zero follows sample.steps
-  lr_schedule: hold_cosine  # optional cosine after warmup
+  lr_schedule: wsd        # wsd (warmup-stable-decay) | hold_cosine | cosine
 sample:
-  steps: 40
-  guidance: 5.0
-  sampler: euler            # euler | heun
+  steps: 16
+  guidance: 4.0
+  sampler: ab2              # euler | heun | ab2 (1 NFE/step Adams-Bashforth 2)
   guidance_interval: [0.0, 1.0]  # limited-interval CFG: e.g. [0.2, 0.8] (t=1 noise, t=0 data)
+  rescale_cfg: 0.5          # Rescale-CFG phi (0 disables; 0.5-0.7 stabilizes CFG >= 1.8)
   autoguidance_weight: 0.0  # 0 disables; test 1.5 to 3.0 with early checkpoint
   best_of: 1                # 1 disables; 4 picks highest SigLIP-ranked image
+  preview_decoder: sd       # sd (reference FP32) | taesd (fast preview)
+  taesd_model: madebyollin/taesd
 session:
   remaining_seconds: null   # set to the actual budget remaining at launch
   max_hours: 11             # Kaggle max is 12h; leave 1h total cushion

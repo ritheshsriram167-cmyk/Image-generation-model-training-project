@@ -58,6 +58,35 @@ def _publish(source: Path, dest: Path):
             raise
 
 
+def list_exported_models(c) -> list[dict]:
+    out = resolve_output_dir(c)
+    if not out.is_dir():
+        return []
+    rows = []
+    for p in sorted(out.glob("image-lab-*.safetensors"), key=lambda x: x.stat().st_mtime, reverse=True):
+        mid = p.stem.removeprefix("image-lab-")
+        if not re.fullmatch(r"[0-9a-zA-Z_-]+", mid):
+            continue
+        try:
+            with safe_open(str(p), framework="pt", device="cpu") as weights:
+                meta = weights.metadata() or {}
+            st = p.stat()
+            rows.append({
+                "id": mid,
+                "name": p.name,
+                "size_bytes": st.st_size,
+                "image_size": int(meta.get("image_size", 0)),
+                "step": int(meta.get("step", 0)),
+                "run_id": str(meta.get("run_id", "")),
+                "project_id": str(meta.get("project_id", "")),
+                "created": st.st_mtime,
+                "tiny": meta.get("tiny") == "true",
+            })
+        except Exception:
+            continue
+    return rows
+
+
 def export_final(c, data_dir, train_dir, step):
     if type(step) is not int or step < 1:
         raise ValueError("Missing completed training step")
@@ -85,7 +114,8 @@ def export_final(c, data_dir, train_dir, step):
             raise ValueError(f"Invalid final weight {name}")
         fingerprint.update(name.encode())
         fingerprint.update(tensor.detach().reshape(-1).view(torch.uint8).numpy())
-    model_id = f"{train_dir.name}-s{step}-{fingerprint.hexdigest()[:12]}"
+    run_tag = train_dir.name if re.fullmatch(r"[0-9a-f]{16}", train_dir.name) else digest(str(train_dir), 16)
+    model_id = f"{run_tag}-s{step}-{fingerprint.hexdigest()[:12]}"
     dest = model_path(c, model_id)
     if dest.exists():
         return model_info(c, model_id)
@@ -93,7 +123,9 @@ def export_final(c, data_dir, train_dir, step):
     architecture["repa"] = bool(architecture.get("repa") or c["train"].get("repa_weight", 0) > 0)
     helpers = {name: {k: c[name][k] for k in ("model", "revision", "max_tokens") if k in c[name]}
                for name in ("text", "vae")}
-    metadata = dict(format="pt", image_lab=model_id, run_id=train_dir.name, step=str(step),
+    metadata = dict(format="pt", image_lab=model_id, run_id=train_dir.name,
+                    project_id=str(c.get("project_id") or ""),
+                    flow_convention="noise_t1_data_t0", step=str(step),
                     image_size=str(c["data"]["image_size"]), weights=key,
                     tiny=json.dumps(bool(c.get("tiny"))), manifest_hash=manifest["manifest_hash"],
                     scaling_factor=str(manifest["scaling_factor"]), model=json.dumps(architecture),

@@ -182,6 +182,11 @@ def validate_config(c: dict) -> None:
         raise ValueError("train.optimizer must be adamw or muon")
     if t.get("optimizer", "adamw") == "muon" and bool(t.get("optimizer_cpu", False)):
         raise ValueError("train.optimizer='muon' cannot be combined with train.optimizer_cpu=true.")
+    if str(t.get("loss_type", "mse")).lower() not in ("mse", "l3_dual_space", "l6_norm_adaptive"):
+        raise ValueError("train.loss_type must be mse, l3_dual_space, or l6_norm_adaptive")
+    for key in ("min_snr_gamma", "time_shift"):
+        positive(t.get(key, 0.0), key, zero=True, integer=False)
+    positive(t.get("ema_update_every", 1), "ema_update_every")
     positive(t.get("weight_decay", 0.0), "weight_decay", zero=True, integer=False)
     positive(t.get("muon_lr", 1e-4), "muon_lr", integer=False)
     if not (0 <= float(t.get("muon_momentum", 0.95)) < 1):
@@ -196,14 +201,20 @@ def validate_config(c: dict) -> None:
         raise ValueError("ema_decay_fast must be in [0, 1]")
     positive(d.get("min_sharpness", 0.0), "min_sharpness", zero=True, integer=False)
     positive(c["score"].get("prompt_accuracy_images", 100), "prompt_accuracy_images")
-    if c["sample"].get("sampler", "euler") not in ("euler", "heun"):
-        raise ValueError("sample.sampler must be euler or heun")
+    if c["sample"].get("sampler", "euler") not in ("euler", "heun", "ab2"):
+        raise ValueError("sample.sampler must be euler, heun, or ab2")
+    if not (0.0 <= float(c["sample"].get("rescale_cfg", 0.0)) <= 1.0):
+        raise ValueError("sample.rescale_cfg must be in [0, 1]")
+    if c["sample"].get("preview_decoder", "sd") not in ("sd", "taesd"):
+        raise ValueError("sample.preview_decoder must be sd or taesd")
     iv = c["sample"].get("guidance_interval", [0.0, 1.0])
     if not isinstance(iv, (list, tuple)) or len(iv) != 2 or not (0.0 <= float(iv[0]) <= float(iv[1]) <= 1.0):
         raise ValueError("sample.guidance_interval must be [low, high] inside [0, 1]")
     positive(c["sample"].get("autoguidance_weight", 0.0), "autoguidance_weight", zero=True, integer=False)
     positive(c["sample"].get("best_of", 1), "best_of")
     positive(m.get("text_adapter_layers", 0), "text_adapter_layers", zero=True)
+    positive(m.get("registers", 0), "registers", zero=True)
+    positive(m.get("pad_text_mult", 0), "pad_text_mult", zero=True)
     positive(m.get("repa_block", 4), "repa_block")
     positive(m.get("repa_dim", 768), "repa_dim")
     if int(m.get("repa_block", 4)) > int(m["depth"]):
@@ -232,7 +243,7 @@ def validate_config(c: dict) -> None:
         positive(session[k], k, zero=True, integer=False)
     if session["max_hours"] and session["stop_margin_minutes"] >= session["max_hours"] * 60:
         raise ValueError("Session margin must leave time to work")
-    if t.get("lr_schedule", "hold_cosine") not in ("hold_cosine", "cosine"):
+    if t.get("lr_schedule", "hold_cosine") not in ("hold_cosine", "cosine", "wsd"):
         raise ValueError("Invalid LR schedule")
     for k in ("spool_gb", "upload_timeout", "max_pending"):
         positive(c["storage"].get(k, 1), k, integer=(k != "spool_gb"))
@@ -249,10 +260,12 @@ def validate_config(c: dict) -> None:
         raise ValueError("Check data image size and work_unit_images")
     if t["total_steps"] < 1 or t["grad_accum"] < 1 or t["lr"] <= 0 or t["final_lr"] <= 0:
         raise ValueError("Check train step count, grad_accum, lr, and final_lr")
-    if c["storage"]["backup"] not in ("auto", "hf", "kaggle", "working", "none"):
-        raise ValueError("storage.backup must be one of auto, hf, kaggle, working, none")
-    if not (0 <= t["caption_dropout"] <= 1 and 0 <= t["short_caption_ratio"] <= 1 and 0 <= t["ema_decay"] <= 1):
+    if c["storage"]["backup"] not in ("auto", "hf", "kaggle", "working", "gdrive", "none"):
+        raise ValueError("storage.backup must be one of auto, hf, kaggle, working, gdrive, none")
+    if not (0 <= t["caption_dropout"] <= 1 and 0 <= t["short_caption_ratio"] <= 1 and 0 <= t.get("medium_caption_ratio", 0.0) <= 1 and 0 <= t["ema_decay"] <= 1):
         raise ValueError("Probabilities and ema_decay must be in [0, 1]")
+    if float(t["short_caption_ratio"]) + float(t.get("medium_caption_ratio", 0.0)) > 1.0 + 1e-9:
+        raise ValueError("short_caption_ratio + medium_caption_ratio must not exceed 1.0")
 
 
 def temporary_path(requested, default: Path) -> Path:
@@ -317,12 +330,18 @@ def train_run_id(c: dict, data_run_id: str) -> str:
         "weight_decay": c["train"].get("weight_decay", 0.01),
         "grad_clip": c["train"].get("grad_clip", 1.0),
         "caption_dropout": c["train"].get("caption_dropout", 0.1),
-        "short_caption_ratio": c["train"].get("short_caption_ratio", 0.5),
+        "short_caption_ratio": c["train"].get("short_caption_ratio", 0.25),
+        "medium_caption_ratio": c["train"].get("medium_caption_ratio", 0.25),
+        "loss_type": c["train"].get("loss_type", "mse"),
+        "min_snr_gamma": c["train"].get("min_snr_gamma", 0.0),
+        "time_shift": c["train"].get("time_shift", 0.0),
         "ema_decay": c["train"].get("ema_decay", 0.9999),
+        "ema_update_every": c["train"].get("ema_update_every", 1),
         "dual_ema": bool(c["train"].get("dual_ema", False)),
         "optimizer": c["train"].get("optimizer", "adamw"),
         "direction_loss_weight": c["train"].get("direction_loss_weight", 0.0),
         "repa_weight": c["train"].get("repa_weight", 0.0),
+        "flow_convention": "noise_t1_data_t0",
         "flips": c["data"]["flips"],
     }
     return digest(payload, 16)

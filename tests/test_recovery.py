@@ -301,7 +301,7 @@ def test_bounded_log(tmp_path):
 def test_events():
     from src.train.schedule import events, Event
     t=load_config()["train"]
-    t.update(first_save=50,preview_every=2500)
+    t.update(cycles=None,first_save=50,preview_every=2500)
     assert events(t,50,1,0) & Event.SAVE
     assert events(t,73,1200,0) == Event.SAVE
     assert events(t,74,1200,0,pending=True)==0
@@ -519,7 +519,7 @@ def test_quiet_tunnel_stop():
 
 def test_damage_optimizer_fallback(prepared,tmp_path):
     c,_,data,m=prepared
-    from src.model.dit import DiT
+    from src.model.dit import build_dit
     train=tmp_path/"checkpoint-fallback"
     train_loop(c,data,train)
     newest,old=list_checkpoints(train)[:2]
@@ -527,7 +527,7 @@ def test_damage_optimizer_fallback(prepared,tmp_path):
     state["optimizer"]["state"].clear()
     torch.save(state,newest)
     mod=c["model"]
-    net=DiT(mod["width"],mod["depth"],mod["heads"],mod["patch"],mod["text_dim"],mod["latent"])
+    net=build_dit(mod)
     assert load_checkpoint(c,train,net,None,None,None,m["manifest_hash"])["path"]==old
 
 
