@@ -1,6 +1,5 @@
 """Background metadata scanner and seeded subset selector (10%/20%/50%/count/all)."""
 import hashlib
-import json
 import os
 import random
 import re
@@ -17,9 +16,11 @@ from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Iterator
 
-from src.config import check_disk, core_plan, digest, pin_worker_thread, read_json, resolve_input_root, resolve_scratch, worker_cpu_count, write_json
+from src.config import check_disk, digest, pin_scan_thread, read_json, resolve_input_root, resolve_scratch, scan_cpu_count, write_json
 
 EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif", ".avif"}
+IMAGE_EXTENSIONS = tuple(EXT)
+IMAGE_OR_ZIP = (*IMAGE_EXTENSIONS, ".zip")
 
 
 def discover_inputs(root: Path) -> list[str]:
@@ -80,63 +81,77 @@ def hf_dataset(name: str, d: dict):
     return ds.select_columns([col]).cast_column(col, HFImage(decode=False)), getattr(ds.info, "license", None) or "unknown"
 
 
-def _iter_files(path: Path, *, skipped: list[int] | None = None) -> Iterator[tuple[str, os.stat_result]]:
-    """Yield paths and file metadata in deterministic order, skipping broken child entries."""
-    if path.is_file():
-        st = path.lstat()
-        if stat.S_ISREG(st.st_mode):
-            yield str(path), st
-        return
-    root_str = str(path)
-    stack = [root_str]
-    while stack:
-        folder = stack.pop()
-        dirs: list[tuple[str, str]] = []
-        files: list[tuple[str, str, os.DirEntry]] = []
-        try:
-            with os.scandir(folder) as scan:
-                for entry in scan:
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            dirs.append((entry.name, entry.path))
-                        elif entry.is_file(follow_symlinks=False):
-                            lname = entry.name.lower()
-                            dot = lname.rfind(".")
-                            if dot >= 0:
-                                ext = lname[dot:]
-                                if ext in EXT or ext == ".zip":
-                                    files.append((entry.name, entry.path, entry))
-                    except OSError:
-                        if skipped is not None:
-                            skipped[0] += 1
-                        continue
-        except OSError:
-            if folder == root_str:
-                raise
-            if skipped is not None:
-                skipped[0] += 1
-            continue
-        files.sort(key=lambda r: r[0])
-        for _name, fpath, entry in files:
+def _list_directory(folder: str):
+    # Keep DirEntry metadata until a worker needs it. Never stat every file on the producer.
+    dirs, files = [], []
+    errors = 0
+    with os.scandir(folder) as entries:
+        for entry in entries:
             try:
-                st = entry.stat(follow_symlinks=False)
-                if stat.S_ISREG(st.st_mode):
-                    yield fpath, st
+                if entry.is_dir(follow_symlinks=False):
+                    dirs.append(entry.path)
+                elif entry.name.lower().endswith(IMAGE_OR_ZIP) and entry.is_file(follow_symlinks=False):
+                    files.append(entry)
             except OSError:
-                if skipped is not None:
-                    skipped[0] += 1
+                errors += 1
+    files.sort(key=lambda e: e.name)
+    dirs.sort(reverse=True)
+    return files, dirs, errors
+
+
+def _iter_entries(path: Path, pool, skipped, subtrees):
+    """Preserve file-first DFS order while looking ahead at two directories at most."""
+    root = str(path)
+    stack = [root]
+    ahead = {}
+    try:
+        while stack:
+            folder = stack.pop()
+            if folder in subtrees:
+                # Emit this entire indexed subtree at its usual position in the directory walk.
+                yield folder
                 continue
-        dirs.sort(key=lambda r: r[0], reverse=True)
-        for _dname, dpath in dirs:
-            stack.append(dpath)
+            task = ahead.pop(folder, None)
+            try:
+                entries, children, errors = task.result() if task else _list_directory(folder)
+            except OSError:
+                if folder == root:
+                    raise
+                skipped[0] += 1
+                continue
+            skipped[0] += errors
+            stack.extend(children)
+            if pool is not None:
+                for next_dir in reversed(stack):
+                    if len(ahead) >= 2:
+                        break
+                    if next_dir not in ahead and next_dir not in subtrees:
+                        ahead[next_dir] = pool.submit(_list_directory, next_dir)
+            yield from entries
+    finally:
+        for task in ahead.values():
+            task.cancel()
+
+
+_read_buffers = threading.local()
+
+
+def hash_stream(stream) -> tuple[int, str]:
+    # Reuse one buffer per thread, including for a directory with millions of small JPEGs.
+    buf = getattr(_read_buffers, "view", None)
+    if buf is None:
+        buf = _read_buffers.view = memoryview(bytearray(256 * 1024))
+    h = hashlib.sha256()
+    size = 0
+    while count := stream.readinto(buf):
+        h.update(buf[:count])
+        size += count
+    return size, h.hexdigest()
 
 
 def _hash_regular_file(fpath: str) -> str:
-    h = hashlib.sha256()
-    with open(fpath, "rb", buffering=1024 * 1024) as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    with open(fpath, "rb", buffering=0) as stream:
+        return hash_stream(stream)[1]
 
 
 def _identity(st):
@@ -145,24 +160,14 @@ def _identity(st):
 
 @lru_cache(maxsize=250_000)
 def _unchanged_digest(path, identity):
-    h = hashlib.sha256()
-    with open(path, "rb", buffering=1024 * 1024) as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            h.update(chunk)
+    with open(path, "rb", buffering=0) as stream:
+        _, stamp = hash_stream(stream)
         if _identity(os.fstat(stream.fileno())) != identity:
             raise ValueError(f"Input changed during scanning: {path}. Refresh the dataset.")
-    return h.hexdigest()
-
-
-@lru_cache(maxsize=250_000)
-def _readonly_input_digest(path: str, size: int, mtime_ns: int) -> str:
-    return _hash_regular_file(path)
+    return stamp
 
 
 def _fingerprint(path, st):
-    # Kaggle /kaggle/input is a read-only FUSE mount; avoid re-reading GBs across browse/confirm/prepare.
-    if os.name == "posix" and path.startswith("/kaggle/input/"):
-        return _readonly_input_digest(path, st.st_size, st.st_mtime_ns)
     # Windows ctime is creation time. Avoid reuse on coarse clocks and unknown inodes.
     if os.name == "posix" and st.st_ino and st.st_ctime_ns % 1_000_000_000:
         return _unchanged_digest(path, _identity(st))
@@ -171,90 +176,110 @@ def _fingerprint(path, st):
 
 def resolve_scan_workers(c: dict | None = None) -> int:
     raw = (c or {}).get("data", {}).get("scan_workers", "auto")
-    if isinstance(raw, int) and raw >= 1:
+    if type(raw) is int and raw >= 1:
         return raw
-    # Use only worker CPU cores so background scans never starve the control core (CPU 0).
-    return min(12, max(3, worker_cpu_count() * 2))
+    # Mounted images spend much of their time waiting for storage. Limit outstanding reads.
+    return min(32, max(8, scan_cpu_count() * 4))
+
+
+def _image_row(entry, fingerprint_files):
+    if fingerprint_files and os.name == "posix" and entry.path.startswith("/kaggle/input/"):
+        # scandir already established a regular, non-link file on the read-only input mount.
+        # Count bytes during hashing to avoid another metadata lookup over FUSE.
+        with open(entry.path, "rb", buffering=0) as stream:
+            size, stamp = hash_stream(stream)
+        return entry.path, -1, size, stamp
+    st = entry.stat(follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("Input is no longer a regular file")
+    stamp = _fingerprint(entry.path, st) if fingerprint_files else ""
+    return entry.path, -1, st.st_size, stamp
+
+
+def _zip_rows(path: str, root_zip: bool, skipped):
+    try:
+        with zipfile.ZipFile(path) as zf:
+            for idx, member in enumerate(zf.infolist()):
+                parts = member.filename.replace("\\", "/").split("/")
+                if (not member.is_dir() and "__MACOSX" not in parts
+                        and not parts[-1].startswith("._") and parts[-1].lower().endswith(IMAGE_EXTENSIONS)):
+                    yield path, idx, member.file_size, f"{member.CRC}/{member.filename}"
+    except (zipfile.BadZipFile, OSError, ValueError) as exc:
+        if root_zip:
+            raise ValueError(f"Unreadable ZIP archive: {path}") from exc
+        skipped[0] += 1
+
+
+def _cached_tree(db_path, folder=None):
+    sql = "SELECT path,member,size,sha256 FROM images"
+    params = ()
+    if folder is not None:
+        prefix = str(folder) + os.sep
+        sql += " WHERE substr(path,1,?)=?"
+        params = (len(prefix), prefix)
+    with closing(sqlite3.connect(db_path)) as db:
+        for filename, member, size, stamp in db.execute(sql + " ORDER BY rowid", params):
+            yield filename, member, size, stamp.hex()
 
 
 def inventory_local(
-    path: Path,
-    *,
-    fingerprint_files=True,
-    workers: int | None = None,
-    skipped: list[int] | None = None,
+    path: Path, *, fingerprint_files=True, workers: int | None = None,
+    skipped: list[int] | None = None, executor=None, subtrees=None,
 ) -> Iterator[tuple[str, int, int, str]]:
-    """Deterministic sliding-window local inventory (zero stop-and-go batch barriers)."""
-    n_workers = workers if (workers is not None and workers >= 1) else resolve_scan_workers()
-    max_in_flight = max(32, n_workers * 4)
-    is_root_zip = path.is_file() and path.suffix.lower() == ".zip"
+    """Bounded parallel metadata and hash reads, emitted in stable source order."""
+    if skipped is None:
+        skipped = [0]
+    if path.is_file():
+        st = path.lstat()
+        if stat.S_ISREG(st.st_mode):
+            if path.suffix.lower() == ".zip":
+                yield from _zip_rows(str(path), True, skipped)
+            else:
+                yield str(path), -1, st.st_size, _fingerprint(str(path), st) if fingerprint_files else ""
+        return
+    n = workers if workers and workers >= 1 else resolve_scan_workers()
+    subtrees = subtrees or {}
+    # A user can also add a subfolder after its read-only parent finished indexing.
+    for parent in path.parents:
+        if str(parent) in subtrees:
+            yield from _cached_tree(subtrees[str(parent)], path)
+            return
+    window = max(16, n * 4)
+    # Listing for preparation already has its own parallel image readers.
+    owned = executor is None and fingerprint_files and n > 1
+    context = ThreadPoolExecutor(n, initializer=pin_scan_thread) if owned else nullcontext(executor)
+    with context as pool:
+        pending = deque()
 
-    with (ThreadPoolExecutor(n_workers, initializer=pin_worker_thread) if (fingerprint_files and n_workers > 1) else nullcontext(None)) as maybe_pool:
-        pool = maybe_pool if isinstance(maybe_pool, ThreadPoolExecutor) else None
-        in_flight: deque = deque()
-
-        def _drain_one() -> tuple[str, int, int, str]:
-            fpath, size, fut = in_flight.popleft()
-            return fpath, -1, size, fut.result()
+        def drain():
+            entry, task = pending.popleft()
+            if isinstance(entry, str):
+                yield from _cached_tree(subtrees[entry])
+            elif entry.name.lower().endswith(".zip"):
+                yield from _zip_rows(entry.path, False, skipped)
+            else:
+                try:
+                    row = task.result() if task is not None else _image_row(entry, fingerprint_files)
+                except OSError:
+                    skipped[0] += 1
+                    return
+                yield row
 
         try:
-            for fpath, st in _iter_files(path, skipped=skipped):
-                size = st.st_size
-                if not fpath.lower().endswith(".zip"):
-                    if not fingerprint_files:
-                        yield fpath, -1, size, ""
-                        continue
-                    if pool is None:
-                        try:
-                            yield fpath, -1, size, _fingerprint(fpath, st)
-                        except OSError:
-                            if skipped is not None:
-                                skipped[0] += 1
-                            continue
-                        continue
-                    in_flight.append((fpath, size, pool.submit(_fingerprint, fpath, st)))
-                    if len(in_flight) >= max_in_flight:
-                        try:
-                            yield _drain_one()
-                        except OSError:
-                            if skipped is not None:
-                                skipped[0] += 1
-                            continue
-                    continue
-                while in_flight:
-                    try:
-                        yield _drain_one()
-                    except OSError:
-                        if skipped is not None:
-                            skipped[0] += 1
-                        continue
-                try:
-                    with zipfile.ZipFile(fpath) as zf:
-                        for idx, entry in enumerate(zf.infolist()):
-                            parts = entry.filename.replace("\\", "/").split("/")
-                            if (
-                                not entry.is_dir()
-                                and "__MACOSX" not in parts
-                                and not parts[-1].startswith("._")
-                                and Path(entry.filename).suffix.lower() in EXT
-                            ):
-                                yield fpath, idx, entry.file_size, f"{entry.CRC}/{entry.filename}"
-                except (zipfile.BadZipFile, OSError, ValueError) as exc:
-                    if is_root_zip:
-                        raise ValueError(f"Unreadable ZIP archive: {fpath}") from exc
-                    if skipped is not None:
-                        skipped[0] += 1
-                    continue
-            while in_flight:
-                try:
-                    yield _drain_one()
-                except OSError:
-                    if skipped is not None:
-                        skipped[0] += 1
-                    continue
+            for entry in _iter_entries(path, pool, skipped, subtrees):
+                # Defer ZIP expansion until its turn. Hash workers can process files past the ZIP.
+                task = None
+                if pool is not None and not isinstance(entry, str) and not entry.name.lower().endswith(".zip"):
+                    task = pool.submit(_image_row, entry, fingerprint_files)
+                pending.append((entry, task))
+                if pool is None or len(pending) >= window:
+                    yield from drain()
+            while pending:
+                yield from drain()
         finally:
-            for _fp, _sz, fut in in_flight:
-                fut.cancel()
+            for _, task in pending:
+                if task is not None:
+                    task.cancel()
 
 
 def _catalog_path(c: dict, version: str) -> Path:
@@ -266,19 +291,26 @@ def _catalog_index_path(c: dict) -> Path:
 
 
 def _is_readonly_kaggle_path(path: Path | None) -> bool:
-    return path is not None and os.name == "posix" and str(path).startswith("/kaggle/input/")
+    return path is not None and os.name == "posix" and path.is_relative_to("/kaggle/input")
 
 
-def _hash_hf_row(name: str, idx: int, val: dict) -> tuple[str, int, int, str]:
+def _hash_hf_row(name: str, idx: int, val: dict) -> tuple[str, int, int, str] | None:
     data = val.get("bytes")
     if data is not None:
         return name, idx, len(data), hashlib.sha256(data).hexdigest()
-    f = str(val.get("path") or "")
-    return name, idx, os.path.getsize(f), _hash_regular_file(f)
+    if not val.get("path"):
+        return None
+    try:
+        with open(val["path"], "rb", buffering=0) as stream:
+            size, stamp = hash_stream(stream)
+    except (FileNotFoundError, IsADirectoryError):
+        return None
+    return name, idx, size, stamp
 
 
 def scan_source(c: dict, name: str, progress=None) -> dict:
     path = validate_source(name, allowed_roots(c))
+    reuse = _is_readonly_kaggle_path(path) and path.is_dir()
     partial = _catalog_path(c, digest(name, 20)).with_suffix(f".{os.getpid()}.{threading.get_ident()}.building")
     partial.parent.mkdir(parents=True, exist_ok=True)
     partial.unlink(missing_ok=True)
@@ -288,43 +320,59 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
     src_license = "local/user-provided"
     n_workers = resolve_scan_workers(c)
     last_cb = time.monotonic()
+    stream = None
     try:
         with closing(sqlite3.connect(partial)) as db:
             # Safe because `partial` is unpublished and atomically renamed only after close.
             db.execute("PRAGMA journal_mode=OFF")
             db.execute("PRAGMA synchronous=OFF")
             db.execute("PRAGMA temp_store=MEMORY")
-            db.execute("CREATE TABLE images(path TEXT, member INTEGER, size INTEGER)")
-            pending: list[tuple[str, int, int]] = []
+            db.execute("CREATE TABLE images(path TEXT, member INTEGER, size INTEGER, sha256 BLOB)")
+            pending = []
+            pool = c.get("_scan_executor")
             if path is not None:
-                stream = inventory_local(path, workers=n_workers, skipped=skipped)
+                stream = inventory_local(path, workers=n_workers, skipped=skipped, executor=pool,
+                                         subtrees=c.get("_scan_subtrees") if reuse else None)
             else:
                 ds, src_license = hf_dataset(name, c["data"])
                 col = c["data"]["hf_column"]
 
                 def _hf_iter():
-                    max_in_flight = min(32, n_workers * 2)
-                    with ThreadPoolExecutor(n_workers, initializer=pin_worker_thread) as pool:
+                    max_in_flight = min(64, n_workers * 3)
+                    context = nullcontext(pool) if pool is not None else ThreadPoolExecutor(n_workers, initializer=pin_scan_thread)
+                    with context as readers:
                         in_flight: deque = deque()
+                        queued_bytes = 0
                         try:
                             for idx, row in enumerate(ds):
-                                in_flight.append(pool.submit(_hash_hf_row, name, idx, row[col] or {}))
-                                if len(in_flight) >= max_in_flight:
-                                    yield in_flight.popleft().result()
+                                val = row[col] or {}
+                                size = len(val.get("bytes") or b"")
+                                queued_bytes += size
+                                in_flight.append((readers.submit(_hash_hf_row, name, idx, val), size))
+                                while len(in_flight) >= max_in_flight or queued_bytes >= 64 * 1024**2:
+                                    task, size = in_flight.popleft()
+                                    queued_bytes -= size
+                                    yield task.result()
                             while in_flight:
-                                yield in_flight.popleft().result()
+                                yield in_flight.popleft()[0].result()
                         finally:
-                            for fut in in_flight:
+                            for fut, _ in in_flight:
                                 fut.cancel()
 
                 stream = _hf_iter()
-            for file_path, member, size, stamp in stream:
+            for item in stream:
+                if item is None:
+                    skipped[0] += 1
+                    continue
+                file_path, member, size, stamp = item
+                if member != -1:
+                    reuse = False
                 version.update(f"{len(file_path)}:{file_path}\0{member}\0{size}\0{stamp}\n".encode("utf8"))
-                pending.append((file_path, member, size))
+                pending.append((file_path, member, size, bytes.fromhex(stamp) if member == -1 else None))
                 total += size
                 count += 1
                 if count % 4096 == 0:
-                    db.executemany("INSERT INTO images VALUES(?,?,?)", pending)
+                    db.executemany("INSERT INTO images VALUES(?,?,?,?)", pending)
                     pending.clear()
                     db.commit()
                     check_disk(c, partial.parent)
@@ -332,24 +380,30 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
                     last_cb = time.monotonic()
                     progress(count, total)
             if pending:
-                db.executemany("INSERT INTO images VALUES(?,?,?)", pending)
+                db.executemany("INSERT INTO images VALUES(?,?,?,?)", pending)
                 db.commit()
         if progress:
             progress(count, total)
         tag = version.hexdigest()[:24]
         final = _catalog_path(c, tag)
-        if final.exists():
-            partial.unlink(missing_ok=True)
-        else:
+        try:
             partial.replace(final)
+        except PermissionError:
+            # Windows may hold open the same content-addressed catalog during selection.
+            if not final.is_file():
+                raise
+            partial.unlink(missing_ok=True)
         return dict(
             id=name, images=count, bytes=total, version=tag, state="ready",
             license=src_license, skipped=skipped[0], scanned_at=time.time(),
-            readonly=_is_readonly_kaggle_path(path),
+            readonly=_is_readonly_kaggle_path(path), reusable_tree=bool(reuse and not skipped[0]),
         )
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
+    finally:
+        if stream is not None:
+            stream.close()
 
 
 def inventory_versions(c, ids, selection=None, *, progress=None):
@@ -365,12 +419,16 @@ def inventory_versions(c, ids, selection=None, *, progress=None):
         # Read-only /kaggle/input datasets never mutate mid-session; reuse the one-time scan cache directly.
         if _is_readonly_kaggle_path(path) and tag and _catalog_path(c, tag).is_file():
             versions[name] = tag
-            count = int((cached_row or {}).get("images", 0))
+            if isinstance(cached_row, dict) and cached_tag == tag and isinstance(cached_row.get("images"), int):
+                count = cached_row["images"]
+            else:
+                with closing(sqlite3.connect(_catalog_path(c, tag))) as db:
+                    count = db.execute("SELECT COUNT(*) FROM images").fetchone()[0]
             seen += count
             if progress:
                 progress(name, seen)
             continue
-        if path is not None and tag and _catalog_path(c,tag).is_file():
+        if selection and path is not None and tag and _catalog_path(c,tag).is_file():
             version = hashlib.sha256(name.encode("utf8"))
             count = 0
             last = time.monotonic()
@@ -381,9 +439,6 @@ def inventory_versions(c, ids, selection=None, *, progress=None):
                     progress(name,seen+count)
                     last = time.monotonic()
             versions[name] = version.hexdigest()[:24]
-            if not selection and versions[name] != tag:
-                row = scan_source(c,name)
-                versions[name], count = row["version"], row["images"]
         else:
             notify = (lambda count, size: progress(name,seen+count)) if progress else None
             row = scan_source(c,name,notify)
@@ -397,7 +452,7 @@ def inventory_versions(c, ids, selection=None, *, progress=None):
 
 
 class Catalog:
-    """One-time persistent metadata scanner pinned to worker CPU cores."""
+    """Coordinate source walks with one shared, quota-aware pool of file readers."""
 
     def __init__(self, c: dict):
         self.c = c
@@ -406,6 +461,10 @@ class Catalog:
         self.pending: list[str] = []
         self.thread: threading.Thread | None = None
         self._drainers = 0
+        self._readers = None
+        self._active: set[str] = set()
+        self._closed = False
+        self._workers = resolve_scan_workers(c)
         self._load_index()
 
     def _load_index(self) -> None:
@@ -430,13 +489,20 @@ class Catalog:
 
     def schedule(self, names: list[str], *, refresh: bool = False) -> list[dict]:
         with self.lock:
+            if self._closed:
+                return []
+            added = False
             for name in names:
                 row = self.rows.get(name)
                 if row and (not refresh or row["state"] == "scanning"):
                     continue
-                self.rows[name] = dict(id=name, state="scanning", images=0, bytes=0, license="unknown", phase="scanning")
+                self.rows[name] = dict(id=name, state="scanning", images=0, bytes=0, license="unknown",
+                                       phase="queued", worker_limit=self._workers)
                 self.pending.append(name)
-            while self._drainers < min(2, len(self.pending)):
+                added = True
+            if self.pending and self._readers is None:
+                self._readers = ThreadPoolExecutor(self._workers, initializer=pin_scan_thread, thread_name_prefix="catalog")
+            while added and self._drainers < min(2, self._workers, len(self.pending) + len(self._active)):
                 self.thread = threading.Thread(target=self._drain, daemon=True)
                 self._drainers += 1
                 self.thread.start()
@@ -445,33 +511,65 @@ class Catalog:
                 for n in names
             ]
 
+    def close(self):
+        with self.lock:
+            self._closed = True
+            self.pending.clear()
+            if self._readers:
+                self._readers.shutdown(wait=False, cancel_futures=True)
+
+    def _next_source(self):
+        for idx, name in enumerate(self.pending):
+            path = Path(name)
+            if path.is_absolute() and any(path.is_relative_to(other) or Path(other).is_relative_to(path)
+                                          for other in self._active):
+                continue
+            self._active.add(name)
+            return self.pending.pop(idx)
+        return None
+
     def _drain(self) -> None:
-        pin_worker_thread()
+        pin_scan_thread()
         while True:
             with self.lock:
-                if not self.pending:
+                name = self._next_source()
+                if name is None:
                     self._drainers -= 1
                     if not self._drainers:
                         self.thread = None
+                        self._readers.shutdown(wait=False)
+                        self._readers = None
                     return
-                name = self.pending.pop(0)
+                self.rows[name]["phase"] = "indexing"
+                readers = self._readers
+                path = Path(name)
+                subtrees = {
+                    str(Path(n)): r["version"] for n, r in self.rows.items()
+                    if r.get("reusable_tree") and r.get("readonly") and Path(n) != path
+                    and (Path(n).is_relative_to(path) or path.is_relative_to(n))
+                }
+            started = time.monotonic()
 
             def _progress(count, size):
                 with self.lock:
-                    if name in self.rows:
-                        self.rows[name].update(images=count, bytes=size, phase="scanning")
+                    if self._closed:
+                        raise InterruptedError("Catalog closed")
+                    elapsed = max(0.001, time.monotonic() - started)
+                    self.rows[name].update(images=count, bytes=size, phase="indexing",
+                                           images_per_sec=round(count / elapsed, 1))
 
             try:
-                cfg = self.c
-                if self._drainers > 1:
-                    cfg = dict(cfg, data=dict(cfg["data"], scan_workers=max(2, resolve_scan_workers(cfg) // 2)))
-                # Strictly ONE pass per dataset (no duplicate pre-count walk).
+                cached = {n: _catalog_path(self.c, v) for n, v in subtrees.items()}
+                cfg = dict(self.c, _scan_executor=readers,
+                           _scan_subtrees={n: p for n, p in cached.items() if p.is_file()})
                 row = scan_source(cfg, name, _progress)
+                row["elapsed_s"] = round(time.monotonic() - started, 2)
             except Exception as exc:
                 row = dict(id=name, state="failed", error=str(exc), images=0, bytes=0, license="unknown")
             with self.lock:
+                self._active.remove(name)
                 self.rows[name] = row
-                if row.get("state") == "ready":
+                if not self._closed:
                     self._save_index()
 
     def selected(self, ids: list[str]) -> list[dict]:
@@ -484,10 +582,39 @@ class Catalog:
             return [dict(r) for r in rows]
 
 
-def sampled_rows(c: dict, plan: dict, *, sizes_only: bool = False):
+def _image_columns(db, with_hash):
+    if not with_hash:
+        return "path,member,size"
+    # Workspaces built before the hash column still work via the original full-read path.
+    columns = {row[1] for row in db.execute("PRAGMA table_info(images)")}
+    return "path,member,size," + ("sha256" if "sha256" in columns else "NULL")
+
+
+def catalog_images(c, version, source):
+    """Yield an already verified local inventory for headless preparation."""
+    db_file = _catalog_path(c, version)
+    if not db_file.is_file():
+        # The caller has verified the source. If its disposable index has since been
+        # evicted, fall back to the original walk followed by full image hashing.
+        yield from inventory_local(source, fingerprint_files=False)
+        return
+    with closing(sqlite3.connect(db_file)) as db:
+        cols = _image_columns(db, True)
+        yield from db.execute(f"SELECT {cols} FROM images ORDER BY rowid")
+
+
+def _sample_indices(total, count, seed):
+    # For a majority selection, store only the omitted rows.
+    picked = random.Random(seed).sample(range(total), min(count, total - count))
+    picked.sort()
+    return picked
+
+
+def sampled_rows(c: dict, plan: dict, *, sizes_only: bool = False, with_hash: bool = False, picked=None):
     n, k = plan["total"], plan["count"]
     complement = k > n // 2
-    picked = sorted(random.Random(plan["seed"]).sample(range(n), min(k, n - k)))
+    if picked is None:
+        picked = _sample_indices(n, k, plan["seed"])
     start = offset = 0
     for row in plan["sources"]:
         db_file = _catalog_path(c, row["version"])
@@ -495,16 +622,14 @@ def sampled_rows(c: dict, plan: dict, *, sizes_only: bool = False):
             raise ValueError("Scan cache missing. Refresh and confirm the selection again.")
         length = row["images"]
         with closing(sqlite3.connect(db_file)) as db:
+            cols = "SUM(size)" if sizes_only else _image_columns(db, with_hash)
             if complement and not sizes_only:
-                excluded = set()
-                while start < len(picked) and picked[start] < offset + length:
-                    excluded.add(picked[start])
-                    start += 1
-                for i, rec in enumerate(db.execute("SELECT path,member,size FROM images ORDER BY rowid")):
-                    if offset + i not in excluded:
-                        yield row["id"], row.get("license", "unknown"), *rec
+                for i, rec in enumerate(db.execute(f"SELECT {cols} FROM images ORDER BY rowid")):
+                    if start < len(picked) and picked[start] == offset + i:
+                        start += 1
+                        continue
+                    yield row["id"], row.get("license", "unknown"), *rec
             else:
-                cols = "SUM(size)" if sizes_only else "path,member,size"
                 while start < len(picked) and picked[start] < offset + length:
                     part = []
                     while start < len(picked) and picked[start] < offset + length and len(part) < 500:
@@ -541,36 +666,25 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | N
         chosen_seed = secrets.randbelow(2**31 - 1) + 1
     else:
         chosen_seed = int(c["data"]["sample_seed"])
-    if count < total and min(count, total - count) <= 200_000:
-        sample_indices = sorted(random.Random(chosen_seed).sample(range(total), min(count, total))) if count <= 200_000 else []
-        if not sample_indices:
-            excluded = set(random.Random(chosen_seed).sample(range(total), total - count))
-            sample_indices = [i for i in range(min(total, 5000)) if i not in excluded]
-            first_idx = next((i for i in range(total) if i not in excluded), 0)
-            last_idx = next((i for i in range(total - 1, -1, -1) if i not in excluded), total - 1)
-        else:
-            first_idx, last_idx = sample_indices[0], sample_indices[-1]
-        spread = {
-            "min_index": first_idx,
-            "max_index": last_idx,
-            "preview_indices": sample_indices[:12],
-            "random": True,
-        }
-    elif count < total:
-        probe = sorted(random.Random(chosen_seed).sample(range(total), min(12, count)))
-        spread = {
-            "min_index": probe[0],
-            "max_index": probe[-1],
-            "preview_indices": probe,
-            "random": True,
-        }
+    picked = _sample_indices(total, count, chosen_seed)
+    if count <= total // 2:
+        preview, last_idx = picked[:12], picked[-1]
     else:
-        spread = {
-            "min_index": 0,
-            "max_index": max(0, total - 1),
-            "preview_indices": list(range(min(12, total))),
-            "random": False,
-        }
+        preview = []
+        pos = 0
+        for idx in range(total):
+            if pos < len(picked) and picked[pos] == idx:
+                pos += 1
+                continue
+            preview.append(idx)
+            if len(preview) == min(12, count):
+                break
+        last_idx = total - 1
+        for excluded in reversed(picked):
+            if excluded != last_idx:
+                break
+            last_idx -= 1
+    spread = dict(min_index=preview[0], max_index=last_idx, preview_indices=preview, random=count < total)
     plan = dict(
         sources=[{k: r[k] for k in ("id", "images", "bytes", "version", "license")} for r in rows],
         mode=mode,
@@ -581,6 +695,6 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | N
         spread=spread,
     )
     plan["id"] = digest(plan, 20)
-    sampled = sum(sampled_rows(c, plan, sizes_only=True)) if count != total else 0
+    sampled = sum(sampled_rows(c, plan, sizes_only=True, picked=picked)) if count != total else 0
     plan["bytes"] = sum(r["bytes"] for r in rows) - sampled if count > total // 2 else sampled
     return plan

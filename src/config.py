@@ -99,7 +99,7 @@ def worker_env(base_env: dict[str, str] | None = None, *, world: int = 1) -> dic
     """Build subprocess environment declaring the core split and clamping BLAS/OMP threads."""
     env = dict(os.environ if base_env is None else base_env)
     plan = core_plan()
-    n_workers = max(1, len(plan["worker_cores"]))
+    n_workers = worker_cpu_count()
     threads = str(max(1, n_workers // max(1, int(world))))
     if plan["isolated"] and plan["control_core"] is not None:
         env["LAB_CONTROL_CORE"] = str(plan["control_core"])
@@ -109,28 +109,38 @@ def worker_env(base_env: dict[str, str] | None = None, *, world: int = 1) -> dic
     return env
 
 
-def worker_cpu_count() -> int:
-    """Return CPU cores available for training/prep/scanning (excluding dedicated control core)."""
-    plan = core_plan()
-    count = len(plan["worker_cores"]) if plan["isolated"] else cpu_count()
+def cpu_quota() -> float | None:
+    """Linux CPU time available to this container, including fractional cores."""
+    if os.name != "posix":
+        return None
     root = Path("/sys/fs/cgroup")
     try:
         quota, period = (root / "cpu.max").read_text().split()
     except (OSError, ValueError):
         try:
-            quota, period = (
-                (root / "cpu" / f"cpu.cfs_{k}_us").read_text()
-                for k in ("quota", "period")
-            )
+            quota, period = [(root / "cpu" / f"cpu.cfs_{k}_us").read_text().strip()
+                             for k in ("quota", "period")]
         except OSError:
-            return max(1, count)
-    if quota.strip().isdigit() and int(period) > 0:
-        cg = (int(quota) + int(period) - 1) // int(period)
-        if plan["isolated"]:
-            count = min(count, max(1, cg - 1))
-        else:
-            count = min(count, max(1, cg))
-    return max(1, count)
+            return None
+    if quota.isdigit() and period.isdigit() and int(quota) > 0 and int(period) > 0:
+        return int(quota) / int(period)
+    return None
+
+
+def _quota_cores() -> int | None:
+    quota = cpu_quota()
+    return math.ceil(quota) if quota else None
+
+
+def worker_cpu_count() -> int:
+    """Training and preparation respect the control core reservation."""
+    plan = core_plan()
+    if not plan["isolated"]:
+        return cpu_count()
+    # The affinity mask already excludes the control core. A quota limits total CPU
+    # time, so subtracting a second core can halve throughput on a two-CPU quota.
+    count = len(plan["worker_cores"])
+    return max(1, min(count, _quota_cores() or count))
 
 
 def cpu_count() -> int:
@@ -140,20 +150,29 @@ def cpu_count() -> int:
         count = min(count, len(os.sched_getaffinity(0)))
     except (AttributeError, OSError):
         pass
-    root = Path("/sys/fs/cgroup")
+    return max(1, min(count, _quota_cores() or count))
+
+
+def scan_cpu_count() -> int:
+    """Use the job's capacity, independent of the API thread's inherited one-core mask."""
+    available = core_plan()["total"]
+    return max(1, min(available, _quota_cores() or available))
+
+
+def pin_scan_thread() -> None:
+    """Let I/O workers borrow idle cores while giving priority to the server thread."""
+    if not hasattr(os, "sched_setaffinity"):
+        return
+    plan = core_plan()
+    cpus = set(plan["worker_cores"])
+    if plan["control_core"] is not None:
+        cpus.add(plan["control_core"])
     try:
-        quota, period = (root / "cpu.max").read_text().split()
-    except (OSError, ValueError):
-        try:
-            quota, period = (
-                (root / "cpu" / f"cpu.cfs_{k}_us").read_text()
-                for k in ("quota", "period")
-            )
-        except OSError:
-            return max(1, count)
-    if quota.strip().isdigit() and int(period) > 0:
-        count = min(count, (int(quota) + int(period) - 1) // int(period))
-    return max(1, count)
+        os.sched_setaffinity(0, cpus)
+        if hasattr(os, "nice"):
+            os.nice(1)
+    except OSError:
+        pass
 
 
 def digest(value: Any, length: int = 20) -> str:

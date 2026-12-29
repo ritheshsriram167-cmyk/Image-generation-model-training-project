@@ -480,13 +480,13 @@ def launch_lab() -> None:
                         new_v, _warn_v = version
                         pending_upd = new_v not in (current, failed)
                         was_scanning = any(item.get("state") == "scanning" for item in last_datasets)
-                        # Poll /api/datasets ONLY when needed (initial, update check, scanning@10s, or 5-min summary).
+                        # Keep the notebook's progress current during a scan and stay idle otherwise.
                         if (not last_datasets) or pending_upd or (was_scanning and now >= next_dataset_poll) or now >= next_status_print:
                             try:
                                 last_datasets = api("datasets", timeout_s=15.0)
                             except (requests.RequestException, ValueError):
                                 pass
-                            next_dataset_poll = now + 10.0
+                            next_dataset_poll = now + 3.0
                         datasets = last_datasets
                         cursor = status.get("cursor", 0)
                         seen = status.get("seen", "")
@@ -545,7 +545,13 @@ def launch_lab() -> None:
                     elif len(chosen) < len(paths) or any(item.get("state") == "failed" for item in chosen):
                         label, done, total = "Dataset unavailable · check Datasets tab", 0, 1
                     elif scanning:
-                        label, done, total = f"One-time scan · {image_count:,} images found", image_count, 0
+                        active_scans = [item for item in datasets if item.get("state") == "scanning"
+                                        and item.get("phase") != "queued"]
+                        done = sum(int(item.get("images", 0)) for item in active_scans)
+                        rate = sum(float(item.get("images_per_sec", 0)) for item in active_scans)
+                        label = f"Indexing {len(active_scans)} sources · {done:,} images"
+                        if rate:
+                            label += f" · {rate:,.1f} images/s"
                     else:
                         label = f"Ready · {image_count:,} images cached" if image_count else "Ready · add dataset in UI"
                         done = total = 1

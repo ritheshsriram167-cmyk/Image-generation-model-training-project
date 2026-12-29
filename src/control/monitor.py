@@ -5,7 +5,7 @@ import threading
 import time
 from pathlib import Path
 
-from src.config import core_plan, free_disk_gb
+from src.config import core_plan, cpu_quota, free_disk_gb, is_kaggle
 
 
 class HardwareMonitor:
@@ -20,6 +20,7 @@ class HardwareMonitor:
         self._gpu_mem: list[float] = [0.0, 0.0]
         self._cpu_pct: float = 0.0
         self._prev_cpu: tuple[int, int] | None = None
+        self._prev_usage: tuple[float, float] | None = None
 
     def _sample_gpu(self) -> None:
         try:
@@ -41,7 +42,33 @@ class HardwareMonitor:
         except (OSError, ValueError, subprocess.SubprocessError):
             self._gpu_util = None
 
+    def _sample_container_cpu(self) -> bool:
+        # /proc/stat may cover the entire host rather than the notebook's CPU allocation.
+        quota = cpu_quota()
+        if quota is None and not is_kaggle():
+            return False
+        root = Path("/sys/fs/cgroup")
+        try:
+            stats = dict(line.split() for line in (root / "cpu.stat").read_text().splitlines())
+            seconds = int(stats["usage_usec"]) / 1_000_000
+        except (OSError, KeyError, ValueError):
+            try:
+                seconds = int((root / "cpuacct/cpuacct.usage").read_text()) / 1_000_000_000
+            except (OSError, ValueError):
+                return False
+        now = time.monotonic()
+        previous = self._prev_usage
+        self._prev_usage = now, seconds
+        if previous and now > previous[0] and seconds >= previous[1]:
+            available = core_plan()["total"]
+            capacity = min(available, quota or available)
+            usage = (seconds - previous[1]) / ((now - previous[0]) * capacity)
+            self._cpu_pct = round(min(100.0, 100.0 * usage), 1)
+        return True
+
     def _sample_cpu(self) -> None:
+        if os.name == "posix" and self._sample_container_cpu():
+            return
         if os.name == "nt":
             import ctypes
             idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))

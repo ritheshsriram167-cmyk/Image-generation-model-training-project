@@ -9,13 +9,15 @@ import zipfile
 import zlib
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from typing import Iterator
 
 from PIL import Image
 
-from src.config import run_id, check_disk, cpu_count, digest, read_json, write_json
-from src.data.catalog import inventory_versions, resolve_scan_workers, allowed_roots, hf_dataset, inventory_local, sampled_rows, validate_source
+from src.config import run_id, check_disk, digest, pin_scan_thread, read_json, write_json
+from src.data.catalog import (allowed_roots, catalog_images, hash_stream, hf_dataset, inventory_local, inventory_versions,
+                              resolve_scan_workers, sampled_rows, validate_source)
 from src.data.shards import release_incomplete_claims, unit_dirs, write_work_unit
 
 _zip_local = threading.local()
@@ -66,15 +68,32 @@ def read_raw_bytes(path: str, member: int, max_bytes: int) -> tuple[bytes | None
         if p.stat().st_size > max_bytes:
             return None, "oversize"
         return p.read_bytes(), None
-    except (OSError, IndexError, zipfile.BadZipFile, zlib.error):
+    except (OSError, IndexError, zipfile.BadZipFile, zlib.error, NotImplementedError):
         return None, "unreadable"
 
 
-def _stream_sha256_fp(fp) -> str:
-    h = hashlib.sha256()
-    for chunk in iter(lambda: fp.read(2 * 1024 * 1024), b""):
-        h.update(chunk)
-    return h.hexdigest()
+class _ScanZipReader:
+    """Keep one directory index for the current archive across the inspection pool."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._archive = None
+
+    def open_member(self, path, member, limit):
+        with self._lock:
+            if self._archive is None or self._archive.filename != path:
+                self.close()
+                self._archive = zipfile.ZipFile(path)
+            info = self._archive.infolist()[member]
+            if info.file_size > limit or info.flag_bits & 1:
+                return None, 0
+            # Open member streams keep their underlying file alive across archive switches.
+            return self._archive.open(info), info.file_size
+
+    def close(self):
+        if self._archive is not None:
+            self._archive.close()
+            self._archive = None
 
 
 def _effective_size(im: Image.Image) -> tuple[int, int]:
@@ -87,65 +106,60 @@ def _effective_size(im: Image.Image) -> tuple[int, int]:
     return w, h
 
 
-def inspect_candidate(candidate: tuple, settings: dict) -> dict:
-    """Header-first check before hashing so rejected files avoid full reads and 64 MB RAM spikes."""
+def inspect_candidate(candidate: tuple, settings: dict, archives: _ScanZipReader | None = None) -> dict:
+    """Validate the header first. Reuse verified file hashes and bound ZIP buffering."""
     source_id, src_license, path, member, is_hf_temp = candidate[:5]
     in_memory: bytes | None = candidate[5] if len(candidate) > 5 else None
+    catalog_sha = candidate[6] if len(candidate) > 6 else None
     max_bytes = int(settings["max_file_mb"]) * 2**20
+
+    def reject(reason):
+        return {"ok": False, "reason": reason, "source": source_id, "license": src_license}
+
     try:
-        if in_memory is not None:
+        if member >= 0 and in_memory is None:
+            if archives is None:
+                with closing(_ScanZipReader()) as reader:
+                    return inspect_candidate(candidate, settings, reader)
+            fp, size = archives.open_member(path, member, max_bytes)
+            if fp is None:
+                return reject("oversize_or_locked")
+            if size <= 512 * 1024:
+                # Small members need only one decompression for both the header and hash.
+                with fp:
+                    in_memory = fp.read()
+                fp = io.BytesIO(in_memory)
+        elif in_memory is not None:
             if len(in_memory) > max_bytes:
-                return {"ok": False, "reason": "oversize", "source": source_id, "license": src_license}
-            with Image.open(io.BytesIO(in_memory)) as im:
+                return reject("oversize")
+            fp = io.BytesIO(in_memory)
+        else:
+            fp = open(path, "rb", buffering=64 * 1024)
+
+        with fp:
+            if in_memory is None and member < 0 and os.fstat(fp.fileno()).st_size > max_bytes:
+                return reject("oversize")
+            with Image.open(fp) as im:
                 w, h = _effective_size(im)
             if w <= 0 or h <= 0:
-                return {"ok": False, "reason": "unreadable", "source": source_id, "license": src_license}
+                return reject("unreadable")
             if w * h > int(settings["max_pixels"]):
-                return {"ok": False, "reason": "oversize", "source": source_id, "license": src_license}
+                return reject("oversize")
             if min(w, h) < int(settings["min_short_side"]):
-                return {"ok": False, "reason": "too_small", "source": source_id, "license": src_license}
+                return reject("too_small")
             if max(w, h) / min(w, h) > float(settings["max_aspect_ratio"]):
-                return {"ok": False, "reason": "aspect_ratio", "source": source_id, "license": src_license}
-            sha = hashlib.sha256(in_memory).hexdigest()
-        elif member >= 0:
-            zf = _open_zip(path)
-            info = zf.infolist()[member]
-            if info.file_size > max_bytes or (info.flag_bits & 1):
-                return {"ok": False, "reason": "oversize_or_locked", "source": source_id, "license": src_license}
-            with zf.open(info) as fp:
-                with Image.open(fp) as im:
-                    w, h = _effective_size(im)
-            if w <= 0 or h <= 0:
-                return {"ok": False, "reason": "unreadable", "source": source_id, "license": src_license}
-            if w * h > int(settings["max_pixels"]):
-                return {"ok": False, "reason": "oversize", "source": source_id, "license": src_license}
-            if min(w, h) < int(settings["min_short_side"]):
-                return {"ok": False, "reason": "too_small", "source": source_id, "license": src_license}
-            if max(w, h) / min(w, h) > float(settings["max_aspect_ratio"]):
-                return {"ok": False, "reason": "aspect_ratio", "source": source_id, "license": src_license}
-            h_obj = hashlib.sha256()
-            with zf.open(info) as fp:
-                for chunk in iter(lambda: fp.read(1024 * 1024), b""):
-                    h_obj.update(chunk)
-            sha = h_obj.hexdigest()
-        else:
-            with open(path, "rb", buffering=2 * 1024 * 1024) as fp:
-                if os.fstat(fp.fileno()).st_size > max_bytes:
-                    return {"ok": False, "reason": "oversize", "source": source_id, "license": src_license}
-                with Image.open(fp) as im:
-                    w, h = _effective_size(im)
-                if w <= 0 or h <= 0:
-                    return {"ok": False, "reason": "unreadable", "source": source_id, "license": src_license}
-                if w * h > int(settings["max_pixels"]):
-                    return {"ok": False, "reason": "oversize", "source": source_id, "license": src_license}
-                if min(w, h) < int(settings["min_short_side"]):
-                    return {"ok": False, "reason": "too_small", "source": source_id, "license": src_license}
-                if max(w, h) / min(w, h) > float(settings["max_aspect_ratio"]):
-                    return {"ok": False, "reason": "aspect_ratio", "source": source_id, "license": src_license}
+                return reject("aspect_ratio")
+            if in_memory is not None:
+                sha = hashlib.sha256(in_memory).hexdigest()
+            elif member < 0 and isinstance(catalog_sha, bytes) and len(catalog_sha) == 32:
+                # The worker checks this digest again on the actual bytes before decoding.
+                sha = catalog_sha.hex()
+            else:
                 fp.seek(0)
-                sha = _stream_sha256_fp(fp)
-    except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError, zipfile.BadZipFile, Image.DecompressionBombError, struct.error):
-        return {"ok": False, "reason": "unreadable", "source": source_id, "license": src_license}
+                _, sha = hash_stream(fp)
+    except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError, zipfile.BadZipFile,
+            Image.DecompressionBombError, struct.error, NotImplementedError):
+        return reject("unreadable")
 
     return {
         "ok": True,
@@ -166,6 +180,7 @@ def _stream_candidates(
     dataset_ids: list[str],
     run_dir: Path,
     subset: dict | None,
+    inventory: dict | None = None,
 ) -> Iterator[tuple]:
     def _hf_candidate(source_id: str, idx: int, raw: bytes) -> tuple[str, bool, bytes]:
         raw_dir = run_dir / "hf_raw" / digest(source_id, 12)
@@ -174,9 +189,11 @@ def _stream_candidates(
 
     if subset is not None:
         hf_cache = {}
-        for source_id, src_license, path, member, _size in sampled_rows(c, subset):
-            if Path(source_id).is_absolute():
-                yield source_id, src_license, path, member, False
+        roots = allowed_roots(c)
+        local_sources = {row["id"] for row in subset["sources"] if validate_source(row["id"], roots) is not None}
+        for source_id, src_license, path, member, _size, stamp in sampled_rows(c, subset, with_hash=True):
+            if source_id in local_sources:
+                yield source_id, src_license, path, member, False, None, stamp
             else:
                 if source_id not in hf_cache:
                     hf_cache[source_id] = hf_dataset(source_id, c["data"])
@@ -193,8 +210,10 @@ def _stream_candidates(
     for name in sorted(set(dataset_ids)):
         resolved = validate_source(name, roots)
         if resolved is not None:
-            for file_path, member, _size, _stamp in inventory_local(resolved, fingerprint_files=False):
-                yield name, "local/user-provided", file_path, member, False
+            version = (inventory or {}).get(name)
+            rows = catalog_images(c, version, resolved) if version else inventory_local(resolved, fingerprint_files=False)
+            for file_path, member, _size, stamp in rows:
+                yield name, "local/user-provided", file_path, member, False, None, stamp
         else:
             ds, src_lic = hf_dataset(name, c["data"])
             col = c["data"]["hf_column"]
@@ -366,10 +385,10 @@ def coordinate(
     queued_bytes = 0
     byte_limit = 64 * 1024**2
     try:
-        with ThreadPoolExecutor(workers) as pool:
+        with closing(_ScanZipReader()) as archives, ThreadPoolExecutor(workers, initializer=pin_scan_thread) as pool:
             in_flight: deque = deque()
+            stream = _stream_candidates(c, dataset_ids, run_dir, subset, inventory)
             try:
-                stream = _stream_candidates(c, dataset_ids, run_dir, subset)
                 exhausted = False
                 while not exhausted or in_flight:
                     if (stop_event and stop_event.is_set()) or (run_dir / "stop").exists():
@@ -381,7 +400,7 @@ def coordinate(
                             break
                         raw = cand[5] if len(cand) > 5 else None
                         queued_bytes += len(raw) if raw is not None else 0
-                        in_flight.append((pool.submit(inspect_candidate, cand, c["data"]), raw))
+                        in_flight.append((pool.submit(inspect_candidate, cand, c["data"], archives), raw))
                     if not in_flight:
                         break
                     future, raw = in_flight.popleft()
@@ -426,7 +445,7 @@ def coordinate(
             finally:
                 for fut, _ in in_flight:
                     fut.cancel()
-                # The pool ends here. Each worker's thread-local ZipFile cache dies with it.
+                stream.close()
         # Tail-aware splitting so multiple GPUs finish the last images together.
         if buffer:
             check_disk(c, run_dir)

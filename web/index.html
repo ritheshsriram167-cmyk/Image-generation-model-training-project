@@ -356,7 +356,7 @@ tr:last-child td{border-bottom:none}
     <div class="card stat"><small>Selected image size</small><b id="subsetBytes">–</b></div>
   </div>
   <div class="sectionTitle"><h3>1. Choose sources</h3><span id="scanNote" role="status"></span></div>
-  <div id="scanBox" class="compact" hidden style="font-size:12.5px;color:var(--blue-deep);padding:8px 12px;border:1px solid var(--line);border-radius:9px;background:#f0f7ff">One-time dataset index running on worker CPU cores (cached after completion — never rescanned).</div>
+  <div id="scanBox" class="compact" hidden style="font-size:12.5px;color:var(--blue-deep);padding:8px 12px;border:1px solid var(--line);border-radius:9px;background:#f0f7ff"></div>
   <div class="grid" id="list"></div>
   <details class="card compact" id="manual">
     <summary style="cursor:pointer;color:var(--blue);font-weight:700">Add a mounted folder, ZIP or Hugging Face dataset</summary>
@@ -628,7 +628,7 @@ const labels={
   loading_dino:"Loading DINOv2",dino:"Extracting DINOv2 features"
 };
 const phaseName=k=>k==="captioning"&&!s.three_tier_captions?"Short and long captions":labels[k]||k;
-let catalogBusy=false,catalogLoaded=false,lastCatalogPoll=0,previewBusy=false,pollTimer,repeatPoll=false,failures=0,authExpired=false,lastLatencyMs=null,sourceError="",actionLabel="",catalogEpoch=0;
+let catalogBusy=false,catalogLoaded=false,scanTimer,previewBusy=false,pollTimer,repeatPoll=false,failures=0,authExpired=false,lastLatencyMs=null,sourceError="",actionLabel="",catalogEpoch=0;
 const testNav=document.querySelector('nav [data-p="test"]');
 let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",settingsLoaded=false,chartsDirty=true;
 const sizeLabel=n=>n+" × "+n;
@@ -696,7 +696,7 @@ function selection(){
     s.plan.sources.every(r=>versions[r.id]===r.version);
   return {rows,total,size,count,min,mode,value,valid,versions,same,ready};
 }
-function renderSelection(busy){
+function renderSelection(busy=!!s.job||s.busy||pending||generating||!connected){
   const x=selection(),scanning=datasets.some(d=>d.state==="scanning");
   $("totalImages").textContent=x.ready?fmt(x.total):"–";
   $("totalBytes").textContent=x.ready?bytes(x.size):"–";
@@ -711,8 +711,18 @@ function renderSelection(busy){
     (x.same?"Confirmed · ":"")+fmt(x.count)+" of "+fmt(x.total)+" images"+spreadTxt+".";
   $("seedNote").textContent=s.plan?.seed!=null?"Random seed "+s.plan.seed+($("randomEachTime").checked?" · fresh each confirm":""):$("randomEachTime").checked?"Fresh random pull each confirm":"Fixed seed";
   $("scanBox").hidden=!scanning;
-  $("scanNote").textContent=scanning?"One-time scan · "+fmt(datasets.reduce((n,d)=>n+d.images,0))+" images indexed":
-    datasets.length?"Cached (one-time scan complete). ZIP sizes use uncompressed image bytes.":"No inputs found. Add a path below.";
+  const activeScans=datasets.filter(d=>d.state==="scanning"&&d.phase!=="queued");
+  const queued=datasets.filter(d=>d.state==="scanning"&&d.phase==="queued").length;
+  const readyCount=datasets.filter(d=>d.state==="ready").length;
+  const failedCount=datasets.filter(d=>d.state==="failed").length;
+  $("scanNote").textContent=datasets.length?[readyCount+" ready",activeScans.length&&activeScans.length+" indexing",
+    queued&&queued+" queued",failedCount&&failedCount+" failed"].filter(Boolean).join(" · "):"No inputs found. Add a path below.";
+  if(scanning){
+    const rate=activeScans.reduce((sum,d)=>sum+(d.images_per_sec||0),0);
+    const limit=activeScans[0]?.worker_limit;
+    $("scanBox").textContent=[rate?fmt(rate>=10?Math.round(rate):Number(rate.toFixed(1)))+" images/s":"Waiting for first images…",
+      limit&&"Up to "+limit+" shared readers",Number.isFinite(s.perf?.cpu_pct)&&"CPU "+s.perf.cpu_pct+"%"].filter(Boolean).join(" · ");
+  }
   $("picked").textContent=selected.size+" of "+datasets.length+" sources selected";
   $("confirm").disabled=busy||!x.valid||(!($("randomEachTime").checked&&x.mode!=="all")&&!!x.same);
   $("rerollRandom").disabled=busy||!x.valid||x.mode==="all";
@@ -1038,7 +1048,7 @@ function render(){
   $("sharpPct").textContent=Number.isFinite(res.sharpness_pct)?res.sharpness_pct.toFixed(1)+"%":"–";
   $("cpuWait").textContent=(Number.isFinite(s.perf?.cpu_pct)?s.perf.cpu_pct+"%":"–")+" / "+(Number.isFinite(s.perf?.data_wait_pct)?s.perf.data_wait_pct.toFixed(1)+"%":"–");
   $("state").textContent=s.resuming?"Recovering":s.job==="export"?"Exporting":s.job==="eval"?"Testing":s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
-    s.error?"Stopped":finished?"Finished":s.step?"Stopped":"Idle";
+    s.error?"Stopped":datasets.some(d=>d.state==="scanning")?"Indexing":finished?"Finished":s.step?"Stopped":"Idle";
   $("state").classList.toggle("run",!!s.running);
   $("ckpt").textContent=s.checkpoint?s.checkpoint+(s.running?" · live EMA":""):"No checkpoint yet";
   testNav.disabled=!s.checkpoint||!connected||s.resuming||s.recovery_failed||s.job==="prepare";
@@ -1130,17 +1140,31 @@ function applyInitialDefaults(){
   if(!datasets.length)$("manual").open=true;
   initial=false;
 }
+function scheduleCatalogPoll(){
+  clearTimeout(scanTimer);
+  if(!authExpired&&!sourceError&&datasets.some(d=>d.state==="scanning")){
+    scanTimer=setTimeout(refreshCatalog,document.hidden?8000:1000);
+  }
+}
 async function refreshCatalog(){
-  if(catalogBusy)return;
-  catalogBusy=true;lastCatalogPoll=Date.now();const epoch=catalogEpoch;
+  if(catalogBusy||authExpired)return;
+  if(s.resuming||s.recovery_failed){scheduleCatalogPoll();return}
+  catalogBusy=true;const epoch=catalogEpoch;
+  let progressOnly=false;
   try{
     const rows=await api("/api/datasets");
     if(epoch!==catalogEpoch)return;
+    progressOnly=!initial&&!sourceError&&rows.length===datasets.length&&rows.every((d,i)=>
+      d.id===datasets[i].id&&d.state===datasets[i].state&&d.version===datasets[i].version);
     datasets=rows;catalogLoaded=true;sourceError="";
     applyInitialDefaults();
-    suggestCount();renderData();
-  }catch(e){sourceError="Dataset list unavailable. "+e.message}
-  finally{catalogBusy=false;render()}
+    if(!progressOnly)suggestCount();
+    renderData();
+  }catch(e){progressOnly=false;if(epoch===catalogEpoch)sourceError="Dataset list unavailable. "+e.message}
+  finally{
+    catalogBusy=false;scheduleCatalogPoll();
+    if(progressOnly)renderSelection();else render();
+  }
 }
 async function refreshPreview(key){
   previewBusy=true;
@@ -1208,8 +1232,7 @@ async function poll(){
       chartsDirty=true;
     }
     if(!d.resuming&&!d.recovery_failed){
-      const scanningNow=datasets.some(r=>r.state==="scanning");
-      if((sourceError||(scanningNow&&(Date.now()-lastCatalogPoll)>=2500))&&!catalogBusy)void refreshCatalog();
+      if((sourceError||!catalogLoaded)&&!catalogBusy)void refreshCatalog();
       if(d.plan&&d.prep.stage==="ready"&&reviewKey!==key&&!previewBusy&&$("data").classList.contains("on"))void refreshPreview(key);
     }
   }catch(e){
@@ -1248,6 +1271,7 @@ async function action(path,body={}){
       catalogEpoch++;dirty=true;sourceError="";
       if(path==="datasets"){datasets=[...datasets.filter(d=>d.id!==response.id),response];selected.add(response.id);$("newds").value=""}
       else datasets=response;
+      scheduleCatalogPoll();
       renderData();
     }
     return response;
@@ -1285,11 +1309,10 @@ $("backupRetry").onclick=()=>action("backup/retry");
 function renderData(){
   const list=$("list");
   for(const [index,d] of datasets.entries()){
-    const scanText=d.phase==="hashing"&&d.total_images
-      ?"Hashing "+fmt(d.hashed||0)+" / "+fmt(d.total_images)+" · "
-      :(d.phase==="counting"?"Counting · ":"Scanning · ");
+    const scanText=d.phase==="queued"?"Queued · ":"Indexing · ";
     const skipText=d.skipped>0?" · "+fmt(d.skipped)+" skipped":"";
-    const details=d.state==="failed"?d.error:(d.state==="scanning"?scanText:"")+fmt(d.images)+" images · "+bytes(d.bytes)+skipText+(d.state==="ready"?" · cached":"");
+    const elapsed=d.elapsed_s>0?" · indexed in "+fmt(d.elapsed_s)+" s":"";
+    const details=d.state==="failed"?d.error:(d.state==="scanning"?scanText:"")+fmt(d.images)+" images · "+bytes(d.bytes)+skipText+(d.state==="ready"?elapsed+" · cached":"");
     const old=list.children[index];
     if(old?.dataset.id===d.id){
       old.classList.toggle("sel",selected.has(d.id));old.setAttribute("aria-pressed",selected.has(d.id));
@@ -1501,7 +1524,7 @@ function show(p,doPoll=true){
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>show(b.dataset.p));
 addEventListener("resize",()=>{chartsDirty=true;render()});
 addEventListener("online",()=>{failures=0;void poll()});
-document.addEventListener("visibilitychange",()=>{if(!document.hidden)void poll()});
+document.addEventListener("visibilitychange",()=>{scheduleCatalogPoll();if(!document.hidden)void poll()});
 if(location.hash==="#projects")show("projects",false);
 if(location.hostname==="127.0.0.1"||location.hostname==="localhost"){
   fetch("/api/bridge/status",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(b=>{

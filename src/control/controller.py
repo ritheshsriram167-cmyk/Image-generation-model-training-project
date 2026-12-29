@@ -492,7 +492,8 @@ class Controller:
         # In headless mode with empty state.json, derive data_run_id from explicit --dataset sources.
         # In interactive UI mode, NEVER hash huge preset folders (e.g. 82k images) before port 8000 binds.
         if not dr and self._presets and "requested_sources" in self.c:
-            cand_dr = run_id(dict(self.c,inventory=inventory_versions(self.c,self._presets)),self._presets)
+            self.c["inventory"] = inventory_versions(self.c, self._presets)
+            cand_dr = run_id(self.c, self._presets)
             dr = cand_dr
             tr = train_run_id(self.c, cand_dr)
         if dr:
@@ -584,6 +585,7 @@ class Controller:
                     raise RuntimeError(f"Training restore failed: {exc}") from exc
 
     def shutdown(self) -> None:
+        self.catalog.close()
         with self._lock:
             self._closing = True
             self._watchdog_stop.set()
@@ -764,9 +766,13 @@ class Controller:
 
     def add_dataset(self, name: str) -> dict:
         cleaned = name.strip()
-        if cleaned != "/":
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+            cleaned = cleaned[1:-1].strip()
+        if cleaned and not Path(cleaned).anchor:
             cleaned = cleaned.rstrip("/")
-        validate_source(cleaned, allowed_roots(self.c))
+        path = validate_source(cleaned, allowed_roots(self.c))
+        if path is not None:
+            cleaned = str(path)
         if cleaned not in self._added:
             self._added.append(cleaned)
             write_json(self._added_file, sorted(set(self._added)))
@@ -2494,7 +2500,6 @@ class Controller:
             return raw.decode("utf8", errors="replace").splitlines(), start + len(raw)
 
     def status(self, session_id: str, *, cursor: int | None = None, seen: str | None = None, charts: str | None = None) -> dict[str, Any]:
-        from src.config import cpu_count
         st = self.state.get()
         hw = self.monitor.snapshot()
         train_dir = self._train_dir(st)
