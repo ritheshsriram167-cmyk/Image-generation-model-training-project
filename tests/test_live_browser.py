@@ -56,7 +56,7 @@ def test_authenticated_lifecycle(tmp_path,monkeypatch):
         phase="stop";await $("start").onclick();await $("stop").onclick();
         await wait(()=>!s.running&&s.step>0);
         phase="resume";await $("start").onclick();
-        await wait(()=>!s.running&&s.step>=s.total);
+        await wait(()=>!s.running&&!s.busy&&s.step>=s.total&&!$("gen").disabled);
         phase="generate";$("prompt").value="blue lake";await $("gen").onclick();
         if($("save").disabled)throw Error($("msg").textContent);
         phase="reject invalid";

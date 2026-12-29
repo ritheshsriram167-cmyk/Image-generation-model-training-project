@@ -50,8 +50,10 @@ def test_checkpoint_manifest_guard_and_stop_resume(tmp_path):
     c["train"].update(total_steps=20, checkpoint_every=10, eval_every=10, score_every=20, kid_every=20, log_every=5)
 
     (train_dir / "stop").parent.mkdir(parents=True, exist_ok=True)
-    (train_dir / "stop").touch()
-    res1 = train_loop(c, data_dir, train_dir, rank=0, world=1, device=torch.device("cpu"))
+    def _stop_at_10(step, _net, _opt, _loss):
+        if step == 9:
+            (train_dir / "stop").touch()
+    res1 = train_loop(c, data_dir, train_dir, rank=0, world=1, device=torch.device("cpu"), _step_hook=_stop_at_10)
     assert res1["status"] == "stopped" and res1["step"] == 10
     assert len(list_checkpoints(train_dir)) == 1
 

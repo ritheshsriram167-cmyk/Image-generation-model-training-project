@@ -1,10 +1,12 @@
-"""Tests for Full Research Report upgrades, 3-tier captions, single-model projects, Google Drive OAuth sync, and API."""
+"""Tests for Full Research Report upgrades, SC-HFR latent, 3-tier captions, fresh random subsets,
+Kaggle Secrets scanner, pure-Python MEGA v1/v2 encrypted sync, Kaggle 3h Guard, and API/UI."""
 from __future__ import annotations
 
+import hashlib
 import json
-import math
+import secrets
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
 
 import httpx
 import numpy as np
@@ -14,18 +16,163 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from src.config import load_config, read_json
-from src.control.gdrive import GoogleDriveSync
+from src.control.kaggle_guard import KaggleGuard
+from src.control.mega_sync import (
+    MegaClient,
+    MegaSync,
+    _a32_to_base64,
+    _a32_to_str,
+    _aes_ecb_encrypt,
+    _b64_url_encode,
+    _decrypt_key,
+    _enc_attr,
+    _encrypt_key,
+    _prepare_key_v1,
+    _str_to_a32,
+    _stringhash_v1,
+)
 from src.control.projects import ProjectStore
+from src.control.secrets_scanner import (
+    load_secrets_into_env,
+    mask_email,
+    public_secret_report,
+    scan_kaggle_secrets,
+    scan_mega_secrets,
+)
+from src.data.catalog import make_plan, sampled_rows, scan_source
 from src.data.coordinator import coordinate
-from src.data.shards import ShardStore, pack_embeddings, save_empty_embedding
+from src.data.shards import ShardStore
 from src.data.verify import verify_run
-from src.data.worker import build_caption_tiers, process_unit
+from src.data.worker import build_caption_tiers
 from src.metrics import compute_cqi, compute_latent_cqi, reflect16_fft_loss, ssim_2pass_components
 from src.model.dit import RMSNorm, build_dit
-from src.model.flow import flow_losses, min_snr_weight, sd3_time_shift
+from src.model.flow import SCHFRCalibration, flow_losses, min_snr_weight, sd3_time_shift
 from src.model.sample import sample_latents
 from src.server.api import create_app
-from src.tiny import TinyCaptioner, TinyTextEncoder, TinyVAE
+
+
+class _FakeKaggleSecrets:
+    def __init__(self, mapping: dict[str, str]):
+        self._m = dict(mapping)
+
+    def get_secret(self, name: str) -> str:
+        if name not in self._m:
+            raise KeyError(name)
+        return self._m[name]
+
+
+def _make_fake_mega_server(email: str, password: str, *, mode: str = "v2", used: int = 1234567, total: int = 20 * 1024**3, corrupt_v2_download: bool = False):
+    """In-memory MEGA JSON-RPC server implementing real AES-ECB/CBC/CTR crypto for tests."""
+    master_key = (0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00)
+    salt = secrets.token_bytes(16)
+    if mode == "v2":
+        pbkdf2 = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, 100_000, dklen=32)
+        pw_aes = _str_to_a32(pbkdf2[:16])
+        expected_uh = _b64_url_encode(pbkdf2[16:])
+    else:
+        pw_aes = _prepare_key_v1(_str_to_a32(password.encode("utf-8")))
+        expected_uh = _stringhash_v1(email.lower(), pw_aes)
+
+    raw_sid_prefix = secrets.token_bytes(16)
+    valid_tsid = _b64_url_encode(raw_sid_prefix + _a32_to_str(_encrypt_key(_str_to_a32(raw_sid_prefix), master_key)))
+    enc_master = _a32_to_base64(_encrypt_key(master_key, pw_aes))
+    user_handle = "user001"
+    nodes: list[dict] = [{"h": "root0001", "p": "", "t": 2, "u": user_handle, "ts": 1}]
+    uploads: dict[str, bytearray] = {}
+    node_bytes: dict[str, bytes] = {}
+    node_names_by_id: dict[str, str] = {}
+    deleted_names: list[str] = []
+    seq = {"n": 0}
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url)))
+        url = str(request.url)
+        if "/upload/" in url:
+            uid, offset_s = url.split("/upload/", 1)[1].split("/", 1)
+            off = int(offset_s)
+            buf = uploads.setdefault(uid, bytearray())
+            chunk = request.content
+            if off == len(buf):
+                buf.extend(chunk)
+            else:
+                buf[off : off + len(chunk)] = chunk
+            return httpx.Response(200, text=f"up-{uid}")
+        if "/download/" in url:
+            nid = url.split("/download/", 1)[1]
+            data = bytes(node_bytes.get(nid, b""))
+            fname = node_names_by_id.get(nid, "")
+            if corrupt_v2_download and fname.startswith("v0002_step-") and fname.endswith(".pt"):
+                arr = bytearray(data)
+                if arr:
+                    arr[0] ^= 0xFF
+                data = bytes(arr)
+            return httpx.Response(200, content=data)
+        if "/cs" in url and request.method == "POST":
+            payload = json.loads(request.content.decode("utf-8"))[0]
+            act = payload.get("a")
+            if act == "us0":
+                return httpx.Response(200, json=[{"s": _b64_url_encode(salt)} if mode == "v2" else {}])
+            if act == "us":
+                if payload.get("user") != email.lower() or payload.get("uh") != expected_uh:
+                    return httpx.Response(200, json=[-9])
+                return httpx.Response(200, json=[{"k": enc_master, "tsid": valid_tsid, "u": user_handle}])
+            if act == "uq":
+                return httpx.Response(200, json=[{"cstrg": used, "mstrg": total}])
+            if act == "f":
+                return httpx.Response(200, json=[{"f": list(nodes)}])
+            if act == "u":
+                seq["n"] += 1
+                uid = f"u{seq['n']}"
+                uploads[uid] = bytearray()
+                return httpx.Response(200, json=[{"p": f"https://upload.mega.test/upload/{uid}"}])
+            if act == "p":
+                parent = payload["t"]
+                created = []
+                for entry in payload["n"]:
+                    seq["n"] += 1
+                    nh = f"node{seq['n']:04d}"
+                    raw_h = str(entry["h"])
+                    data_bytes = b""
+                    if raw_h.startswith("up-"):
+                        data_bytes = bytes(uploads.pop(raw_h[3:], bytearray()))
+                        node_bytes[nh] = data_bytes
+                    rec = {
+                        "h": nh,
+                        "p": parent,
+                        "t": entry["t"],
+                        "a": entry["a"],
+                        "k": f"{user_handle}:{entry['k']}",
+                        "u": user_handle,
+                        "s": len(data_bytes),
+                        "ts": 100 + seq["n"],
+                    }
+                    # Track file name solely for corrupt-download simulation.
+                    try:
+                        from src.control.mega_sync import _b64_url_decode, _base64_to_a32, _dec_attr
+                        rk = _decrypt_key(_base64_to_a32(entry["k"]), master_key)
+                        ak = (rk[0] ^ rk[4], rk[1] ^ rk[5], rk[2] ^ rk[6], rk[3] ^ rk[7]) if entry["t"] == 0 and len(rk) >= 8 else rk[:4]
+                        attr = _dec_attr(_b64_url_decode(entry["a"]), ak)
+                        if attr and attr.get("n"):
+                            node_names_by_id[nh] = attr["n"]
+                    except Exception:
+                        pass
+                    nodes.append(rec)
+                    created.append(rec)
+                return httpx.Response(200, json=[{"f": created}])
+            if act == "g":
+                nid = payload["n"]
+                data = node_bytes.get(nid, b"")
+                return httpx.Response(200, json=[{"g": f"https://dl.mega.test/download/{nid}", "s": len(data)}])
+            if act == "d":
+                nid = payload["n"]
+                deleted_names.append(node_names_by_id.get(nid, nid))
+                nodes[:] = [rec for rec in nodes if rec["h"] != nid]
+                node_bytes.pop(nid, None)
+                return httpx.Response(200, json=[0])
+        return httpx.Response(404)
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), calls, node_names_by_id, deleted_names
 
 
 def test_t4_dit_v2_and_rmsnorm_stability():
@@ -38,38 +185,50 @@ def test_t4_dit_v2_and_rmsnorm_stability():
     assert net.registers == 4 and net.adaln_single is not None
     x = torch.randn(2, 4, 4, 4)
     t = torch.tensor([0.2, 0.7])
-    h = torch.randn(2, 5, 32)  # not a multiple of 8 -> tests pad_text_mult=8
+    h = torch.randn(2, 5, 32)
     m = torch.ones(2, 5, dtype=torch.bool)
     out = net(x, t, h, m)
     assert out.shape == x.shape and torch.isfinite(out).all()
 
-    # Large amplitude stress test: RMSNorm FP32 accumulation must not overflow to 0 or NaN.
     rn = RMSNorm(64)
     big = torch.full((2, 16, 64), 300.0, dtype=torch.float16)
     y = rn(big)
     assert torch.isfinite(y).all() and y.abs().max().item() > 0.1
 
 
-def test_research_losses_time_shift_and_min_snr():
+def test_research_losses_time_shift_min_snr_and_schfr_latent():
     t = torch.tensor([0.0, 0.25, 0.5, 0.75, 1.0])
     shifted = sd3_time_shift(t, 3.0)
     assert shifted[0].item() == pytest.approx(1e-3)
     assert shifted[-1].item() == pytest.approx(0.999)
-    assert shifted[2].item() > 0.5  # more weight on noisier timesteps
+    assert shifted[2].item() > 0.5
 
     w = min_snr_weight(torch.tensor([0.5]), gamma=5.0)
     assert w.item() > 0 and torch.isfinite(w).all()
 
-    net = build_dit({"width": 32, "depth": 1, "heads": 2, "patch": 2, "text_dim": 16, "latent": 4,
+    net = build_dit({"width": 32, "depth": 1, "heads": 2, "patch": 2, "text_dim": 16, "latent": 8,
                      "adaln_single": True, "fused_qkv": True, "registers": 2, "pad_text_mult": 8})
-    z = torch.randn(2, 4, 4, 4)
+    z = torch.randn(2, 4, 8, 8)
     h = torch.randn(2, 6, 16)
     m = torch.ones(2, 6, dtype=torch.bool)
-    for ltype in ("mse", "l3_dual_space", "l6_norm_adaptive"):
-        loss, parts = flow_losses(net, z, h, m, loss_type=ltype, min_snr_gamma=5.0, time_shift=2.0)
+    for ltype in ("mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"):
+        cal = SCHFRCalibration(z.device) if ltype == "sc_hfr_latent" else None
+        loss, parts = flow_losses(
+            net, z, h, m, loss_type=ltype, min_snr_gamma=5.0, time_shift=2.0,
+            schfr_cal=cal, curriculum_alpha=0.5, progress=0.4,
+            self_correct=(ltype == "sc_hfr_latent"),
+        )
         assert torch.isfinite(loss) and loss.item() > 0 and "mse" in parts
         loss.backward()
         net.zero_grad(set_to_none=True)
+        if cal is not None:
+            cal.commit(curriculum_alpha=0.5)
+            d = cal.to_dict()
+            assert d["updates"] == 1 and len(d["bin_errors"]) == 16
+            t_draw = cal.sample_timesteps(4, shift=1.0)
+            assert t_draw.shape == (4,) and torch.isfinite(t_draw).all()
+            cal2 = SCHFRCalibration(z.device, saved=d)
+            assert cal2.updates == 1 and torch.allclose(cal2.bin_errors, cal.bin_errors, atol=1e-4)
 
 
 def test_k1_cfg_bypass_ab2_rescale_and_k9_validation():
@@ -88,7 +247,7 @@ def test_k1_cfg_bypass_ab2_rescale_and_k9_validation():
 
     calls["n"] = 0
     z1 = sample_latents(DummyNet(), noise, he, me, ht, mt, steps=5, guidance=1.0, sampler="ab2", rescale_cfg=0.5)
-    assert calls["n"] == 5 * 2 and torch.isfinite(z1).all()  # K1: single pass!
+    assert calls["n"] == 5 * 2 and torch.isfinite(z1).all()
 
     calls["n"] = 0
     z0 = sample_latents(DummyNet(), noise, he, me, ht, mt, steps=4, guidance=0.0, sampler="euler")
@@ -141,7 +300,6 @@ def test_three_tier_captions_and_k3_frozen_split(tmp_path):
     assert manifest["split_seed"] == 777
     assert manifest["image_size"] == c["data"]["image_size"]
 
-    # Check shard contains all 3 tiers and ShardStore serves them.
     store = ShardStore(data_dir, manifest)
     first_item = manifest["train_items"][0]
     assert store.has_medium(first_item["shard"])
@@ -150,124 +308,390 @@ def test_three_tier_captions_and_k3_frozen_split(tmp_path):
         assert rec["emb"].ndim == 2 and torch.isfinite(rec["emb"]).all()
     store.close()
 
-    # pairs.json holds 5-tuples [id, long, source, medium, short].
     pairs = read_json(data_dir / "pairs" / "pairs.json", [])
     assert pairs and len(pairs[0]) == 5
 
 
-def test_project_store_single_model_rule(tmp_path):
+def test_project_store_single_model_rule_and_remote_import(tmp_path):
     ps = ProjectStore(tmp_path)
-    p = ps.create_project("Cars 256", image_size=256, loss_type="l3_dual_space")
+    p = ps.create_project("Cars 256", image_size=256, loss_type="sc_hfr_latent")
     mdir = ps.model_dir(p["id"])
     ckpt1 = mdir / "checkpoints" / "step-000000100.pt"
     ckpt2 = mdir / "checkpoints" / "step-000000200.pt"
     ckpt1.write_bytes(b"weights-v1")
     ckpt2.write_bytes(b"weights-v2")
-    v1 = ps.register_version(p["id"], ckpt1, step=100, metrics={"loss": 0.5})
-    v2 = ps.register_version(p["id"], ckpt2, step=200, metrics={"loss": 0.3})
+    v1 = ps.register_version(p["id"], ckpt1, step=100, metrics={"loss": 0.5, "cqi": 42.1})
+    v2 = ps.register_version(p["id"], ckpt2, step=200, metrics={"loss": 0.3, "cqi": 55.8})
     assert v1["label"] == "v0001" and v2["label"] == "v0002"
     vers = ps.list_versions(p["id"])
-    assert [v["version"] for v in vers] == [2, 1]  # append-only, newest first
+    assert [v["version"] for v in vers] == [2, 1]
+
+    # Import remote project discovered from MEGA on a fresh workspace.
+    ps2 = ProjectStore(tmp_path / "fresh_ws")
+    imported = ps2.import_remote_project({
+        "id": "cars-256-abc123",
+        "name": "Cars 256",
+        "image_size": 256,
+        "loss_type": "sc_hfr_latent",
+        "mega_folder_id": "node0099",
+        "updated_at": 500.0,
+        "versions": [{"version": 3, "step": 300, "name": "v0003_step-000000300.pt", "size_bytes": 1234, "sha256": "aa" * 32, "mega_file_id": "node0100", "specs": {"cqi": 71.2}}],
+    }, set_active=True)
+    assert imported["mega_folder_id"] == "node0099"
+    assert ps2.get_active()["id"] == "cars-256-abc123"
+    assert ps2.list_versions("cars-256-abc123")[0]["metrics"]["cqi"] == 71.2
 
 
-def test_gdrive_oauth_append_only_and_recovery(tmp_path):
-    uploaded: dict[str, dict] = {}
-    calls: list[tuple[str, str]] = []
-    meta_by_id: dict[str, dict] = {}
-    seq = {"id": 0}
+def test_secrets_scanner_and_kaggle_guard(tmp_path, monkeypatch):
+    fake_kc = _FakeKaggleSecrets({
+        "Mega mail": "artist@example.com",
+        "Mega password": "super-secret-password-99",
+        "MEGA": "CustomModelsFolder",
+        "KAGGLE_USERNAME": "alice",
+        "Kaggle key": "KGAT_secret_token_value",
+        "NTFY_TOPIC": "my-lab-alerts",
+    })
+    mg = scan_mega_secrets(client=fake_kc, _use_kaggle=False)
+    assert mg["configured"] is True
+    assert mg["email"] == "artist@example.com"
+    assert mg["folder_name"] == "CustomModelsFolder"
+    assert mask_email(mg["email"]) == "ar***@example.com"
+
+    kg = scan_kaggle_secrets(client=fake_kc, _use_kaggle=False)
+    assert kg["configured"] is True and kg["username"] == "alice"
+
+    rep = public_secret_report(client=fake_kc, _use_kaggle=False)
+    dumped = json.dumps(rep)
+    assert "super-secret-password-99" not in dumped
+    assert "KGAT_secret_token_value" not in dumped
+    assert "artist@example.com" not in dumped
+    assert "Mega mail" in rep["found_names"] and "Mega password" in rep["found_names"]
+
+    sent_urls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        calls.append((request.method, str(request.url)))
-        assert request.method != "DELETE", "Google Drive sync MUST NEVER delete old versions!"
-        url = str(request.url)
-        if request.method == "POST" and "oauth2.googleapis.com/token" in url:
-            return httpx.Response(200, json={"access_token": "ya29.fake-token-123", "refresh_token": "1//fake-refresh-456", "expires_in": 3600})
-        if request.method == "GET" and "userinfo" in url:
-            return httpx.Response(200, json={"email": "owner@example.com"})
-        if request.method == "GET" and "/drive/v3/files" in url and "alt=media" not in url:
-            q = request.url.params.get("q", "")
-            if "mimeType = 'application/vnd.google-apps.folder'" in q:
-                return httpx.Response(200, json={"files": []})
-            files = [
-                {"id": fid, "name": m["name"], "size": str(len(uploaded[fid])), "appProperties": m.get("appProperties", {})}
-                for fid, m in meta_by_id.items()
-            ]
-            return httpx.Response(200, json={"files": files})
-        if request.method == "POST" and "/drive/v3/files" in url and "uploadType=resumable" not in url:
-            seq["id"] += 1
-            return httpx.Response(200, json={"id": f"folder-{seq['id']}"})
-        if request.method == "POST" and "uploadType=resumable" in url:
-            body = json.loads(request.content.decode())
-            seq["id"] += 1
-            fid = f"file-{seq['id']}"
-            meta_by_id[fid] = body
-            uploaded[fid] = b""
-            return httpx.Response(200, headers={"Location": f"https://upload.example.test/{fid}"})
-        if request.method == "PUT" and "upload.example.test/" in url:
-            fid = url.rsplit("/", 1)[-1]
-            uploaded[fid] += request.content
-            return httpx.Response(200, json={"id": fid, "name": meta_by_id[fid]["name"], "size": str(len(uploaded[fid]))})
-        if request.method == "GET" and "alt=media" in url:
-            fid = url.split("/files/")[1].split("?")[0]
-            # Deliberately corrupt v2 payload to verify fallback to v1!
-            if meta_by_id[fid]["name"].startswith("v0002"):
-                return httpx.Response(200, content=b"corrupted-bytes")
-            return httpx.Response(200, content=uploaded[fid])
-        return httpx.Response(404)
+        sent_urls.append(str(request.url))
+        return httpx.Response(200, text="ok")
 
-    client = httpx.Client(transport=httpx.MockTransport(handler))
-    gd = GoogleDriveSync(tmp_path, http_client=client)
-    pub = gd.save_config(client_id="12345.apps.googleusercontent.com", client_secret="super-secret-xyz")
-    assert pub["configured"] and pub["has_secret"]
-    assert "super-secret-xyz" not in json.dumps(pub)
+    monkeypatch.setattr("src.control.secrets_scanner._get_kaggle_client", lambda: fake_kc)
+    guard = KaggleGuard(tmp_path, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    beacon = guard.emit_beacon(
+        "shutdown_warning",
+        project={"id": "demo-1", "name": "Demo"},
+        latest_version={"label": "v0003", "step": 300},
+        session_info={"elapsed_s": 10000, "remaining_s": 800},
+        metrics={"loss": 0.123, "cqi": 64.5},
+        notify_remote=True,
+    )
+    assert "https://ntfy.sh/my-lab-alerts" in sent_urls
+    assert "super-secret-password-99" not in json.dumps(beacon)
+    assert "KGAT_secret_token_value" not in json.dumps(beacon)
+    assert beacon["event"] == "shutdown_warning" and beacon["step"] == 300
 
-    auth = gd.build_auth_url()
-    assert "code_challenge_method=S256" in auth["url"] and "drive.file" in auth["url"]
-    connected = gd.exchange_code("fake-auth-code", state=auth["state"])
-    assert connected["connected"] and connected["email"] == "owner@example.com"
-    assert "ya29" not in json.dumps(connected) and "1//fake" not in json.dumps(connected)
 
+def test_mega_v2_login_upload_specs_calibration_restore_and_raw_block(tmp_path, monkeypatch):
+    client_http, calls, names, deleted_names = _make_fake_mega_server("user@example.com", "MegaPass!123", mode="v2", corrupt_v2_download=True)
+    monkeypatch.setenv("MEGA_EMAIL", "user@example.com")
+    monkeypatch.setenv("MEGA_PASSWORD", "MegaPass!123")
+    monkeypatch.setenv("MEGA_FOLDER", "MyModelVault")
+
+    ms = MegaSync(tmp_path, http_client=client_http, use_kaggle_secrets=False)
+    st = ms.auto_connect()
+    assert st["connected"] is True
+    assert st["email"] == "us***@example.com"
+    assert st["storage"]["total_bytes"] == 20 * 1024**3
+    assert st["storage"]["free_bytes"] == 20 * 1024**3 - 1234567
+    assert "MegaPass!123" not in json.dumps(st)
+
+    # Raw images and datasets must NEVER be allowed on MEGA.
+    raw_img = tmp_path / "photo.png"
+    raw_img.write_bytes(b"fake-png")
+    with pytest.raises(ValueError):
+        ms.upload_model_version("demo-proj", raw_img, version=1, step=10)
+
+    # Upload v1 and v2 checkpoints + specs + calibration JSON + final safetensors.
     f1 = tmp_path / "ckpt1.pt"
     f2 = tmp_path / "ckpt2.pt"
-    f1.write_bytes(b"valid-v1-checkpoint-data")
-    f2.write_bytes(b"valid-v2-checkpoint-data")
-    m1 = gd.upload_model_version("demo-proj", f1, version=1, step=100)
-    m2 = gd.upload_model_version("demo-proj", f2, version=2, step=200)
+    f_final = tmp_path / "image-lab-final.safetensors"
+    f1.write_bytes(b"valid-v1-checkpoint-bytes-0123456789" * 100)
+    f2.write_bytes(b"valid-v2-checkpoint-bytes-abcdefghij" * 100)
+    f_final.write_bytes(b"final-safetensors-weights")
+
+    m1 = ms.upload_model_version(
+        "demo-proj", f1, version=1, step=100,
+        specs={"cqi": 48.2, "loss": 0.41},
+        calibration={"schfr": {"bins": 16, "bin_errors": [1.0] * 16, "global_error": 0.9, "updates": 100}},
+        project_meta={"name": "Demo Model", "image_size": 256, "loss_type": "sc_hfr_latent"},
+    )
+    m2 = ms.upload_model_version(
+        "demo-proj", f2, version=2, step=200,
+        specs={"cqi": 62.5, "loss": 0.25},
+        calibration={"schfr": {"bins": 16, "bin_errors": [0.8] * 16, "global_error": 0.7, "updates": 200}},
+        project_meta={"name": "Demo Model", "image_size": 256, "loss_type": "sc_hfr_latent"},
+    )
+    mf = ms.upload_final_model(
+        "demo-proj", f_final, model_info={"id": "abc-s200-def", "step": 200, "image_size": 256},
+        specs={"cqi": 62.5}, project_meta={"name": "Demo Model", "image_size": 256},
+    )
     assert m1["filename"] == "v0001_step-000000100.pt"
     assert m2["filename"] == "v0002_step-000000200.pt"
+    assert mf["kind"] == "final_model"
+    assert not any(n.endswith(".png") or n.endswith(".jpg") for n in names.values())
+    assert deleted_names == []
 
-    # Recovery sees v2 first, detects SHA-256 corruption, and safely falls back to v1!
+    # Test permanent log + graph PNG archiving & strict blocking of dataset PNG paths.
+    fake_val_png = tmp_path / "val_images" / "sample.png"
+    fake_val_png.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (16, 16), (10, 20, 30)).save(fake_val_png)
+    with pytest.raises(ValueError):
+        ms.upload_graph_image("demo-proj", fake_val_png)
+
+    from src.train.graphs import generate_training_graphs
+    graph_paths = generate_training_graphs(
+        tmp_path / "eval" / "graphs",
+        history={
+            "step": [10, 20, 30], "loss": [1.0, 0.7, 0.5], "val": [0.9, 0.65, 0.48],
+            "clip": [0.2, 0.35, 0.5], "kid": [0.05, 0.03, 0.02],
+            "lr": [1e-4, 1e-4, 8e-5], "images_per_sec": [12.0, 14.5, 15.2],
+            "grad_norm": [1.2, 0.9, 0.7], "data_wait_pct": [2.0, 1.5, 1.1],
+        },
+        stats={"step": 30, "cycle": 1, "loss": 0.5, "val": 0.48, "clip": 0.5, "loss_type": "sc_hfr_latent", "lr": 8e-5, "images_per_sec": 15.2, "grad_norm": 0.7},
+        results={"step": 30, "cycle": 1, "cqi": 62.5, "l_cqi": 60.0, "prompt_top1_pct": 45.0, "prompt_top5_pct": 75.0, "real_top1_pct": 90.0, "real_top5_pct": 99.0, "sharpness_pct": 92.0, "n_eval": 10, "image_size": 256},
+        project_name="Demo Model",
+        post_checks=[{"name": "FP32 Weights", "status": "PASS", "detail": "ok"}],
+    )
+    assert len(graph_paths) == 4 and all(p.is_file() and p.stat().st_size > 1000 for p in graph_paths)
+    log_file = tmp_path / "lab.log"
+    log_file.write_text("step 10 loss=1.0\nstep 30 loss=0.5\n", encoding="utf-8")
+    bundle = ms.upload_metrics_bundle(
+        "demo-proj", tag="step-000000030", train_dir=tmp_path, log_path=log_file, graph_paths=graph_paths,
+        specs={"loss_type": "sc_hfr_latent", "cqi": 62.5},
+    )
+    assert len(bundle["logs"]) == 1 and len(bundle["graphs"]) == 4 and len(bundle["specs"]) == 1
+
+    # Fresh MegaSync instance discovers project & specs automatically.
+    ms2 = MegaSync(tmp_path / "restart", http_client=client_http, use_kaggle_secrets=False)
+    assert ms2.auto_connect()["connected"] is True
+    remote_projects = ms2.scan_remote_projects()
+    assert len(remote_projects) == 1
+    assert remote_projects[0]["id"] == "demo-proj"
+    assert remote_projects[0]["name"] == "Demo Model"
+    assert remote_projects[0]["latest_version"] == 2
+    assert remote_projects[0]["latest_specs"]["cqi"] == 62.5
+
+    # v2 download is intentionally corrupted -> verifies CBC-MAC/SHA-256 & falls back to v1 + restores calibration!
     dest = tmp_path / "recovered"
-    restored = gd.restore_latest_version("demo-proj", dest)
+    cal_out = tmp_path / "recovered" / "calibration_state.json"
+    restored = ms2.restore_latest_version("demo-proj", dest, calibration_dest=cal_out)
     assert restored is not None and restored["version"] == 1 and restored["step"] == 100
-    assert (dest / "last.pt").read_bytes() == b"valid-v1-checkpoint-data"
-    assert all(method != "DELETE" for method, _ in calls)
+    assert restored["calibration_restored"] is True
+    assert (dest / "last.pt").read_bytes() == f1.read_bytes()
+    assert read_json(cal_out)["schfr"]["updates"] == 100
 
 
-def test_projects_gdrive_and_models_api(tmp_path):
+def test_mega_rolling_ten_model_retention_preserves_permanent_logs_specs_graphs(tmp_path, monkeypatch):
+    client_http, _calls, names, deleted_names = _make_fake_mega_server("keep10@example.com", "MegaPass!123", mode="v2")
+    monkeypatch.setenv("MEGA_EMAIL", "keep10@example.com")
+    monkeypatch.setenv("MEGA_PASSWORD", "MegaPass!123")
+    monkeypatch.setenv("MEGA_FOLDER", "RollingVault")
+
+    ms = MegaSync(tmp_path, http_client=client_http, use_kaggle_secrets=False, keep_versions=10)
+    assert ms.auto_connect()["connected"] is True
+
+    log_file = tmp_path / "lab.log"
+    log_file.write_text("permanent training log\n", encoding="utf-8")
+    ms.upload_training_log("proj-keep", log_file, remote_name="run_001.log")
+
+    from src.train.graphs import generate_training_graphs
+    graphs = generate_training_graphs(tmp_path / "eval" / "graphs", history={"step": [1], "loss": [0.5]})
+    ms.upload_graph_image("proj-keep", graphs[0], remote_name="loss_v1.png")
+
+    for v in range(1, 13):
+        pt = tmp_path / f"ckpt_{v}.pt"
+        pt.write_bytes(f"weights-version-{v:02d}".encode("utf-8") * 20)
+        res = ms.upload_model_version(
+            "proj-keep", pt, version=v, step=v * 100,
+            specs={"loss": round(1.0 / v, 4)},
+            calibration={"schfr": {"updates": v * 100}},
+            project_meta={"name": "Rolling Test", "image_size": 256, "loss_type": "sc_hfr_latent"},
+        )
+        if v <= 10:
+            assert res["pruned_versions"] == []
+        elif v == 11:
+            assert res["pruned_versions"] == ["v0001_step-000000100.pt"]
+        elif v == 12:
+            assert res["pruned_versions"] == ["v0002_step-000000200.pt"]
+
+    # Exactly 10 model weights remain; oldest 2 deleted; logs/specs/calibration/graphs NEVER deleted!
+    vers = ms.list_versions("proj-keep")
+    assert [r["version"] for r in vers] == list(range(12, 2, -1))
+    assert deleted_names == ["v0001_step-000000100.pt", "v0002_step-000000200.pt"]
+    remaining_names = set(names.values())
+    assert "run_001.log" in remaining_names
+    assert "loss_v1.png" in remaining_names
+    assert "v0001_step-000000100_specs.json" in remaining_names
+    assert "v0001_calibration.json" in remaining_names
+
+
+def test_mega_v1_account_login(tmp_path):
+    client_http, _calls, _names, _deleted = _make_fake_mega_server("legacy@example.com", "OldPass123", mode="v1")
+    mc = MegaClient(http_client=client_http)
+    quota = mc.login("legacy@example.com", "OldPass123")
+    assert quota["total_bytes"] == 20 * 1024**3 and mc.root_id == "root0001"
+
+
+def test_fresh_random_ten_percent_selection(tmp_path):
+    in_root = tmp_path / "inputs" / "hundred"
+    in_root.mkdir(parents=True)
+    for i in range(100):
+        Image.new("RGB", (32, 32), ((i * 7) % 256, (i * 13) % 256, (i * 19) % 256)).save(in_root / f"img_{i:03d}.png")
+    c = load_config(tiny=True, overrides={
+        "storage": {"scratch_dir": str(tmp_path / "scratch")},
+        "data": {"input_root": str(tmp_path / "inputs")},
+    })
+    row = scan_source(c, str(in_root))
+    assert row["images"] == 100
+    picked_sets = []
+    for _ in range(6):
+        plan = make_plan(c, [row], "percent", 10, fresh_random=True)
+        assert plan["count"] == 10
+        assert plan["spread"]["random"] is True
+        chosen = sorted(Path(p).name for _sid, _lic, p, _m, _sz in sampled_rows(c, plan))
+        assert len(chosen) == 10
+        assert chosen != [f"img_{i:03d}.png" for i in range(10)]
+        picked_sets.append(tuple(chosen))
+    assert len(set(picked_sets)) >= 4, "Fresh random 10% selection must vary across confirms!"
+
+
+def test_projects_mega_kaggle_api_and_no_gdrive_ui(tmp_path, monkeypatch):
+    monkeypatch.delenv("MEGA_EMAIL", raising=False)
+    monkeypatch.delenv("MEGA_PASSWORD", raising=False)
     c = load_config(tiny=True, overrides={"storage": {"scratch_dir": str(tmp_path), "backup": "none"}})
     app = create_app(c, "tok-123")
     with TestClient(app) as client:
         client.get("/?token=tok-123")
-        r = client.post("/api/projects", json={"name": "Lab Project", "image_size": 32, "loss_type": "l3_dual_space"})
+        # Legacy Google Drive endpoints must be completely gone.
+        for gone in ("/api/gdrive/status", "/api/gdrive/config", "/api/gdrive/auth-url"):
+            assert client.get(gone).status_code == 404 or client.post(gone, json={}).status_code == 404
+
+        r = client.post("/api/projects", json={"name": "Lab Project", "image_size": 32, "loss_type": "sc_hfr_latent"})
         assert r.status_code == 200
         proj = r.json()
-        assert proj["image_size"] == 32
-
-        plist = client.get("/api/projects").json()
-        assert plist["active_id"] == proj["id"]
-
-        cfg = client.post("/api/gdrive/config", json={"client_id": "abc.apps.googleusercontent.com", "client_secret": "hide-me"})
-        assert cfg.status_code == 200 and "hide-me" not in cfg.text
+        assert proj["image_size"] == 32 and proj["loss_type"] == "sc_hfr_latent"
 
         st = client.get("/api/status").json()
-        assert st["project"]["id"] == proj["id"]
-        assert st["gdrive"]["configured"] is True
-        assert "hide-me" not in json.dumps(st)
+        assert "gdrive" not in st
+        assert st["mega"]["provider"] == "mega"
+        assert st["mega"]["no_raw_data_policy"] is True
+        assert "kaggle_guard" in st
+
+        assert client.get("/api/mega/status").status_code == 200
+        assert client.get("/api/kaggle/status").status_code == 200
+        beacon = client.post("/api/kaggle/handoff", json={})
+        assert beacon.status_code == 200 and beacon.json()["event"] == "manual_status"
+
+        # Settings GET / POST / validation / reset to Large-Dataset Defaults
+        gs = client.get("/api/settings")
+        assert gs.status_code == 200
+        sdoc = gs.json()
+        assert sdoc["large_dataset_defaults"]["train"]["loss_type"] == "sc_hfr_latent"
+        assert sdoc["large_dataset_defaults"]["train"]["lr"] == 1e-4
+        assert sdoc["large_dataset_defaults"]["storage"]["mega_keep_versions"] == 10
+
+        upd = client.post("/api/settings", json={
+            "train": {"lr": 2.5e-4, "warmup_steps": 500, "time_shift": 1.5},
+            "score": {"val_images": 16, "prompt_accuracy_images": 16},
+            "storage": {"mega_keep_versions": 12},
+        })
+        assert upd.status_code == 200
+        assert upd.json()["train"]["lr"] == 2.5e-4
+        assert upd.json()["train"]["warmup_steps"] == 500
+        assert upd.json()["storage"]["mega_keep_versions"] == 12
+        assert client.get("/api/mega/status").json()["keep_versions"] == 12
+
+        bad_set = client.post("/api/settings", json={"train": {"short_caption_ratio": 0.8, "medium_caption_ratio": 0.5}})
+        assert bad_set.status_code == 409
+
+        rst = client.post("/api/settings", json={"reset_defaults": True})
+        assert rst.status_code == 200
+        assert rst.json()["train"]["lr"] == 1e-4
+        assert rst.json()["storage"]["mega_keep_versions"] == 10
+
+        # Graphs endpoint path traversal protection
+        assert client.get("/api/graphs/..%2Fsecret.png").status_code == 404
 
         # Checkpoint download path traversal protection.
         bad = client.get(f"/api/projects/{proj['id']}/checkpoints/..%2Fsecret.pt/download")
         assert bad.status_code == 404
 
-        models = client.get("/api/models").json()
-        assert "models" in models and "versions" in models
+    html = (Path(__file__).resolve().parents[1] / "web/index.html").read_text(encoding="utf-8")
+    for forbidden in ("Google Drive", "Google OAuth", "driveClientId", "driveClientSecret", "Open Google Sign-In", "/api/gdrive"):
+        assert forbidden not in html, f"Found leftover Google Drive UI text: {forbidden}"
+    for required in (
+        "MEGA Cloud Storage", "Kaggle 3-Hour Session Guard", "SC-HFR Latent",
+        "Re-roll random", "randomEachTime", "tuningPanel", "postTestCard",
+        "runEvalBtn", "saveSettingsBtn", "resetDefaultsBtn", "optMegaKeep",
+    ):
+        assert required in html, f"Missing expected UI element: {required}"
+
+
+def test_post_training_eval_endpoint_and_graphs_end_to_end(tmp_path):
+    import time
+    in_root = tmp_path / "inputs" / "photos"
+    in_root.mkdir(parents=True)
+    for i in range(12):
+        arr = np.zeros((32, 32, 3), dtype=np.uint8)
+        arr[:, :, 0] = (i * 21) % 256
+        arr[:16, :, 2] = (i * 45) % 256
+        Image.fromarray(arr).save(in_root / f"p_{i:02d}.png")
+
+    c = load_config(tiny=True, overrides={
+        "storage": {"scratch_dir": str(tmp_path / "scratch"), "backup": "none"},
+        "data": {"input_root": str(tmp_path / "inputs")},
+        "train": {"total_steps": 6, "checkpoint_every": 6, "eval_every": 6, "score_every": 6, "kid_every": 0, "log_every": 2},
+    })
+    with TestClient(create_app(c, "eval-tok")) as client:
+        client.get("/?token=eval-tok")
+        for _ in range(100):
+            rows = client.get("/api/datasets").json()
+            if rows and rows[0]["state"] == "ready":
+                break
+            time.sleep(0.02)
+        ds_id = rows[0]["id"]
+        plan = client.post("/api/datasets/confirm", json={
+            "datasets": [ds_id], "mode": "count", "value": 10, "versions": {ds_id: rows[0]["version"]},
+        }).json()
+        assert client.post("/api/prepare/start", json={"datasets": [ds_id], "selection": plan["id"]}).status_code == 200
+        for _ in range(200):
+            st = client.get("/api/status").json()
+            if st["stage"] in ("ready", "failed"):
+                break
+            time.sleep(0.05)
+        assert st["stage"] == "ready"
+        assert client.post("/api/train/start", json={"datasets": [ds_id], "selection": plan["id"]}).status_code == 200
+        for _ in range(200):
+            st = client.get("/api/status").json()
+            if st["stage"] in ("finished", "failed"):
+                break
+            time.sleep(0.05)
+        assert st["stage"] == "finished"
+
+        # History includes new speed/lr/grad_norm metrics
+        hist = client.get("/api/history").json()
+        assert hist["step"] and len(hist["lr"]) == len(hist["step"]) and len(hist["images_per_sec"]) == len(hist["step"])
+
+        # Trigger on-demand post-training test suite
+        ev_res = client.post("/api/eval/run", json={"sample_steps": 2, "guidance": 2.0, "val_images": 4, "prompt_images": 4, "kid_images": 0})
+        assert ev_res.status_code == 200
+        for _ in range(200):
+            st = client.get("/api/status").json()
+            if not st["eval_running"] and (st.get("post_test_report") or st.get("eval_error")):
+                break
+            time.sleep(0.05)
+        assert st.get("eval_error") is None
+        rep = st["post_test_report"]
+        assert rep["checks"] and any(ch["name"] == "FP32 Weights" and ch["status"] == "PASS" for ch in rep["checks"])
+        graphs = client.get("/api/graphs").json()["graphs"]
+        assert len(graphs) == 4
+        img_resp = client.get(graphs[0]["url"])
+        assert img_resp.status_code == 200 and img_resp.headers["content-type"] == "image/png"

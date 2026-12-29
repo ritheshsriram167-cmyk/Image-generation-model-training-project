@@ -47,7 +47,7 @@ def install_auth_middleware(app, token: str, *, secure: bool = False) -> None:
             resp = await call_next(request)
             remember = getattr(request.state, "remember_lab", None)
             if remember is not None and resp.status_code < 400:
-                # This cookie only opens this server instance. Google credentials stay on the server.
+                # This cookie only opens this server instance. MEGA credentials stay in Kaggle Secrets / server env.
                 resp.set_cookie(COOKIE_NAME, token, httponly=True, secure=secure, samesite="lax",
                                 max_age=REMEMBER_BROWSER_SECONDS if remember else None)
             if request.url.path == "/" and not request.cookies.get(SESSION_COOKIE):

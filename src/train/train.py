@@ -23,7 +23,7 @@ from src.train.schedule import Event, events, lr_at_step, periodic_events, trim_
 from src.data.shards import ShardStore
 from src.data.worker import RealTextEncoder, RealVAE
 from src.model.dit import build_dit, count_parameters
-from src.model.flow import L6Balance, flow_losses
+from src.model.flow import L6Balance, SCHFRCalibration, flow_losses
 from src.model.sample import image_to_data_url
 from src.tiny import TinyTextEncoder, TinyVAE
 from src.train.checkpoint import load_checkpoint, publish_verified_checkpoint, snapshot_checkpoint, unwrap_model, write_checkpoint, write_named_checkpoint
@@ -238,10 +238,16 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
                 dino = torch.randn((candidate, tokens, m.get("repa_dim", 768)), device=device, dtype=torch.float16)
 
             def probe_loss():
-                return flow_losses(net, z, h, mask, dino_feats=dino,
+                lt = str(t.get("loss_type", "mse")).lower()
+                is_schfr = lt == "sc_hfr_latent"
+                cal = SCHFRCalibration(device) if is_schfr else None
+                return flow_losses(
+                    net, z, h, mask, dino_feats=dino, schfr_cal=cal,
+                    self_correct=is_schfr,
                     loss_type=t.get("loss_type", "mse"), time_shift=t.get("time_shift", 0.0),
                     min_snr_gamma=t.get("min_snr_gamma", 0.0), direction_weight=t.get("direction_loss_weight", 0.0),
-                    repa_weight=weight, use_repa=weight > 0)[0]
+                    repa_weight=weight, use_repa=weight > 0,
+                )[0]
 
             for _ in range(2):
                 opt.zero_grad(set_to_none=True)
@@ -543,11 +549,45 @@ def train_loop(
     loss_type = str(t.get("loss_type", "mse")).lower()
     balance = (L6Balance(dev, saved_sched.get("l6_history"), distributed=multi)
                if loss_type == "l6_norm_adaptive" else None)
+    cal_file = train_dir / "calibration_state.json"
+    saved_cal_doc = read_json(cal_file, {}) or {}
+    saved_schfr = saved_sched.get("schfr_state")
+    if saved_schfr is None and isinstance(saved_cal_doc.get("schfr"), dict):
+        saved_schfr = saved_cal_doc["schfr"]
+    schfr_cal = (SCHFRCalibration(dev, saved_schfr, distributed=multi)
+                 if loss_type == "sc_hfr_latent" else None)
+    if balance is not None and loaded.get("new_dataset") and isinstance(saved_cal_doc.get("l6_history"), list):
+        hist_l6 = torch.as_tensor(saved_cal_doc["l6_history"], device=dev, dtype=torch.float32)
+        if hist_l6.shape == (17,) and torch.isfinite(hist_l6).all() and (hist_l6 > 0).all():
+            balance.restore(hist_l6)
+
+    def _export_calibration_json(step_val: int) -> dict:
+        cal_doc: dict[str, Any] = {
+            "step": int(step_val),
+            "loss_type": loss_type,
+            "scaling_factor": float(scaling_factor_ref[0]),
+            "best_score": round(best_score, 6) if math.isfinite(best_score) else None,
+            "best_val_score": round(best_val_score, 6) if math.isfinite(best_val_score) else None,
+            "best_kid_score": round(best_kid_score, 6) if math.isfinite(best_kid_score) else None,
+            "lr_scale": float(lr_scale),
+            "best_ema": best_ema_name,
+            "manifest_hash": manifest["manifest_hash"],
+            "updated_at": time.time(),
+        }
+        if schfr_cal is not None:
+            cal_doc["schfr"] = schfr_cal.to_dict()
+        if balance is not None:
+            cal_doc["l6_history"] = [round(float(x), 6) for x in balance.snapshot().tolist()]
+        return cal_doc
+
+    scaling_factor_ref = [0.5 if c.get("tiny") else 0.18215]
 
     def schedule_state():
         extra = {"schedule_batch": schedule_batch}
         if balance is not None:
             extra["l6_history"] = balance.snapshot()
+        if schfr_cal is not None:
+            extra["schfr_state"] = schfr_cal.snapshot_tensor()
         return extra
 
     dataset_start = int(saved_sched.get("dataset_start_step", 0))
@@ -614,6 +654,7 @@ def train_loop(
     wrapped = DDP(net, device_ids=[rank] if amp else None, gradient_as_bucket_view=True) if multi else net
 
     scaling_factor = _resolve_scaling_factor(c, data_run_dir, manifest)
+    scaling_factor_ref[0] = float(scaling_factor)
     # Keep text_enc and vae on CPU between evaluations on GPU 0; rank 1 loads NO VAE/text_enc during normal training.
     text_enc = vae = None
     eval_store = ShardStore(data_run_dir, manifest)
@@ -737,6 +778,7 @@ def train_loop(
                     publish_verified_checkpoint(train_dir, "best", path)
             else:
                 write_named_checkpoint(train_dir, "best", snap)
+            write_json(cal_file, _export_calibration_json(s_val))
             if c.get("supervised"):
                 record_timing(resolve_scratch(c), "save", time.perf_counter()-start)
             return time.monotonic() if numbered else last_ckpt_time
@@ -816,11 +858,21 @@ def train_loop(
                         std = (0.5 * logvars.float().clamp(-30.0, 20.0)).exp()
                         latents = (means.float() + std * eps) * scaling_factor
                         sync = not multi or (j + 1 == accum)
+                        sc_frac = progress if progress is not None else local_step / max(1, horizon)
+                        sc_alpha = min(1.0, max(0.0, (local_step - 1) / max(1.0, 0.18 * horizon))) if loss_type == "sc_hfr_latent" and not max_cycles_mode else 1.0
+                        do_sc = (loss_type == "sc_hfr_latent" and j + 1 == accum and local_step >= 15 and local_step % 6 == 0)
+                        t_draw = None
+                        if schfr_cal is not None and local_step >= 20:
+                            t_draw = schfr_cal.sample_timesteps(latents.size(0), generator=gen, shift=t_shift)
                         with nullcontext() if sync else wrapped.no_sync():
                             with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
                                 loss, _parts = flow_losses(
                                     wrapped, latents, hidden, mask,
                                     dino_feats=dino_feats, rng=gen, l6_balance=balance,
+                                    schfr_cal=schfr_cal, curriculum_alpha=sc_alpha,
+                                    progress=sc_frac, self_correct=do_sc,
+                                    sc_net=unwrap_model(wrapped) if multi else None,
+                                    t=t_draw,
                                     loss_type=loss_type,
                                     min_snr_gamma=min_snr_g,
                                     time_shift=t_shift,
@@ -850,6 +902,8 @@ def train_loop(
                 if oom_hit:
                     if balance is not None:
                         balance.pending.zero_()
+                    if schfr_cal is not None:
+                        schfr_cal.pending.zero_()
                     oom_shrinks += 1
                     new_bs = max(1, int(batch_size * 0.75))
                     if multi:
@@ -890,6 +944,8 @@ def train_loop(
                     if skipped:
                         if balance is not None:
                             balance.pending.zero_()
+                        if schfr_cal is not None:
+                            schfr_cal.pending.zero_()
                         if amp:
                             scaler.update(new_scale=scaler.get_scale() * scaler.get_backoff_factor())
                     else:
@@ -897,6 +953,8 @@ def train_loop(
                         scaler.update()
                         if balance is not None:
                             balance.commit()
+                        if schfr_cal is not None:
+                            schfr_cal.commit(curriculum_alpha=sc_alpha)
                     optimizer.zero_grad(set_to_none=True)
                     # Rejected attempts consume their inputs but never advance optimizer time.
                     data_pos += effective
@@ -965,6 +1023,8 @@ def train_loop(
                             r_sched = restored.get("scheduler", {})
                             if balance is not None:
                                 balance.restore(r_sched.get("l6_history"))
+                            if schfr_cal is not None:
+                                schfr_cal.restore(r_sched.get("schfr_state"))
                             dataset_start = int(r_sched.get("dataset_start_step", 0))
                             best_score = float(r_sched["best_score"]) if r_sched.get("best_score") is not None else float("-inf")
                             best_val_score = float(r_sched["best_val_score"]) if r_sched.get("best_val_score") is not None else float("-inf")
@@ -985,6 +1045,8 @@ def train_loop(
                             _reinit_model(c, net, ema, optimizer, scaler, amp, int(t["seed"]), ema_fast=ema_fast)
                             if balance is not None:
                                 balance.restore()
+                            if schfr_cal is not None:
+                                schfr_cal.restore()
                             step = attempts = dataset_start = 0
                             schedule_batch = effective
                             ag_saved = False
@@ -1321,6 +1383,18 @@ def train_loop(
                         "total_cycles": total_cycles,
                         "open_ended": max_cycles_mode,
                         "loss_type": loss_type,
+                        "lr_schedule": str(t.get("lr_schedule", "wsd")),
+                        "optimizer": str(t.get("optimizer", "adamw")),
+                        "weight_decay": float(t.get("weight_decay", 0.01)),
+                        "grad_clip": t.get("grad_clip"),
+                        "time_shift": t_shift,
+                        "min_snr_gamma": min_snr_g,
+                        "direction_loss_weight": float(dir_weight),
+                        "repa_weight": float(repa_weight),
+                        "caption_dropout": float(t.get("caption_dropout", 0.1)),
+                        "ema_decay": float(t.get("ema_decay", 0.9999)),
+                        "ema_update_every": int(t.get("ema_update_every", 1)),
+                        "dual_ema": bool(dual_ema),
                         "steps_per_cycle": steps_per_cycle,
                         "best_score": round(best_score, 6) if math.isfinite(best_score) else None,
                         "stale_checks": stale_checks,
@@ -1351,7 +1425,14 @@ def train_loop(
                         previous = trim_history(read_json(history_file),step-1)
                         if previous:
                             write_json(history_file,previous)
-                    append_history(train_dir, step, loss_item, clip_val, val_loss, kid_val)
+                    append_history(
+                        train_dir, step, loss_item, clip_val, val_loss, kid_val,
+                        lr=lr,
+                        images_per_sec=round(ips, 2),
+                        grad_norm=norm_item,
+                        data_wait_pct=round(min(100.0, data_wait_pct), 2),
+                        cycle=cycle,
+                    )
                     write_json(train_dir/"events.json",{"step":step,"completed":last_completed,
                                "deferred":int(Event.VALIDATE|Event.PREVIEW) if due & Event.STOP and step==total_steps else deferred})
                     print(

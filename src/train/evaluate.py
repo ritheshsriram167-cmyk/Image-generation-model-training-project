@@ -794,14 +794,43 @@ class Evaluator:
                 _maybe_empty_cache(self.device)
 
 
-def append_history(train_dir: Path, step: int, loss: float | None, clip: float | None, val: float | None, kid: float | None) -> dict:
+def append_history(
+    train_dir: Path,
+    step: int,
+    loss: float | None,
+    clip: float | None,
+    val: float | None,
+    kid: float | None,
+    *,
+    lr: float | None = None,
+    images_per_sec: float | None = None,
+    grad_norm: float | None = None,
+    data_wait_pct: float | None = None,
+    cycle: int | None = None,
+) -> dict:
     path = train_dir / "eval" / "history.json"
-    hist = read_json(path, {"step": [], "loss": [], "clip": [], "val": [], "kid": []})
+    keys = ("step", "loss", "clip", "val", "kid", "lr", "images_per_sec", "grad_norm", "data_wait_pct", "cycle")
+    hist = read_json(path, {k: [] for k in keys})
+    base_len = len(hist.get("step", []))
+    for k in keys:
+        arr = list(hist.get(k) or [])
+        if len(arr) < base_len:
+            arr.extend([None] * (base_len - len(arr)))
+        hist[k] = arr
+
+    def _clean(v):
+        return v if (v is not None and math.isfinite(v)) else None
+
     hist["step"].append(int(step))
-    hist["loss"].append(loss if (loss is not None and math.isfinite(loss)) else None)
-    hist["clip"].append(clip if (clip is not None and math.isfinite(clip)) else None)
-    hist["val"].append(val if (val is not None and math.isfinite(val)) else None)
-    hist["kid"].append(kid if (kid is not None and math.isfinite(kid)) else None)
+    hist["loss"].append(_clean(loss))
+    hist["clip"].append(_clean(clip))
+    hist["val"].append(_clean(val))
+    hist["kid"].append(_clean(kid))
+    hist["lr"].append(_clean(lr))
+    hist["images_per_sec"].append(_clean(images_per_sec))
+    hist["grad_norm"].append(_clean(grad_norm))
+    hist["data_wait_pct"].append(_clean(data_wait_pct))
+    hist["cycle"].append(int(cycle) if cycle is not None else None)
     if len(hist["step"]) > 2000:
         for k in hist:
             hist[k] = hist[k][-2000:]

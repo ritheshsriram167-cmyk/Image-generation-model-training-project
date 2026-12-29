@@ -6,7 +6,7 @@
 DATASET_PATH = "/kaggle/input/datasets/starktony45/image-dataset/train2014"
 
 PROFILE = "full"
-# full    = T4-DiT-v2 · L3 Dual-Space · WSD · AB2 · 3-Tier Labels · 10-min Drive Sync
+# full    = T4-DiT-v2 · SC-HFR Latent · WSD · AB2 · 3-Tier Labels · 10-min MEGA Sync (3h Guard)
 # lean    = CPU AdamW + CPU EMA + gradient checkpointing (lower VRAM)
 # smoke   = Quick 50-step check
 # overfit = Small learning test (16 imgs, CFG=1.0, zero dropout/short/med/flips)
@@ -14,6 +14,7 @@ PROFILE = "full"
 IMAGE_SIZE = None           # Optional fixed size: 128, 192, 256, 384, or 512 (None = config default)
 TRAIN_STEPS = None          # Optional int (overrides cycles with exact optimizer steps)
 CYCLES = None               # Optional int or "max"
+SESSION_MAX_HOURS = 3.0     # Kaggle 3h shutdown guard (flushes checkpoint + specs + calibration before cutoff)
 POLL = 10                   # GitHub check interval (seconds)
 STATUS_PRINT_SECONDS = 300  # Print full status summary every 5 minutes (300 s)
 
@@ -51,9 +52,50 @@ def _scrub(text: str, token: str = "") -> str:
         s = s.replace(token, "[REDACTED]")
     s = re.sub(r"KGAT_[A-Za-z0-9_-]+", "[REDACTED]", s)
     s = re.sub(r"hf_[A-Za-z0-9_-]{8,}", "[REDACTED]", s)
-    s = re.sub(r"ya29\.[A-Za-z0-9._-]+", "[REDACTED]", s)
-    s = re.sub(r"(?i)(token|password|authorization|api[_-]?key|client_secret)([:= ]+)[^\s,;\"']+", r"\1\2[REDACTED]", s)
+    s = re.sub(r"(?i)(token|password|passwd|authorization|api[_-]?key|secret)([:= ]+)[^\s,;\"']+", r"\1\2[REDACTED]", s)
     return " ".join(s.split())[:240]
+
+
+def _hydrate_kaggle_secrets() -> list[str]:
+    """Scan Kaggle Secrets into env (names logged ONLY; values are never printed)."""
+    found: list[str] = []
+    groups = {
+        "MEGA_EMAIL": ("MEGA_EMAIL", "MEGA_MAIL", "Mega_Email", "Mega_mail", "Mega mail", "mega_email", "mega_mail"),
+        "MEGA_PASSWORD": ("MEGA_PASSWORD", "MEGA_PASS", "Mega_Password", "Mega_password", "Mega password", "mega_password"),
+        "MEGA": ("MEGA", "Mega", "mega"),
+        "MEGA_FOLDER": ("MEGA_FOLDER", "Mega_Folder"),
+        "KAGGLE_API_TOKEN": ("KAGGLE_API_TOKEN", "KAGGLE_TOKEN"),
+        "KAGGLE_USERNAME": ("KAGGLE_USERNAME", "Kaggle_Username"),
+        "KAGGLE_KEY": ("KAGGLE_KEY", "Kaggle_Key", "kaggle_key"),
+        "KAGGLE_KERNEL_SLUG": ("KAGGLE_KERNEL_SLUG", "LAB_AUTO_RESUME_KERNEL"),
+        "HF_TOKEN": ("HF_TOKEN",),
+        "NTFY_TOPIC": ("NTFY_TOPIC",),
+        "DISCORD_WEBHOOK_URL": ("DISCORD_WEBHOOK_URL",),
+        "TELEGRAM_BOT_TOKEN": ("TELEGRAM_BOT_TOKEN",),
+        "TELEGRAM_CHAT_ID": ("TELEGRAM_CHAT_ID",),
+        "WEBHOOK_URL": ("WEBHOOK_URL", "LAB_WEBHOOK_URL"),
+    }
+    try:
+        from kaggle_secrets import UserSecretsClient
+        client = UserSecretsClient()
+    except Exception:
+        client = None
+    for canonical, candidates in groups.items():
+        if os.getenv(canonical, "").strip():
+            found.append(canonical)
+            continue
+        if client is None:
+            continue
+        for name in candidates:
+            try:
+                val = client.get_secret(name)
+                if isinstance(val, str) and val.strip():
+                    os.environ[canonical] = val.strip()
+                    found.append(name)
+                    break
+            except Exception:
+                continue
+    return found
 
 
 def show(text: str, url: str = "", done: int = 0, total: int = 0, note: str = "") -> None:
@@ -90,8 +132,8 @@ def build_runtime_config(folder: Path) -> tuple[Path, int]:
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     if IMAGE_SIZE is not None:
         sz = int(IMAGE_SIZE)
-        if sz not in (128, 192, 256, 384, 512):
-            raise ValueError("IMAGE_SIZE must be one of 128, 192, 256, 384, 512.")
+        if sz not in (128, 192, 256, 320, 360, 384, 480, 512):
+            raise ValueError("IMAGE_SIZE must be one of 128, 192, 256, 320, 360, 384, 480, 512.")
         cfg["data"]["image_size"] = sz
         cfg["model"]["latent"] = sz // 8
     if PROFILE == "lean":
@@ -116,6 +158,8 @@ def build_runtime_config(folder: Path) -> tuple[Path, int]:
     if TRAIN_STEPS is not None:
         cfg["train"]["cycles"] = None
         cfg["train"]["total_steps"] = int(TRAIN_STEPS)
+    cfg.setdefault("session", {})["max_hours"] = float(SESSION_MAX_HOURS)
+    cfg["session"].setdefault("stop_margin_minutes", 15)
     out = folder / ".launcher_cfg.yaml"
     out.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     return out, int(cfg["server"]["port"])
@@ -136,28 +180,41 @@ def print_full_status(
     counts = prep.get("counts") or {}
     perf = status.get("perf") or {}
     proj = status.get("project") or {}
-    gd = status.get("gdrive") or {}
+    mg = status.get("mega") or {}
+    mg_st = mg.get("storage") or {}
+    kg = status.get("kaggle_guard") or {}
+    sess = status.get("session") or {}
     res = status.get("results") or {}
     gpu = status.get("gpu")
     gpu_txt = " / ".join(f"{v}%" for v in gpu) if gpu else "N/A"
     mem = perf.get("gpu_mem") or status.get("memory")
     mem_txt = " / ".join(str(v) for v in mem) if mem else "N/A"
     indexed = sum(int(d.get("images", 0)) for d in datasets)
+    rem_s = sess.get("remaining_s")
+    rem_txt = f"{int(rem_s) // 3600:02d}:{(int(rem_s) % 3600) // 60:02d}" if rem_s is not None else "N/A"
     print("=" * 72, flush=True)
     print(
         f"[STATUS {time.strftime('%H:%M:%S')}] Uptime: {h:02d}:{m:02d}:{s:02d} | "
-        f"Commit: {current[:8]}" + (f" ({warning})" if warning else ""),
+        f"3h Guard Left: {rem_txt} | Commit: {current[:8]}" + (f" ({warning})" if warning else ""),
         flush=True,
     )
     print(f"Web UI URL (private): {url or 'not ready yet'}", flush=True)
     print(
         f"Project: {proj.get('name') or 'none'} | Fixed Size: {status.get('image_size', 256)}x{status.get('image_size', 256)} | "
-        f"Version: {gd.get('latest_version') or 'v0000'} ({gd.get('version_count', 0)} saved)",
+        f"Version: {mg.get('latest_version') or 'v0000'} ({mg.get('version_count', 0)} saved) | Loss={status.get('active_loss') or status.get('default_loss_type')}",
         flush=True,
     )
     print(
-        f"Google Drive: connected={bool(gd.get('connected'))} | email={gd.get('email') or 'N/A'} | "
-        f"auto_sync={gd.get('auto_sync')} | error={gd.get('error') or 'none'}",
+        f"MEGA Storage: connected={bool(mg.get('connected'))} | account={mg.get('email') or 'N/A'} | "
+        f"used={mg_st.get('used_label', 'N/A')} / {mg_st.get('total_label', 'N/A')} "
+        f"(free={mg_st.get('free_label', 'N/A')}) | folder=/{mg.get('folder_name', 'ImageTrainingLab')} | "
+        f"error={mg.get('error') or 'none'}",
+        flush=True,
+    )
+    print(
+        f"Kaggle Guard: api_verified={bool(kg.get('api_verified'))} | "
+        f"auto_resume={bool(kg.get('auto_resume_enabled'))} | "
+        f"secrets={', '.join(kg.get('found_secret_names') or []) or 'none'}",
         flush=True,
     )
     print(
@@ -225,6 +282,8 @@ def launch_lab() -> None:
             raise ValueError("Invalid DATASET_PATH. Copy your dataset folder path from Kaggle.")
 
     flags = [val for name in paths for val in ("--dataset", name)]
+    found_secrets = _hydrate_kaggle_secrets()
+    print(f"[SECRETS] Detected Kaggle secrets ({len(found_secrets)}): {', '.join(found_secrets) or 'none'}", flush=True)
     root = Path("/kaggle/temp")
     root.mkdir(exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="lab-", dir=root))
@@ -282,6 +341,12 @@ def launch_lab() -> None:
     print(f"[SETUP] Cloned {REPO} @ {current[:8]} into {folder}", flush=True)
     version = [current, ""]
     stop = threading.Event()
+    def _on_sigterm(*_):
+        print("[SHUTDOWN] SIGTERM received; triggering graceful checkpoint + MEGA handoff…", flush=True)
+        stop.set()
+        raise KeyboardInterrupt()
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_sigterm)
 
     def watch() -> None:
         delay = POLL

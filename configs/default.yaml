@@ -10,7 +10,8 @@ data:
   val_fraction: 0.02        # chosen by frozen split_seed hash; at least 100 images when dataset allows
   split_seed: 42            # K3 fix: frozen validation split independent of train.seed
   flips: false              # K4 fix: disabled by default (-7.08 dB penalty if latents mirrored after VAE)
-  sample_seed: 42
+  sample_seed: 42           # fallback seed when random_each_time=false
+  random_each_time: true    # generate a fresh random subset seed every confirm (never picks first 10%)
   hf_split: train
   hf_column: image
   max_file_mb: 64
@@ -95,7 +96,7 @@ train:
   warmup_steps: 1000
   weight_decay: 0.01
   grad_clip: 1.0            # 0 or null disables clipping
-  loss_type: l3_dual_space  # mse baseline | experimental l3_dual_space or l6_norm_adaptive
+  loss_type: sc_hfr_latent  # mse | l3_dual_space | l6_norm_adaptive | sc_hfr_latent (hierarchical self-correcting)
   min_snr_gamma: 0.0        # experimental capped (1 + SNR) weight for flow. 0 disables.
   time_shift: 0.0           # SD3 alpha for training and sampling. 0 disables, 1 is identity, >1 favors noise.
   direction_loss_weight: 0.0  # E1 test: 1.0 adds (1 - cosine(pred, target))
@@ -114,7 +115,7 @@ train:
   autoguidance_frac: 0.125  # save early autoguidance checkpoint at ~1/8 of training
   log_every: 50
   checkpoint_every: 1000
-  checkpoint_minutes: 10    # save & push new versioned weights to Google Drive every 10 min
+  checkpoint_minutes: 10    # save & push new versioned weights + specs + calibration to MEGA every 10 min
   eval_every: 1000
   score_every: 5000
   kid_every: 25000
@@ -140,11 +141,14 @@ sample:
   taesd_model: madebyollin/taesd
 session:
   remaining_seconds: null   # set to the actual budget remaining at launch
-  max_hours: 11             # Kaggle max is 12h; leave 1h total cushion
-  stop_margin_minutes: 30
+  max_hours: 3.0            # Kaggle 3h shutdown guard; checkpoints, specs & handoff flush before cutoff
+  stop_margin_minutes: 15
 storage:
   scratch_dir: auto
-  backup: auto              # Outside Kaggle only. Kaggle exports completed model weights only.
+  backup: auto              # Outside Kaggle only; Kaggle uses MEGA Cloud Storage via Kaggle Secrets.
+  mega_keep_versions: 10    # Rolling retention: keep latest 10 .pt models on MEGA, auto-delete older weights.
+  mega_archive_logs: true   # Permanently preserve training logs, specs, metrics & graph PNGs on MEGA.
+  mega_archive_graphs: true # Only generated graph/scorecard PNGs (never raw dataset images).
   backup_minutes: 0      # every checkpoint, try 30 for the experiment
   spool_gb: 8
   remote_gb: 32  # maximum submitted payload per run in this scratch, then pause

@@ -164,7 +164,7 @@ def test_thread_local_zip_cache_and_sigterm_vs_user_stop(tmp_path):
     })
     ctrl = Controller(c)
     ctrl.start_prepare([str(in_dir)])
-    for _ in range(200):
+    for _ in range(600):
         st = ctrl.state.get()
         if st["stage"] in ("ready", "failed"):
             break

@@ -4,6 +4,7 @@ import json
 import os
 import random
 import re
+import secrets
 import sqlite3
 import stat
 import threading
@@ -393,7 +394,7 @@ def sampled_rows(c: dict, plan: dict, *, sizes_only: bool = False):
         offset += length
 
 
-def make_plan(c: dict, rows: list[dict], mode: str, value: int) -> dict:
+def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | None = None, fresh_random: bool = False) -> dict:
     rows = sorted(rows, key=lambda r: r["id"])
     abs_paths = [Path(r["id"]).resolve() for r in rows if Path(r["id"]).is_absolute()]
     if any(a.is_relative_to(b) for i, a in enumerate(abs_paths) for j, b in enumerate(abs_paths) if i != j):
@@ -409,13 +410,50 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int) -> dict:
         raise ValueError("Use 1-100 percent or a positive count within the scanned total.")
     if count < 2:
         raise ValueError("Select at least 2 images.")
+    if seed is not None:
+        chosen_seed = int(seed)
+    elif fresh_random and count < total:
+        chosen_seed = secrets.randbelow(2**31 - 1) + 1
+    else:
+        chosen_seed = int(c["data"]["sample_seed"])
+    if count < total and min(count, total - count) <= 200_000:
+        sample_indices = sorted(random.Random(chosen_seed).sample(range(total), min(count, total))) if count <= 200_000 else []
+        if not sample_indices:
+            excluded = set(random.Random(chosen_seed).sample(range(total), total - count))
+            sample_indices = [i for i in range(min(total, 5000)) if i not in excluded]
+            first_idx = next((i for i in range(total) if i not in excluded), 0)
+            last_idx = next((i for i in range(total - 1, -1, -1) if i not in excluded), total - 1)
+        else:
+            first_idx, last_idx = sample_indices[0], sample_indices[-1]
+        spread = {
+            "min_index": first_idx,
+            "max_index": last_idx,
+            "preview_indices": sample_indices[:12],
+            "random": True,
+        }
+    elif count < total:
+        probe = sorted(random.Random(chosen_seed).sample(range(total), min(12, count)))
+        spread = {
+            "min_index": probe[0],
+            "max_index": probe[-1],
+            "preview_indices": probe,
+            "random": True,
+        }
+    else:
+        spread = {
+            "min_index": 0,
+            "max_index": max(0, total - 1),
+            "preview_indices": list(range(min(12, total))),
+            "random": False,
+        }
     plan = dict(
         sources=[{k: r[k] for k in ("id", "images", "bytes", "version", "license")} for r in rows],
         mode=mode,
         value=value,
         count=count,
         total=total,
-        seed=int(c["data"]["sample_seed"]),
+        seed=chosen_seed,
+        spread=spread,
     )
     plan["id"] = digest(plan, 20)
     sampled = sum(sampled_rows(c, plan, sizes_only=True)) if count != total else 0

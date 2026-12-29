@@ -141,9 +141,7 @@ def _compare(rank, world, c, data, root):
             resume = bool(list_checkpoints(folder)) if name == "part" and rank == 0 else False
             if rank == 0 and name == "part":
                 if resume:
-                    (folder / "stop").unlink()
-                else:
-                    (folder / "stop").touch()
+                    (folder / "stop").unlink(missing_ok=True)
             if world > 1:
                 dist.barrier()
             seen = []
@@ -151,6 +149,8 @@ def _compare(rank, world, c, data, root):
                 if not seen and step == 1 and rank == world - 1:
                     seen.append(1)
                     loss.fill_(float("inf"))
+                if rank == 0 and name == "part" and not resume and step == 9:
+                    (folder / "stop").touch()
             res = train_loop(c,data,folder,rank=rank,world=world,device=torch.device("cpu"),_step_hook=inject)
             if rank == 0 and name == "part" and not resume:
                 assert res["step"] == 10

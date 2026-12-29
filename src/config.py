@@ -102,7 +102,7 @@ def apply_tiny_profile(c: dict) -> dict:
         min_short_side=32,
         max_aspect_ratio=2.5,
         work_unit_images=25,
-        val_fraction=0.1,
+        val_fraction=0.2,
         min_free_gb=0.0,
     )
     c["caption"].update(batch_size=8, max_new_tokens=24, num_beams=1)
@@ -182,8 +182,8 @@ def validate_config(c: dict) -> None:
         raise ValueError("train.optimizer must be adamw or muon")
     if t.get("optimizer", "adamw") == "muon" and bool(t.get("optimizer_cpu", False)):
         raise ValueError("train.optimizer='muon' cannot be combined with train.optimizer_cpu=true.")
-    if str(t.get("loss_type", "mse")).lower() not in ("mse", "l3_dual_space", "l6_norm_adaptive"):
-        raise ValueError("train.loss_type must be mse, l3_dual_space, or l6_norm_adaptive")
+    if str(t.get("loss_type", "mse")).lower() not in ("mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"):
+        raise ValueError("train.loss_type must be mse, l3_dual_space, l6_norm_adaptive, or sc_hfr_latent")
     for key in ("min_snr_gamma", "time_shift"):
         positive(t.get(key, 0.0), key, zero=True, integer=False)
     positive(t.get("ema_update_every", 1), "ema_update_every")
@@ -253,6 +253,7 @@ def validate_config(c: dict) -> None:
         raise ValueError("Invalid LR schedule")
     for k in ("spool_gb", "upload_timeout", "max_pending"):
         positive(c["storage"].get(k, 1), k, integer=(k != "spool_gb"))
+    positive(c["storage"].get("mega_keep_versions", 10), "mega_keep_versions")
     positive(c["storage"].get("backup_minutes",0), "backup_minutes", zero=True, integer=False)
     prompts = c["score"]["prompts"]
     if (not isinstance(prompts, list) or not prompts or any(not isinstance(p, str) or not p.strip() for p in prompts)
@@ -268,8 +269,8 @@ def validate_config(c: dict) -> None:
         raise ValueError("Check data image size and work_unit_images")
     if t["total_steps"] < 1 or t["grad_accum"] < 1 or t["lr"] <= 0 or t["final_lr"] <= 0:
         raise ValueError("Check train step count, grad_accum, lr, and final_lr")
-    if c["storage"]["backup"] not in ("auto", "hf", "kaggle", "working", "gdrive", "none"):
-        raise ValueError("storage.backup must be one of auto, hf, kaggle, working, gdrive, none")
+    if c["storage"]["backup"] not in ("auto", "hf", "kaggle", "working", "mega", "none"):
+        raise ValueError("storage.backup must be one of auto, hf, kaggle, working, mega, none")
     if not (0 <= t["caption_dropout"] <= 1 and 0 <= t["short_caption_ratio"] <= 1 and 0 <= t.get("medium_caption_ratio", 0.0) <= 1 and 0 <= t["ema_decay"] <= 1):
         raise ValueError("Probabilities and ema_decay must be in [0, 1]")
     if float(t["short_caption_ratio"]) + float(t.get("medium_caption_ratio", 0.0)) > 1.0 + 1e-9:
@@ -352,6 +353,8 @@ def objective_tags(t: dict) -> dict:
         tags["l3_rule"] = "quadratic-charbonnier-v2"
     if loss == "l6_norm_adaptive":
         tags["l6_rule"] = "causal-16bin-ddp-v3"
+    if loss == "sc_hfr_latent":
+        tags["schfr_rule"] = "latent-hierarchical-sc-v1"
     return tags
 
 
@@ -461,12 +464,10 @@ def setup_runtime(c: dict) -> dict:
             sub_dir.mkdir(parents=True, exist_ok=True)
             os.environ[var] = str(sub_dir)
         tempfile.tempdir = str(scratch / "tmp")
-        if not c.get("offline_benchmark") and not os.getenv("HF_TOKEN"):
+        if not c.get("offline_benchmark"):
             try:
-                from kaggle_secrets import UserSecretsClient
-                token = UserSecretsClient().get_secret("HF_TOKEN")
-                if isinstance(token, str) and token.strip():
-                    os.environ["HF_TOKEN"] = token.strip()
+                from src.control.secrets_scanner import load_secrets_into_env
+                load_secrets_into_env()
             except Exception:
                 pass
     gpus = 1

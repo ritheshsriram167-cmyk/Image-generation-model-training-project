@@ -45,15 +45,25 @@ python run.py --compare-beams --bench-ngram
 
 Local inputs must be inside `data.input_root` or the scratch data directory. You may also supply a supported Hugging Face dataset ID. Repeat `--dataset` for multiple inputs. The beam check reports its actual sample size and crop source.
 
-## Remembering Google Drive
+## Automatic MEGA Cloud Storage (Kaggle Secrets)
 
-In **Projects & Drive**, save the OAuth settings and approve offline access once. Reopening the same lab restores the Drive connection. Changing the backup folder or auto-sync setting keeps the sign-in. With Drive connected, the browser remembers access to this running lab for 30 days. Anyone using that browser profile can reopen the lab. **Disconnect** removes the saved Google tokens and resets this browser to session-only access. It leaves existing Drive files intact.
+No login screen or OAuth flow is used. Enable `MEGA_EMAIL` and `MEGA_PASSWORD` (and optionally `MEGA` / `MEGA_FOLDER`) in Kaggle Secrets. On startup the lab scans those secrets automatically, connects to MEGA, displays live **Used / Total / Free storage**, scans saved `project-*` folders, and restores the newest verified model checkpoint + calibration JSON so training always resumes instead of starting from scratch.
 
-Google credentials stay in the server's private `.secrets` directory inside the workspace scratch directory. Keep that directory private and out of shared archives. Restarting the server requires its new private link. It can reuse Drive authorization if the same scratch directory survives. A new Kaggle runtime clears temporary storage and requires a fresh sign-in. Google can also expire or revoke access. [Google's refresh token rules](https://developers.google.com/identity/protocols/oauth2#expiration) cover the seven-day limit for external apps in Testing that request Drive access.
+MEGA uses a **rolling 10-model retention policy** (`storage.mega_keep_versions: 10`) alongside **permanent logs, metrics, and graphs**:
+- `models/vXXXX_step-YYYYYYYYY.pt` — keeps the **latest 10** versioned training checkpoints and automatically deletes older `.pt` files after each verified upload
+- `final/image-lab-*.safetensors` — permanently preserved final exported inference weights
+- `specs/*_specs.json` & `metrics_*.json` — permanently preserved model name, version, step, architecture, dataset subset seed/count, hyperparameters, and accuracy metrics (`loss`, `val` velocity MSE, `clip`, `kid`, `cqi`, `l_cqi`, `prompt_top1_pct`, `real_top1_pct`, `sharpness_pct`, `lr`, `grad_norm`, `images_per_sec`)
+- `logs/train_*.log` — permanently preserved training log snapshots
+- `graphs/*_*.png` — permanently preserved generated chart & post-training scorecard PNGs (`loss_and_val.png`, `siglip_and_kid.png`, `speed_lr_grad.png`, `post_test_summary.png`)
+- `calibration/*_calibration.json` — permanently preserved calibration state (`SC-HFR` 16-bin error profile, `L6` history, `scaling_factor`, `best_score`, `lr_scale`)
 
-## Storage and stopping
+Raw dataset images and prepared shards are strictly blocked from MEGA upload (including inside `graphs/`). All training/learning-speed/evaluation hyperparameters are adjustable in the **Training** tab (`GET`/`POST /api/settings`) with one-click reset to **Large-Dataset Defaults**, and on-demand post-training tests run via **`POST /api/eval/run`**.
 
-On Kaggle, the lab keeps prepared datasets, caches, logs and recovery checkpoints under `/kaggle/temp`. It writes the final SafeTensors file to `/kaggle/working` when training finishes. Project checkpoints can also sync to a connected Google Drive when auto-sync is enabled. Open **Models** to see the file size and download the final EMA weights. The file includes the model settings and identifies the separate text encoder and VAE needed for generation. Save the output before ending the session. Temporary checkpoints expire with the session and cannot be recovered from the inference file.
+## Storage, Random Subsets & 3-Hour Kaggle Session Guard
+
+On Kaggle, prepared datasets, caches, logs and temporary recovery checkpoints stay under `/kaggle/temp`. The **Datasets** tab defaults to fresh random sampling on every confirm (`random_each_time: true`), so selecting `10%` pulls a brand-new random 10% uniformly across the entire dataset (never the first 10%). **SC-HFR Latent** (`sc_hfr_latent`) adds the hierarchical multi-scale Sobel/Laplacian/progressive-FFT/FP32-SSIM loss, coarse-to-fine curriculum, reflective self-correction pass, and calibrated 16-bin timestep weighting.
+
+The default session budget (`session.max_hours: 3.0`, `stop_margin_minutes: 15`) flushes the latest verified checkpoint, specs, calibration JSON, and a precision handoff beacon (console + MEGA `specs/session_handoff_*.json` + optional `NTFY_TOPIC` / `DISCORD_WEBHOOK_URL` / `TELEGRAM_BOT_TOKEN`+`TELEGRAM_CHAT_ID` / `WEBHOOK_URL` push secrets) before the 3-hour cutoff. If `KAGGLE_KERNEL_SLUG` plus `KAGGLE_API_TOKEN` (or `KAGGLE_USERNAME` + `KAGGLE_KEY`) are enabled in Kaggle Secrets, the guard can also trigger the next clean run via the official `kaggle kernels push` API once MEGA verification succeeds.
 
 Copy [the full YAML](configs/default.yaml) before tuning. Set `session.remaining_seconds` to the budget left after environment setup. A null value starts the configured timer at runtime setup.
 

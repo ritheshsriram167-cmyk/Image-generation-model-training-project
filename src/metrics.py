@@ -55,7 +55,7 @@ def ssim_2pass_components(
     *,
     k: int = 5,
     sigma: float = 1.0,
-    data_range: float = 1.0,
+    data_range: float | Tensor = 1.0,
 ) -> tuple[Tensor, Tensor]:
     """FP32 cancellation-free two-pass SSIM score and error map (0.0/0.0 at equality)."""
     p = pred.float()

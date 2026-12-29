@@ -304,6 +304,14 @@ def _validate_state(state, net, optimizer, scaler):
         if (not isinstance(history, torch.Tensor) or history.shape != (17,) or history.dtype != torch.float32
                 or not torch.isfinite(history).all() or not (history > 0).all()):
             raise ValueError("Invalid L6 loss history")
+    if "schfr_state" in scheduler:
+        sh = scheduler["schfr_state"]
+        if isinstance(sh, torch.Tensor):
+            if (sh.shape != (17,) or sh.dtype != torch.float32
+                    or not torch.isfinite(sh).all() or not (sh > 0).all()):
+                raise ValueError("Invalid SC-HFR calibration tensor")
+        elif not isinstance(sh, dict):
+            raise ValueError("Invalid SC-HFR calibration state")
     origin = scheduler.get("dataset_start_step", 0)
     if type(origin) is not int or not 0 <= origin <= state["step"]:
         raise ValueError("Invalid dataset start step")

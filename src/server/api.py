@@ -2,12 +2,11 @@
 import asyncio
 import copy
 from contextlib import asynccontextmanager
-from html import escape
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from safetensors import SafetensorError
 
@@ -23,20 +22,7 @@ class CreateProjectBody(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     image_size: int = Field(default=256, gt=0, strict=True)
     arch_preset: str = Field(default="t4_dit_v2", max_length=40)
-    loss_type: Literal["mse", "l3_dual_space", "l6_norm_adaptive"] = "l3_dual_space"
-
-
-class DriveConfigBody(BaseModel):
-    client_id: str = Field(min_length=1, max_length=256)
-    client_secret: str | None = Field(default=None, max_length=256)
-    redirect_uri: str | None = Field(default=None, max_length=512)
-    folder_name: str | None = Field(default=None, max_length=100)
-    auto_sync: bool = True
-
-
-class DriveExchangeBody(BaseModel):
-    code: str = Field(min_length=1, max_length=2048)
-    state: str | None = Field(default=None, max_length=256)
+    loss_type: Literal["mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"] = "sc_hfr_latent"
 
 
 class AddDatasetBody(BaseModel):
@@ -48,12 +34,52 @@ class ConfirmBody(BaseModel):
     mode: Literal["count", "percent", "all"]
     value: int = Field(ge=1, strict=True)
     versions: dict[str, str]
+    random_seed: bool = True
 
 
 class TrainingOptions(BaseModel):
-    loss_type: Literal["mse", "l3_dual_space", "l6_norm_adaptive"] | None = None
+    loss_type: Literal["mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"] | None = None
     lr_schedule: Literal["wsd", "hold_cosine", "cosine"] | None = None
     ema_update_every: int | None = Field(default=None, ge=1, le=64)
+    ema_decay: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    dual_ema: bool | None = None
+    lr: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    final_lr: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    warmup_steps: int | None = Field(default=None, ge=0)
+    weight_decay: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    grad_clip: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    optimizer: Literal["adamw", "muon"] | None = None
+    batch_per_gpu: int | Literal["auto"] | None = None
+    grad_accum: int | None = Field(default=None, ge=1, le=64)
+    cycles: int | Literal["max"] | None = None
+    eval_every_cycles: int | None = Field(default=None, ge=1)
+    patience: int | None = Field(default=None, ge=1)
+    time_shift: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    min_snr_gamma: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    direction_loss_weight: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    repa_weight: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    caption_dropout: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    short_caption_ratio: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    medium_caption_ratio: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    checkpoint_minutes: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    show_results_after_training: bool | None = None
+    results_every_cycles: int | None = Field(default=None, ge=0)
+
+
+class SettingsBody(BaseModel):
+    train: TrainingOptions | None = None
+    sample: dict | None = None
+    score: dict | None = None
+    storage: dict | None = None
+    reset_defaults: bool = False
+
+
+class EvalRunBody(BaseModel):
+    sample_steps: int | None = Field(default=None, ge=1, le=100)
+    guidance: float | None = Field(default=None, ge=0.0, le=20.0, allow_inf_nan=False)
+    val_images: int | None = Field(default=None, ge=1, le=500)
+    prompt_images: int | None = Field(default=None, ge=1, le=500)
+    kid_images: int | None = Field(default=None, ge=0, le=500)
 
 
 class PrepareStartBody(TrainingOptions):
@@ -164,7 +190,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.get("/")
     async def home(request: Request):
-        request.state.remember_lab = (await asyncio.to_thread(ctrl.gdrive.public_status))["renewable"]
+        request.state.remember_lab = (await asyncio.to_thread(ctrl.mega.is_connected))
         return FileResponse(ROOT / "web/index.html")
 
     @app.get("/api/status")
@@ -183,12 +209,16 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     async def history(after: int = -1):
         st = ctrl.state.get()
         tdir = ctrl._train_dir(st)
+        empty = {
+            "step": [], "loss": [], "clip": [], "val": [], "kid": [],
+            "lr": [], "images_per_sec": [], "grad_norm": [], "data_wait_pct": [], "cycle": [],
+        }
         if not tdir:
-            return {"step": [], "loss": [], "clip": [], "val": [], "kid": []}
+            return empty
         path = tdir / "eval" / "history.json"
         data = await asyncio.to_thread(ctrl._cached,path)
         if not data:
-            return {"step":[],"loss":[],"clip":[],"val":[],"kid":[]}
+            return empty
         start = next((i for i,s in enumerate(data["step"]) if s>after),len(data["step"]))
         return {k:v[start:] for k,v in data.items()}
 
@@ -215,7 +245,10 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     @app.post("/api/datasets/confirm")
     async def confirm_dataset(body: ConfirmBody):
         try:
-            return await asyncio.to_thread(ctrl.confirm_selection, body.datasets, body.mode, body.value, body.versions)
+            return await asyncio.to_thread(
+                ctrl.confirm_selection, body.datasets, body.mode, body.value, body.versions,
+                random_seed=body.random_seed,
+            )
         except (ValueError, RuntimeError, InterruptedError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -248,11 +281,12 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     async def prepare_start(body: PrepareStartBody):
         if any(not d or not d.strip() or "\x00" in d for d in body.datasets):
             raise HTTPException(400, "Invalid dataset identifier.")
+        extra = body.model_dump(exclude={"datasets", "image_size", "train_when_ready", "selection", "loss_type", "lr_schedule", "ema_update_every"}, exclude_none=True)
         try:
             return await asyncio.to_thread(ctrl.start_prepare, body.datasets, train_when_ready=body.train_when_ready,
                                            selection=body.selection, image_size=body.image_size,
                                            loss_type=body.loss_type, lr_schedule=body.lr_schedule,
-                                           ema_update_every=body.ema_update_every)
+                                           ema_update_every=body.ema_update_every, extra_train_options=extra or None)
         except (ValueError, RuntimeError, InterruptedError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -273,14 +307,61 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     async def train_start(body: TrainStartBody):
         if any(not d or not d.strip() or "\x00" in d for d in body.datasets):
             raise HTTPException(400, "Invalid dataset identifier.")
+        extra = body.model_dump(exclude={"datasets", "image_size", "force", "selection", "cycles", "add_cycles", "loss_type", "lr_schedule", "ema_update_every"}, exclude_none=True)
         try:
             return await asyncio.to_thread(
                 ctrl.start_train, body.datasets, force=body.force, selection=body.selection,
                 cycles=body.cycles, add_cycles=body.add_cycles, image_size=body.image_size,
                 loss_type=body.loss_type, lr_schedule=body.lr_schedule, ema_update_every=body.ema_update_every,
+                extra_train_options=extra or None,
             )
         except (ValueError, RuntimeError, InterruptedError) as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/settings")
+    async def get_settings():
+        return await asyncio.to_thread(ctrl.get_settings)
+
+    @app.post("/api/settings")
+    async def save_settings(body: SettingsBody):
+        try:
+            train_dict = body.train.model_dump(exclude_none=True) if body.train else None
+            return await asyncio.to_thread(
+                ctrl.update_settings,
+                train=train_dict,
+                sample=body.sample,
+                score=body.score,
+                storage=body.storage,
+                reset_defaults=body.reset_defaults,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, scrub(str(exc))) from exc
+
+    @app.post("/api/eval/run")
+    async def eval_run(body: EvalRunBody):
+        try:
+            return await asyncio.to_thread(
+                ctrl.run_post_training_tests,
+                sample_steps=body.sample_steps,
+                guidance=body.guidance,
+                val_images=body.val_images,
+                prompt_images=body.prompt_images,
+                kid_images=body.kid_images,
+            )
+        except (ValueError, RuntimeError, FileNotFoundError) as exc:
+            raise HTTPException(409, scrub(str(exc))) from exc
+
+    @app.get("/api/graphs")
+    async def list_graphs():
+        return {"graphs": await asyncio.to_thread(ctrl.list_graphs)}
+
+    @app.get("/api/graphs/{filename}")
+    async def get_graph(filename: str):
+        try:
+            fp = await asyncio.to_thread(ctrl.graph_path, filename)
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(404, "Graph image unavailable.") from exc
+        return FileResponse(fp, media_type="image/png", headers={"Cache-Control": "no-store"})
 
     @app.post("/api/train/stop")
     async def train_stop(attempt: str | None = None):
@@ -362,85 +443,58 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         return FileResponse(path, media_type="application/octet-stream", filename=path.name,
                             headers={"X-Content-Type-Options": "nosniff"})
 
-    @app.get("/api/gdrive/status")
-    async def gdrive_status():
-        info = await asyncio.to_thread(ctrl.gdrive.public_status)
+    @app.get("/api/mega/status")
+    async def mega_status():
+        info = await asyncio.to_thread(ctrl.mega.public_status)
         active = ctrl.projects.get_active()
         versions = await asyncio.to_thread(ctrl.projects.list_versions, active["id"]) if active else []
         info["version_count"] = len(versions)
         info["latest_version"] = versions[0]["label"] if versions else None
         return info
 
-    @app.post("/api/gdrive/config")
-    async def gdrive_config(body: DriveConfigBody, request: Request):
-        try:
-            info = await asyncio.to_thread(
-                ctrl.gdrive.save_config,
-                client_id=body.client_id,
-                client_secret=body.client_secret,
-                redirect_uri=body.redirect_uri,
-                folder_name=body.folder_name,
-                auto_sync=body.auto_sync,
-            )
-            request.state.remember_lab = info["renewable"]
-            return info
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.post("/api/gdrive/resume")
-    async def gdrive_resume(request: Request):
-        info = await asyncio.to_thread(ctrl.gdrive.resume)
-        request.state.remember_lab = info["renewable"]
+    @app.post("/api/mega/connect")
+    async def mega_connect(request: Request):
+        info = await asyncio.to_thread(ctrl.mega.auto_connect)
+        if info.get("connected"):
+            try:
+                await asyncio.to_thread(ctrl.scan_and_import_mega_projects)
+            except Exception as exc:
+                ctrl.log(f"MEGA scan after connect skipped: {scrub(str(exc))}")
+        request.state.remember_lab = bool(info.get("connected"))
         return info
 
-    @app.post("/api/gdrive/auth-url")
-    async def gdrive_auth_url():
+    @app.post("/api/mega/scan")
+    async def mega_scan():
         try:
-            return await asyncio.to_thread(ctrl.gdrive.build_auth_url)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-
-    @app.post("/api/gdrive/exchange")
-    async def gdrive_exchange(body: DriveExchangeBody, request: Request):
-        try:
-            info = await asyncio.to_thread(ctrl.gdrive.exchange_code, body.code, state=body.state)
-            request.state.remember_lab = info["renewable"]
-            return info
-        except (ValueError, RuntimeError) as exc:
-            raise HTTPException(400, scrub(str(exc))) from exc
-
-    @app.get("/api/gdrive/callback")
-    async def gdrive_callback(request: Request, code: str = "", state: str = "", error: str = ""):
-        if error:
-            return HTMLResponse("<h3>Google sign-in cancelled</h3><a href='/'>Return to lab</a>", status_code=400)
-        try:
-            if not state:
-                raise ValueError("Missing OAuth state. Open Google Sign-In again.")
-            info = await asyncio.to_thread(ctrl.gdrive.exchange_code, code, state=state)
-            request.state.remember_lab = info["renewable"]
-            return RedirectResponse(url="/#projects", status_code=302)
+            projects = await asyncio.to_thread(ctrl.scan_and_import_mega_projects)
+            return {"projects": projects, "count": len(projects)}
         except Exception as exc:
-            return HTMLResponse(f"<h3>Google Drive connection failed: {escape(scrub(str(exc)))}</h3><a href='/'>Return to lab</a>", status_code=400)
+            raise HTTPException(409, scrub(str(exc))) from exc
 
-    @app.post("/api/gdrive/disconnect")
-    async def gdrive_disconnect(request: Request):
-        info = await asyncio.to_thread(ctrl.gdrive.disconnect)
-        request.state.remember_lab = False
-        return info
-
-    @app.post("/api/gdrive/sync")
-    async def gdrive_sync(project_id: str | None = None):
+    @app.post("/api/mega/sync")
+    async def mega_sync(project_id: str | None = None):
         try:
-            return await asyncio.to_thread(ctrl.sync_project_drive, project_id)
+            return await asyncio.to_thread(ctrl.sync_project_mega, project_id)
         except (ValueError, FileNotFoundError, RuntimeError) as exc:
             raise HTTPException(409, scrub(str(exc))) from exc
 
-    @app.post("/api/gdrive/restore")
-    async def gdrive_restore(project_id: str | None = None):
+    @app.post("/api/mega/restore")
+    async def mega_restore(project_id: str | None = None):
         try:
-            res = await asyncio.to_thread(ctrl.restore_project_drive, project_id)
+            res = await asyncio.to_thread(ctrl.restore_project_mega, project_id)
             return {"restored": res}
         except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, scrub(str(exc))) from exc
+
+    @app.get("/api/kaggle/status")
+    async def kaggle_status():
+        return await asyncio.to_thread(ctrl.kaggle_guard.public_status)
+
+    @app.post("/api/kaggle/handoff")
+    async def kaggle_handoff():
+        try:
+            return await asyncio.to_thread(ctrl._emit_kaggle_beacon, "manual_status", note="Triggered from UI", notify_remote=True)
+        except Exception as exc:
             raise HTTPException(409, scrub(str(exc))) from exc
 
     @app.post("/api/backup/retry")

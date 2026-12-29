@@ -59,7 +59,7 @@ class ProjectStore:
                     "version_count": len(versions),
                     "latest_version": versions[0]["version"] if versions else 0,
                     "latest_step": versions[0]["step"] if versions else 0,
-                    "latest_drive_synced": bool(versions and versions[0].get("drive_file_id")),
+                    "latest_mega_synced": bool(versions and versions[0].get("mega_file_id")),
                 })
             items.sort(key=lambda r: float(r.get("updated_at", 0.0)), reverse=True)
             return {"active_id": idx.get("active_id"), "projects": items}
@@ -89,7 +89,7 @@ class ProjectStore:
         *,
         image_size: int = 256,
         arch_preset: str = "t4_dit_v2",
-        loss_type: str = "l3_dual_space",
+        loss_type: str = "sc_hfr_latent",
         model_config: dict[str, Any] | None = None,
         set_active: bool = True,
     ) -> dict[str, Any]:
@@ -113,7 +113,7 @@ class ProjectStore:
                 "loss_type": str(loss_type),
                 "model_config": dict(model_config or {}),
                 "model_dir": str(mdir),
-                "gdrive_folder_id": None,
+                "mega_folder_id": None,
                 "created_at": now,
                 "updated_at": now,
             }
@@ -122,6 +122,75 @@ class ProjectStore:
                 idx["active_id"] = pid
             self._save_index(idx)
             write_json(self.root / pid / "project.json", rec)
+            return dict(rec)
+
+    def import_remote_project(
+        self,
+        remote: dict[str, Any],
+        *,
+        set_active: bool = False,
+    ) -> dict[str, Any]:
+        """Register or update a project discovered in MEGA on restart."""
+        pid = str(remote["id"])
+        if not re.fullmatch(r"[a-z0-9-]+", pid):
+            raise ValueError("Invalid remote project ID.")
+        with self._lock:
+            idx = self._index()
+            mdir = self.model_dir(pid)
+            (mdir / "checkpoints").mkdir(parents=True, exist_ok=True)
+            existing = idx["projects"].get(pid)
+            now = time.time()
+            if existing:
+                rec = dict(existing)
+                rec["mega_folder_id"] = remote.get("mega_folder_id") or rec.get("mega_folder_id")
+                rec["updated_at"] = max(float(rec.get("updated_at", 0.0)), float(remote.get("updated_at", now)))
+                if remote.get("model_config") and not rec.get("model_config"):
+                    rec["model_config"] = dict(remote["model_config"])
+            else:
+                size = int(remote.get("image_size") or 256)
+                rec = {
+                    "id": pid,
+                    "name": str(remote.get("name") or pid),
+                    "image_size": size,
+                    "arch_preset": str(remote.get("arch_preset") or "t4_dit_v2"),
+                    "loss_type": str(remote.get("loss_type") or "sc_hfr_latent"),
+                    "model_config": dict(remote.get("model_config") or {}),
+                    "model_dir": str(mdir),
+                    "mega_folder_id": remote.get("mega_folder_id"),
+                    "created_at": float(remote.get("updated_at") or now),
+                    "updated_at": float(remote.get("updated_at") or now),
+                }
+            idx["projects"][pid] = rec
+            if set_active or not idx.get("active_id"):
+                idx["active_id"] = pid
+            self._save_index(idx)
+            write_json(self.root / pid / "project.json", rec)
+            # Merge remote version records without losing local entries.
+            rows = self.list_versions(pid)
+            by_key = {(int(r.get("version", 0)), int(r.get("step", 0))): r for r in rows}
+            for rv in remote.get("versions") or []:
+                key = (int(rv["version"]), int(rv["step"]))
+                if key in by_key:
+                    if rv.get("mega_file_id"):
+                        by_key[key]["mega_file_id"] = rv["mega_file_id"]
+                    if rv.get("specs") and not by_key[key].get("metrics"):
+                        by_key[key]["metrics"] = dict(rv["specs"])
+                else:
+                    by_key[key] = {
+                        "version": int(rv["version"]),
+                        "label": f"v{int(rv['version']):04d}",
+                        "step": int(rv["step"]),
+                        "filename": f"step-{int(rv['step']):09d}.pt",
+                        "mega_filename": rv.get("name") or f"v{int(rv['version']):04d}_step-{int(rv['step']):09d}.pt",
+                        "sha256": rv.get("sha256"),
+                        "size_bytes": int(rv.get("size_bytes") or 0),
+                        "created_at": float(rv.get("uploaded_at") or now),
+                        "mega_file_id": rv.get("mega_file_id"),
+                        "synced_at": float(rv.get("uploaded_at") or now),
+                        "metrics": dict(rv.get("specs") or {}),
+                    }
+            merged = sorted(by_key.values(), key=lambda r: (int(r.get("version", 0)), int(r.get("step", 0))), reverse=True)
+            write_json(self._versions_path(pid), merged)
             return dict(rec)
 
     def select_project(self, project_id: str) -> dict[str, Any]:
@@ -141,7 +210,7 @@ class ProjectStore:
                 raise ValueError(f"Unknown project: {project_id}")
             rec = idx["projects"][project_id]
             for k, v in fields.items():
-                if k in ("gdrive_folder_id", "model_config", "last_dataset_ids", "last_subset_id", "loss_type", "arch_preset", "lr_schedule", "ema_update_every", "cycles"):
+                if k in ("mega_folder_id", "model_config", "last_dataset_ids", "last_subset_id", "loss_type", "arch_preset", "lr_schedule", "ema_update_every", "cycles"):
                     rec[k] = v
             rec["updated_at"] = time.time()
             self._save_index(idx)
@@ -164,7 +233,7 @@ class ProjectStore:
         *,
         step: int,
         metrics: dict[str, Any] | None = None,
-        drive_file_id: str | None = None,
+        mega_file_id: str | None = None,
         version_override: int | None = None,
     ) -> dict[str, Any]:
         """Append a new immutable version record (never deletes prior version entries)."""
@@ -181,8 +250,8 @@ class ProjectStore:
             # Reuse existing record if exact same filename/step already registered.
             for existing in rows:
                 if existing.get("step") == int(step) and existing.get("sha256") == sha and sha:
-                    if drive_file_id and not existing.get("drive_file_id"):
-                        existing["drive_file_id"] = drive_file_id
+                    if mega_file_id and not existing.get("mega_file_id"):
+                        existing["mega_file_id"] = mega_file_id
                         existing["synced_at"] = time.time()
                         write_json(self._versions_path(project_id), rows)
                     return dict(existing)
@@ -191,15 +260,15 @@ class ProjectStore:
                 "label": f"v{next_v:04d}",
                 "step": int(step),
                 "filename": ckpt_path.name,
-                "drive_filename": f"v{next_v:04d}_step-{int(step):09d}.pt",
+                "mega_filename": f"v{next_v:04d}_step-{int(step):09d}.pt",
                 "sha256": sha,
                 "size_bytes": size_b,
                 "created_at": time.time(),
-                "drive_file_id": drive_file_id,
-                "synced_at": time.time() if drive_file_id else None,
+                "mega_file_id": mega_file_id,
+                "synced_at": time.time() if mega_file_id else None,
                 "metrics": {
                     k: (metrics or {}).get(k)
-                    for k in ("loss", "val", "cqi", "l_cqi", "clip", "kid", "prompt_top1_pct")
+                    for k in ("loss", "val", "cqi", "l_cqi", "clip", "clip_top1_pct", "kid", "prompt_top1_pct", "loss_type", "cycle")
                     if (metrics or {}).get(k) is not None
                 },
             }
@@ -209,12 +278,14 @@ class ProjectStore:
             self.update_project(project_id)
             return dict(entry)
 
-    def mark_version_synced(self, project_id: str, version: int, drive_file_id: str) -> None:
+    def mark_version_synced(self, project_id: str, version: int, mega_file_id: str, *, mega_folder_id: str | None = None) -> None:
         with self._lock:
             rows = self.list_versions(project_id)
             for row in rows:
                 if int(row.get("version", 0)) == int(version):
-                    row["drive_file_id"] = drive_file_id
+                    row["mega_file_id"] = mega_file_id
                     row["synced_at"] = time.time()
                     break
             write_json(self._versions_path(project_id), rows)
+            if mega_folder_id:
+                self.update_project(project_id, mega_folder_id=mega_folder_id)

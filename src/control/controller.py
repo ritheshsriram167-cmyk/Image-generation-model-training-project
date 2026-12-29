@@ -1,4 +1,5 @@
 """Single controller owning job serialization, isolated worker procs, backup restore, watchdog & generate queue."""
+import copy
 import gc
 import shutil
 import tempfile
@@ -18,9 +19,10 @@ from typing import Any
 
 import yaml
 
-from src.config import ROOT, TRAINING_SIZES, read_json, resolve_scratch, run_id, train_run_id, validate_config, with_image_size, write_json
+from src.config import DEFAULT_CONFIG, ROOT, TRAINING_SIZES, load_config, read_json, resolve_scratch, run_id, train_run_id, validate_config, with_image_size, write_json
 from src.control.backup import BackupManager, scrub
-from src.control.gdrive import GoogleDriveSync
+from src.control.kaggle_guard import KaggleGuard
+from src.control.mega_sync import MegaSync
 from src.control.models import export_final, list_exported_models, model_info, model_path
 from src.control.monitor import HardwareMonitor
 from src.control.projects import ALLOWED_IMAGE_SIZES, ProjectStore
@@ -32,8 +34,21 @@ from src.data.verify import verify_run
 from src.model.dit import build_dit
 from src.model.sample import generate_images, image_to_data_url
 from src.train.evaluate import Evaluator
+from src.train.graphs import generate_training_graphs
 from src.tiny import TinyTextEncoder, TinyVAE
 from src.train.checkpoint import list_checkpoints, load_checkpoint
+
+ADJUSTABLE_TRAIN_KEYS = (
+    "loss_type", "lr_schedule", "ema_update_every", "ema_decay", "dual_ema",
+    "lr", "final_lr", "warmup_steps", "weight_decay", "grad_clip",
+    "optimizer", "batch_per_gpu", "grad_accum", "cycles", "eval_every_cycles",
+    "patience", "time_shift", "min_snr_gamma", "direction_loss_weight",
+    "repa_weight", "caption_dropout", "short_caption_ratio", "medium_caption_ratio",
+    "checkpoint_minutes", "show_results_after_training", "results_every_cycles",
+)
+ADJUSTABLE_SAMPLE_KEYS = ("steps", "guidance", "sampler", "rescale_cfg", "preview_decoder", "autoguidance_weight", "best_of")
+ADJUSTABLE_SCORE_KEYS = ("val_images", "kid_images", "prompt_accuracy_images")
+ALLOWED_GRAPH_FILES = ("loss_and_val.png", "siglip_and_kid.png", "speed_lr_grad.png", "post_test_summary.png")
 
 
 def _terminate_proc(proc: subprocess.Popen | None, grace_s: float = 10.0) -> None:
@@ -79,9 +94,8 @@ class Controller:
         if self._kaggle:
             c["storage"].update(backup="none", restore_run_id="")
         self._default_size = c["data"]["image_size"]
-        self._option_defaults = {key: c["train"].get(key) for key in
-                                 ("loss_type", "lr_schedule", "ema_update_every", "cycles")
-                                 if key in c["train"]}
+        self._option_defaults = {key: c["train"].get(key) for key in ADJUSTABLE_TRAIN_KEYS if key in c["train"]}
+        self._base_large_defaults = load_config(tiny=False)
         self._min_side = c["data"]["min_short_side"]
         self._sizes = sorted({self._default_size, *TRAINING_SIZES})
         self.scratch = resolve_scratch(c)
@@ -129,9 +143,15 @@ class Controller:
         self._data_backup: BackupManager | None = None
         self._train_backup: BackupManager | None = None
         self.projects = ProjectStore(self.scratch)
-        self.gdrive = GoogleDriveSync(self.scratch)
-        self._drive_pool = ThreadPoolExecutor(1, thread_name_prefix="gdrive-sync")
-        self._drive_sync_lock = threading.Lock()
+        self.mega = MegaSync(
+            self.scratch,
+            keep_versions=int(c["storage"].get("mega_keep_versions", 10)),
+        )
+        self.kaggle_guard = KaggleGuard(self.scratch)
+        self._mega_pool = ThreadPoolExecutor(1, thread_name_prefix="mega-sync")
+        self._mega_sync_lock = threading.Lock()
+        self._handoff_done = False
+        self._last_beacon_at = 0.0
         self._presets: list[str] = list(c["data"].get("sources", []))
         self._added_file = self.scratch / "added.json"
         self._added: list[str] = read_json(self._added_file, [])
@@ -151,8 +171,103 @@ class Controller:
         return with_image_size(self.c, size, default_size=self._default_size, min_side=self._min_side)
 
     def _training_options(self, source):
-        return {key: source[key] for key in ("loss_type", "lr_schedule", "ema_update_every", "cycles")
-                if key in source and (source[key] is not None or key == "cycles")}
+        return {key: source[key] for key in ADJUSTABLE_TRAIN_KEYS
+                if key in source and (source[key] is not None or key in ("cycles", "grad_clip"))}
+
+    def get_settings(self) -> dict:
+        d_cfg = self._base_large_defaults
+        return {
+            "train": {k: self.c["train"].get(k) for k in ADJUSTABLE_TRAIN_KEYS if k in self.c["train"]},
+            "sample": {k: self.c["sample"].get(k) for k in ADJUSTABLE_SAMPLE_KEYS if k in self.c["sample"]},
+            "score": {k: self.c["score"].get(k) for k in ADJUSTABLE_SCORE_KEYS if k in self.c["score"]},
+            "storage": {
+                "mega_keep_versions": int(self.c["storage"].get("mega_keep_versions", 10)),
+                "mega_archive_logs": bool(self.c["storage"].get("mega_archive_logs", True)),
+                "mega_archive_graphs": bool(self.c["storage"].get("mega_archive_graphs", True)),
+            },
+            "large_dataset_defaults": {
+                "train": {k: d_cfg["train"].get(k) for k in ADJUSTABLE_TRAIN_KEYS if k in d_cfg["train"]},
+                "sample": {k: d_cfg["sample"].get(k) for k in ADJUSTABLE_SAMPLE_KEYS if k in d_cfg["sample"]},
+                "score": {k: d_cfg["score"].get(k) for k in ADJUSTABLE_SCORE_KEYS if k in d_cfg["score"]},
+                "storage": {
+                    "mega_keep_versions": int(d_cfg["storage"].get("mega_keep_versions", 10)),
+                    "mega_archive_logs": bool(d_cfg["storage"].get("mega_archive_logs", True)),
+                    "mega_archive_graphs": bool(d_cfg["storage"].get("mega_archive_graphs", True)),
+                },
+            },
+        }
+
+    def update_settings(
+        self,
+        *,
+        train: dict | None = None,
+        sample: dict | None = None,
+        score: dict | None = None,
+        storage: dict | None = None,
+        reset_defaults: bool = False,
+    ) -> dict:
+        with self._lock:
+            self._claim()
+            if self.is_busy():
+                raise RuntimeError("Stop the active job before changing training hyperparameters.")
+            cand = copy.deepcopy(self.c)
+            if reset_defaults:
+                d_cfg = self._base_large_defaults
+                for k in ADJUSTABLE_TRAIN_KEYS:
+                    if k in d_cfg["train"]:
+                        cand["train"][k] = copy.deepcopy(d_cfg["train"][k])
+                for k in ADJUSTABLE_SAMPLE_KEYS:
+                    if k in d_cfg["sample"]:
+                        cand["sample"][k] = copy.deepcopy(d_cfg["sample"][k])
+                for k in ADJUSTABLE_SCORE_KEYS:
+                    if k in d_cfg["score"]:
+                        cand["score"][k] = copy.deepcopy(d_cfg["score"][k])
+                cand["storage"]["mega_keep_versions"] = int(d_cfg["storage"].get("mega_keep_versions", 10))
+                cand["storage"]["mega_archive_logs"] = bool(d_cfg["storage"].get("mega_archive_logs", True))
+                cand["storage"]["mega_archive_graphs"] = bool(d_cfg["storage"].get("mega_archive_graphs", True))
+            if train:
+                for k, v in train.items():
+                    if k in ADJUSTABLE_TRAIN_KEYS and (v is not None or k in ("cycles", "grad_clip")):
+                        cand["train"][k] = v
+            if sample:
+                for k, v in sample.items():
+                    if k in ADJUSTABLE_SAMPLE_KEYS and v is not None:
+                        cand["sample"][k] = v
+            if score:
+                for k, v in score.items():
+                    if k in ADJUSTABLE_SCORE_KEYS and v is not None:
+                        cand["score"][k] = v
+            if storage:
+                if storage.get("mega_keep_versions") is not None:
+                    cand["storage"]["mega_keep_versions"] = int(storage["mega_keep_versions"])
+                for bk in ("mega_archive_logs", "mega_archive_graphs"):
+                    if storage.get(bk) is not None:
+                        cand["storage"][bk] = bool(storage[bk])
+            validate_config(cand)
+            self.c["train"] = cand["train"]
+            self.c["sample"] = cand["sample"]
+            self.c["score"] = cand["score"]
+            self.c["storage"] = cand["storage"]
+            self.mega.set_keep_versions(int(cand["storage"].get("mega_keep_versions", 10)))
+            opts = self._training_options(self.c["train"])
+            self.state.update(
+                training_options=opts,
+                sample_options={k: self.c["sample"].get(k) for k in ADJUSTABLE_SAMPLE_KEYS if k in self.c["sample"]},
+                score_options={k: self.c["score"].get(k) for k in ADJUSTABLE_SCORE_KEYS if k in self.c["score"]},
+                storage_options={
+                    "mega_keep_versions": int(self.c["storage"].get("mega_keep_versions", 10)),
+                    "mega_archive_logs": bool(self.c["storage"].get("mega_archive_logs", True)),
+                    "mega_archive_graphs": bool(self.c["storage"].get("mega_archive_graphs", True)),
+                },
+            )
+            active = self.projects.get_active()
+            if active:
+                self.projects.update_project(active["id"], **{k: opts[k] for k in ("loss_type", "lr_schedule", "ema_update_every", "cycles") if k in opts})
+            self.log(
+                f"Settings updated (lr={self.c['train']['lr']}, schedule={self.c['train']['lr_schedule']}, "
+                f"loss={self.c['train']['loss_type']}, mega_keep={self.c['storage']['mega_keep_versions']})."
+            )
+            return self.get_settings()
 
     def _restore_size(self, saved):
         rec = self.projects.get_project(saved["project_id"]) if saved.get("project_id") else None
@@ -161,6 +276,18 @@ class Controller:
             self.c["train"].update(self._training_options(rec))
         if rec or saved.get("stage") in ("listing", "processing", "verifying", "training") or saved.get("train_when_ready"):
             self.c["train"].update(self._training_options(saved.get("training_options") or {}))
+        if isinstance(saved.get("sample_options"), dict):
+            self.c["sample"].update({k: v for k, v in saved["sample_options"].items() if k in ADJUSTABLE_SAMPLE_KEYS and v is not None})
+        if isinstance(saved.get("score_options"), dict):
+            self.c["score"].update({k: v for k, v in saved["score_options"].items() if k in ADJUSTABLE_SCORE_KEYS and v is not None})
+        if isinstance(saved.get("storage_options"), dict):
+            so = saved["storage_options"]
+            if so.get("mega_keep_versions") is not None:
+                self.c["storage"]["mega_keep_versions"] = int(so["mega_keep_versions"])
+                self.mega.set_keep_versions(int(so["mega_keep_versions"]))
+            for bk in ("mega_archive_logs", "mega_archive_graphs"):
+                if so.get(bk) is not None:
+                    self.c["storage"][bk] = bool(so[bk])
         if self.c.get("requested_cycles") is not None:
             self.c["train"]["cycles"] = self.c["requested_cycles"]
         if saved.get("image_size") is not None:
@@ -216,17 +343,75 @@ class Controller:
                 self._try_startup_restore()
             finally:
                 self._inventory_status = None
-        # Auto-recover highest valid model version from Google Drive when active project has no local checkpoints.
+        # Auto-scan Kaggle secrets, connect MEGA, verify Kaggle API, discover remote projects & resume latest model.
+        if not self.c.get("offline_benchmark"):
+            try:
+                mg_st = self.mega.auto_connect()
+                if mg_st.get("connected"):
+                    st_info = mg_st.get("storage") or {}
+                    self.log(
+                        f"MEGA connected ({mg_st.get('email') or 'account'}) · "
+                        f"Storage: {st_info.get('used_label', '–')} / {st_info.get('total_label', '–')} "
+                        f"({st_info.get('free_label', '–')} free)."
+                    )
+                    try:
+                        found = self.scan_and_import_mega_projects()
+                        if found:
+                            self.log(f"MEGA scanned {len(found)} saved project(s) from /{mg_st['folder_name']}.")
+                    except Exception as exc:
+                        self.log(f"MEGA project scan skipped: {scrub(str(exc))}")
+                elif mg_st.get("error"):
+                    self.log(f"MEGA auto-connect pending: {scrub(str(mg_st['error']))}")
+            except Exception as exc:
+                self.log(f"MEGA auto-connect skipped: {scrub(str(exc))}")
+            try:
+                kg_st = self.kaggle_guard.scan_and_verify_api()
+                if kg_st.get("api_verified"):
+                    self.log(f"Kaggle API verified for user '{kg_st.get('username') or 'authenticated'}'.")
+            except Exception as exc:
+                self.log(f"Kaggle secret check skipped: {scrub(str(exc))}")
+
+        # Auto-recover highest valid model version + calibration JSON from MEGA when missing or newer remotely.
         active_proj = self.projects.get_active()
-        if active_proj and not self.expired() and self.gdrive.is_connected():
+        if active_proj and not self.expired() and self.mega.is_connected():
             proj_ckpts = self.projects.model_dir(active_proj["id"]) / "checkpoints"
-            if not list_checkpoints(self.projects.model_dir(active_proj["id"])) and not (proj_ckpts / "last.pt").is_file():
+            local_ckpts = list_checkpoints(self.projects.model_dir(active_proj["id"]))
+            local_step = 0
+            if local_ckpts:
                 try:
-                    restored = self.restore_project_drive(active_proj["id"])
+                    local_step = int(local_ckpts[0].stem.split("-", 1)[1])
+                except (ValueError, IndexError):
+                    local_step = 0
+            has_local = bool(local_ckpts or (proj_ckpts / "last.pt").is_file())
+            should_restore = not has_local
+            if has_local:
+                try:
+                    rem_vers = self.mega.list_versions(active_proj["id"])
+                    if rem_vers and int(rem_vers[0]["step"]) > local_step:
+                        should_restore = True
+                        self.log(
+                            f"Newer MEGA checkpoint found for '{active_proj['name']}' "
+                            f"(remote step {rem_vers[0]['step']:,} > local step {local_step:,})."
+                        )
+                except Exception:
+                    pass
+            if should_restore:
+                try:
+                    restored = self.restore_project_mega(active_proj["id"])
                     if restored:
-                        self.log(f"Auto-recovered project {active_proj['name']} from Google Drive {restored.get('name')} (step {restored.get('step')}).")
+                        self.log(
+                            f"Auto-recovered project '{active_proj['name']}' from MEGA "
+                            f"{restored.get('name')} (step {restored.get('step')}, "
+                            f"calibration={'yes' if restored.get('calibration_restored') else 'no'})."
+                        )
                 except Exception as exc:
-                    self.log(f"Google Drive auto-recovery skipped: {scrub(str(exc))}")
+                    self.log(f"MEGA auto-recovery skipped: {scrub(str(exc))}")
+
+        if not self.c.get("offline_benchmark") and (self._kaggle or self.mega.is_connected()):
+            try:
+                self._emit_kaggle_beacon("startup", notify_remote=False)
+            except Exception:
+                pass
         for field,kind in (("data_run_id","data"),("train_run_id","model")):
             key = self.state.get().get(field)
             if not self._kaggle and key and any((self.scratch/".backup_spool"/key).glob("job-*.json")):
@@ -407,9 +592,14 @@ class Controller:
             if bk._future is not None and not bk._future.done():
                 raise RuntimeError("Backup worker is still active. Retaining controller lease.")
         try:
-            self._drive_pool.shutdown(wait=True, cancel_futures=False)
+            self._mega_pool.shutdown(wait=True, cancel_futures=False)
         except TypeError:
-            self._drive_pool.shutdown(wait=True)
+            self._mega_pool.shutdown(wait=True)
+        if self._kaggle and not self._handoff_done and not self.c.get("offline_benchmark"):
+            try:
+                self._perform_session_handoff(reason="controller shutdown")
+            except Exception:
+                pass
         if self._lease.is_locked:
             self._lease.release()
 
@@ -431,7 +621,21 @@ class Controller:
             st = self.state.get()
             if self.expired():
                 self.stop()
+                if not self._handoff_done and not self.c.get("offline_benchmark"):
+                    try:
+                        self._perform_session_handoff(reason="3h session cutoff reached", wait_for_job=True)
+                    except Exception:
+                        pass
                 continue
+            if not self.c.get("offline_benchmark") and time.monotonic() - self._last_beacon_at >= 600.0:
+                self._last_beacon_at = time.monotonic()
+                try:
+                    if self.mega.is_connected():
+                        self.mega.refresh_storage()
+                    if self._kaggle:
+                        self._emit_kaggle_beacon("heartbeat", notify_remote=False)
+                except Exception:
+                    pass
             active_dir = self._train_dir(st) if kind == "train" else self._data_dir(st)
             heartbeat = st.get("last_heartbeat") or st["updated_at"]
             stamps = []
@@ -561,7 +765,7 @@ class Controller:
         finally:
             self._inventory_status = None
 
-    def confirm_selection(self, dataset_ids: list[str], mode: str, value: int, versions: dict[str, str]) -> dict:
+    def confirm_selection(self, dataset_ids: list[str], mode: str, value: int, versions: dict[str, str], *, random_seed: bool | None = None) -> dict:
         with self._lock:
             self._claim()
             if self.is_busy() or self._confirming:
@@ -572,12 +776,16 @@ class Controller:
             rows = self.catalog.selected(ids)
             if versions != {r["id"]:r["version"] for r in rows}:
                 raise RuntimeError("Scan changed. Confirm again.")
-            plan = make_plan(self.c,rows,mode,value)
+            use_random = bool(self.c["data"].get("random_each_time", True) if random_seed is None else random_seed)
+            plan_cfg = self.c
+            if use_random and mode != "all":
+                plan_cfg = {**self.c, "data": {**self.c["data"], "sample_seed": secrets.randbelow(2**31 - 1) + 1}}
+            plan = make_plan(plan_cfg, rows, mode, value)
             self._inspect_inputs(ids, plan, "Confirming selection")
             with self._lock:
                 if self._closing or self._active_kind or self.catalog.selected(ids) != rows:
                     raise RuntimeError("Selection changed during confirmation")
-                if self.plan and self.plan["id"] == plan["id"]:
+                if not use_random and self.plan and self.plan["id"] == plan["id"]:
                     return self.plan
                 write_json(self.confirmation_file,plan)
                 self.plan = plan
@@ -585,7 +793,9 @@ class Controller:
         finally:
             with self._lock:
                 self._confirming = False
-        self.log(f"Confirmed selection: {plan['count']:,} of {plan['total']:,} images ({plan['mode']}={plan['value']})")
+        sp = plan.get("spread") or {}
+        spread_txt = f" [random spread {sp.get('min_index', 0):,}..{sp.get('max_index', 0):,}, seed={plan['seed']}]" if sp.get("random") else ""
+        self.log(f"Confirmed selection: {plan['count']:,} of {plan['total']:,} images ({plan['mode']}={plan['value']}){spread_txt}")
         return plan
 
     def _data_dir(self, st: dict | None = None) -> Path | None:
@@ -621,7 +831,7 @@ class Controller:
                           final_model_id=None, completed_step=None, export_error=None, error=None,
                           train_when_ready=False, force=False, stop_requested=False, restarts=0, **changes)
 
-    def create_project(self, name: str, *, image_size: int = 256, arch_preset: str = "t4_dit_v2", loss_type: str = "l3_dual_space") -> dict:
+    def create_project(self, name: str, *, image_size: int = 256, arch_preset: str = "t4_dit_v2", loss_type: str = "sc_hfr_latent") -> dict:
         with self._lock:
             self._claim()
             if self.is_busy():
@@ -632,7 +842,7 @@ class Controller:
             if self.c.get("tiny"):
                 size = int(self.c["data"]["image_size"])
             cfg = self._size_config(size)
-            if loss_type not in ("mse", "l3_dual_space", "l6_norm_adaptive"):
+            if loss_type not in ("mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"):
                 raise ValueError("Unsupported loss_type.")
             rec = self.projects.create_project(
                 name,
@@ -661,44 +871,203 @@ class Controller:
             self.log(f"Switched to project '{rec['name']}' (fixed size {size}x{size}).")
             return rec
 
+    def _build_model_specs(self, project: dict | None, train_dir: Path, step: int, stats: dict | None = None) -> dict:
+        stats = stats or read_json(train_dir / "stats.json", {}) or {}
+        res = read_json(train_dir / "eval" / "results.json", {}) or {}
+        plan = self.plan or {}
+        specs = {
+            "model_name": (project or {}).get("name") or train_dir.name,
+            "project_id": (project or {}).get("id") or "",
+            "image_size": int(stats.get("image_size") or (project or {}).get("image_size") or self.c["data"]["image_size"]),
+            "arch_preset": (project or {}).get("arch_preset") or "t4_dit_v2",
+            "loss_type": stats.get("loss_type") or (project or {}).get("loss_type") or self.c["train"].get("loss_type"),
+            "lr_schedule": stats.get("lr_schedule") or self.c["train"].get("lr_schedule"),
+            "optimizer": stats.get("optimizer") or self.c["train"].get("optimizer"),
+            "lr": stats.get("lr", self.c["train"].get("lr")),
+            "weight_decay": stats.get("weight_decay", self.c["train"].get("weight_decay")),
+            "time_shift": stats.get("time_shift", self.c["train"].get("time_shift")),
+            "min_snr_gamma": stats.get("min_snr_gamma", self.c["train"].get("min_snr_gamma")),
+            "grad_norm": stats.get("grad_norm"),
+            "images_per_sec": stats.get("images_per_sec"),
+            "data_wait_pct": stats.get("data_wait_pct"),
+            "step": int(step),
+            "cycle": int(stats.get("cycle", 0)),
+            "effective_batch": stats.get("effective_batch"),
+            "loss": stats.get("loss"),
+            "val": stats.get("val"),
+            "clip": stats.get("clip"),
+            "clip_top1_pct": stats.get("clip_top1_pct"),
+            "kid": stats.get("kid"),
+            "cqi": res.get("cqi"),
+            "l_cqi": res.get("l_cqi"),
+            "prompt_top1_pct": res.get("prompt_top1_pct"),
+            "prompt_top5_pct": res.get("prompt_top5_pct"),
+            "real_top1_pct": res.get("real_top1_pct"),
+            "real_top5_pct": res.get("real_top5_pct"),
+            "sharpness_pct": res.get("sharpness_pct"),
+            "mega_keep_versions": int(self.c["storage"].get("mega_keep_versions", 10)),
+            "subset_id": plan.get("id"),
+            "subset_seed": plan.get("seed"),
+            "subset_count": plan.get("count"),
+            "subset_total": plan.get("total"),
+            "saved_at": time.time(),
+        }
+        return {k: v for k, v in specs.items() if v is not None}
+
+    def _read_calibration_doc(self, train_dir: Path) -> dict | None:
+        doc = read_json(train_dir / "calibration_state.json", None)
+        return doc if isinstance(doc, dict) else None
+
+    def scan_and_import_mega_projects(self) -> list[dict]:
+        """Scan MEGA root folder for all saved projects and import them locally."""
+        remote_projects = self.mega.scan_remote_projects()
+        imported = []
+        active = self.projects.get_active()
+        for idx_i, rp in enumerate(remote_projects):
+            set_act = (active is None and idx_i == 0)
+            rec = self.projects.import_remote_project(rp, set_active=set_act)
+            if set_act:
+                cfg = self._size_config(int(rec["image_size"]))
+                self._activate_project(rec, cfg)
+                active = rec
+            imported.append(rec)
+        return imported
+
+    def _generate_and_archive_metrics(
+        self,
+        project_id: str | None,
+        train_dir: Path,
+        step: int,
+        *,
+        tag: str | None = None,
+        specs: dict | None = None,
+        post_checks: list[dict] | None = None,
+        upload_mega: bool = True,
+    ) -> list[Path]:
+        proj = self.projects.get_project(project_id) if project_id else None
+        hist = read_json(train_dir / "eval" / "history.json", {}) or {}
+        stats = read_json(train_dir / "stats.json", {}) or {}
+        res = read_json(train_dir / "eval" / "results.json", {}) or {}
+        graph_dir = train_dir / "eval" / "graphs"
+        graphs = generate_training_graphs(
+            graph_dir,
+            history=hist,
+            stats=stats,
+            results=res,
+            project_name=(proj or {}).get("name") or train_dir.name,
+            post_checks=post_checks,
+        )
+        if upload_mega and project_id and self.mega.is_connected():
+            want_logs = bool(self.c["storage"].get("mega_archive_logs", True))
+            want_graphs = bool(self.c["storage"].get("mega_archive_graphs", True))
+            if want_logs or want_graphs:
+                try:
+                    self.mega.upload_metrics_bundle(
+                        project_id,
+                        tag=tag or f"step-{int(step):09d}",
+                        train_dir=train_dir,
+                        log_path=self.log_file if want_logs else None,
+                        graph_paths=graphs if want_graphs else [],
+                        specs=specs or self._build_model_specs(proj, train_dir, int(step), stats),
+                    )
+                except Exception as exc:
+                    self.log(f"MEGA metrics/graph archive warning: {scrub(str(exc))}")
+        return graphs
+
+    def list_graphs(self) -> list[dict]:
+        tdir = self._train_dir(self.state.get())
+        if not tdir:
+            return []
+        gdir = tdir / "eval" / "graphs"
+        if not gdir.is_dir():
+            return []
+        out = []
+        for name in ALLOWED_GRAPH_FILES:
+            fp = gdir / name
+            if fp.is_file():
+                st = fp.stat()
+                out.append({
+                    "name": name,
+                    "size_bytes": st.st_size,
+                    "updated_at": st.st_mtime,
+                    "url": f"/api/graphs/{name}",
+                })
+        return out
+
+    def graph_path(self, filename: str) -> Path:
+        if filename not in ALLOWED_GRAPH_FILES:
+            raise ValueError("Unsupported graph file.")
+        tdir = self._train_dir(self.state.get())
+        if not tdir:
+            raise FileNotFoundError("No active training directory.")
+        gdir = (tdir / "eval" / "graphs").resolve()
+        fp = (gdir / filename).resolve()
+        if not fp.is_relative_to(gdir) or not fp.is_file():
+            raise FileNotFoundError("Graph image not generated yet.")
+        return fp
+
     def _sync_checkpoint_version(self, project_id: str | None, train_dir: Path, ckpt_path: Path, step: int, stats: dict | None = None) -> dict | None:
-        with self._drive_sync_lock:
+        with self._mega_sync_lock:
             if not project_id or not ckpt_path.is_file():
                 return None
             if not stats or stats.get("step") != step:
-                stats = read_json(train_dir / "stats.json", {})
-            entry = self.projects.register_version(project_id, ckpt_path, step=int(step),
-                                                   metrics=stats if stats.get("step") == step else {})
-            if not entry.get("drive_file_id") and self.gdrive.is_connected() and self.gdrive.load_config().get("auto_sync", True):
-                proj = self.projects.get_project(project_id)
+                stats = read_json(train_dir / "stats.json", {}) or {}
+            proj = self.projects.get_project(project_id)
+            specs = self._build_model_specs(proj, train_dir, int(step), stats if stats.get("step") == step else {})
+            entry = self.projects.register_version(project_id, ckpt_path, step=int(step), metrics=specs)
+            if not entry.get("mega_file_id") and self.mega.is_connected():
+                cal_doc = self._read_calibration_doc(train_dir)
                 try:
-                    uploaded = self.gdrive.upload_model_version(
+                    uploaded = self.mega.upload_model_version(
                         project_id,
                         ckpt_path,
                         version=int(entry["version"]),
                         step=int(step),
                         sha256=entry.get("sha256") or None,
-                        folder_id=(proj or {}).get("gdrive_folder_id"),
-                        manifest_entry={"metrics": entry.get("metrics", {})},
+                        specs=specs,
+                        calibration=cal_doc,
+                        project_meta={
+                            "name": (proj or {}).get("name", project_id),
+                            "image_size": (proj or {}).get("image_size", self.c["data"]["image_size"]),
+                            "arch_preset": (proj or {}).get("arch_preset", "t4_dit_v2"),
+                            "loss_type": specs.get("loss_type") or (proj or {}).get("loss_type", "sc_hfr_latent"),
+                            "model_config": (proj or {}).get("model_config") or dict(self.c["model"]),
+                        },
+                        keep_versions=int(self.c["storage"].get("mega_keep_versions", 10)),
                     )
-                    if uploaded.get("drive_file_id"):
-                        self.projects.mark_version_synced(project_id, int(entry["version"]), str(uploaded["drive_file_id"]))
-                        entry["drive_file_id"] = uploaded["drive_file_id"]
-                        self.log(f"Google Drive synced {entry['label']} (step {step:,}, append-only).")
+                    if uploaded.get("mega_file_id"):
+                        self.projects.mark_version_synced(
+                            project_id,
+                            int(entry["version"]),
+                            str(uploaded["mega_file_id"]),
+                            mega_folder_id=uploaded.get("mega_folder_id"),
+                        )
+                        entry["mega_file_id"] = uploaded["mega_file_id"]
+                        pruned_n = len(uploaded.get("pruned_versions") or [])
+                        prune_note = f", pruned {pruned_n} older model(s)" if pruned_n else ""
+                        self.log(f"MEGA synced {entry['label']} (step {step:,}, keep last {self.mega.get_keep_versions()}{prune_note}, permanent logs/specs/graphs).")
+                    self._generate_and_archive_metrics(
+                        project_id, train_dir, int(step),
+                        tag=f"{entry['label']}_step-{int(step):09d}",
+                        specs=specs,
+                        upload_mega=True,
+                    )
                 except Exception as exc:
-                    self.log(f"Google Drive upload warning for {entry['label']}: {scrub(str(exc))}")
+                    self.log(f"MEGA upload warning for {entry['label']}: {scrub(str(exc))}")
             return entry
 
-    def sync_project_drive(self, project_id: str | None = None) -> dict:
-        with self._drive_sync_lock:
-            return self._sync_project_drive(project_id)
+    def sync_project_mega(self, project_id: str | None = None) -> dict:
+        with self._mega_sync_lock:
+            return self._sync_project_mega(project_id)
 
-    def _sync_project_drive(self, project_id: str | None) -> dict:
+    def _sync_project_mega(self, project_id: str | None) -> dict:
         proj = self.projects.get_project(project_id) if project_id else self.projects.get_active()
         if not proj:
             raise ValueError("Create or select a project first.")
-        if not self.gdrive.is_connected():
-            raise RuntimeError("Connect Google Drive first (Client ID sign-in).")
+        if not self.mega.is_connected():
+            self.mega.auto_connect()
+        if not self.mega.is_connected():
+            raise RuntimeError(self.mega.public_status().get("error") or "MEGA is not connected. Check MEGA_EMAIL and MEGA_PASSWORD in Kaggle Secrets.")
         mdir = self.projects.model_dir(proj["id"])
         ckpts = list_checkpoints(mdir)
         ckpt = ckpts[0] if ckpts else (mdir / "checkpoints" / "last.pt")
@@ -711,45 +1080,68 @@ class Controller:
                 step = int(ckpt.stem.split("-", 1)[1])
             except ValueError:
                 step = 0
-        entry = self.projects.register_version(proj["id"], ckpt, step=step,
-                                               metrics=stats if stats.get("step") == step else {})
-        if entry.get("drive_file_id"):
-            return entry
-        uploaded = self.gdrive.upload_model_version(
-            proj["id"],
-            ckpt,
-            version=int(entry["version"]),
-            step=step,
-            sha256=entry.get("sha256") or None,
-            folder_id=proj.get("gdrive_folder_id"),
-            manifest_entry={"metrics": entry.get("metrics", {})},
+        specs = self._build_model_specs(proj, mdir, step, stats if stats.get("step") == step else {})
+        entry = self.projects.register_version(proj["id"], ckpt, step=step, metrics=specs)
+        if not entry.get("mega_file_id"):
+            cal_doc = self._read_calibration_doc(mdir)
+            uploaded = self.mega.upload_model_version(
+                proj["id"],
+                ckpt,
+                version=int(entry["version"]),
+                step=step,
+                sha256=entry.get("sha256") or None,
+                specs=specs,
+                calibration=cal_doc,
+                project_meta={
+                    "name": proj["name"],
+                    "image_size": proj["image_size"],
+                    "arch_preset": proj.get("arch_preset", "t4_dit_v2"),
+                    "loss_type": specs.get("loss_type") or proj.get("loss_type", "sc_hfr_latent"),
+                    "model_config": proj.get("model_config") or dict(self.c["model"]),
+                },
+                keep_versions=int(self.c["storage"].get("mega_keep_versions", 10)),
+            )
+            if uploaded.get("mega_file_id"):
+                self.projects.mark_version_synced(
+                    proj["id"],
+                    int(entry["version"]),
+                    str(uploaded["mega_file_id"]),
+                    mega_folder_id=uploaded.get("mega_folder_id"),
+                )
+                entry["mega_file_id"] = uploaded["mega_file_id"]
+        self._generate_and_archive_metrics(
+            proj["id"], mdir, step,
+            tag=f"{entry['label']}_step-{step:09d}",
+            specs=specs,
+            upload_mega=True,
         )
-        if uploaded.get("drive_file_id"):
-            self.projects.mark_version_synced(proj["id"], int(entry["version"]), str(uploaded["drive_file_id"]))
-            entry["drive_file_id"] = uploaded["drive_file_id"]
-        self.log(f"Synced project '{proj['name']}' {entry['label']} to Google Drive (append-only).")
+        self.log(f"Synced project '{proj['name']}' {entry['label']} + permanent logs/specs/graphs to MEGA (rolling last {self.mega.get_keep_versions()} models).")
         return entry
 
-    def restore_project_drive(self, project_id: str | None = None) -> dict | None:
+    def restore_project_mega(self, project_id: str | None = None) -> dict | None:
         with self._lock:
             if self.is_busy() or self._closing:
                 raise RuntimeError("Wait for the active job to finish before restoring a checkpoint.")
             self._confirming = True
         try:
-            with self._drive_sync_lock:
-                return self._restore_project_drive(project_id)
+            with self._mega_sync_lock:
+                return self._restore_project_mega(project_id)
         finally:
             with self._lock:
                 self._confirming = False
 
-    def _restore_project_drive(self, project_id: str | None) -> dict | None:
+    def _restore_project_mega(self, project_id: str | None) -> dict | None:
         proj = self.projects.get_project(project_id) if project_id else self.projects.get_active()
         if not proj:
             raise ValueError("Create or select a project first.")
-        if not self.gdrive.is_connected():
-            raise RuntimeError("Connect Google Drive first.")
-        dest = self.projects.model_dir(proj["id"]) / "checkpoints"
-        restored = self.gdrive.restore_latest_version(proj["id"], dest, folder_id=proj.get("gdrive_folder_id"))
+        if not self.mega.is_connected():
+            self.mega.auto_connect()
+        if not self.mega.is_connected():
+            raise RuntimeError(self.mega.public_status().get("error") or "MEGA is not connected.")
+        mdir = self.projects.model_dir(proj["id"])
+        dest = mdir / "checkpoints"
+        cal_dest = mdir / "calibration_state.json"
+        restored = self.mega.restore_latest_version(proj["id"], dest, calibration_dest=cal_dest)
         if not restored:
             return None
         local_pt = Path(restored["local_path"])
@@ -757,11 +1149,60 @@ class Controller:
             proj["id"],
             local_pt,
             step=int(restored["step"]),
-            drive_file_id=restored.get("drive_file_id"),
+            metrics=restored.get("specs") or {},
+            mega_file_id=restored.get("mega_file_id"),
             version_override=int(restored["version"]),
         )
-        self.log(f"Restored newest valid Drive version {restored['name']} (step {restored['step']:,}) for '{proj['name']}'.")
+        self.log(f"Restored newest valid MEGA version {restored['name']} (step {restored['step']:,}) for '{proj['name']}'.")
         return restored
+
+    def _emit_kaggle_beacon(self, event: str, *, note: str = "", notify_remote: bool = True) -> dict:
+        active = self.projects.get_active()
+        vers = self.projects.list_versions(active["id"]) if active else []
+        tdir = self._train_dir(self.state.get())
+        stats = read_json(tdir / "stats.json", {}) if tdir else {}
+        res = read_json(tdir / "eval" / "results.json", {}) if tdir else {}
+        metrics = {**stats, **({k: res[k] for k in ("cqi", "l_cqi", "prompt_top1_pct") if res.get(k) is not None} if res else {})}
+        return self.kaggle_guard.emit_beacon(
+            event,
+            mega_sync=self.mega,
+            project=active,
+            latest_version=vers[0] if vers else None,
+            session_info={
+                "elapsed_s": self.monitor.snapshot().get("session_elapsed_s"),
+                "remaining_s": self.monitor.snapshot().get("session_remaining_s"),
+            },
+            metrics=metrics,
+            note=note,
+            notify_remote=notify_remote,
+        )
+
+    def _perform_session_handoff(self, *, reason: str = "3h session cutoff", wait_for_job: bool = False) -> dict:
+        with self._lock:
+            if self._handoff_done:
+                return {"skipped": True}
+            self._handoff_done = True
+            active_th = self._active_thread
+        if wait_for_job and active_th is not None and active_th is not threading.current_thread() and active_th.is_alive():
+            grace = float(self.c["server"].get("shutdown_grace", 90))
+            active_th.join(timeout=grace)
+        active = self.projects.get_active()
+        if active and self.mega.is_connected():
+            try:
+                self.sync_project_mega(active["id"])
+            except Exception as exc:
+                self.log(f"Final MEGA sync warning during handoff: {scrub(str(exc))}")
+        prev_handoff = read_json(self.kaggle_guard.handoff_path, {}) or {}
+        resume_count = int(prev_handoff.get("resume_count", 0))
+        resume_result = self.kaggle_guard.trigger_official_kernel_resume(resume_count=resume_count, reason=reason)
+        beacon = self._emit_kaggle_beacon(
+            "auto_resume_triggered" if resume_result.get("triggered") else "handoff_complete",
+            note=f"{reason} | resume={resume_result.get('triggered')} ({resume_result.get('reason', '')})",
+            notify_remote=True,
+        )
+        beacon["resume_count"] = int(resume_result.get("resume_count", resume_count))
+        write_json(self.kaggle_guard.handoff_path, beacon)
+        return {"beacon": beacon, "resume": resume_result}
 
     def checkpoint_download(self, project_id: str, filename: str) -> Path:
         if not filename or "\x00" in filename or "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".pt"):
@@ -820,7 +1261,7 @@ class Controller:
         if items:
             backup.queue_files_batch(items,kind="data",publish=True)
 
-    def start_prepare(self, dataset_ids: list[str], *, train_when_ready: bool = False, selection: str | None = None, force: bool = False, _recover=False, image_size=None, loss_type=None, lr_schedule=None, ema_update_every=None) -> dict:
+    def start_prepare(self, dataset_ids: list[str], *, train_when_ready: bool = False, selection: str | None = None, force: bool = False, _recover=False, image_size=None, loss_type=None, lr_schedule=None, ema_update_every=None, extra_train_options: dict | None = None) -> dict:
         with self._lock:
             self._claim()
             if self.is_busy():
@@ -831,7 +1272,8 @@ class Controller:
             if project and cfg["data"]["image_size"] != project["image_size"]:
                 raise ValueError(f"Prepare at the active project's fixed size of {project['image_size']} px.")
             if train_when_ready:
-                options = self._training_options(dict(loss_type=loss_type, lr_schedule=lr_schedule, ema_update_every=ema_update_every))
+                merged = dict(extra_train_options or {}, loss_type=loss_type, lr_schedule=lr_schedule, ema_update_every=ema_update_every)
+                options = self._training_options(merged)
                 cfg["train"] = dict(cfg["train"], **options)
                 validate_config(cfg)
             subset = None
@@ -1235,7 +1677,7 @@ class Controller:
         except BaseException as exc:
             bucket.append(exc)
 
-    def start_train(self,dataset_ids,*,force=False,_recover=False,selection=None,_verified_inventory=None,cycles=None,add_cycles=None,image_size=None,loss_type=None,lr_schedule=None,ema_update_every=None):
+    def start_train(self,dataset_ids,*,force=False,_recover=False,selection=None,_verified_inventory=None,cycles=None,add_cycles=None,image_size=None,loss_type=None,lr_schedule=None,ema_update_every=None,extra_train_options: dict | None = None):
         with self._lock:
             self._claim()
             if self.is_busy():
@@ -1281,7 +1723,7 @@ class Controller:
             if run_id(self.c,ids,self.plan) != binding.get("id"):
                 raise RuntimeError("Dataset fingerprint changed. Prepare the new selection.")
             if loss_type is not None:
-                if loss_type not in ("mse", "l3_dual_space", "l6_norm_adaptive"):
+                if loss_type not in ("mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"):
                     raise ValueError("Unsupported loss_type.")
                 self.c["train"]["loss_type"] = loss_type
             if lr_schedule is not None:
@@ -1290,6 +1732,13 @@ class Controller:
                 self.c["train"]["lr_schedule"] = lr_schedule
             if ema_update_every is not None:
                 self.c["train"]["ema_update_every"] = max(1, int(ema_update_every))
+            if extra_train_options:
+                cand = copy.deepcopy(self.c)
+                for k, v in extra_train_options.items():
+                    if k in ADJUSTABLE_TRAIN_KEYS and (v is not None or k in ("cycles", "grad_clip")):
+                        cand["train"][k] = v
+                validate_config(cand)
+                self.c["train"] = cand["train"]
             if active_proj:
                 tr = f"project-{active_proj['id']}"
                 train = self.projects.model_dir(active_proj["id"])
@@ -1393,10 +1842,16 @@ class Controller:
                 )
                 if project_id:
                     stats_now = read_json(train / "stats.json", {}) or {}
-                    self._drive_pool.submit(self._sync_checkpoint_version, project_id, train, ckpt_p, int(step_val), stats_now)
+                    self.mega.add_pending_path(ckpt_p)
+                    def _sync_and_clear(pid=project_id, tdir=train, cp=ckpt_p, sv=int(step_val), stn=stats_now):
+                        try:
+                            return self._sync_checkpoint_version(pid, tdir, cp, sv, stn)
+                        finally:
+                            self.mega.remove_pending_path(cp)
+                    self._mega_pool.submit(_sync_and_clear)
             res = train_loop(self.c,data,train,force=force,session_deadline=self.budget["stop"],
                              backup_cb=_on_ckpt,
-                             is_pending_upload=backup.is_pending)
+                             is_pending_upload=lambda p: backup.is_pending(p) or self.mega.is_pending_path(p))
             return res
         world = torch.cuda.device_count()
         cfg = train/f"train-{self._attempt}.yaml"
@@ -1436,7 +1891,7 @@ class Controller:
                                 except (ValueError, IndexError):
                                     pass
                                 stats_now = read_json(train / "stats.json", {}) or {}
-                                self._drive_pool.submit(self._sync_checkpoint_version, project_id, train, last, step_num or int(stats_now.get("step", 0)), stats_now)
+                                self._mega_pool.submit(self._sync_checkpoint_version, project_id, train, last, step_num or int(stats_now.get("step", 0)), stats_now)
                 result = read_json(train/"exit_status.json",{})
                 cyc_mode = self.c["train"].get("cycles")
                 expected = int(result.get("dataset_start_step", 0)) + self.c["train"]["total_steps"]
@@ -1452,7 +1907,7 @@ class Controller:
                 self._queue_model(backup,train,ckpt,True)
                 if project_id:
                     stats_now = read_json(train / "stats.json", {}) or {}
-                    self._drive_pool.submit(self._sync_checkpoint_version, project_id, train, ckpt, int(result["step"]), stats_now)
+                    self._mega_pool.submit(self._sync_checkpoint_version, project_id, train, ckpt, int(result["step"]), stats_now)
                 return result
             finally:
                 _terminate_proc(proc)
@@ -1465,6 +1920,37 @@ class Controller:
             info = export_final(self.c, data_dir, train_dir, step)
             saved = dict(self.state.get().get("model_exports", {}))
             saved[info["id"]] = info
+            pid = self.state.get().get("project_id")
+            try:
+                self._generate_and_archive_metrics(
+                    pid, train_dir, step,
+                    tag=f"final_step-{int(step):09d}",
+                    upload_mega=False,
+                )
+            except Exception:
+                pass
+            if pid and self.mega.is_connected():
+                try:
+                    proj = self.projects.get_project(pid)
+                    m_file = model_path(self.c, info["id"])
+                    specs = self._build_model_specs(proj, train_dir, step)
+                    cal_doc = self._read_calibration_doc(train_dir)
+                    self.mega.upload_final_model(
+                        pid, m_file, model_info=info, specs=specs, calibration=cal_doc,
+                        project_meta={
+                            "name": (proj or {}).get("name", pid),
+                            "image_size": (proj or {}).get("image_size", self.c["data"]["image_size"]),
+                            "arch_preset": (proj or {}).get("arch_preset", "t4_dit_v2"),
+                            "loss_type": specs.get("loss_type") or (proj or {}).get("loss_type", "sc_hfr_latent"),
+                            "model_config": (proj or {}).get("model_config") or dict(self.c["model"]),
+                        },
+                    )
+                    self._generate_and_archive_metrics(
+                        pid, train_dir, step, tag=f"final_step-{int(step):09d}", specs=specs, upload_mega=True,
+                    )
+                    self.log(f"MEGA uploaded final model {info['name']} + permanent logs/metrics/graphs.")
+                except Exception as exc:
+                    self.log(f"MEGA final model upload warning: {scrub(str(exc))}")
             self.state.update(stage="finished", completed_step=step, model_exports=saved,
                               final_model_id=info["id"], export_error=None)
             self.log(f"Final model ready: {info['name']} ({info['size_bytes']:,} bytes)")
@@ -1499,6 +1985,189 @@ class Controller:
             except BaseException:
                 self._active_kind = self._active_thread = None
                 raise
+
+    def run_post_training_tests(
+        self,
+        *,
+        sample_steps: int | None = None,
+        guidance: float | None = None,
+        val_images: int | None = None,
+        prompt_images: int | None = None,
+        kid_images: int | None = None,
+    ) -> dict:
+        """Start post-training evaluation suite + PNG graph generation + permanent MEGA archive."""
+        with self._lock:
+            self._claim()
+            if self.is_busy():
+                raise RuntimeError("Wait for the active job to finish before running post-training tests.")
+            st = self.state.get()
+            data_dir = self._data_dir(st)
+            train_dir = self._train_dir(st)
+            if not train_dir or not (
+                list_checkpoints(train_dir)
+                or (train_dir / "checkpoints" / "last.pt").is_file()
+                or (train_dir / "checkpoints" / "best.pt").is_file()
+            ):
+                raise RuntimeError("No checkpoint exists yet. Train the model before running post-training tests.")
+            if not data_dir or not (data_dir / "manifest.json").is_file():
+                raise RuntimeError("Prepared dataset manifest missing for post-training evaluation.")
+            eval_cfg = copy.deepcopy(self.c)
+            if sample_steps is not None:
+                eval_cfg["sample"]["steps"] = int(sample_steps)
+            if guidance is not None:
+                eval_cfg["sample"]["guidance"] = float(guidance)
+            if val_images is not None:
+                eval_cfg["score"]["val_images"] = int(val_images)
+            if prompt_images is not None:
+                eval_cfg["score"]["prompt_accuracy_images"] = int(prompt_images)
+            run_kid = True
+            if kid_images is not None:
+                ki = int(kid_images)
+                if ki < 0:
+                    raise ValueError("kid_images must be >= 0")
+                if ki < 2:
+                    run_kid = False
+                else:
+                    eval_cfg["score"]["kid_images"] = ki
+            validate_config(eval_cfg)
+            pid = st.get("project_id")
+            self._active_kind = "eval"
+            self.state.update(eval_running=True, eval_error=None)
+            self._active_thread = threading.Thread(
+                target=self._run_eval_job,
+                args=(eval_cfg, data_dir, train_dir, pid, run_kid),
+                daemon=True,
+            )
+            try:
+                self._active_thread.start()
+            except BaseException:
+                self._active_kind = self._active_thread = None
+                self.state.update(eval_running=False)
+                raise
+            return {"ok": True, "status": "running"}
+
+    def _run_eval_job(self, eval_cfg: dict, data_dir: Path, train_dir: Path, project_id: str | None, run_kid: bool = True) -> None:
+        net = text_enc = vae = store = None
+        try:
+            import torch
+            from src.data.shards import ShardStore
+            from src.data.worker import RealTextEncoder, RealVAE
+            self.log("Running post-training tests (velocity MSE, CQI, L-CQI, retrieval, sharpness, KID, FP32 checks)…")
+            manifest = read_json(data_dir / "manifest.json", {}) or {}
+            store = ShardStore(data_dir, manifest)
+            dev = torch.device("cuda", 0) if torch.cuda.is_available() and not eval_cfg.get("tiny") else torch.device("cpu")
+            m = eval_cfg["model"]
+            repa_flag = bool(m.get("repa") or float(eval_cfg["train"].get("repa_weight", 0.0)) > 0.0)
+            net = build_dit(m, repa=repa_flag).to(dev)
+            best_pt = train_dir / "checkpoints" / "best.pt"
+            loaded = None
+            if best_pt.is_file():
+                try:
+                    loaded = load_checkpoint(eval_cfg, train_dir, net, net, None, None, manifest["manifest_hash"], path=best_pt)
+                except ValueError:
+                    loaded = None
+            if not loaded or not loaded["path"]:
+                loaded = load_checkpoint(eval_cfg, train_dir, net, net, None, None, manifest["manifest_hash"])
+            if not loaded["path"]:
+                raise RuntimeError("No valid checkpoint found for post-training evaluation.")
+            net.eval()
+            step = int(loaded["step"])
+            sched = loaded.get("scheduler") or {}
+            cycle = int(sched.get("cycle", 0))
+            param_count = sum(p.numel() for p in net.parameters())
+            non_fp32 = [k for k, v in net.state_dict().items() if v.is_floating_point() and v.dtype != torch.float32]
+            non_finite = [k for k, v in net.state_dict().items() if v.is_floating_point() and not torch.isfinite(v).all()]
+
+            text_enc = TinyTextEncoder(eval_cfg, dev) if eval_cfg.get("tiny") else RealTextEncoder(eval_cfg, dev)
+            vae = TinyVAE(eval_cfg, dev) if eval_cfg.get("tiny") else RealVAE(eval_cfg, dev)
+            ev = Evaluator(eval_cfg, text_enc, vae, dev, scaling_factor=float(manifest.get("scaling_factor", vae.config.scaling_factor)))
+            val_loss = ev.validation_loss(net, store, manifest)
+            kid_val = None
+            if run_kid and int(eval_cfg["score"].get("kid_images", 0)) >= 2:
+                try:
+                    kid_val = ev.kid_score(net, data_dir, manifest)
+                except Exception as exc:
+                    self.log(f"Post-training KID skipped: {type(exc).__name__}")
+            results_doc = ev.quality_results(
+                net, store, data_dir, manifest,
+                step=step, cycle=cycle, val_loss=val_loss, kid_val=kid_val,
+                best_ema=sched.get("best_ema"),
+            )
+            results_doc["tested_at"] = time.time()
+            results_doc["checkpoint"] = loaded["path"].name
+            checks = [
+                {
+                    "name": "FP32 Weights",
+                    "status": "PASS" if not non_fp32 else "FAIL",
+                    "detail": f"{param_count:,} params" if not non_fp32 else f"{len(non_fp32)} non-fp32 tensors",
+                },
+                {
+                    "name": "Finite Weights",
+                    "status": "PASS" if not non_finite else "FAIL",
+                    "detail": "No NaN/Inf tensors" if not non_finite else f"{len(non_finite)} non-finite tensors",
+                },
+                {
+                    "name": "Velocity MSE",
+                    "status": "PASS" if val_loss is not None else "WARN",
+                    "detail": f"{val_loss:.5f}" if val_loss is not None else "No validation latents",
+                },
+                {
+                    "name": "CQI / L-CQI",
+                    "status": "PASS" if results_doc.get("cqi") is not None else "WARN",
+                    "detail": f"CQI={results_doc.get('cqi')}% · L-CQI={results_doc.get('l_cqi')}%",
+                },
+                {
+                    "name": "Prompt Top-1",
+                    "status": "PASS" if results_doc.get("prompt_top1_pct") is not None else "WARN",
+                    "detail": f"Top-1={results_doc.get('prompt_top1_pct')}% · Real={results_doc.get('real_top1_pct')}%",
+                },
+                {
+                    "name": "Sharpness Ratio",
+                    "status": "PASS" if results_doc.get("sharpness_pct") is not None else "WARN",
+                    "detail": f"{results_doc.get('sharpness_pct')}% of VAE reference",
+                },
+            ]
+            report = {
+                "step": step,
+                "cycle": cycle,
+                "checkpoint": loaded["path"].name,
+                "param_count": param_count,
+                "tested_at": time.time(),
+                "results": results_doc,
+                "checks": checks,
+            }
+            write_json(train_dir / "eval" / "results.json", results_doc)
+            write_json(train_dir / "eval" / "post_test_report.json", report)
+            graphs = self._generate_and_archive_metrics(
+                project_id, train_dir, step,
+                tag=f"post_test_step-{step:09d}",
+                post_checks=checks,
+                upload_mega=bool(project_id and self.mega.is_connected()),
+            )
+            self.state.update(eval_running=False, eval_error=None, last_eval_at=report["tested_at"])
+            self.log(
+                f"Post-training tests finished (step {step:,}, val={results_doc.get('val_loss')}, "
+                f"CQI={results_doc.get('cqi')}%, Top-1={results_doc.get('prompt_top1_pct')}%, "
+                f"{len(graphs)} graph PNG(s) generated)."
+            )
+        except Exception as exc:
+            err = scrub(str(exc))
+            self.state.update(eval_running=False, eval_error=err)
+            self.log(f"Post-training tests failed: {err}")
+        finally:
+            if store is not None:
+                store.close()
+            del net, text_enc, vae
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            with self._lock:
+                self._active_kind = None
+                self._active_thread = None
 
     def model_download(self, model_id):
         info = model_info(self.c, model_id)
@@ -1818,6 +2487,8 @@ class Controller:
         ckpt_dir = (train_dir / "checkpoints") if train_dir else None
         latest_ckpt = max(ckpt_dir.glob("step-*.pt"), default=None) if ckpt_dir else None
         results_doc = self._cached(train_dir / "eval" / "results.json") if train_dir else {}
+        post_test_doc = self._cached(train_dir / "eval" / "post_test_report.json") if train_dir else {}
+        graphs_list = self.list_graphs()
         prep = dict(st.get("prep", {}))
         has_dino = bool(self.c.get("dino", {}).get("cache_features") or self.c["train"].get("repa_weight", 0) > 0)
         prep.setdefault("counts", {"found": 0, "rejected": 0, "cleaned": 0, "captioned": 0, "encoded": 0})
@@ -1970,11 +2641,23 @@ class Controller:
                 steps_h = raw_h.get("step", [])
                 losses_h = raw_h.get("loss", [])
                 clips_h = raw_h.get("clip", [])
+                vals_h = raw_h.get("val", [])
+                kids_h = raw_h.get("kid", [])
+                lrs_h = raw_h.get("lr", [])
+                ips_h = raw_h.get("images_per_sec", [])
+                gn_h = raw_h.get("grad_norm", [])
+                dw_h = raw_h.get("data_wait_pct", [])
                 history_rows = [
                     {
                         "step": steps_h[i],
                         "loss": losses_h[i] if i < len(losses_h) else None,
                         "clip": clips_h[i] if i < len(clips_h) else None,
+                        "val": vals_h[i] if i < len(vals_h) else None,
+                        "kid": kids_h[i] if i < len(kids_h) else None,
+                        "lr": lrs_h[i] if i < len(lrs_h) else None,
+                        "images_per_sec": ips_h[i] if i < len(ips_h) else None,
+                        "grad_norm": gn_h[i] if i < len(gn_h) else None,
+                        "data_wait_pct": dw_h[i] if i < len(dw_h) else None,
                         "score_step": steps_h[i] if (i < len(clips_h) and clips_h[i] is not None) else None,
                     }
                     for i in range(max(0,len(steps_h)-500),len(steps_h))
@@ -1997,14 +2680,15 @@ class Controller:
                     continue
             for version in proj_versions:
                 version["available"] = local.get(version.get("filename"), -1) == version.get("size_bytes")
-        drive_pub = self.gdrive.public_status()
-        drive_pub["version_count"] = len(proj_versions)
-        drive_pub["latest_version"] = proj_versions[0]["label"] if proj_versions else None
-        drive_pub["latest_step"] = proj_versions[0]["step"] if proj_versions else 0
+        mega_pub = self.mega.public_status()
+        mega_pub["version_count"] = len(proj_versions)
+        mega_pub["latest_version"] = proj_versions[0]["label"] if proj_versions else None
+        mega_pub["latest_step"] = proj_versions[0]["step"] if proj_versions else 0
+        kg_pub = self.kaggle_guard.public_status()
         return {
             "run_id": st.get("train_run_id"), "data_run_id": st.get("data_run_id"),
             "project": active_proj, "projects": proj_listing, "versions": proj_versions,
-            "gdrive": drive_pub,
+            "mega": mega_pub, "kaggle_guard": kg_pub,
             "kaggle": self._kaggle, "models": models, "export_error": st.get("export_error"),
             "completed_step": st.get("completed_step"), "final_model_id": st.get("final_model_id"),
             "attempt": self._attempt, "stop_requested": st.get("stop_requested",False),
@@ -2031,6 +2715,11 @@ class Controller:
             "lr_scale": stats.get("lr_scale", 1.0),
             "stale_checks": stats.get("stale_checks", 0),
             "results": results_doc or stats.get("results"),
+            "post_test_report": post_test_doc or None,
+            "eval_running": active_kind == "eval",
+            "eval_error": st.get("eval_error"),
+            "graphs": graphs_list,
+            "settings": self.get_settings(),
             "checkpoints": {
                 "last": bool(ckpt_dir and (ckpt_dir / "last.pt").is_file()),
                 "best": bool(ckpt_dir and (ckpt_dir / "best.pt").is_file()),
@@ -2054,6 +2743,8 @@ class Controller:
             "checkpoint_minutes": float(self.c["train"].get("checkpoint_minutes", 10)),
             "three_tier_captions": bool(self.c["caption"].get("three_tier", True)),
             "loss": stats.get("loss"),
+            "lr": stats.get("lr", self.c["train"].get("lr")),
+            "grad_norm": stats.get("grad_norm"),
             "clip": stats.get("clip"),
             "clip_top1_pct": stats.get("clip_top1_pct"),
             "clip_step": stats.get("clip_step"),

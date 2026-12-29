@@ -59,12 +59,16 @@ def _rope_2d_freqs(grid_size: int, head_dim: int) -> tuple[Tensor, Tensor]:
 
 
 def _apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
-    # x: [B, H, N, D]
+    # x: [B, H, N, D]; cos/sin are pre-cast to x.dtype once per forward pass.
     half = x.shape[-1] // 2
     x1, x2 = x[..., :half], x[..., half:]
     rot = torch.cat([-x2, x1], dim=-1)
-    c = cos[None, None, : x.shape[2], :].to(x.dtype)
-    s = sin[None, None, : x.shape[2], :].to(x.dtype)
+    n = x.shape[2]
+    c = cos[:, :, :n, :] if cos.ndim == 4 else cos[None, None, :n, :]
+    s = sin[:, :, :n, :] if sin.ndim == 4 else sin[None, None, :n, :]
+    if c.dtype != x.dtype:
+        c = c.to(x.dtype)
+        s = s.to(x.dtype)
     return x * c + rot * s
 
 
@@ -205,6 +209,7 @@ class DiTBlock(nn.Module):
         mask: Tensor,
         rope: tuple[Tensor, Tensor] | None = None,
         n_registers: int = 0,
+        img_mask: Tensor | None = None,
     ) -> Tensor | tuple[Tensor, Tensor]:
         if self.adaln_single and self.adaln_table is not None:
             mods = t_emb + self.adaln_table.unsqueeze(0)
@@ -246,8 +251,10 @@ class DiTBlock(nn.Module):
         q = torch.cat([q_img, q_txt], dim=2) if q_txt is not None else q_img
         k = torch.cat([k_img, k_txt], dim=2)
         v = torch.cat([v_img, v_txt], dim=2)
-        img_mask = torch.ones((y.shape[0], 1, 1, n_img), device=y.device, dtype=torch.bool)
-        joint_mask = torch.cat([img_mask, mask], dim=-1)
+        joint_mask = torch.cat(
+            [img_mask if img_mask is not None else torch.ones((y.shape[0], 1, 1, n_img), device=y.device, dtype=torch.bool), mask],
+            dim=-1,
+        )
         attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=joint_mask)
         if q_txt is not None:
             img_attn, txt_attn = attn_out[:, :, :n_img], attn_out[:, :, n_img:]
@@ -418,7 +425,11 @@ class DiT(nn.Module):
                 raise ValueError("Fixed positional embeddings require the configured patch grid")
             x = x + self.position.to(z.dtype)
         ph, pw = z.shape[-2:]
-        rope = self._get_rope(ph // p, pw // p, z.device) if self.rope_2d else None
+        if self.rope_2d:
+            rc, rs = self._get_rope(ph // p, pw // p, z.device)
+            rope = (rc[None, None].to(z.dtype), rs[None, None].to(z.dtype))
+        else:
+            rope = None
         if self.reg_tokens is not None:
             x = torch.cat([self.reg_tokens.to(z.dtype).expand(b, -1, -1), x], dim=1)
         angles = (t.float() * 1000.0).unsqueeze(-1) * self.time_inv_freq
@@ -443,15 +454,16 @@ class DiT(nn.Module):
         proj: Tensor | None = None
         half = self.depth // 2
         n_reg = self.registers
+        img_mask = torch.ones((b, 1, 1, x.shape[1]), device=z.device, dtype=torch.bool) if self.dual_stream else None
         for idx, blk in enumerate(self.blocks):
             if self.long_skip and idx >= self.depth - half and skips:
                 skip = skips.pop()
                 x = self.skip_projs[idx - (self.depth - half)](torch.cat([x, skip], dim=-1))
             if self.dual_stream:
                 if self.training and self.grad_checkpointing:
-                    x, ctx = checkpoint(blk, x, mod_in, ctx, attn_mask, rope, n_reg, use_reentrant=False)
+                    x, ctx = checkpoint(blk, x, mod_in, ctx, attn_mask, rope, n_reg, img_mask, use_reentrant=False)
                 else:
-                    x, ctx = blk(x, mod_in, ctx, attn_mask, rope=rope, n_registers=n_reg)
+                    x, ctx = blk(x, mod_in, ctx, attn_mask, rope=rope, n_registers=n_reg, img_mask=img_mask)
             else:
                 if self.training and self.grad_checkpointing:
                     x = checkpoint(blk, x, mod_in, ctx, attn_mask, rope, n_reg, use_reentrant=False)

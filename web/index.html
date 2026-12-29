@@ -92,7 +92,14 @@ input,textarea,select{width:100%;background:var(--field);color:var(--text);borde
 #list .ds strong{display:block;margin-top:4px;font-weight:650;color:var(--blue);font-size:12.5px}
 #reason,#error,#counts{margin:4px 0 12px;overflow-wrap:anywhere;font-size:13.5px}
 #error{color:var(--bad);font-weight:600}
-#error:empty,#counts:empty,#modelAlert:empty,#driveMsg:empty,#projMsg:empty{display:none}
+#error:empty,#counts:empty,#modelAlert:empty,#megaMsg:empty,#projMsg:empty,#kaggleMsg:empty,#settingsMsg:empty,#evalMsg:empty{display:none}
+#settingsMsg,#evalMsg{margin-top:8px;font-size:13px;font-weight:600;color:var(--blue-deep)}
+.graphGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px;margin-top:12px}
+.graphGrid figure{margin:0;padding:10px;border-radius:10px;border:1px solid var(--line);background:#f9fcff}
+.graphGrid img{width:100%;height:auto;aspect-ratio:auto;object-fit:contain;border-radius:6px;border:1px solid #d5e6f8}
+.tuneGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:10px 0}
+.tuneGrid label{margin:0}
+.tuneGrid input,.tuneGrid select{margin:4px 0 0;padding:7px 9px;font-size:13px}
 #stages span{font-size:12.5px;color:var(--dim)}
 progress{display:block;width:100%;height:8px;accent-color:var(--blue);margin:6px 0}
 figure img{width:100%;border-radius:8px;display:block;aspect-ratio:1;object-fit:cover;border:1px solid var(--line)}
@@ -107,7 +114,14 @@ figure img{width:100%;border-radius:8px;display:block;aspect-ratio:1;object-fit:
 .modelFile strong{display:block;font-size:15px;overflow-wrap:anywhere}
 .modelFile p,#modelNote{color:var(--dim);font-size:12.5px;margin:4px 0}
 #modelAlert{color:var(--bad);font-weight:600}
-#modelSummary[hidden],#backupPanel[hidden],#startDriveAuth[hidden],#disconnectDrive[hidden],#driveAuthBox[hidden]{display:none}
+#modelSummary[hidden],#backupPanel[hidden]{display:none}
+.secretGrid{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px}
+.secretChip{font-size:11.5px;font-weight:650;padding:4px 9px;border-radius:999px;border:1px solid var(--line);background:#f3f9ff;color:var(--dim)}
+.secretChip.ok{background:var(--ok-bg);border-color:#a5e0cb;color:var(--ok)}
+.quotaBar{height:10px;background:#cfe4f9;border-radius:999px;overflow:hidden;margin:8px 0 6px}
+.quotaBar i{display:block;height:100%;width:0;background:var(--shine);transition:width .3s}
+.quotaBar.warn i{background:linear-gradient(180deg,#f5b942,#d98200)}
+.quotaBar.bad i{background:linear-gradient(180deg,#e05a68,#b32736)}
 .banner{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:13px 16px;border-radius:12px;background:linear-gradient(120deg,#e4f2ff,#f2f8ff);border:1px solid #a9cef6;margin-bottom:14px}
 .banner strong{display:block;font-size:14.5px}
 .banner span{font-size:12.5px;color:var(--dim)}
@@ -122,7 +136,7 @@ tr:last-child td{border-bottom:none}
 .checkRow{display:flex;align-items:center;gap:8px;margin:6px 0 12px}
 .checkRow input[type=checkbox]{width:auto;margin:0}
 #msg{color:var(--dim);margin-top:10px;font-size:13px}
-#driveMsg,#projMsg{margin-top:8px;font-size:13px;font-weight:600;color:var(--blue-deep)}
+#megaMsg,#projMsg,#kaggleMsg{margin-top:8px;font-size:13px;font-weight:600;color:var(--blue-deep)}
 .projCard{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px;border-radius:12px;border:1px solid var(--line);background:#f7fbff}
 .projCard.active{border-color:var(--blue);background:#eaf4ff;box-shadow:0 8px 22px #2a6fb824}
 .codeBox{font:12px/1.5 ui-monospace,Consolas,monospace;background:#eef5ff;border:1px solid var(--line);border-radius:7px;padding:7px 10px;word-break:break-all;margin:6px 0 10px}
@@ -152,11 +166,11 @@ tr:last-child td{border-bottom:none}
   <nav>
     <button class="on" data-p="train"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Training</button>
     <button data-p="data"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>Datasets</button>
-    <button data-p="projects"><svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects &amp; Drive</button>
+    <button data-p="projects"><svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects &amp; MEGA</button>
     <button data-p="models"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>Models</button>
     <button data-p="test" disabled><svg viewBox="0 0 24 24"><path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 17v4M17 19h4"/></svg>Test Model</button>
   </nav>
-  <div class="sideFoot">T4-DiT-v2 · L3 Dual-Space<br>3-Tier Labels · Fixed Size<br>Append-Only Drive Sync</div>
+  <div class="sideFoot">T4-DiT-v2 · SC-HFR Latent<br>3-Tier Labels · Fixed Size<br>Auto MEGA Secrets Sync</div>
 </aside>
 
 <main>
@@ -177,11 +191,12 @@ tr:last-child td{border-bottom:none}
   <div class="banner" id="activeProjectBanner">
     <div>
       <strong id="bannerProjTitle">Persistent Model: Default Run</strong>
-      <span id="bannerProjDesc">Create a project in Projects &amp; Drive to keep training one single model again and again with versioned Google Drive sync.</span>
+      <span id="bannerProjDesc">Create or auto-restore a project in Projects &amp; MEGA to keep training one single model with versioned MEGA cloud backup.</span>
     </div>
     <div>
       <span class="badge blue" id="bannerVersion">v0000</span>
-      <button class="btn ghost sm" id="bannerDriveBtn">Projects &amp; Drive</button>
+      <span class="badge" id="bannerSessionGuard">3h Guard</span>
+      <button class="btn ghost sm" id="bannerMegaBtn">Projects &amp; MEGA</button>
     </div>
   </div>
   <p id="reason" role="status">Select a dataset to begin.</p>
@@ -190,8 +205,9 @@ tr:last-child td{border-bottom:none}
     <div class="controls">
       <label for="trainSize" style="margin:0">Fixed image size</label>
       <select class="resolution" id="trainSize" disabled aria-describedby="sizeHint"></select>
-      <label for="lossPreset" style="margin:0">Loss</label>
+      <label for="lossPreset" style="margin:0">Algorithm / Loss</label>
       <select id="lossPreset" aria-label="Research loss function">
+        <option value="sc_hfr_latent">SC-HFR Latent (Hierarchical Self-Correcting)</option>
         <option value="l3_dual_space">L3 Dual-Space (experimental)</option>
         <option value="l6_norm_adaptive">L6 Norm-Adaptive (experimental)</option>
         <option value="mse">Baseline MSE (L0)</option>
@@ -214,15 +230,17 @@ tr:last-child td{border-bottom:none}
     <small id="sizeRun" style="margin-top:4px"></small>
   </div>
 
-  <div class="card compact modelFile" id="driveMiniCard">
-    <div>
-      <small>Google Drive Append-Only Model Backup (every weight update / 10 min)</small>
-      <strong id="driveMiniStatus">Checking saved Google Drive connection…</strong>
-      <p id="driveMiniMeta">Old versions are never deleted. Restart recovers the highest valid version number.</p>
+  <div class="card compact modelFile" id="megaMiniCard">
+    <div style="min-width:260px;flex:1">
+      <small>MEGA Cloud Storage (Kaggle Secrets · Rolling Last 10 Models · Permanent Logs, Metrics &amp; Graphs)</small>
+      <strong id="megaMiniStatus">Scanning Kaggle Secrets for MEGA…</strong>
+      <div class="quotaBar" id="megaMiniBar"><i></i></div>
+      <p id="megaMiniMeta">Rolling last 10 .pt models (older auto-deleted). Logs, specs, calibration &amp; graph PNGs are kept permanently; raw dataset images are strictly blocked.</p>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <button class="btn ghost sm" id="driveSyncTop" disabled>Sync Now</button>
-      <button class="btn ghost sm" id="driveRestoreTop" disabled>Restore Latest</button>
+      <button class="btn ghost sm" id="megaReconnectTop">Reconnect</button>
+      <button class="btn ghost sm" id="megaSyncTop" disabled>Sync Now</button>
+      <button class="btn ghost sm" id="megaRestoreTop" disabled>Restore Latest</button>
     </div>
   </div>
 
@@ -239,7 +257,7 @@ tr:last-child td{border-bottom:none}
 
   <div class="grid stats">
     <div class="card stat"><small>Training steps</small><b id="step">0</b><div class="bar"><i id="prog"></i></div></div>
-    <div class="card stat"><small>Training loss</small><b id="loss">–</b><div class="sub" id="lossName">L3 Dual-Space</div></div>
+    <div class="card stat"><small>Training loss</small><b id="loss">–</b><div class="sub" id="lossName">SC-HFR Latent</div></div>
     <div class="card stat"><small>Validation velocity MSE</small><b id="val">–</b></div>
     <div class="card stat"><small>CQI (0–100%)</small><b id="cqi">–</b><div class="sub">Paired pixel similarity</div></div>
     <div class="card stat"><small>L-CQI (0–100%)</small><b id="lcqi">–</b><div class="sub" id="latentDetail">Paired latent similarity</div></div>
@@ -250,11 +268,76 @@ tr:last-child td{border-bottom:none}
     <div class="card stat"><small>GPU 0 / GPU 1</small><b id="gpu">– / –</b></div>
     <div class="card stat"><small>Peak VRAM (GiB)</small><b id="memory">–</b></div>
     <div class="card stat"><small>Images / sec</small><b id="speed">–</b></div>
+    <div class="card stat"><small>Learning rate</small><b id="lrVal">–</b></div>
+    <div class="card stat"><small>Grad norm</small><b id="gradNorm">–</b></div>
+    <div class="card stat"><small>Real top-1 retrieval</small><b id="realTop1">–</b><div class="sub">Sanity ceiling</div></div>
+    <div class="card stat"><small>Sharpness ratio</small><b id="sharpPct">–</b><div class="sub">vs VAE decoded</div></div>
     <div class="card stat"><small>CPU / Data wait</small><b id="cpuWait">–</b></div>
   </div>
   <div class="grid two">
     <div class="card"><small>Training loss curve</small><canvas class="chart" id="c1"></canvas></div>
     <div class="card"><small>SigLIP score curve</small><canvas class="chart" id="c2"></canvas></div>
+    <div class="card"><small>Validation velocity MSE curve</small><canvas class="chart" id="c3"></canvas></div>
+    <div class="card"><small>Training speed (images / sec) curve</small><canvas class="chart" id="c4"></canvas></div>
+  </div>
+
+  <details class="card compact" id="tuningPanel">
+    <summary style="cursor:pointer;color:var(--blue);font-weight:700;font-size:14.5px">Adjustable Hyperparameters &amp; Large-Dataset Defaults (Learning Speed, Loss, Eval &amp; 10-Model Retention)</summary>
+    <p style="font-size:12.5px;color:var(--dim);margin-top:8px">All defaults are pre-tuned for large-dataset training (<code>sc_hfr_latent</code>, <code>wsd</code>, <code>lr=1e-4</code>, <code>warmup=1000</code>, <code>cycles=1000</code>, <code>mega_keep_versions=10</code>). Eval/test counts and retention apply immediately; recipe changes apply to the next training start.</p>
+    <div class="tuneGrid">
+      <label>Learning rate (lr)<input id="optLr" type="number" step="any" min="1e-8"></label>
+      <label>Final LR<input id="optFinalLr" type="number" step="any" min="1e-9"></label>
+      <label>Warmup steps<input id="optWarmup" type="number" step="1" min="0"></label>
+      <label>Weight decay<input id="optWd" type="number" step="any" min="0"></label>
+      <label>Grad clip (0=off)<input id="optGradClip" type="number" step="any" min="0"></label>
+      <label>Optimizer<select id="optOptimizer"><option value="adamw">AdamW</option><option value="muon">Muon</option></select></label>
+      <label>Batch per GPU<input id="optBatch" type="text" placeholder="auto"></label>
+      <label>Grad accum<input id="optAccum" type="number" step="1" min="1" max="64"></label>
+      <label>Cycles (int or max)<input id="optCycles" type="text" placeholder="1000"></label>
+      <label>Eval every cycles<input id="optEvalCycles" type="number" step="1" min="1"></label>
+      <label>Time shift (α)<input id="optTimeShift" type="number" step="0.1" min="0"></label>
+      <label>Min-SNR gamma<input id="optMinSnr" type="number" step="0.5" min="0"></label>
+      <label>Direction weight<input id="optDirWeight" type="number" step="0.1" min="0"></label>
+      <label>REPA weight<input id="optRepaWeight" type="number" step="0.1" min="0"></label>
+      <label>Caption dropout<input id="optCapDrop" type="number" step="0.05" min="0" max="1"></label>
+      <label>Short caption ratio<input id="optShortRatio" type="number" step="0.05" min="0" max="1"></label>
+      <label>Medium caption ratio<input id="optMedRatio" type="number" step="0.05" min="0" max="1"></label>
+      <label>EMA decay<input id="optEmaDecay" type="number" step="0.0001" min="0" max="1"></label>
+      <label>Checkpoint (min)<input id="optCkptMin" type="number" step="1" min="1"></label>
+      <label>MEGA keep models<input id="optMegaKeep" type="number" step="1" min="1" max="100"></label>
+      <label>Post-test val imgs<input id="optValImgs" type="number" step="1" min="1" max="500"></label>
+      <label>Post-test prompt imgs<input id="optPromptImgs" type="number" step="1" min="1" max="500"></label>
+      <label>Post-test KID imgs<input id="optKidImgs" type="number" step="1" min="2" max="500"></label>
+      <label>Eval steps<input id="optSampleSteps" type="number" step="1" min="1" max="100"></label>
+      <label>Eval CFG<input id="optSampleCfg" type="number" step="0.5" min="0" max="20"></label>
+    </div>
+    <div class="checkRow" style="margin:6px 0">
+      <input id="optDualEma" type="checkbox"><label for="optDualEma" style="margin:0">Dual EMA (track 0.999 &amp; 0.9999 and pick best)</label>
+      <input id="optShowResults" type="checkbox" style="margin-left:14px" checked><label for="optShowResults" style="margin:0">Auto-run post-training tests after completion</label>
+    </div>
+    <div class="controls">
+      <button class="btn sm" id="saveSettingsBtn">Save Hyperparameters</button>
+      <button class="btn ghost sm" id="resetDefaultsBtn">Reset to Large-Dataset Defaults</button>
+    </div>
+    <p id="settingsMsg" role="status"></p>
+  </details>
+
+  <div class="card compact" id="postTestCard">
+    <div class="sectionTitle">
+      <h3>Post-Training Tests, Metrics &amp; Permanent Graphs</h3>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span class="badge" id="evalStatusBadge">Ready when checkpoint exists</span>
+        <button class="btn sm" id="runEvalBtn" disabled>Run Post-Training Tests</button>
+      </div>
+    </div>
+    <p id="evalMsg" role="status"></p>
+    <div class="tableWrap">
+      <table>
+        <thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead>
+        <tbody id="postTestRows"><tr><td colspan="3" style="color:var(--dim)">Run post-training tests or complete a training run to populate verification checks and permanent PNG graphs.</td></tr></tbody>
+      </table>
+    </div>
+    <div class="graphGrid" id="graphGallery"></div>
   </div>
   <div class="grid"><div class="card"><small>Latest EMA samples</small><div id="samples"><p>Samples appear at each checkpoint.</p></div></div></div>
   <div class="card"><small>Live logs</small><div id="logs"></div></div>
@@ -297,6 +380,11 @@ tr:last-child td{border-bottom:none}
       <button class="btn ghost sm" data-percent="50">50%</button>
       <button class="btn ghost sm" data-percent="100">All</button>
       <button class="btn" id="confirm" disabled>Confirm selection</button>
+      <button class="btn ghost sm" id="rerollRandom" disabled title="Draw a brand-new random subset from the entire dataset">Re-roll random</button>
+    </div>
+    <div class="checkRow" style="margin:6px 0 4px">
+      <input id="randomEachTime" type="checkbox" checked>
+      <label for="randomEachTime" style="margin:0">Fresh random pull across the entire dataset every confirm (never takes the first 10%)</label>
     </div>
     <div id="selectionBar"><i></i></div>
     <p id="selectionText" role="status"></p>
@@ -334,15 +422,15 @@ tr:last-child td{border-bottom:none}
   </div>
 </section>
 
-<!-- =================== TAB 3: PROJECTS & DRIVE =================== -->
+<!-- =================== TAB 3: PROJECTS & MEGA =================== -->
 <section id="projects">
   <div class="top">
-    <div><h2>Projects &amp; Google Drive</h2><span class="badge blue">Single-Model Persistent Memory</span></div>
+    <div><h2>Projects &amp; MEGA Storage</h2><span class="badge blue">Single-Model Persistent Memory · Zero Login UI</span></div>
   </div>
   <div class="banner">
     <div>
       <strong>One project always trains the SAME model again and again</strong>
-      <span>Every weight update (default every 10 min) appends a new numbered version (v0001, v0002, …) to Google Drive. Old versions are never deleted. Session restart automatically recovers the highest valid version number.</span>
+      <span>MEGA keeps a rolling window of the <strong>latest 10 model checkpoints</strong> (<code>models/v0001…</code>; older <code>.pt</code> weights auto-delete). <strong>Logs (<code>logs/</code>), metrics &amp; specs (<code>specs/</code>), graph PNGs (<code>graphs/</code>), calibration (<code>calibration/</code>), and final exports (<code>final/</code>) are stored permanently.</strong> Raw training images and datasets are strictly blocked. Restarts scan MEGA, load the newest valid model + calibration, and resume — never from scratch.</span>
     </div>
   </div>
   <div class="grid two">
@@ -363,8 +451,9 @@ tr:last-child td{border-bottom:none}
             <option value="512">512 × 512</option>
           </select>
         </label>
-        <label>Loss method
+        <label>Training algorithm
           <select id="projLoss">
+            <option value="sc_hfr_latent" selected>SC-HFR Latent (Hierarchical Self-Correcting)</option>
             <option value="l3_dual_space">L3 Dual-Space</option>
             <option value="l6_norm_adaptive">L6 Norm-Adaptive</option>
             <option value="mse">Baseline MSE</option>
@@ -373,64 +462,63 @@ tr:last-child td{border-bottom:none}
       </div>
       <button class="btn" id="createProj">Create &amp; activate project</button>
       <p id="projMsg" role="status"></p>
-      <h3 style="margin:18px 0 10px">Saved Projects</h3>
+      <h3 style="margin:18px 0 10px">Saved Projects (Local + MEGA)</h3>
       <div class="grid" id="projectList" style="margin-bottom:0"></div>
     </div>
 
     <div class="card">
       <div class="sectionTitle">
-        <h3>Google Drive OAuth (Client ID)</h3>
-        <span class="badge" id="driveBadge">Checking connection…</span>
+        <h3>MEGA Cloud Storage (Auto via Kaggle Secrets)</h3>
+        <span class="badge" id="megaBadge">Checking secrets…</span>
       </div>
-      <p style="font-size:12.5px;color:var(--dim);margin-bottom:10px">
-        Sign in once for this workspace. Google Drive access renews automatically while the server retains your credentials. This browser can reopen the same running lab for 30 days. Use Disconnect on a shared computer.
+      <p id="megaSummaryText" style="font-size:13px;color:var(--dim);margin-bottom:8px">
+        Automatically reads <code>MEGA_EMAIL</code>, <code>MEGA_PASSWORD</code>, and optional <code>MEGA</code> from Kaggle Secrets. No login form or password entry is ever shown here.
       </p>
-      <p id="drivePersistence" class="resolutionHint" role="status"></p>
-      <label for="driveClientId">Google OAuth Client ID</label>
-      <input id="driveClientId" placeholder="123456789-abc.apps.googleusercontent.com" autocomplete="off">
-      <label for="driveClientSecret">Client secret for web OAuth clients (leave blank to keep the saved secret for this ID)</label>
-      <input id="driveClientSecret" type="password" placeholder="Optional — never shown back" autocomplete="new-password">
-      <div class="row">
-        <label>Redirect URI
-          <input id="driveRedirect" value="http://localhost">
-        </label>
-        <label>Drive folder name
-          <input id="driveFolder" value="ImageTrainingLab">
-        </label>
+      <div class="card" style="padding:12px;margin-bottom:10px;background:#f4f9ff;box-shadow:none">
+        <small style="margin-bottom:2px">Live MEGA Account Storage</small>
+        <strong id="megaQuotaTitle" style="font-size:16px">Checking storage…</strong>
+        <div class="quotaBar" id="megaQuotaBar"><i></i></div>
+        <span id="megaQuotaSub" style="font-size:12px;color:var(--dim)">Used / Total / Free space appears once connected.</span>
       </div>
-      <div class="checkRow">
-        <input id="driveAutoSync" type="checkbox" checked>
-        <label for="driveAutoSync" style="margin:0">Auto-upload append-only version on every weight update (never delete old versions)</label>
-      </div>
+      <div class="codeBox" id="megaFolderDisplay">Folder: /ImageTrainingLab/</div>
+      <small>Retention: Keep latest <b id="megaKeepLabel">10</b> .pt models in <code>models/</code> (older auto-deleted). Permanent: <code>logs/</code>, <code>specs/</code>, <code>graphs/</code>, <code>calibration/</code>, <code>final/</code>. ZERO raw dataset images uploaded.</small>
+      <div class="secretGrid" id="megaSecretChips"></div>
       <div class="controls">
-        <button class="btn" id="saveDriveCfg">Save Drive settings</button>
-        <button class="btn ghost" id="startDriveAuth" disabled>Open Google Sign-In</button>
-        <button class="btn danger sm" id="disconnectDrive" hidden>Disconnect</button>
+        <button class="btn" id="megaReconnectBtn">Reconnect via Secrets</button>
+        <button class="btn ghost sm" id="megaScanBtn" disabled>Scan MEGA Projects</button>
+        <button class="btn ghost sm" id="megaSyncBtn" disabled>Upload Latest + Specs</button>
+        <button class="btn ghost sm" id="megaRestoreBtn" disabled>Recover Latest + Calibrate</button>
       </div>
-      <div id="driveAuthBox" hidden>
-        <small style="margin-top:8px">After approving in Google, paste the redirected URL or <code>code</code> value below (works cleanly on Kaggle Quick Tunnels):</small>
-        <div class="codeBox" id="driveAuthUrlDisplay"></div>
-        <div class="controls">
-          <input id="driveAuthCode" placeholder="Paste authorization code or full http://localhost?code=... URL" style="flex:1">
-          <button class="btn" id="completeDriveAuth">Connect Drive</button>
-        </div>
-      </div>
-      <div class="controls">
-        <button class="btn ghost sm" id="driveSyncBtn" disabled>Upload latest checkpoint now</button>
-        <button class="btn ghost sm" id="driveRestoreBtn" disabled>Recover highest version from Drive</button>
-      </div>
-      <p id="driveMsg" role="status"></p>
+      <p id="megaMsg" role="status"></p>
     </div>
+  </div>
+
+  <div class="card compact">
+    <div class="sectionTitle">
+      <h3>Kaggle 3-Hour Session Guard &amp; Secrets Scanner</h3>
+      <span class="badge" id="kaggleApiBadge">Checking Kaggle Secrets…</span>
+    </div>
+    <div class="grid stats" style="margin-bottom:10px">
+      <div class="card stat" style="padding:12px;box-shadow:none"><small>Session Remaining (3h guard)</small><b id="kgRemaining">–</b><div class="sub" id="kgElapsed">Elapsed: –</div></div>
+      <div class="card stat" style="padding:12px;box-shadow:none"><small>Kaggle API Auth</small><b id="kgUser">–</b><div class="sub" id="kgResumeMode">Checking kernel slug…</div></div>
+      <div class="card stat" style="padding:12px;box-shadow:none"><small>Last Handoff Beacon</small><b id="kgBeaconEvent">–</b><div class="sub" id="kgNotifyState">Console &amp; MEGA logs</div></div>
+    </div>
+    <small>Detected Secret Names (values are never shown or logged)</small>
+    <div class="secretGrid" id="kaggleSecretChips"></div>
+    <div class="controls">
+      <button class="btn ghost sm" id="kgHandoffBtn">Send Precision Status Beacon</button>
+    </div>
+    <p id="kaggleMsg" role="status"></p>
   </div>
 
   <div class="card">
     <div class="sectionTitle">
-      <h3>Preserved Version History (Append-Only · Zero Deletes)</h3>
+      <h3>MEGA Model Retention (Last 10 Models · Permanent Logs/Specs/Graphs)</h3>
       <span class="badge" id="verCount">0 versions</span>
     </div>
     <div class="tableWrap">
       <table>
-        <thead><tr><th>Version</th><th>Step</th><th>File</th><th>Size</th><th>Metrics</th><th>Drive Status</th><th>Download</th></tr></thead>
+        <thead><tr><th>Version</th><th>Step</th><th>File</th><th>Size</th><th>Specs &amp; Accuracy</th><th>MEGA Status</th><th>Download</th></tr></thead>
         <tbody id="versionRows"><tr><td colspan="7" style="color:var(--dim)">No versions saved yet for this project.</td></tr></tbody>
       </table>
     </div>
@@ -453,7 +541,7 @@ tr:last-child td{border-bottom:none}
   <h3 style="margin:18px 0 10px">Project Recovery Checkpoints (.pt · Versioned)</h3>
   <div class="tableWrap">
     <table>
-      <thead><tr><th>Version</th><th>Step</th><th>Size</th><th>SHA-256</th><th>Drive Backup</th><th>Action</th></tr></thead>
+      <thead><tr><th>Version</th><th>Step</th><th>Size</th><th>SHA-256</th><th>MEGA Backup</th><th>Action</th></tr></thead>
       <tbody id="modelCkptRows"><tr><td colspan="6" style="color:var(--dim)">Create a project and train to record downloadable versions.</td></tr></tbody>
     </table>
   </div>
@@ -524,7 +612,7 @@ tr:last-child td{border-bottom:none}
 
 <script>
 const $=id=>document.getElementById(id);
-let s={prep:{datasets:[],stage:"not_started",done:0,total:0},total:0,step:0},datasets=[],losses=[],clips=[];
+let s={prep:{datasets:[],stage:"not_started",done:0,total:0},total:0,step:0},datasets=[],losses=[],clips=[],valLosses=[],speeds=[];
 let polling=false,connected=false,initial=true,generating=false,reviewKey="",sampleRun="",pending=false;
 const selected=new Set(),stages=["loading","cleaning","decoding","captioning","image_encoding","encoding","dino","writing","verifying"];
 const labels={
@@ -542,7 +630,7 @@ const labels={
 const phaseName=k=>k==="captioning"&&!s.three_tier_captions?"Short and long captions":labels[k]||k;
 let catalogBusy=false,previewBusy=false,pollTimer,repeatPoll=false,failures=0,sourceError="",actionLabel="",catalogEpoch=0;
 const testNav=document.querySelector('nav [data-p="test"]');
-let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,driveLoaded=false,modelListKey="",verKey="",projKey="",stageKey="",chartsDirty=true;
+let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",settingsLoaded=false,chartsDirty=true;
 const sizeLabel=n=>n+" × "+n;
 const sizeControls=[$("trainSize"),$("prepSize")];
 const fmt=n=>Number.isFinite(n)?n.toLocaleString("en-US"):"–";
@@ -558,16 +646,10 @@ function node(tag,text,cls){
   return el;
 }
 function format(n,d=4){return Number.isFinite(n)?n.toFixed(d):"–"}
-function parseCode(raw){
-  const v=String(raw||"").trim();
-  if(!v)return {code:"",state:null};
-  try{
-    if(v.includes("code=")){
-      const u=new URL(v.startsWith("http")?v:"http://localhost/?"+v.replace(/^\?/,""));
-      return {code:u.searchParams.get("code")||"",state:u.searchParams.get("state")};
-    }
-  }catch{}
-  return {code:v,state:null};
+function fmtDur(sec){
+  if(!Number.isFinite(sec)||sec<0)return "–";
+  const h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60),s=Math.floor(sec%60);
+  return h?`${h}h ${m}m`:m?`${m}m ${s}s`:`${s}s`;
 }
 function lockedSize(){return s.project?.image_size||null}
 for(const control of sizeControls)control.onchange=()=>{
@@ -622,19 +704,22 @@ function renderSelection(busy){
   $("subsetBytes").textContent=x.same?bytes(s.plan.bytes):x.valid?(x.count===x.total?"":"≈ ")+bytes(x.size*x.count/x.total):"–";
   $("selectionBar").firstChild.style.width=(x.valid?100*x.count/x.total:0)+"%";
   $("selectionText").classList.toggle("confirmed",!!x.same);
+  const sp=s.plan?.spread;
+  const spreadTxt=x.same&&sp?.random?" · random spread #"+fmt(sp.min_index)+"–#"+fmt(sp.max_index):"";
   $("selectionText").textContent=!x.rows.length?"Select one or more sources above.":!x.ready?"Wait for scanning to finish and deselect failed or empty inputs.":
     !x.valid?"Enter a whole percentage from 1 to 100 or a count between "+fmt(x.min)+" and "+fmt(x.total)+" images.":
-    (x.same?"Confirmed · ":"")+fmt(x.count)+" of "+fmt(x.total)+" images.";
-  $("seedNote").textContent=s.seed!=null?"Random sample · seed "+s.seed:"";
+    (x.same?"Confirmed · ":"")+fmt(x.count)+" of "+fmt(x.total)+" images"+spreadTxt+".";
+  $("seedNote").textContent=s.plan?.seed!=null?"Random seed "+s.plan.seed+($("randomEachTime").checked?" · fresh each confirm":""):$("randomEachTime").checked?"Fresh random pull each confirm":"Fixed seed";
   $("scanBox").hidden=!scanning;
   $("scanNote").textContent=scanning?"Scanning · "+fmt(datasets.reduce((n,d)=>n+d.images,0))+" images found":
     datasets.length?"ZIP sizes use uncompressed image bytes.":"No inputs found. Add a path below.";
   $("picked").textContent=selected.size+" of "+datasets.length+" sources selected";
-  $("confirm").disabled=busy||!x.valid||!!x.same;
+  $("confirm").disabled=busy||!x.valid||(!($("randomEachTime").checked&&x.mode!=="all")&&!!x.same);
+  $("rerollRandom").disabled=busy||!x.valid||x.mode==="all";
   $("refresh").disabled=busy||scanning;
   $("amount").hidden=x.mode==="all";
   $("amount").max=x.mode==="percent"?100:x.total;
-  for(const el of document.querySelectorAll("#portion select,#portion input,[data-percent],#newds"))el.disabled=busy;
+  for(const el of document.querySelectorAll("#portion select,#portion input,[data-percent],#newds,#randomEachTime"))el.disabled=busy;
   for(const el of document.querySelectorAll("[data-percent]"))el.setAttribute("aria-pressed",x.mode!=="count"&&+el.dataset.percent===x.value);
   for(const el of document.querySelectorAll(".ds"))el.setAttribute("aria-disabled",busy);
   return x.same;
@@ -679,71 +764,84 @@ function draw(id,data,a){
   line();x.strokeStyle=a;x.lineWidth=2;x.lineJoin="round";x.stroke();
   const e=p[p.length-1];x.fillStyle=a;x.beginPath();x.arc(e[0],e[1],3.5,0,7);x.fill();
 }
-let driveRefreshing=false,driveRetryAt=0,driveOpening=false;
-async function refreshDriveIfDue(gd){
-  if(!gd?.refresh_due||driveRefreshing||Date.now()<driveRetryAt)return;
-  driveRefreshing=true;
-  driveRetryAt=Date.now()+60000;
-  try{
-    const info=await api("/api/gdrive/resume",{});
-    if(!info.refresh_due)driveRetryAt=0;
-  }catch(e){log("Drive refresh will retry automatically.")}
-  finally{driveRefreshing=false;void poll()}
+function renderSecretChips(containerId,secretsObj,keys){
+  const el=$(containerId);if(!el)return;
+  el.replaceChildren(...keys.map(k=>{
+    const info=secretsObj?.[k]||{};
+    const found=!!info.found;
+    const label=found?(info.matched_name||k)+(info.source==="kaggle_secret"?" · Kaggle":" · Env"):k;
+    return node("span",(found?"✓ ":"✗ ")+label,"secretChip"+(found?" ok":""));
+  }));
 }
-function renderProjectsAndDrive(busy){
-  const active=s.project,gd=s.gdrive||{},vers=s.versions||[],plist=s.projects?.projects||[];
+function renderProjectsAndMega(busy){
+  const active=s.project,mg=s.mega||{},kg=s.kaggle_guard||{},vers=s.versions||[],plist=s.projects?.projects||[];
+  const st=mg.storage||{},sess=s.session||{};
   $("sideProjName").textContent=active?active.name:"No project selected";
-  $("sideProjMeta").textContent=active?sizeLabel(active.image_size)+" · "+(gd.latest_version||"v0000")+(gd.connected?" · Drive ON":" · Local"):"Click to create project";
+  $("sideProjMeta").textContent=active?sizeLabel(active.image_size)+" · "+(mg.latest_version||"v0000")+(mg.connected?" · MEGA ON":" · Local"):"Click to create project";
   $("bannerProjTitle").textContent=active?"Persistent Model: "+active.name:"Persistent Model: No Project Active";
   $("bannerProjDesc").textContent=active
-    ?"Always trains the SAME model inside this project (fixed "+sizeLabel(active.image_size)+" px · "+(s.checkpoint_minutes||10)+"-min append-only Drive saves)."
-    :"Create a project in Projects & Drive so every session keeps training the exact same model.";
-  $("bannerVersion").textContent=gd.latest_version||"v0000";
+    ?"Always trains the SAME model (fixed "+sizeLabel(active.image_size)+" px · "+(s.checkpoint_minutes||10)+"-min MEGA sync: weights, specs & calibration only)."
+    :"Create a project or scan MEGA so every session resumes the exact same model.";
+  $("bannerVersion").textContent=mg.latest_version||"v0000";
+  $("bannerSessionGuard").textContent=sess.remaining_s!=null?"3h Guard: "+fmtDur(sess.remaining_s):"3h Guard: active";
+  $("bannerSessionGuard").className="badge "+(sess.ending?"bad":(sess.remaining_s!=null&&sess.remaining_s<1200)?"warn":"ok");
 
-  const checking=!connected||!s.gdrive;
-  const driveLabel=checking?"Checking connection…":gd.refresh_due?(gd.error?"Sign-in saved · retry pending":"Refreshing access…"):
-    gd.connected?(gd.renewable?"Connected":"Temporary access")+(gd.email?" · "+gd.email:""):gd.configured?"Sign in to Drive":"Disconnected";
-  $("driveBadge").textContent=driveLabel;
-  $("driveBadge").className="badge "+(checking?"":gd.renewable&&!gd.refresh_due?"ok":gd.configured?"warn":"");
-  $("driveMiniStatus").textContent=checking||gd.refresh_due?driveLabel:gd.connected
-    ?"Google Drive · "+driveLabel+" · "+(gd.version_count||0)+" version(s) preserved"
-    :gd.configured?"Drive settings saved · Sign in from Projects & Drive":"Set up Google Drive in Projects & Drive";
-  $("drivePersistence").textContent=checking?"":gd.error||(
-    gd.renewable?(s.kaggle?"Sign-in saved for this Kaggle runtime. A new runtime clears temporary credentials.":"Sign-in saved in this workspace. Google tokens stay on the server."):
-    gd.connected?"Sign in once more to grant offline access.":"Drive access is limited to files created or opened by the app.");
-  $("driveMiniMeta").textContent=gd.error?gd.error:(gd.last_upload_at?"Last uploaded: "+new Date(gd.last_upload_at*1000).toLocaleString()+" · Append-only (zero deletes)":"Append-only v0001, v0002, … — old versions are never deleted.");
-  $("saveDriveCfg").disabled=checking||busy||driveOpening;
-  $("startDriveAuth").hidden=checking||!!gd.renewable;
-  $("startDriveAuth").disabled=checking||busy||driveOpening||!gd.configured||!!gd.renewable;
-  $("disconnectDrive").hidden=checking||!gd.connected;
-  $("disconnectDrive").disabled=busy;
-  if(!gd.connected&&gd.error&&$("driveAuthBox").hidden)$("driveMsg").textContent="";
-  if(gd.renewable&&!$("driveAuthBox").hidden){
-    $("driveAuthBox").hidden=true;$("driveAuthCode").value="";$("driveAuthUrlDisplay").textContent="";
-    $("driveMsg").textContent="Google Drive connected. Sign-in saved.";
+  const checking=!connected||!s.mega;
+  const megaLabel=checking?"Checking secrets…":mg.connected?"Connected"+(mg.email?" · "+mg.email:""):mg.configured?"Retry connect":"Secrets missing";
+  $("megaBadge").textContent=megaLabel;
+  $("megaBadge").className="badge "+(checking?"":mg.connected?"ok":mg.configured?"warn":"bad");
+
+  const usedPct=Number.isFinite(st.used_pct)?Math.max(0,Math.min(100,st.used_pct)):0;
+  const barCls="quotaBar"+(usedPct>=90?" bad":usedPct>=75?" warn":"");
+  const quotaText=mg.connected&&st.total_label?`${st.used_label} used / ${st.total_label} total · ${st.free_label} free (${usedPct.toFixed(1)}%)`:"";
+  $("megaQuotaTitle").textContent=mg.connected?(st.free_label?st.free_label+" free":"Connected"):megaLabel;
+  $("megaQuotaSub").textContent=mg.connected?(quotaText||"Storage quota fetched."):(mg.error||"Enable MEGA_EMAIL and MEGA_PASSWORD in Kaggle Secrets.");
+  $("megaQuotaBar").className=barCls;
+  $("megaQuotaBar").firstChild.style.width=(mg.connected?usedPct:0)+"%";
+  $("megaMiniBar").className=barCls;
+  $("megaMiniBar").firstChild.style.width=(mg.connected?usedPct:0)+"%";
+
+  $("megaMiniStatus").textContent=checking?megaLabel:mg.connected
+    ?"MEGA Connected · "+(st.free_label||"–")+" free of "+(st.total_label||"–")+" · keep last "+(mg.keep_versions||10)+" models"
+    :(mg.error||"Add MEGA_EMAIL & MEGA_PASSWORD to Kaggle Secrets");
+  $("megaMiniMeta").textContent=mg.last_upload_at
+    ?"Last uploaded: "+new Date(mg.last_upload_at*1000).toLocaleString()+" · "+(mg.last_upload_label||"")+" (permanent logs/specs/graphs · zero raw images)"
+    :"Rolling last "+(mg.keep_versions||10)+" .pt models (older auto-deleted). Logs, specs, calibration & graph PNGs stored permanently; raw datasets blocked.";
+  if($("megaKeepLabel"))$("megaKeepLabel").textContent=String(mg.keep_versions||10);
+  const folderPath="/"+(mg.folder_name||"ImageTrainingLab")+"/"+(active?"project-"+active.id+"/":"");
+  $("megaFolderDisplay").textContent="Remote Folder: "+folderPath+"  {models/ (last "+(mg.keep_versions||10)+") · logs/ · specs/ · graphs/ · calibration/ · final/}";
+
+  renderSecretChips("megaSecretChips",mg.secrets,["MEGA_EMAIL","MEGA_PASSWORD","MEGA","MEGA_FOLDER"]);
+  $("megaReconnectBtn").disabled=busy;
+  $("megaReconnectTop").disabled=busy;
+  $("megaScanBtn").disabled=busy||!mg.connected;
+  for(const b of [$("megaSyncBtn"),$("megaSyncTop"),$("megaRestoreBtn"),$("megaRestoreTop")]){
+    b.disabled=busy||!mg.connected||!active;
   }
-  for(const b of [$("driveSyncBtn"),$("driveSyncTop"),$("driveRestoreBtn"),$("driveRestoreTop")]){
-    b.disabled=busy||!gd.connected||!active;
-  }
-  if(connected&&!driveLoaded&&gd.client_id){
-    $("driveClientId").value=gd.client_id;
-    $("driveRedirect").value=gd.redirect_uri||"http://localhost";
-    $("driveFolder").value=gd.folder_name||"ImageTrainingLab";
-    $("driveAutoSync").checked=gd.auto_sync!==false;
-    driveLoaded=true;
-  }
+
+  // Kaggle 3h session guard card
+  $("kaggleApiBadge").textContent=kg.api_verified?"Kaggle API Verified":kg.api_configured?"API Key Detected":"No Kaggle API Key";
+  $("kaggleApiBadge").className="badge "+(kg.api_verified?"ok":kg.api_configured?"warn":"");
+  $("kgRemaining").textContent=sess.remaining_s!=null?fmtDur(sess.remaining_s):"Unlimited";
+  $("kgElapsed").textContent="Elapsed: "+fmtDur(sess.elapsed_s||0);
+  $("kgUser").textContent=kg.username||(kg.api_configured?"Configured":"–");
+  $("kgResumeMode").textContent=kg.auto_resume_enabled?"Auto-push: "+kg.kernel_slug:"Optional: set KAGGLE_KERNEL_SLUG";
+  $("kgBeaconEvent").textContent=kg.last_beacon?.event||"Pending";
+  $("kgNotifyState").textContent=kg.last_notify_status||(kg.notify_configured?"Push channel configured":"Console & MEGA logs");
+  renderSecretChips("kaggleSecretChips",kg.secrets,["MEGA_EMAIL","MEGA_PASSWORD","MEGA","KAGGLE_USERNAME","KAGGLE_KEY","KAGGLE_API_TOKEN","KAGGLE_KERNEL_SLUG","HF_TOKEN","NTFY_TOPIC","DISCORD_WEBHOOK_URL","TELEGRAM_BOT_TOKEN"]);
+  $("kgHandoffBtn").disabled=busy;
 
   const nextProjKey=JSON.stringify([active?.id,plist.map(p=>[p.id,p.version_count,p.latest_step,p.updated_at])]);
   if(nextProjKey!==projKey){
     projKey=nextProjKey;
     if(!plist.length){
-      $("projectList").replaceChildren(node("p","No projects yet. Create your first project above to lock a single persistent model.","resolutionHint"));
+      $("projectList").replaceChildren(node("p","No projects yet. Create a project above or click 'Scan MEGA Projects' to recover saved models.","resolutionHint"));
     }else{
       $("projectList").replaceChildren(...plist.map(p=>{
         const card=document.createElement("div");
         card.className="projCard"+(active?.id===p.id?" active":"");
         const left=document.createElement("div");
-        left.append(node("strong",p.name),node("small",sizeLabel(p.image_size)+" px · "+(p.loss_type||"l3_dual_space")+" · "+p.version_count+" version(s) · step "+fmt(p.latest_step)));
+        left.append(node("strong",p.name),node("small",sizeLabel(p.image_size)+" px · "+(p.loss_type||"sc_hfr_latent")+" · "+p.version_count+" version(s) · step "+fmt(p.latest_step)));
         const btn=node("button",active?.id===p.id?"Active":"Switch");
         btn.className="btn sm "+(active?.id===p.id?"ghost":"");
         btn.disabled=busy||active?.id===p.id;
@@ -754,12 +852,12 @@ function renderProjectsAndDrive(busy){
   }
 
   $("verCount").textContent=vers.length+" version"+(vers.length===1?"":"s")+" recorded";
-  const nextVerKey=JSON.stringify([active?.id,vers.map(v=>[v.version,v.step,v.drive_file_id,v.size_bytes,v.available])]);
+  const nextVerKey=JSON.stringify([active?.id,vers.map(v=>[v.version,v.step,v.mega_file_id,v.size_bytes,v.available])]);
   const versionLink=(v,style)=>{
-    if(!v.available)return node("span",v.drive_file_id?"Drive only":"No local copy","sub");
+    if(!v.available)return node("span",v.mega_file_id?"MEGA only":"No local copy","sub");
     const dl=node("a","Download .pt",style);
     dl.href="/api/projects/"+encodeURIComponent(active.id)+"/checkpoints/"+encodeURIComponent(v.filename)+"/download";
-    dl.download=v.drive_filename||v.filename;
+    dl.download=v.mega_filename||v.filename;
     return dl;
   };
   if(nextVerKey!==verKey){
@@ -772,19 +870,19 @@ function renderProjectsAndDrive(busy){
     }else{
       $("versionRows").replaceChildren(...vers.map(v=>{
         const tr=document.createElement("tr");
-        const met=Object.entries(v.metrics||{}).map(([k,val])=>k+"="+val).join(" · ")||"–";
-        const dBadge=node("span",v.drive_file_id?"Synced to Drive":v.available?"Local only":"Expired","badge "+(v.drive_file_id?"ok":"warn"));
+        const met=Object.entries(v.metrics||{}).filter(([,val])=>val!=null&&val!=="").map(([k,val])=>k+"="+val).join(" · ")||"–";
+        const dBadge=node("span",v.mega_file_id?"Synced to MEGA":v.available?"Local only":"Expired","badge "+(v.mega_file_id?"ok":"warn"));
         const dl=versionLink(v,"btn ghost sm");
         const tdS=document.createElement("td");tdS.append(dBadge);
         const tdD=document.createElement("td");tdD.append(dl);
-        tr.append(node("td",v.label),node("td",fmt(v.step)),node("td",v.drive_filename||v.filename),node("td",bytes(v.size_bytes)),node("td",met),tdS,tdD);
+        tr.append(node("td",v.label),node("td",fmt(v.step)),node("td",v.mega_filename||v.filename),node("td",bytes(v.size_bytes)),node("td",met),tdS,tdD);
         return tr;
       }));
       $("modelCkptRows").replaceChildren(...vers.map(v=>{
         const tr=document.createElement("tr");
         const dl=versionLink(v,"btn sm");
         const tdD=document.createElement("td");tdD.append(dl);
-        const tdB=document.createElement("td");tdB.append(node("span",v.drive_file_id?"Preserved in Drive":v.available?"Local only":"Expired","badge "+(v.drive_file_id?"ok":"warn")));
+        const tdB=document.createElement("td");tdB.append(node("span",v.mega_file_id?"Preserved in MEGA":v.available?"Local only":"Expired","badge "+(v.mega_file_id?"ok":"warn")));
         tr.append(node("td",v.label),node("td",fmt(v.step)),node("td",bytes(v.size_bytes)),node("td",(v.sha256||"").slice(0,12)||"–"),tdB,tdD);
         return tr;
       }));
@@ -802,7 +900,7 @@ function renderModels(busy){
     s.export_error?"Training finished. Export needs attention.":ready?"Your final model is ready to download.":
     complete?"Training finished. Export the final model to download it.":s.running?"Training in progress. Versioned checkpoints update automatically below.":
     files.length?"Exported models are ready to download below.":"Complete a training run or download a versioned checkpoint below.";
-  $("modelNote").textContent=s.kaggle?"Exported models live in Kaggle Output; versioned checkpoints also sync to Google Drive when connected.":"Download exported .safetensors or versioned .pt checkpoints directly.";
+  $("modelNote").textContent=s.kaggle?"Exported models live in Kaggle Output and upload to MEGA final/ with specs & calibration when connected.":"Download exported .safetensors or versioned .pt checkpoints directly.";
   $("modelAlert").textContent=s.export_error||($("models").classList.contains("on")?notice:"");
   $("exportAgain").hidden=!complete||!!ready;
   $("exportAgain").disabled=busy;
@@ -828,7 +926,7 @@ function renderModels(busy){
 }
 function render(){
   const p=s.prep,busy=!!s.job||s.busy||pending||generating||!connected,same=renderSelection(busy);
-  renderSize(busy);renderProjectsAndDrive(busy);renderModels(busy);
+  renderSize(busy);renderProjectsAndMega(busy);renderModels(busy);
   $("backupPanel").hidden=!connected||s.kaggle||s.backup?.backend==="none";
   const resized=selectedSize!=null&&selectedSize!==s.image_size&&!lockedSize();
   const ready=same&&!resized&&p.stage==="ready";
@@ -873,7 +971,7 @@ function render(){
   $("prog").style.width=(finished?100:Math.max(0,Math.min(100,100*(s.step-origin)/Math.max(1,s.total-origin))))+"%";
   $("loss").textContent=format(s.loss);
   const lossOption=Array.from($("lossPreset").options).find(o=>o.value===s.active_loss);
-  $("lossName").textContent=lossOption?.textContent||$("lossPreset").selectedOptions[0]?.textContent||"L3 Dual-Space";
+  $("lossName").textContent=lossOption?.textContent||$("lossPreset").selectedOptions[0]?.textContent||"SC-HFR Latent";
   $("val").textContent=format(s.val);
   $("clip").textContent=format(s.clip);
   $("kid").textContent=format(s.kid);
@@ -891,13 +989,53 @@ function render(){
   $("gpu").textContent=s.gpu?.length?s.gpu.join("% / ")+"%":"– / –";
   $("memory").textContent=s.memory?.join(" / ")||"–";
   $("speed").textContent=s.throughput!=null?s.throughput.toFixed(2):"–";
+  $("lrVal").textContent=Number.isFinite(s.lr)?s.lr.toExponential(2):"–";
+  $("gradNorm").textContent=Number.isFinite(s.grad_norm)?s.grad_norm.toFixed(3):"–";
+  $("realTop1").textContent=Number.isFinite(res.real_top1_pct)?res.real_top1_pct.toFixed(1)+"%":"–";
+  $("sharpPct").textContent=Number.isFinite(res.sharpness_pct)?res.sharpness_pct.toFixed(1)+"%":"–";
   $("cpuWait").textContent=(Number.isFinite(s.perf?.cpu_pct)?s.perf.cpu_pct+"%":"–")+" / "+(Number.isFinite(s.perf?.data_wait_pct)?s.perf.data_wait_pct.toFixed(1)+"%":"–");
-  $("state").textContent=s.resuming?"Recovering":s.job==="export"?"Exporting":s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
+  $("state").textContent=s.resuming?"Recovering":s.job==="export"?"Exporting":s.job==="eval"?"Testing":s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
     s.error?"Stopped":finished?"Finished":s.step?"Stopped":"Idle";
   $("state").classList.toggle("run",!!s.running);
   $("ckpt").textContent=s.checkpoint?s.checkpoint+(s.running?" · live EMA":""):"No checkpoint yet";
   testNav.disabled=!s.checkpoint||!connected||s.resuming||s.recovery_failed||s.job==="prepare";
-  $("gen").disabled=testNav.disabled||generating||s.job==="generate"||s.job==="export";
+  $("gen").disabled=testNav.disabled||generating||s.job==="generate"||s.job==="export"||s.job==="eval";
+  $("runEvalBtn").disabled=busy||!s.checkpoint||!s.data_run_id;
+  $("saveSettingsBtn").disabled=busy;
+  $("resetDefaultsBtn").disabled=busy;
+  $("evalStatusBadge").textContent=s.eval_running?"Running tests…":s.eval_error?"Test error":s.post_test_report?.tested_at?"Last tested: "+new Date(s.post_test_report.tested_at*1000).toLocaleTimeString():(s.checkpoint?"Ready to test":"Needs checkpoint");
+  $("evalStatusBadge").className="badge "+(s.eval_running?"blue":s.eval_error?"bad":s.post_test_report?.tested_at?"ok":"");
+  const nextEvalKey=JSON.stringify(s.post_test_report?.checks||[]);
+  if(nextEvalKey!==evalKey){
+    evalKey=nextEvalKey;
+    const checks=s.post_test_report?.checks||[];
+    if(!checks.length){
+      const tr=document.createElement("tr"),td=node("td","Run post-training tests or complete a training run to populate verification checks and permanent PNG graphs.");td.colSpan=3;td.style.color="var(--dim)";tr.append(td);
+      $("postTestRows").replaceChildren(tr);
+    }else{
+      $("postTestRows").replaceChildren(...checks.map(ch=>{
+        const tr=document.createElement("tr");
+        const stB=node("span",ch.status,"badge "+(ch.status==="PASS"?"ok":ch.status==="FAIL"?"bad":"warn"));
+        const tdS=document.createElement("td");tdS.append(stB);
+        tr.append(node("td",ch.name),tdS,node("td",ch.detail||"–"));
+        return tr;
+      }));
+    }
+  }
+  const graphs=s.graphs||[];
+  const nextGraphKey=JSON.stringify(graphs.map(g=>[g.name,g.updated_at]));
+  if(nextGraphKey!==graphKey){
+    graphKey=nextGraphKey;
+    if(!graphs.length)$("graphGallery").replaceChildren();
+    else $("graphGallery").replaceChildren(...graphs.map(g=>{
+      const fig=document.createElement("figure"),img=new Image();
+      img.loading="lazy";img.src=g.url+"?v="+Math.round(g.updated_at||0);img.alt=g.name;
+      const cap=document.createElement("figcaption");cap.style.marginTop="6px";cap.style.fontSize="12px";
+      const a=node("a",g.name,"");a.href=g.url;a.target="_blank";a.rel="noopener noreferrer";
+      cap.append(a,document.createTextNode(" · "+bytes(g.size_bytes)));
+      fig.append(img,cap);return fig;
+    }));
+  }
   $("cfg").disabled=+$("agWeight").value>0;
   $("error").textContent=notice||sourceError||(same&&p.error)||s.error||(!connected?"Connecting to backend…":"");
   const m=same&&!resized&&p.counts;
@@ -919,7 +1057,9 @@ function render(){
   }
   $("review").hidden=!ready;
   if(chartsDirty&&$("train").classList.contains("on")){
-    draw("c1",losses,"#0b72e7");draw("c2",clips,"#0a4ea8");chartsDirty=false;
+    draw("c1",losses,"#0b72e7");draw("c2",clips,"#0a4ea8");
+    draw("c3",valLosses,"#0f6c4f");draw("c4",speeds,"#b46e00");
+    chartsDirty=false;
   }
 }
 function pairSample(src,caption){
@@ -978,7 +1118,7 @@ async function poll(){
       $("out").width=$("out").height=d.image_size||256;
       $("samples").replaceChildren(node("p","Samples appear at each checkpoint."));
       $("preview").replaceChildren();sampleRun=key;reviewKey="";
-      losses=[];clips=[];chartsDirty=true;
+      losses=[];clips=[];valLosses=[];speeds=[];chartsDirty=true;
     }
     if((!connected&&initial)||d.project?.id!==s.project?.id){
       if(d.default_loss_type)$("lossPreset").value=d.default_loss_type;
@@ -1006,13 +1146,17 @@ async function poll(){
     s=d;connected=true;failures=0;
     log(d.logs||[]);
     if(d.samples)$("samples").replaceChildren(...d.samples.map((src,i)=>pairSample(src,d.prompts?.[i]||"EMA sample")));
+    if(d.settings&&(!settingsLoaded||d.project?.id!==s.project?.id)){
+      fillSettingsForm(d.settings);settingsLoaded=true;
+    }
     if(d.history){
       losses=d.history.map(x=>x.loss).filter(Number.isFinite);
       clips=d.history.filter(x=>x.score_step===x.step).map(x=>x.clip).filter(Number.isFinite);
+      valLosses=d.history.map(x=>x.val).filter(Number.isFinite);
+      speeds=d.history.map(x=>x.images_per_sec).filter(Number.isFinite);
       chartsDirty=true;
     }
     if(!d.resuming&&!d.recovery_failed){
-      void refreshDriveIfDue(d.gdrive);
       if(initial||sourceError||datasets.some(r=>r.state==="scanning"))void refreshCatalog();
       if(d.plan&&d.prep.stage==="ready"&&reviewKey!==key&&!previewBusy&&$("data").classList.contains("on"))void refreshPreview(key);
     }
@@ -1048,10 +1192,11 @@ $("selectionMode").onchange=()=>{$("amount").value=$("selectionMode").value==="p
 $("amount").oninput=changed;
 for(const el of document.querySelectorAll("[data-percent]"))el.onclick=()=>{$("selectionMode").value=el.dataset.percent==="100"?"all":"percent";$("amount").value=el.dataset.percent;changed()};
 $("refresh").onclick=()=>action("datasets/refresh");
-$("confirm").onclick=()=>{const {mode,value,versions}=selection();return action("datasets/confirm",{datasets:[...selected],mode,value,versions})};
+$("confirm").onclick=()=>{const {mode,value,versions}=selection();return action("datasets/confirm",{datasets:[...selected],mode,value,versions,random_seed:$("randomEachTime").checked})};
+$("rerollRandom").onclick=()=>{const {mode,value,versions}=selection();if(mode==="all")return;return action("datasets/confirm",{datasets:[...selected],mode,value,versions,random_seed:true})};
 $("goTrain").onclick=()=>show("train");
 $("openModels").onclick=()=>show("models");
-$("bannerDriveBtn").onclick=$("sideProj").onclick=()=>show("projects");
+$("bannerMegaBtn").onclick=$("sideProj").onclick=()=>show("projects");
 $("exportAgain").onclick=()=>action("models/export");
 function startJob(train){
   if(!s.plan||!selection().same)return;
@@ -1097,7 +1242,7 @@ $("add").onclick=async()=>{
 };
 $("newds").onkeydown=e=>{if(e.key==="Enter")$("add").click()};
 
-// Projects & Google Drive handlers
+// Projects, MEGA Cloud Storage & Kaggle Guard handlers
 $("createProj").onclick=async()=>{
   const name=$("projName").value.trim();
   if(!name){$("projMsg").textContent="Enter a project name.";return}
@@ -1105,58 +1250,144 @@ $("createProj").onclick=async()=>{
   if(res){$("projName").value="";$("projMsg").textContent="Created & activated project '"+res.name+"' (fixed "+sizeLabel(res.image_size)+" px)."}
   else $("projMsg").textContent=notice;
 };
-$("saveDriveCfg").onclick=async()=>{
-  const client_id=$("driveClientId").value.trim();
-  if(!client_id){$("driveMsg").textContent="Enter your Google OAuth Client ID.";return}
-  const res=await action("gdrive/config",{
-    client_id,client_secret:$("driveClientSecret").value.trim()||null,
-    redirect_uri:$("driveRedirect").value.trim()||"http://localhost",
-    folder_name:$("driveFolder").value.trim()||"ImageTrainingLab",
-    auto_sync:$("driveAutoSync").checked
-  });
-  $("driveClientSecret").value="";
-  if(res){
-    $("driveAuthBox").hidden=true;$("driveAuthUrlDisplay").textContent="";$("driveAuthCode").value="";
+async function triggerMegaReconnect(){
+  $("megaMsg").textContent="Scanning Kaggle Secrets and connecting to MEGA…";
+  const res=await action("mega/connect",{});
+  if(res?.connected){
+    const free=res.storage?.free_label||"";
+    const total=res.storage?.total_label||"";
+    $("megaMsg").textContent="MEGA connected!"+(total?" Storage: "+free+" free of "+total+".":"");
+  }else{
+    $("megaMsg").textContent=res?.error||notice||"MEGA credentials not found in Kaggle Secrets.";
   }
-  $("driveMsg").textContent=res?(res.renewable?"Settings saved. Google Drive stays connected.":"Settings saved. Open Google Sign-In to connect."):notice;
-};
-$("startDriveAuth").onclick=async()=>{
-  if(driveOpening||s.gdrive?.renewable)return;
-  driveOpening=true;render();
-  const res=await api("/api/gdrive/auth-url",{}).catch(e=>{notice=e.message;return null});
-  driveOpening=false;render();
-  if(!res){$("driveMsg").textContent=notice;return}
-  if(res.connected){$("driveMsg").textContent="Google Drive is already connected.";void poll();return}
-  $("driveAuthUrlDisplay").textContent=res.url;
-  $("driveAuthBox").hidden=false;
-  $("driveMsg").textContent="Opened Google Sign-In. Paste the redirected URL or code below after approving.";
-  window.open(res.url,"_blank","noopener,noreferrer");
-};
-$("completeDriveAuth").onclick=async()=>{
-  const parsed=parseCode($("driveAuthCode").value);
-  if(!parsed.code){$("driveMsg").textContent="Paste a valid authorization code or redirect URL.";return}
-  const res=await action("gdrive/exchange",{code:parsed.code,state:parsed.state});
-  if(res?.connected){$("driveAuthCode").value="";$("driveAuthBox").hidden=true;$("driveAuthUrlDisplay").textContent="";$("driveMsg").textContent="Connected to Google Drive ("+(res.email||"verified")+"). Sign-in saved."}
-  else $("driveMsg").textContent=notice;
-};
-$("disconnectDrive").onclick=async()=>{
-  const res=await action("gdrive/disconnect",{});
-  if(!res){$("driveMsg").textContent=notice;return}
-  $("driveAuthBox").hidden=true;$("driveAuthCode").value="";$("driveAuthUrlDisplay").textContent="";
-  $("driveMsg").textContent="Google Drive disconnected. Saved Drive versions remain available.";
-};
+}
+async function triggerMegaScan(){
+  $("megaMsg").textContent="Scanning MEGA folder for saved models & specs…";
+  const res=await action("mega/scan",{});
+  $("megaMsg").textContent=res?"Found & synced "+res.count+" project(s) from MEGA.":notice;
+}
 async function triggerSync(){
-  $("driveMsg").textContent="Uploading latest version to Google Drive…";
-  const res=await action("gdrive/sync",{});
-  $("driveMsg").textContent=res?"Uploaded "+res.label+" (step "+fmt(res.step)+") to Google Drive.":notice;
+  $("megaMsg").textContent="Uploading latest checkpoint + specs + calibration to MEGA…";
+  const res=await action("mega/sync",{});
+  $("megaMsg").textContent=res?"Uploaded "+res.label+" (step "+fmt(res.step)+") + specs + calibration to MEGA.":notice;
 }
 async function triggerRestore(){
-  $("driveMsg").textContent="Finding highest valid version on Google Drive…";
-  const res=await action("gdrive/restore",{});
-  $("driveMsg").textContent=res?.restored?"Restored "+res.restored.name+" (step "+fmt(res.restored.step)+").":(res?"No Drive versions found yet.":notice);
+  $("megaMsg").textContent="Scanning MEGA for highest valid model + calibration…";
+  const res=await action("mega/restore",{});
+  $("megaMsg").textContent=res?.restored?"Restored "+res.restored.name+" (step "+fmt(res.restored.step)+(res.restored.calibration_restored?", calibrated":"")+").":(res?"No MEGA versions found yet.":notice);
 }
-$("driveSyncBtn").onclick=$("driveSyncTop").onclick=triggerSync;
-$("driveRestoreBtn").onclick=$("driveRestoreTop").onclick=triggerRestore;
+$("megaReconnectBtn").onclick=$("megaReconnectTop").onclick=triggerMegaReconnect;
+$("megaScanBtn").onclick=triggerMegaScan;
+$("megaSyncBtn").onclick=$("megaSyncTop").onclick=triggerSync;
+$("megaRestoreBtn").onclick=$("megaRestoreTop").onclick=triggerRestore;
+function fillSettingsForm(st){
+  if(!st)return;
+  const tr=st.train||{},sa=st.sample||{},sc=st.score||{},sto=st.storage||{};
+  if(tr.lr!=null)$("optLr").value=String(tr.lr);
+  if(tr.final_lr!=null)$("optFinalLr").value=String(tr.final_lr);
+  if(tr.warmup_steps!=null)$("optWarmup").value=String(tr.warmup_steps);
+  if(tr.weight_decay!=null)$("optWd").value=String(tr.weight_decay);
+  $("optGradClip").value=tr.grad_clip!=null?String(tr.grad_clip):"0";
+  if(tr.optimizer)$("optOptimizer").value=tr.optimizer;
+  $("optBatch").value=tr.batch_per_gpu!=null?String(tr.batch_per_gpu):"auto";
+  if(tr.grad_accum!=null)$("optAccum").value=String(tr.grad_accum);
+  $("optCycles").value=tr.cycles!=null?String(tr.cycles):"";
+  if(tr.eval_every_cycles!=null)$("optEvalCycles").value=String(tr.eval_every_cycles);
+  if(tr.time_shift!=null)$("optTimeShift").value=String(tr.time_shift);
+  if(tr.min_snr_gamma!=null)$("optMinSnr").value=String(tr.min_snr_gamma);
+  if(tr.direction_loss_weight!=null)$("optDirWeight").value=String(tr.direction_loss_weight);
+  if(tr.repa_weight!=null)$("optRepaWeight").value=String(tr.repa_weight);
+  if(tr.caption_dropout!=null)$("optCapDrop").value=String(tr.caption_dropout);
+  if(tr.short_caption_ratio!=null)$("optShortRatio").value=String(tr.short_caption_ratio);
+  if(tr.medium_caption_ratio!=null)$("optMedRatio").value=String(tr.medium_caption_ratio);
+  if(tr.ema_decay!=null)$("optEmaDecay").value=String(tr.ema_decay);
+  if(tr.checkpoint_minutes!=null)$("optCkptMin").value=String(tr.checkpoint_minutes);
+  $("optDualEma").checked=!!tr.dual_ema;
+  $("optShowResults").checked=tr.show_results_after_training!==false;
+  if(sto.mega_keep_versions!=null)$("optMegaKeep").value=String(sto.mega_keep_versions);
+  if(sc.val_images!=null)$("optValImgs").value=String(sc.val_images);
+  if(sc.prompt_accuracy_images!=null)$("optPromptImgs").value=String(sc.prompt_accuracy_images);
+  if(sc.kid_images!=null)$("optKidImgs").value=String(sc.kid_images);
+  if(sa.steps!=null)$("optSampleSteps").value=String(sa.steps);
+  if(sa.guidance!=null)$("optSampleCfg").value=String(sa.guidance);
+}
+function readSettingsForm(){
+  const rawBatch=$("optBatch").value.trim().toLowerCase();
+  const rawCyc=$("optCycles").value.trim().toLowerCase();
+  return {
+    train:{
+      loss_type:$("lossPreset").value,
+      lr_schedule:$("lrSched").value,
+      ema_update_every:Number($("emaK").value),
+      lr:Number($("optLr").value),
+      final_lr:Number($("optFinalLr").value),
+      warmup_steps:Number($("optWarmup").value),
+      weight_decay:Number($("optWd").value),
+      grad_clip:Number($("optGradClip").value),
+      optimizer:$("optOptimizer").value,
+      batch_per_gpu:(rawBatch===""||rawBatch==="auto")?"auto":Number(rawBatch),
+      grad_accum:Number($("optAccum").value),
+      cycles:rawCyc===""?null:(rawCyc==="max"?"max":Number(rawCyc)),
+      eval_every_cycles:Number($("optEvalCycles").value),
+      time_shift:Number($("optTimeShift").value),
+      min_snr_gamma:Number($("optMinSnr").value),
+      direction_loss_weight:Number($("optDirWeight").value),
+      repa_weight:Number($("optRepaWeight").value),
+      caption_dropout:Number($("optCapDrop").value),
+      short_caption_ratio:Number($("optShortRatio").value),
+      medium_caption_ratio:Number($("optMedRatio").value),
+      ema_decay:Number($("optEmaDecay").value),
+      checkpoint_minutes:Number($("optCkptMin").value),
+      dual_ema:$("optDualEma").checked,
+      show_results_after_training:$("optShowResults").checked,
+    },
+    score:{
+      val_images:Number($("optValImgs").value),
+      prompt_accuracy_images:Number($("optPromptImgs").value),
+      kid_images:Number($("optKidImgs").value),
+    },
+    sample:{
+      steps:Number($("optSampleSteps").value),
+      guidance:Number($("optSampleCfg").value),
+    },
+    storage:{
+      mega_keep_versions:Number($("optMegaKeep").value),
+    },
+  };
+}
+$("saveSettingsBtn").onclick=async()=>{
+  $("settingsMsg").textContent="Saving hyperparameters…";
+  const res=await action("settings",readSettingsForm());
+  if(res){fillSettingsForm(res);$("settingsMsg").textContent="Saved! lr="+res.train.lr+", schedule="+res.train.lr_schedule+", MEGA keep last "+res.storage.mega_keep_versions+" models."}
+  else $("settingsMsg").textContent=notice;
+};
+$("resetDefaultsBtn").onclick=async()=>{
+  $("settingsMsg").textContent="Resetting to large-dataset defaults…";
+  const res=await action("settings",{reset_defaults:true});
+  if(res){
+    fillSettingsForm(res);
+    if(res.train.loss_type)$("lossPreset").value=res.train.loss_type;
+    if(res.train.lr_schedule)$("lrSched").value=res.train.lr_schedule;
+    if(res.train.ema_update_every)$("emaK").value=String(res.train.ema_update_every);
+    $("settingsMsg").textContent="Reset to Large-Dataset Defaults (SC-HFR Latent, WSD, lr=1e-4, keep last 10 models).";
+  }else $("settingsMsg").textContent=notice;
+};
+$("runEvalBtn").onclick=async()=>{
+  $("evalMsg").textContent="Starting post-training tests & graph generation…";
+  const res=await action("eval/run",{
+    sample_steps:Number($("optSampleSteps").value)||undefined,
+    guidance:Number($("optSampleCfg").value),
+    val_images:Number($("optValImgs").value)||undefined,
+    prompt_images:Number($("optPromptImgs").value)||undefined,
+    kid_images:Number($("optKidImgs").value),
+  });
+  $("evalMsg").textContent=res?"Post-training evaluation running (updates checks, graphs & MEGA archive automatically).":notice;
+};
+$("kgHandoffBtn").onclick=async()=>{
+  $("kaggleMsg").textContent="Sending precision status beacon…";
+  const res=await action("kaggle/handoff",{});
+  $("kaggleMsg").textContent=res?"Beacon sent ("+res.event+")"+(res.notified_channels?.length?" via "+res.notified_channels.join(", "):" to console & MEGA")+".":notice;
+};
 
 // Test Model display (native pixel size default + fit/upscale toggle)
 function updateCanvasDisplay(){
