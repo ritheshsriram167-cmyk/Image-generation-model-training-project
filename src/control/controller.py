@@ -116,6 +116,8 @@ class Controller:
             self.monitor.max_seconds = max(.001,self.budget["stop"]-self.monitor.started_at)
             self.monitor.margin_seconds = 0
         self._lock = threading.RLock()
+        self._log_lock = threading.RLock()
+        self._bootstrap_thread: threading.Thread | None = None
         self._lease = FileLock(str(self.scratch/"controller.lock"),thread_local=False)
         self._owner = secrets.token_hex(12)
         self._closing = False
@@ -329,51 +331,52 @@ class Controller:
     def expired(self):
         return self.budget["stop"] is not None and time.monotonic() >= self.budget["stop"]
 
-    def start_background_services(self) -> None:
-        self._claim()
-        if self._watchdog_thread is not None:
-            return
-        explicit = self.c.get("requested_sources")
-        initial = self.state.get()
-        if explicit and initial.get("datasets") and sorted(set(explicit)) != sorted(set(initial["datasets"])):
-            if initial["stage"] in ("listing","processing","verifying","training") or self.plan:
-                raise RuntimeError("Explicit dataset conflicts with interrupted or confirmed selection")
-        elif not self.expired():
-            try:
-                self._try_startup_restore()
-            finally:
-                self._inventory_status = None
-        # Auto-scan Kaggle secrets, connect MEGA, verify Kaggle API, discover remote projects & resume latest model.
-        if not self.c.get("offline_benchmark"):
-            try:
-                mg_st = self.mega.auto_connect()
-                if mg_st.get("connected"):
-                    st_info = mg_st.get("storage") or {}
-                    self.log(
-                        f"MEGA connected ({mg_st.get('email') or 'account'}) · "
-                        f"Storage: {st_info.get('used_label', '–')} / {st_info.get('total_label', '–')} "
-                        f"({st_info.get('free_label', '–')} free)."
-                    )
-                    try:
-                        found = self.scan_and_import_mega_projects()
-                        if found:
-                            self.log(f"MEGA scanned {len(found)} saved project(s) from /{mg_st['folder_name']}.")
-                    except Exception as exc:
-                        self.log(f"MEGA project scan skipped: {scrub(str(exc))}")
-                elif mg_st.get("error"):
-                    self.log(f"MEGA auto-connect pending: {scrub(str(mg_st['error']))}")
-            except Exception as exc:
-                self.log(f"MEGA auto-connect skipped: {scrub(str(exc))}")
-            try:
-                kg_st = self.kaggle_guard.scan_and_verify_api()
-                if kg_st.get("api_verified"):
-                    self.log(f"Kaggle API verified for user '{kg_st.get('username') or 'authenticated'}'.")
-            except Exception as exc:
-                self.log(f"Kaggle secret check skipped: {scrub(str(exc))}")
+    def start_network_bootstrap(self) -> None:
+        """Non-blocking background connect for MEGA, remote project scan, Kaggle API verify & auto-recovery."""
+        with self._lock:
+            self._claim()
+            if self._watchdog_thread is None:
+                self._watchdog_thread = threading.Thread(target=self._watchdog, daemon=True)
+                self._watchdog_thread.start()
+            if self._bootstrap_thread is not None and self._bootstrap_thread.is_alive():
+                return
+            self._bootstrap_thread = threading.Thread(target=self._network_bootstrap_worker, daemon=True, name="net-bootstrap")
+            self._bootstrap_thread.start()
 
-        # Auto-recover highest valid model version + calibration JSON from MEGA when missing or newer remotely.
+    def _network_bootstrap_worker(self) -> None:
+        if self._closing or self.c.get("offline_benchmark"):
+            return
+        try:
+            mg_st = self.mega.auto_connect()
+            if mg_st.get("connected"):
+                st_info = mg_st.get("storage") or {}
+                self.log(
+                    f"MEGA connected ({mg_st.get('email') or 'account'}) · "
+                    f"Storage: {st_info.get('used_label', '–')} / {st_info.get('total_label', '–')} "
+                    f"({st_info.get('free_label', '–')} free)."
+                )
+                try:
+                    found = self.scan_and_import_mega_projects()
+                    if found:
+                        self.log(f"MEGA scanned {len(found)} saved project(s) from /{mg_st['folder_name']}.")
+                except Exception as exc:
+                    self.log(f"MEGA project scan skipped: {scrub(str(exc))}")
+            elif mg_st.get("error"):
+                self.log(f"MEGA auto-connect pending: {scrub(str(mg_st['error']))}")
+        except Exception as exc:
+            self.log(f"MEGA auto-connect skipped: {scrub(str(exc))}")
+        if self._closing:
+            return
+        try:
+            kg_st = self.kaggle_guard.scan_and_verify_api()
+            if kg_st.get("api_verified"):
+                self.log(f"Kaggle API verified for user '{kg_st.get('username') or 'authenticated'}'.")
+        except Exception as exc:
+            self.log(f"Kaggle secret check skipped: {scrub(str(exc))}")
+        if self._closing:
+            return
         active_proj = self.projects.get_active()
-        if active_proj and not self.expired() and self.mega.is_connected():
+        if active_proj and not self.expired() and not self.is_busy() and self.mega.is_connected():
             proj_ckpts = self.projects.model_dir(active_proj["id"]) / "checkpoints"
             local_ckpts = list_checkpoints(self.projects.model_dir(active_proj["id"]))
             local_step = 0
@@ -395,7 +398,7 @@ class Controller:
                         )
                 except Exception:
                     pass
-            if should_restore:
+            if should_restore and not self._closing and not self.is_busy():
                 try:
                     restored = self.restore_project_mega(active_proj["id"])
                     if restored:
@@ -406,19 +409,36 @@ class Controller:
                         )
                 except Exception as exc:
                     self.log(f"MEGA auto-recovery skipped: {scrub(str(exc))}")
-
-        if not self.c.get("offline_benchmark") and (self._kaggle or self.mega.is_connected()):
+        if not self._closing and (self._kaggle or self.mega.is_connected()):
             try:
                 self._emit_kaggle_beacon("startup", notify_remote=False)
             except Exception:
                 pass
+
+    def start_background_services(self) -> None:
+        self._claim()
+        if self._watchdog_thread is not None:
+            return
+        explicit = self.c.get("requested_sources")
+        initial = self.state.get()
+        if explicit and initial.get("datasets") and sorted(set(explicit)) != sorted(set(initial["datasets"])):
+            if initial["stage"] in ("listing","processing","verifying","training") or self.plan:
+                raise RuntimeError("Explicit dataset conflicts with interrupted or confirmed selection")
+        elif not self.expired():
+            try:
+                self._try_startup_restore()
+            finally:
+                self._inventory_status = None
+        # Auto-scan Kaggle secrets, connect MEGA, verify Kaggle API, discover remote projects & resume latest model.
+        self._network_bootstrap_worker()
         for field,kind in (("data_run_id","data"),("train_run_id","model")):
             key = self.state.get().get(field)
             if not self._kaggle and key and any((self.scratch/".backup_spool"/key).glob("job-*.json")):
                 self._ensure_backup(key,kind=kind)
-        if self._watchdog_thread is None:
-            self._watchdog_thread = threading.Thread(target=self._watchdog, daemon=True)
-            self._watchdog_thread.start()
+        with self._lock:
+            if self._watchdog_thread is None:
+                self._watchdog_thread = threading.Thread(target=self._watchdog, daemon=True)
+                self._watchdog_thread.start()
         st = self.state.get()
         explicit = self.c.get("requested_sources")
         if explicit and st.get("datasets") and sorted(set(explicit)) != sorted(set(st["datasets"])):
@@ -587,6 +607,8 @@ class Controller:
             raise RuntimeError("Shutdown incomplete. The active operation still owns the scratch directory.")
         if self._watchdog_thread:
             self._watchdog_thread.join(timeout=5)
+        if self._bootstrap_thread and self._bootstrap_thread.is_alive():
+            self._bootstrap_thread.join(timeout=10)
         for bk in self._backup_managers.values():
             bk.close(wait=True)
             if bk._future is not None and not bk._future.done():
@@ -700,7 +722,7 @@ class Controller:
 
     def log(self, msg: str) -> None:
         line = f"{time.strftime('%H:%M:%S')}  {msg}\n"
-        with self._lock:
+        with self._log_lock:
             self.log_file.parent.mkdir(parents=True, exist_ok=True)
             with self.log_file.open("a", encoding="utf8") as f:
                 f.write(line)
@@ -709,7 +731,7 @@ class Controller:
     def read_logs(self, session_id: str) -> list[str]:
         if not self.log_file.is_file():
             return []
-        with self._lock, self.log_file.open("rb") as fh:
+        with self._log_lock, self.log_file.open("rb") as fh:
             stat = os.fstat(fh.fileno())
             seen = self._log_sessions.get(session_id)
             initial = not seen or seen[0] != stat.st_ino or seen[1] > stat.st_size

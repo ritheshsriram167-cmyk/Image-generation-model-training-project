@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 from typing import Any
 
 # Ordered candidate names per logical secret (first match wins).
@@ -78,29 +80,66 @@ def scrub_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
     return " ".join(out.split())[:260]
 
 
+_KAGGLE_CLIENT_LOCK = threading.Lock()
+_KAGGLE_CLIENT_UNSET = object()
+_KAGGLE_CLIENT_CACHE: Any = _KAGGLE_CLIENT_UNSET
+_KAGGLE_SECRET_CACHE: dict[str, tuple[float, str]] = {}
+_KAGGLE_SECRET_TTL_S = 3600.0  # Kaggle secrets are fixed per kernel run; refresh explicitly on Reconnect.
+
+
+def reset_secret_cache() -> None:
+    """Clear cached Kaggle Secrets client and secret lookup TTL cache."""
+    global _KAGGLE_CLIENT_CACHE
+    with _KAGGLE_CLIENT_LOCK:
+        _KAGGLE_CLIENT_CACHE = _KAGGLE_CLIENT_UNSET
+        _KAGGLE_SECRET_CACHE.clear()
+
+
 def _get_kaggle_client():
-    try:
-        from kaggle_secrets import UserSecretsClient
-        return UserSecretsClient()
-    except Exception:
-        return None
+    global _KAGGLE_CLIENT_CACHE
+    with _KAGGLE_CLIENT_LOCK:
+        if _KAGGLE_CLIENT_CACHE is _KAGGLE_CLIENT_UNSET:
+            try:
+                from kaggle_secrets import UserSecretsClient
+                _KAGGLE_CLIENT_CACHE = UserSecretsClient()
+            except Exception:
+                _KAGGLE_CLIENT_CACHE = None
+        return _KAGGLE_CLIENT_CACHE
 
 
-def _lookup_secret(candidates: tuple[str, ...], client=None) -> tuple[str, str, str]:
-    """Return (value, source, matched_name) where source is 'env', 'kaggle_secret', or ''."""
+def _lookup_secret(candidates: tuple[str, ...], client=None, *, force_refresh: bool = False, use_cache: bool = True) -> tuple[str, str, str]:
+    """Return (value, source, matched_name) where source is 'env', 'kaggle_secret', or ''.
+
+    Environment lookups are always live; Kaggle UserSecretsClient RPCs are TTL-cached so
+    frequent `/api/status` polls never stall on network metadata calls.
+    """
     for name in candidates:
         val = os.getenv(name)
         if isinstance(val, str) and val.strip():
             return val.strip(), "env", name
     if client is None:
         return "", "", ""
+    now = time.monotonic()
     for name in candidates:
+        if use_cache and not force_refresh:
+            with _KAGGLE_CLIENT_LOCK:
+                cached = _KAGGLE_SECRET_CACHE.get(name)
+                if cached is not None and (now - cached[0]) < _KAGGLE_SECRET_TTL_S:
+                    if cached[1]:
+                        return cached[1], "kaggle_secret", name
+                    continue
+        val_clean = ""
         try:
-            val = client.get_secret(name)
+            raw_val = client.get_secret(name)
+            if isinstance(raw_val, str) and raw_val.strip():
+                val_clean = raw_val.strip()
         except Exception:
-            continue
-        if isinstance(val, str) and val.strip():
-            return val.strip(), "kaggle_secret", name
+            val_clean = ""
+        if use_cache:
+            with _KAGGLE_CLIENT_LOCK:
+                _KAGGLE_SECRET_CACHE[name] = (now, val_clean)
+        if val_clean:
+            return val_clean, "kaggle_secret", name
     return "", "", ""
 
 
@@ -139,13 +178,15 @@ def _parse_combined_mega(raw: str) -> dict[str, str]:
     return {}
 
 
-def scan_mega_secrets(*, client=None, _use_kaggle: bool = True) -> dict[str, Any]:
+def scan_mega_secrets(*, client=None, _use_kaggle: bool = True, force_refresh: bool = False) -> dict[str, Any]:
     """Resolve MEGA credentials & metadata from env / Kaggle Secrets without exposing values in reports."""
-    kc = client if client is not None else (_get_kaggle_client() if _use_kaggle else None)
-    email, email_src, email_name = _lookup_secret(MEGA_EMAIL_NAMES, kc)
-    password, pw_src, pw_name = _lookup_secret(MEGA_PASSWORD_NAMES, kc)
-    combined_raw, comb_src, comb_name = _lookup_secret(MEGA_COMBINED_NAMES, kc)
-    folder, folder_src, folder_name = _lookup_secret(MEGA_FOLDER_NAMES, kc)
+    explicit = client is not None
+    kc = client if explicit else (_get_kaggle_client() if _use_kaggle else None)
+    use_cache = not explicit
+    email, email_src, email_name = _lookup_secret(MEGA_EMAIL_NAMES, kc, force_refresh=force_refresh, use_cache=use_cache)
+    password, pw_src, pw_name = _lookup_secret(MEGA_PASSWORD_NAMES, kc, force_refresh=force_refresh, use_cache=use_cache)
+    combined_raw, comb_src, comb_name = _lookup_secret(MEGA_COMBINED_NAMES, kc, force_refresh=force_refresh, use_cache=use_cache)
+    folder, folder_src, folder_name = _lookup_secret(MEGA_FOLDER_NAMES, kc, force_refresh=force_refresh, use_cache=use_cache)
 
     parsed = _parse_combined_mega(combined_raw)
     if not email and parsed.get("email"):
@@ -173,19 +214,21 @@ def scan_mega_secrets(*, client=None, _use_kaggle: bool = True) -> dict[str, Any
     }
 
 
-def scan_kaggle_secrets(*, client=None, _use_kaggle: bool = True) -> dict[str, Any]:
+def scan_kaggle_secrets(*, client=None, _use_kaggle: bool = True, force_refresh: bool = False) -> dict[str, Any]:
     """Scan Kaggle API secrets and optional continuation/notification secrets."""
-    kc = client if client is not None else (_get_kaggle_client() if _use_kaggle else None)
-    token, tok_src, tok_name = _lookup_secret(KAGGLE_TOKEN_NAMES, kc)
-    user, usr_src, usr_name = _lookup_secret(KAGGLE_USER_NAMES, kc)
-    key, key_src, key_name = _lookup_secret(KAGGLE_KEY_NAMES, kc)
-    slug, slug_src, slug_name = _lookup_secret(KAGGLE_SLUG_NAMES, kc)
-    hf_tok, hf_src, hf_name = _lookup_secret(("HF_TOKEN",), kc)
+    explicit = client is not None
+    kc = client if explicit else (_get_kaggle_client() if _use_kaggle else None)
+    use_cache = not explicit
+    token, tok_src, tok_name = _lookup_secret(KAGGLE_TOKEN_NAMES, kc, force_refresh=force_refresh, use_cache=use_cache)
+    user, usr_src, usr_name = _lookup_secret(KAGGLE_USER_NAMES, kc, force_refresh=force_refresh, use_cache=use_cache)
+    key, key_src, key_name = _lookup_secret(KAGGLE_KEY_NAMES, kc, force_refresh=force_refresh, use_cache=use_cache)
+    slug, slug_src, slug_name = _lookup_secret(KAGGLE_SLUG_NAMES, kc, force_refresh=force_refresh, use_cache=use_cache)
+    hf_tok, hf_src, hf_name = _lookup_secret(("HF_TOKEN",), kc, force_refresh=force_refresh, use_cache=use_cache)
 
     notify_found: dict[str, dict[str, Any]] = {}
     notify_values: dict[str, str] = {}
     for canonical, candidates in NOTIFY_SECRET_GROUPS.items():
-        val, src, matched = _lookup_secret(candidates, kc)
+        val, src, matched = _lookup_secret(candidates, kc, force_refresh=force_refresh, use_cache=use_cache)
         notify_found[canonical] = {"found": bool(val), "source": src, "matched_name": matched}
         if val:
             notify_values[canonical] = val
@@ -212,8 +255,8 @@ def scan_kaggle_secrets(*, client=None, _use_kaggle: bool = True) -> dict[str, A
 def load_secrets_into_env(*, client=None, _use_kaggle: bool = True) -> dict[str, Any]:
     """Hydrate standard environment variables from Kaggle Secrets once at runtime setup."""
     kc = client if client is not None else (_get_kaggle_client() if _use_kaggle else None)
-    mega = scan_mega_secrets(client=kc, _use_kaggle=False)
-    kaggle = scan_kaggle_secrets(client=kc, _use_kaggle=False)
+    mega = scan_mega_secrets(client=kc, _use_kaggle=False, force_refresh=True)
+    kaggle = scan_kaggle_secrets(client=kc, _use_kaggle=False, force_refresh=True)
 
     if mega["email"] and not os.getenv("MEGA_EMAIL"):
         os.environ["MEGA_EMAIL"] = mega["email"]
@@ -237,8 +280,8 @@ def load_secrets_into_env(*, client=None, _use_kaggle: bool = True) -> dict[str,
 def public_secret_report(*, client=None, _use_kaggle: bool = True) -> dict[str, Any]:
     """Return strictly non-sensitive secret availability report (names & booleans only)."""
     kc = client if client is not None else (_get_kaggle_client() if _use_kaggle else None)
-    mega = scan_mega_secrets(client=kc, _use_kaggle=False)
-    kaggle = scan_kaggle_secrets(client=kc, _use_kaggle=False)
+    mega = scan_mega_secrets(client=kc, _use_kaggle=False, force_refresh=True)
+    kaggle = scan_kaggle_secrets(client=kc, _use_kaggle=False, force_refresh=True)
     sources = {**mega["sources"], **kaggle["sources"]}
     found_names = [
         info["matched_name"] or key

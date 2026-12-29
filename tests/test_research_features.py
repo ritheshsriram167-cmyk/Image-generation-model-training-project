@@ -695,3 +695,61 @@ def test_post_training_eval_endpoint_and_graphs_end_to_end(tmp_path):
         assert len(graphs) == 4
         img_resp = client.get(graphs[0]["url"])
         assert img_resp.status_code == 200 and img_resp.headers["content-type"] == "image/png"
+
+
+def test_dataset_scanner_resilience_and_quoted_paths(tmp_path):
+    from src.data.catalog import Catalog, validate_source
+    in_root = tmp_path / "inputs" / "mixed"
+    in_root.mkdir(parents=True)
+    for i in range(6):
+        Image.new("RGB", (32, 32), (i * 30, 80, 160)).save(in_root / f"ok_{i}.png")
+    # Corrupt nested zip inside folder must NOT abort the whole folder scan.
+    (in_root / "broken.zip").write_bytes(b"not a real zip")
+    c = load_config(tiny=True, overrides={
+        "storage": {"scratch_dir": str(tmp_path / "scratch")},
+        "data": {"input_root": str(tmp_path / "inputs")},
+    })
+    assert validate_source(f'"{in_root}"', [tmp_path / "inputs"]) == in_root.resolve()
+    row = scan_source(c, str(in_root))
+    assert row["state"] == "ready"
+    assert row["images"] == 6
+    assert row["skipped"] == 1
+
+    # Standalone corrupt zip must still fail cleanly.
+    with pytest.raises(ValueError, match="Unreadable ZIP"):
+        scan_source(c, str(in_root / "broken.zip"))
+
+    cat = Catalog(c)
+    cat.schedule([str(in_root)])
+    import time
+    for _ in range(100):
+        rows = cat.schedule([str(in_root)])
+        if rows[0]["state"] != "scanning":
+            break
+        time.sleep(0.02)
+    assert rows[0]["state"] == "ready" and rows[0]["images"] == 6
+
+
+def test_secret_scanner_ttl_cache_prevents_status_rpc_storm(tmp_path, monkeypatch):
+    from src.control import secrets_scanner as ss
+    calls = {"n": 0}
+
+    class CountingClient:
+        def get_secret(self, name: str) -> str:
+            calls["n"] += 1
+            raise KeyError(name)
+
+    ss.reset_secret_cache()
+    monkeypatch.setattr(ss, "_KAGGLE_CLIENT_CACHE", CountingClient())
+    for k in ("MEGA_EMAIL", "MEGA_PASSWORD", "KAGGLE_API_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    try:
+        guard = KaggleGuard(tmp_path, use_kaggle_secrets=True)
+        guard.public_status()
+        first_calls = calls["n"]
+        assert first_calls > 0
+        for _ in range(10):
+            guard.public_status()
+        assert calls["n"] == first_calls, "Repeated status polls must NOT spam Kaggle Secrets RPCs!"
+    finally:
+        ss.reset_secret_cache()

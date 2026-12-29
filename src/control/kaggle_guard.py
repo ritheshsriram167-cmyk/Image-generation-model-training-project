@@ -55,6 +55,11 @@ class KaggleGuard:
         self._last_beacon: dict[str, Any] | None = read_json(self.handoff_path, None)
         self._last_notify_status: str | None = None
         self._resume_triggered = False
+        self._cached_status_sources: dict[str, Any] = {}
+        self._cached_kernel_slug = ""
+        self._cached_api_configured = False
+        self._cached_notify_configured = False
+        self._cached_status_at = 0.0
 
     def _http(self) -> httpx.Client:
         return self._http_client if self._http_client is not None else httpx.Client(timeout=20.0)
@@ -65,7 +70,11 @@ class KaggleGuard:
     def scan_and_verify_api(self) -> dict[str, Any]:
         """Scan all enabled Kaggle secrets and verify official KaggleApi authentication."""
         with self._lock:
-            kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets)
+            kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets, force_refresh=True)
+            self._cached_api_configured = bool(kg["configured"])
+            self._cached_kernel_slug = str(kg["kernel_slug"])
+            self._cached_notify_configured = bool(kg["notify"])
+            self._cached_status_at = 0.0
             if kg["api_token"]:
                 os.environ["KAGGLE_API_TOKEN"] = kg["api_token"]
             if kg["username"]:
@@ -305,23 +314,30 @@ class KaggleGuard:
 
     def public_status(self) -> dict[str, Any]:
         with self._lock:
-            kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets)
-            mg = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets)
-            all_sources = {**mg["sources"], **kg["sources"]}
+            now = time.monotonic()
+            if not self._cached_status_sources or (now - self._cached_status_at) >= 3600.0:
+                kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets, force_refresh=False)
+                mg = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets, force_refresh=False)
+                self._cached_status_sources = {**mg["sources"], **kg["sources"]}
+                self._cached_api_configured = bool(kg["configured"])
+                self._cached_kernel_slug = str(kg["kernel_slug"])
+                self._cached_notify_configured = bool(kg["notify"])
+                self._cached_status_at = now
+            all_sources = dict(self._cached_status_sources)
             found_names = [v["matched_name"] or k for k, v in all_sources.items() if v["found"]]
             return {
-                "api_configured": kg["configured"],
+                "api_configured": self._cached_api_configured,
                 "api_verified": self._api_verified,
                 "username": self._api_username,
-                "kernel_slug": kg["kernel_slug"],
+                "kernel_slug": self._cached_kernel_slug,
                 "auto_resume_enabled": bool(
-                    kg["kernel_slug"] and os.getenv("LAB_AUTO_RESUME_ON_SHUTDOWN", "1").strip().lower() not in ("0", "false", "no")
+                    self._cached_kernel_slug and os.getenv("LAB_AUTO_RESUME_ON_SHUTDOWN", "1").strip().lower() not in ("0", "false", "no")
                 ),
                 "max_auto_resumes": self.max_auto_resumes,
                 "resume_triggered": self._resume_triggered,
                 "found_secret_names": found_names,
                 "secrets": all_sources,
-                "notify_configured": bool(kg["notify"]),
+                "notify_configured": self._cached_notify_configured,
                 "last_notify_status": self._last_notify_status,
                 "last_beacon": self._last_beacon,
                 "error": self._api_error,

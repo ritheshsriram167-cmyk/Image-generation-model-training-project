@@ -24,27 +24,36 @@ EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif", ".avif
 
 def discover_inputs(root: Path) -> list[str]:
     result = []
-    if not root.is_dir():
+    try:
+        if not root.is_dir():
+            return result
+        with os.scandir(root) as scan:
+            mounts = sorted(
+                Path(item.path) for item in scan
+                if (item.is_dir(follow_symlinks=False) or item.name.lower().endswith(".zip"))
+            )
+    except OSError:
         return result
-    with os.scandir(root) as scan:
-        mounts = sorted(
-            Path(item.path) for item in scan
-            if item.is_dir() or item.name.lower().endswith(".zip")
-        )
     for path in mounts:
-        if path.name in ("datasets", "competitions") and path.is_dir():
-            pattern = "*/*" if path.name == "datasets" else "*"
-            found = sorted(p for p in path.glob(pattern) if p.is_dir())
-            if found:
-                result.extend(map(str, found))
-                continue
-        result.append(str(path))
+        try:
+            if path.name in ("datasets", "competitions") and path.is_dir():
+                pattern = "*/*" if path.name == "datasets" else "*"
+                found = sorted(p for p in path.glob(pattern) if p.is_dir())
+                if found:
+                    result.extend(map(str, found))
+                    continue
+            result.append(str(path))
+        except OSError:
+            continue
     return result
 
 
 def validate_source(name: str, allowed_roots: list[Path]) -> Path | None:
     """Return None for HF repo IDs (owner/dataset), or resolved Path under allowed roots."""
-    name = name.strip()
+    cleaned = name.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    name = cleaned
     if not name or "\x00" in name:
         raise ValueError("Enter a valid folder path, ZIP path, or Hugging Face dataset ID.")
     if re.fullmatch(r"[\w-]+/[\w.-]+", name) and ".." not in name:
@@ -71,45 +80,63 @@ def hf_dataset(name: str, d: dict):
     return ds.select_columns([col]).cast_column(col, HFImage(decode=False)), getattr(ds.info, "license", None) or "unknown"
 
 
-def _iter_files(path: Path) -> Iterator[tuple[str, os.stat_result]]:
-    """Yield paths and file metadata in deterministic order."""
+def _iter_files(path: Path, *, skipped: list[int] | None = None) -> Iterator[tuple[str, os.stat_result]]:
+    """Yield paths and file metadata in deterministic order, skipping broken child entries."""
     if path.is_file():
         st = path.lstat()
         if stat.S_ISREG(st.st_mode):
             yield str(path), st
         return
-    stack = [str(path)]
+    root_str = str(path)
+    stack = [root_str]
     while stack:
         folder = stack.pop()
         dirs: list[tuple[str, str]] = []
         files: list[tuple[str, str, os.DirEntry]] = []
-        with os.scandir(folder) as scan:
-            for entry in scan:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        dirs.append((entry.name, entry.path))
-                    elif entry.is_file(follow_symlinks=False):
-                        lname = entry.name.lower()
-                        dot = lname.rfind(".")
-                        if dot >= 0:
-                            ext = lname[dot:]
-                            if ext in EXT or ext == ".zip":
-                                files.append((entry.name, entry.path, entry))
-                except OSError as exc:
-                    raise OSError(f"Cannot scan {entry.path}: {exc}") from exc
+        try:
+            with os.scandir(folder) as scan:
+                for entry in scan:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            dirs.append((entry.name, entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            lname = entry.name.lower()
+                            dot = lname.rfind(".")
+                            if dot >= 0:
+                                ext = lname[dot:]
+                                if ext in EXT or ext == ".zip":
+                                    files.append((entry.name, entry.path, entry))
+                    except OSError:
+                        if skipped is not None:
+                            skipped[0] += 1
+                        continue
+        except OSError:
+            if folder == root_str:
+                raise
+            if skipped is not None:
+                skipped[0] += 1
+            continue
         files.sort(key=lambda r: r[0])
         for _name, fpath, entry in files:
-            st = entry.stat(follow_symlinks=False)
-            if stat.S_ISREG(st.st_mode):
-                yield fpath, st
+            try:
+                st = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode):
+                    yield fpath, st
+            except OSError:
+                if skipped is not None:
+                    skipped[0] += 1
+                continue
         dirs.sort(key=lambda r: r[0], reverse=True)
         for _dname, dpath in dirs:
             stack.append(dpath)
 
 
 def _hash_regular_file(fpath: str) -> str:
-    with open(fpath, "rb", buffering=0) as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    h = hashlib.sha256()
+    with open(fpath, "rb", buffering=1024 * 1024) as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _identity(st):
@@ -118,14 +145,24 @@ def _identity(st):
 
 @lru_cache(maxsize=250_000)
 def _unchanged_digest(path, identity):
-    with open(path,"rb",buffering=0) as stream:
-        value = hashlib.file_digest(stream,"sha256").hexdigest()
+    h = hashlib.sha256()
+    with open(path, "rb", buffering=1024 * 1024) as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
         if _identity(os.fstat(stream.fileno())) != identity:
             raise ValueError(f"Input changed during scanning: {path}. Refresh the dataset.")
-    return value
+    return h.hexdigest()
+
+
+@lru_cache(maxsize=250_000)
+def _readonly_input_digest(path: str, size: int, mtime_ns: int) -> str:
+    return _hash_regular_file(path)
 
 
 def _fingerprint(path, st):
+    # Kaggle /kaggle/input is a read-only FUSE mount; avoid re-reading GBs across browse/confirm/prepare.
+    if os.name == "posix" and path.startswith("/kaggle/input/"):
+        return _readonly_input_digest(path, st.st_size, st.st_mtime_ns)
     # Windows ctime is creation time. Avoid reuse on coarse clocks and unknown inodes.
     if os.name == "posix" and st.st_ino and st.st_ctime_ns % 1_000_000_000:
         return _unchanged_digest(path, _identity(st))
@@ -136,14 +173,21 @@ def resolve_scan_workers(c: dict | None = None) -> int:
     raw = (c or {}).get("data", {}).get("scan_workers", "auto")
     if isinstance(raw, int) and raw >= 1:
         return raw
-    # Use 4x vCPU threads (8..32) to hide network/FUSE latency while OpenSSL SHA-256 releases the GIL.
-    return min(32, max(8, cpu_count() * 4))
+    # Balance FUSE latency hiding against GIL contention so FastAPI polls stay responsive.
+    return min(16, max(4, cpu_count() * 2))
 
 
-def inventory_local(path: Path, *, fingerprint_files=True, workers: int | None = None) -> Iterator[tuple[str, int, int, str]]:
+def inventory_local(
+    path: Path,
+    *,
+    fingerprint_files=True,
+    workers: int | None = None,
+    skipped: list[int] | None = None,
+) -> Iterator[tuple[str, int, int, str]]:
     """Deterministic sliding-window local inventory (zero stop-and-go batch barriers)."""
     n_workers = workers if (workers is not None and workers >= 1) else resolve_scan_workers()
-    max_in_flight = max(64, n_workers * 8)
+    max_in_flight = max(32, n_workers * 4)
+    is_root_zip = path.is_file() and path.suffix.lower() == ".zip"
 
     with ThreadPoolExecutor(n_workers) if (fingerprint_files and n_workers > 1) else nullcontext(None) as maybe_pool:
         pool = maybe_pool if isinstance(maybe_pool, ThreadPoolExecutor) else None
@@ -153,36 +197,64 @@ def inventory_local(path: Path, *, fingerprint_files=True, workers: int | None =
             fpath, size, fut = in_flight.popleft()
             return fpath, -1, size, fut.result()
 
-        for fpath, st in _iter_files(path):
-            size = st.st_size
-            if not fpath.lower().endswith(".zip"):
-                if not fingerprint_files:
-                    yield fpath, -1, size, ""
+        try:
+            for fpath, st in _iter_files(path, skipped=skipped):
+                size = st.st_size
+                if not fpath.lower().endswith(".zip"):
+                    if not fingerprint_files:
+                        yield fpath, -1, size, ""
+                        continue
+                    if pool is None:
+                        try:
+                            yield fpath, -1, size, _fingerprint(fpath, st)
+                        except OSError:
+                            if skipped is not None:
+                                skipped[0] += 1
+                            continue
+                        continue
+                    in_flight.append((fpath, size, pool.submit(_fingerprint, fpath, st)))
+                    if len(in_flight) >= max_in_flight:
+                        try:
+                            yield _drain_one()
+                        except OSError:
+                            if skipped is not None:
+                                skipped[0] += 1
+                            continue
                     continue
-                if pool is None:
-                    yield fpath, -1, size, _fingerprint(fpath,st)
+                while in_flight:
+                    try:
+                        yield _drain_one()
+                    except OSError:
+                        if skipped is not None:
+                            skipped[0] += 1
+                        continue
+                try:
+                    with zipfile.ZipFile(fpath) as zf:
+                        for idx, entry in enumerate(zf.infolist()):
+                            parts = entry.filename.replace("\\", "/").split("/")
+                            if (
+                                not entry.is_dir()
+                                and "__MACOSX" not in parts
+                                and not parts[-1].startswith("._")
+                                and Path(entry.filename).suffix.lower() in EXT
+                            ):
+                                yield fpath, idx, entry.file_size, f"{entry.CRC}/{entry.filename}"
+                except (zipfile.BadZipFile, OSError, ValueError) as exc:
+                    if is_root_zip:
+                        raise ValueError(f"Unreadable ZIP archive: {fpath}") from exc
+                    if skipped is not None:
+                        skipped[0] += 1
                     continue
-                in_flight.append((fpath, size, pool.submit(_fingerprint, fpath, st)))
-                if len(in_flight) >= max_in_flight:
-                    yield _drain_one()
-                continue
             while in_flight:
-                yield _drain_one()
-            try:
-                with zipfile.ZipFile(fpath) as zf:
-                    for idx, entry in enumerate(zf.infolist()):
-                        parts = entry.filename.replace("\\", "/").split("/")
-                        if (
-                            not entry.is_dir()
-                            and "__MACOSX" not in parts
-                            and not parts[-1].startswith("._")
-                            and Path(entry.filename).suffix.lower() in EXT
-                        ):
-                            yield fpath, idx, entry.file_size, f"{entry.CRC}/{entry.filename}"
-            except zipfile.BadZipFile as exc:
-                raise ValueError(f"Unreadable ZIP archive: {fpath}") from exc
-        while in_flight:
-            yield _drain_one()
+                try:
+                    yield _drain_one()
+                except OSError:
+                    if skipped is not None:
+                        skipped[0] += 1
+                    continue
+        finally:
+            for _fp, _sz, fut in in_flight:
+                fut.cancel()
 
 
 def _catalog_path(c: dict, version: str) -> Path:
@@ -204,6 +276,7 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
     partial.unlink(missing_ok=True)
     version = hashlib.sha256(name.encode("utf8"))
     count = total = 0
+    skipped = [0]
     src_license = "local/user-provided"
     n_workers = resolve_scan_workers(c)
     last_cb = time.monotonic()
@@ -216,7 +289,7 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
             db.execute("CREATE TABLE images(path TEXT, member INTEGER, size INTEGER)")
             pending: list[tuple[str, int, int]] = []
             if path is not None:
-                stream = inventory_local(path, workers=n_workers)
+                stream = inventory_local(path, workers=n_workers, skipped=skipped)
             else:
                 ds, src_license = hf_dataset(name, c["data"])
                 col = c["data"]["hf_column"]
@@ -225,12 +298,16 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
                     max_in_flight = min(32, n_workers * 2)
                     with ThreadPoolExecutor(n_workers) as pool:
                         in_flight: deque = deque()
-                        for idx, row in enumerate(ds):
-                            in_flight.append(pool.submit(_hash_hf_row, name, idx, row[col] or {}))
-                            if len(in_flight) >= max_in_flight:
+                        try:
+                            for idx, row in enumerate(ds):
+                                in_flight.append(pool.submit(_hash_hf_row, name, idx, row[col] or {}))
+                                if len(in_flight) >= max_in_flight:
+                                    yield in_flight.popleft().result()
+                            while in_flight:
                                 yield in_flight.popleft().result()
-                        while in_flight:
-                            yield in_flight.popleft().result()
+                        finally:
+                            for fut in in_flight:
+                                fut.cancel()
 
                 stream = _hf_iter()
             for file_path, member, size, stamp in stream:
@@ -243,7 +320,7 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
                     pending.clear()
                     db.commit()
                     check_disk(c, partial.parent)
-                if progress and (count % 512 == 0 or (time.monotonic() - last_cb) >= 0.5):
+                if progress and (count % 256 == 0 or (time.monotonic() - last_cb) >= 0.4):
                     last_cb = time.monotonic()
                     progress(count, total)
             if pending:
@@ -257,7 +334,7 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
             partial.unlink(missing_ok=True)
         else:
             partial.replace(final)
-        return dict(id=name, images=count, bytes=total, version=tag, state="ready", license=src_license)
+        return dict(id=name, images=count, bytes=total, version=tag, state="ready", license=src_license, skipped=skipped[0])
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
@@ -337,12 +414,32 @@ class Catalog:
             def _progress(count, size):
                 with self.lock:
                     if name in self.rows:
-                        self.rows[name].update(images=count, bytes=size)
+                        self.rows[name].update(images=max(int(self.rows[name].get("total_images", 0)), count), hashed=count, bytes=size, phase="hashing")
 
             try:
                 cfg = self.c
                 if self._drainers > 1:
-                    cfg = dict(cfg,data=dict(cfg["data"],scan_workers=max(1,resolve_scan_workers(cfg)//2)))
+                    cfg = dict(cfg, data=dict(cfg["data"], scan_workers=max(2, resolve_scan_workers(cfg) // 2)))
+                # Fast metadata pass first so large FUSE datasets immediately report real count & byte size.
+                try:
+                    resolved = validate_source(name, allowed_roots(cfg))
+                except Exception:
+                    resolved = None
+                if resolved is not None:
+                    fast_count = fast_bytes = 0
+                    fast_skipped = [0]
+                    last_fast = time.monotonic()
+                    for _fp, _mem, fsz, _st in inventory_local(resolved, fingerprint_files=False, workers=1, skipped=fast_skipped):
+                        fast_count += 1
+                        fast_bytes += fsz
+                        if (time.monotonic() - last_fast) >= 0.35:
+                            last_fast = time.monotonic()
+                            with self.lock:
+                                if name in self.rows:
+                                    self.rows[name].update(images=fast_count, total_images=fast_count, bytes=fast_bytes, skipped=fast_skipped[0], phase="counting")
+                    with self.lock:
+                        if name in self.rows:
+                            self.rows[name].update(images=fast_count, total_images=fast_count, bytes=fast_bytes, skipped=fast_skipped[0], phase="hashing", hashed=0)
                 row = scan_source(cfg, name, _progress)
             except Exception as exc:
                 row = dict(id=name, state="failed", error=str(exc), images=0, bytes=0, license="unknown")

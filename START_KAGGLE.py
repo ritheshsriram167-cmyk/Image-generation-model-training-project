@@ -425,15 +425,19 @@ def launch_lab() -> None:
 
                     def api(path: str):
                         resp = local.get(
-                            base + path, timeout=6, allow_redirects=False,
+                            base + path, timeout=25, allow_redirects=False,
                             cookies={"lab_v2_token": token},
                         )
                         resp.raise_for_status()
                         return resp.json()
 
                     try:
-                        status = api(f"status?cursor={cursor}&seen={seen}")
-                        datasets = api("datasets")
+                        from urllib.parse import quote
+                        status = api(f"status?cursor={cursor}&seen={quote(str(seen), safe='')}")
+                        try:
+                            datasets = api("datasets")
+                        except (requests.RequestException, ValueError):
+                            datasets = last_datasets
                         cursor = status.get("cursor", 0)
                         seen = status.get("seen", "")
                         last_status, last_datasets = status, datasets

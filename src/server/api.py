@@ -140,7 +140,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
                 starting = True
                 task = asyncio.create_task(resume())
             else:
-                await asyncio.to_thread(ctrl.start_background_services)
+                await asyncio.to_thread(ctrl.start_network_bootstrap)
             yield
         finally:
             if task is not None:
@@ -185,7 +185,10 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         nonlocal discovered
         with discovery_lock:
             if refresh or discovered is None:
-                discovered = discover_inputs(resolve_input_root(cfg))
+                try:
+                    discovered = discover_inputs(resolve_input_root(cfg))
+                except OSError:
+                    discovered = discovered or []
             return discovered
 
     @app.get("/")

@@ -129,15 +129,15 @@ def start_tunnel(folder: Path, local_url: str, token: str, stop_event: threading
 
     env = {k: os.environ[k] for k in ("PATH", "LANG", "TMPDIR", "SSL_CERT_FILE") if k in os.environ}
     env["HOME"] = str(folder)
-    for _attempt in range(3):
-        if stop_event.is_set():
-            return
+    backoff = 2.0
+    while not stop_event.is_set():
+        started = time.monotonic()
         proc = subprocess.Popen(
             [str(binary), "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", local_url],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", cwd=folder, env=env,
         )
         try:
-            _read_lines_with_deadline(proc, stop_event, token)
+            announced = _read_lines_with_deadline(proc, stop_event, token)
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -146,5 +146,8 @@ def start_tunnel(folder: Path, local_url: str, token: str, stop_event: threading
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
-        if not stop_event.wait(2):
-            print("Tunnel disconnected; retrying…", flush=True)
+        if announced and (time.monotonic() - started) >= 30.0:
+            backoff = 2.0
+        if not stop_event.wait(backoff):
+            print(f"Tunnel disconnected; reconnecting in {int(backoff)}s…", flush=True)
+            backoff = min(30.0, backoff * 2.0)

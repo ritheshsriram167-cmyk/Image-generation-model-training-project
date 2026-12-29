@@ -628,7 +628,7 @@ const labels={
   loading_dino:"Loading DINOv2",dino:"Extracting DINOv2 features"
 };
 const phaseName=k=>k==="captioning"&&!s.three_tier_captions?"Short and long captions":labels[k]||k;
-let catalogBusy=false,previewBusy=false,pollTimer,repeatPoll=false,failures=0,sourceError="",actionLabel="",catalogEpoch=0;
+let catalogBusy=false,lastCatalogPoll=0,previewBusy=false,pollTimer,repeatPoll=false,failures=0,sourceError="",actionLabel="",catalogEpoch=0;
 const testNav=document.querySelector('nav [data-p="test"]');
 let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",settingsLoaded=false,chartsDirty=true;
 const sizeLabel=n=>n+" × "+n;
@@ -711,7 +711,7 @@ function renderSelection(busy){
     (x.same?"Confirmed · ":"")+fmt(x.count)+" of "+fmt(x.total)+" images"+spreadTxt+".";
   $("seedNote").textContent=s.plan?.seed!=null?"Random seed "+s.plan.seed+($("randomEachTime").checked?" · fresh each confirm":""):$("randomEachTime").checked?"Fresh random pull each confirm":"Fixed seed";
   $("scanBox").hidden=!scanning;
-  $("scanNote").textContent=scanning?"Scanning · "+fmt(datasets.reduce((n,d)=>n+d.images,0))+" images found":
+  $("scanNote").textContent=scanning?"Scanning · "+fmt(datasets.reduce((n,d)=>n+d.images,0))+" images indexed"+(datasets.some(d=>d.phase==="hashing")?" (verifying checksums…)":""):
     datasets.length?"ZIP sizes use uncompressed image bytes.":"No inputs found. Add a path below.";
   $("picked").textContent=selected.size+" of "+datasets.length+" sources selected";
   $("confirm").disabled=busy||!x.valid||(!($("randomEachTime").checked&&x.mode!=="all")&&!!x.same);
@@ -726,7 +726,7 @@ function renderSelection(busy){
 }
 async function api(path,body){
   const controller=new AbortController();
-  const timer=body?null:setTimeout(()=>controller.abort(),12000);
+  const timer=body?null:setTimeout(()=>controller.abort(),25000);
   try{
     const r=await fetch(path,{signal:controller.signal,...(body!==undefined?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{})});
     const x=await r.json().catch(()=>null);
@@ -947,7 +947,7 @@ function render(){
   const cpu=Number.isFinite(s.perf?.cpu_pct)?"CPU "+s.perf.cpu_pct+"%":"";
   const util=[cpu,s.gpu?.length?"GPU "+s.gpu.join("% / ")+"%":""].filter(Boolean).join(" · ");
   const prog=checking||actionLabel||(s.job==="export"?"Saving final model…":s.running?[phaseName(s.training_phase),s.cycle!=null?"Cycle "+fmt(s.cycle)+(s.total_cycles?" / "+fmt(s.total_cycles):""):"",util,s.perf?.bottleneck].filter(Boolean).join(" · "):"");
-  $("reason").textContent=!connected?"Waiting for backend…":notice||s.error||prog||(s.job==="prepare"?[title,util,p.eta?"ETA "+p.eta:""].filter(Boolean).join(" · "):!selected.size?"Choose images on the Datasets page.":!same?"Confirm your selection on the Datasets page.":p.error||title);
+  $("reason").textContent=!connected?"Waiting for backend…":notice||s.error||prog||(failures>0?"Connection blip — retrying ("+failures+"/3)…":s.job==="prepare"?[title,util,p.eta?"ETA "+p.eta:""].filter(Boolean).join(" · "):!selected.size?"Choose images on the Datasets page.":!same?"Confirm your selection on the Datasets page.":p.error||title);
   $("mode").textContent=connected?s.profile+" · "+(s.gpu?.length?s.gpu.length+" GPU":"CPU"):"Disconnected";
   $("prepTitle").textContent="3. "+title;
   $("prepCompute").hidden=!check&&!actionLabel&&s.job!=="prepare";
@@ -1080,7 +1080,7 @@ function pairCard(row){
 }
 async function refreshCatalog(){
   if(catalogBusy)return;
-  catalogBusy=true;const epoch=catalogEpoch;
+  catalogBusy=true;lastCatalogPoll=Date.now();const epoch=catalogEpoch;
   try{
     const rows=await api("/api/datasets");
     if(epoch!==catalogEpoch)return;
@@ -1157,14 +1157,19 @@ async function poll(){
       chartsDirty=true;
     }
     if(!d.resuming&&!d.recovery_failed){
-      if(initial||sourceError||datasets.some(r=>r.state==="scanning"))void refreshCatalog();
+      const scanningNow=datasets.some(r=>r.state==="scanning");
+      if(initial||sourceError||(scanningNow&&(Date.now()-lastCatalogPoll)>=2500))void refreshCatalog();
       if(d.plan&&d.prep.stage==="ready"&&reviewKey!==key&&!previewBusy&&$("data").classList.contains("on"))void refreshPreview(key);
     }
-  }catch(e){if(connected||!failures)log(e.message);connected=false;failures++}
+  }catch(e){
+    failures++;
+    if(failures===1||failures===3||failures%5===0)log("Backend poll retry ("+failures+"): "+e.message);
+    if(!connected||failures>=3)connected=false;
+  }
   finally{
     polling=false;
     const active=s.busy||pending||initial||catalogBusy||datasets.some(r=>r.state==="scanning");
-    const delay=repeatPoll?0:failures?Math.min(15000,1000*2**failures):document.hidden?8000:active?1250:8000;
+    const delay=repeatPoll?0:failures?Math.min(8000,1500*2**Math.min(failures-1,3)):document.hidden?8000:active?1500:6000;
     repeatPoll=false;pollTimer=setTimeout(poll,delay);render();
   }
 }
@@ -1217,7 +1222,11 @@ $("backupRetry").onclick=()=>action("backup/retry");
 function renderData(){
   const list=$("list");
   for(const [index,d] of datasets.entries()){
-    const details=d.state==="failed"?d.error:(d.state==="scanning"?"Scanning · ":"")+fmt(d.images)+" images · "+bytes(d.bytes);
+    const scanText=d.phase==="hashing"&&d.total_images
+      ?"Hashing "+fmt(d.hashed||0)+" / "+fmt(d.total_images)+" · "
+      :(d.phase==="counting"?"Counting · ":"Scanning · ");
+    const skipText=d.skipped>0?" · "+fmt(d.skipped)+" skipped":"";
+    const details=d.state==="failed"?d.error:(d.state==="scanning"?scanText:"")+fmt(d.images)+" images · "+bytes(d.bytes)+skipText;
     const old=list.children[index];
     if(old?.dataset.id===d.id){
       old.classList.toggle("sel",selected.has(d.id));old.setAttribute("aria-pressed",selected.has(d.id));
@@ -1428,6 +1437,7 @@ function show(p){
 }
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>show(b.dataset.p));
 addEventListener("resize",()=>{chartsDirty=true;render()});
+addEventListener("online",()=>{failures=0;void poll()});
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)void poll()});
 if(location.hash==="#projects")show("projects");
 updateCanvasDisplay();

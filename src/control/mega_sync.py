@@ -724,8 +724,8 @@ class MegaSync:
         self._last_upload_label: str | None = None
         self._connected_at: float | None = None
 
-    def _refresh_secret_info(self) -> dict[str, Any]:
-        info = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets)
+    def _refresh_secret_info(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        info = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets, force_refresh=force_refresh)
         self._folder_name = info["folder_name"]
         self._raw_email = info["email"]
         self._raw_password = info["password"]
@@ -774,7 +774,7 @@ class MegaSync:
         """Scan Kaggle Secrets / env and log into MEGA automatically (zero login UI)."""
         with self._op_lock:
             with self._lock:
-                info = self._refresh_secret_info()
+                info = self._refresh_secret_info(force_refresh=True)
                 if not info["configured"]:
                     self._connected = False
                     self._client = None
