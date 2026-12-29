@@ -823,7 +823,7 @@ function renderSecretChips(containerId,secretsObj,keys){
     const info=secretsObj?.[k]||{};
     const found=!!info.found;
     const label=found?(info.matched_name||k)+(info.source==="kaggle_secret"?" · Kaggle":" · Env"):k;
-    return node("span",(found?"✓ ":"✗ ")+label,"secretChip"+(found?" ok":""));
+    return node("span",(found?"✓ ":s.mega?.secret_diag?.service_unavailable?"? ":"✗ ")+label,"secretChip"+(found?" ok":""));
   }));
 }
 function renderProjectsAndMega(busy){
@@ -840,7 +840,7 @@ function renderProjectsAndMega(busy){
   $("bannerSessionGuard").className="badge "+(sess.ending?"bad":(sess.remaining_s!=null&&sess.remaining_s<1200)?"warn":"ok");
 
   const checking=!connected||!s.mega;
-  const megaLabel=checking?"Checking secrets…":mg.connected?"Connected"+(mg.email?" · "+mg.email:""):mg.configured?"Retry connect":"Secrets missing";
+  const megaLabel=checking?"Checking secrets…":mg.connected?"Connected"+(mg.email?" · "+mg.email:""):mg.configured?"Retry connect":mg.secret_diag?.service_unavailable?"Secrets unavailable":"Secrets missing";
   $("megaBadge").textContent=megaLabel;
   $("megaBadge").className="badge "+(checking?"":mg.connected?"ok":mg.configured?"warn":"bad");
 
@@ -1359,7 +1359,7 @@ async function triggerMegaReconnect(){
     const total=res.storage?.total_label||"";
     $("megaMsg").textContent="MEGA connected!"+(total?" Storage: "+free+" free of "+total+".":"");
   }else{
-    $("megaMsg").textContent=res?.error||notice||"MEGA credentials not found in Kaggle Secrets.";
+    $("megaMsg").textContent=res?.error?"":notice||"MEGA connection pending.";
   }
 }
 async function triggerMegaScan(){

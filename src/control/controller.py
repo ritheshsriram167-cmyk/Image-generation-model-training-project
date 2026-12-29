@@ -352,7 +352,7 @@ class Controller:
         while not self._watchdog_stop.wait(30):
             try:
                 cycle += 1
-                changed = refresh_live_secrets(full=cycle % 10 == 0)
+                changed = refresh_live_secrets(full=cycle == 1 or cycle % 10 == 0)
                 if self._closing:
                     return
                 now = time.monotonic()
@@ -386,7 +386,7 @@ class Controller:
                     self._secret_thread = threading.Thread(target=self._watch_secrets, daemon=True, name="secret-refresh")
                     self._secret_thread.start()
         try:
-            mg_st = self.mega.auto_connect()
+            mg_st = self.mega.auto_connect(from_env=True) if self._kaggle else self.mega.auto_connect()
             if mg_st.get("connected"):
                 st_info = mg_st.get("storage") or {}
                 self.log(
@@ -407,7 +407,8 @@ class Controller:
         if self._closing:
             return
         try:
-            kg_st = self.kaggle_guard.scan_and_verify_api()
+            kg_st = (self.kaggle_guard.scan_and_verify_api(from_env=True) if self._kaggle
+                     else self.kaggle_guard.scan_and_verify_api())
             if kg_st.get("api_verified"):
                 self.log(f"Kaggle API verified for user '{kg_st.get('username') or 'authenticated'}'.")
         except Exception as exc:

@@ -590,8 +590,8 @@ def setup_runtime(c: dict) -> dict:
         tempfile.tempdir = str(scratch / "tmp")
         if not c.get("offline_benchmark"):
             try:
-                from src.control.secrets_scanner import load_secrets_into_env
-                load_secrets_into_env()
+                from src.control.secrets_scanner import refresh_live_secrets
+                refresh_live_secrets()
             except Exception:
                 pass
     gpus = 1

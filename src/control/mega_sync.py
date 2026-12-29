@@ -778,16 +778,7 @@ class MegaSync:
                     self._connected = False
                     self._client = None
                     self._storage = {}
-                    missing = []
-                    if not info["has_email"]:
-                        missing.append("MEGA_EMAIL")
-                    if not info["has_password"]:
-                        missing.append("MEGA_PASSWORD")
-                    diag = secret_diagnostics()
-                    detail = f" ({diag['hint']})" if diag.get("hint") else ""
-                    self._last_error = (
-                        f"Missing Kaggle secret(s): {', '.join(missing)}. Enable them in Kaggle Secrets to auto-connect.{detail}"
-                    )
+                    self._last_error = None
                     return self.public_status()
             client = MegaClient(http_client=self._http_client)
             try:
@@ -1362,6 +1353,15 @@ class MegaSync:
         with self._lock:
             if not self._secret_report:
                 self._set_secret_info(scan_mega_secrets(_use_kaggle=False))
+            diag = secret_diagnostics()
+            error = self._last_error
+            if not self._secret_report.get("configured"):
+                if diag.get("service_unavailable") or diag.get("client_error"):
+                    error = "Cannot reach Kaggle Secrets to check MEGA credentials. Retrying automatically."
+                else:
+                    missing = [name for name in ("MEGA_EMAIL", "MEGA_PASSWORD")
+                               if not self._secret_report["sources"][name]["found"]]
+                    error = "Enable these Kaggle secrets for MEGA: " + ", ".join(missing)
             return {
                 "provider": "mega",
                 "configured": bool(self._secret_report.get("configured")),
@@ -1373,9 +1373,9 @@ class MegaSync:
                 "keep_versions": self._keep_versions,
                 "permanent_folders": list(PERMANENT_SUBFOLDERS),
                 "secrets": self._secret_report.get("sources", {}),
-                "secret_diag": secret_diagnostics(),
+                "secret_diag": diag,
                 "connected_at": self._connected_at,
                 "last_upload_at": self._last_upload_at,
                 "last_upload_label": self._last_upload_label,
-                "error": self._last_error,
+                "error": error,
             }

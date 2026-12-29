@@ -32,6 +32,7 @@ import re
 import sys
 import time
 import signal
+import socket
 import tempfile
 import threading
 import subprocess as sp
@@ -103,6 +104,10 @@ def _hydrate_kaggle_secrets() -> list[str]:
                     break
             except Exception as exc:
                 msg = _scrub(f"{type(exc).__name__}: {exc}")
+                if "connectionerror" in msg.lower() or "timeout" in msg.lower():
+                    lookup_err = "Kaggle Secrets unavailable. The running lab will retry."
+                    client = None
+                    break
                 if not lookup_err and "not found" not in msg.lower() and "does not exist" not in msg.lower():
                     lookup_err = f"{name} -> {type(exc).__name__}"
                 continue
@@ -116,6 +121,42 @@ def _hydrate_kaggle_secrets() -> list[str]:
         else:
             print("[SECRETS-DIAG] Client reachable, but none of the expected secret labels returned a value. Check exact secret names & checkmarks in Add-ons -> Secrets, then restart the kernel.", flush=True)
     return found
+
+
+def _notebook_secret_reader(channel, process):
+    """Answer backend retries in the original notebook environment only."""
+    with channel:
+        channel.settimeout(2)
+        while process.poll() is None:
+            try:
+                request = channel.recv(16)
+                if len(request) != 16:
+                    return
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            values = {}
+            try:
+                from kaggle_secrets import UserSecretsClient
+                client = UserSecretsClient()
+                for key in ("MEGA_EMAIL", "MEGA_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY"):
+                    for label in (key, " " + key, key + " "):
+                        try:
+                            value = client.get_secret(label)
+                        except Exception as exc:
+                            if "connection" in type(exc).__name__.lower() or "timeout" in type(exc).__name__.lower():
+                                break
+                            continue
+                        if isinstance(value, str) and value.strip():
+                            values[key] = value.strip()
+                            break
+            except Exception:
+                pass
+            try:
+                channel.send(request + json.dumps(values).encode())
+            except OSError:
+                return
 
 
 def show(text: str, url: str = "", done: int = 0, total: int = 0, note: str = "", extra: str = "") -> None:
@@ -440,9 +481,14 @@ def launch_lab() -> None:
                     serve_cmd.append("--tunnel")
                 serve_cmd.extend(["--config", str(cfg_file), *flags])
 
-                process = sp.Popen(
-                    serve_cmd, cwd=folder, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, start_new_session=True,
-                )
+                notebook, backend = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+                with backend:
+                    fd = backend.fileno()
+                    process = sp.Popen(
+                        serve_cmd, cwd=folder, env=dict(env, LAB_NOTEBOOK_SECRET_FD=str(fd)),
+                        pass_fds=(fd,), stdout=sp.PIPE, stderr=sp.STDOUT, start_new_session=True,
+                    )
+                threading.Thread(target=_notebook_secret_reader, args=(notebook, process), daemon=True).start()
                 reader_t = threading.Thread(target=read_server, args=(process.stdout, state), daemon=True)
                 reader_t.start()
 

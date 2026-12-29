@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import threading
 import time
 from typing import Any
@@ -98,14 +99,51 @@ _KAGGLE_DIAG: dict[str, Any] = {
 _LIVE_LOCK = threading.Lock()
 _LIVE_NAMES: dict[str, str] = {}
 _LIVE_CHECKED = 0.0
+_SERVICE_DOWN = False
+_CORE_KEYS = ("MEGA_EMAIL", "MEGA_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY")
+_NOTEBOOK = None
+_fd = os.environ.pop("LAB_NOTEBOOK_SECRET_FD", "")
+if _fd.isdigit():
+    try:
+        _NOTEBOOK = socket.socket(fileno=int(_fd))
+        _NOTEBOOK.set_inheritable(False)
+        _NOTEBOOK.settimeout(8)
+    except OSError:
+        _NOTEBOOK = None
+
+
+def _notebook_fallback():
+    if _NOTEBOOK is None:
+        return {}
+    try:
+        request = os.urandom(16)
+        _NOTEBOOK.send(request)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            packet = _NOTEBOOK.recv(65536)
+            if packet[:16] == request:
+                values = json.loads(packet[16:])
+                break
+        else:
+            return {}
+        return {k: v.strip() for k, v in values.items() if k in _CORE_KEYS
+                and isinstance(v, str) and v.strip() and "\x00" not in v}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _unreachable(exc):
+    return isinstance(exc, (ConnectionError, TimeoutError)) or any(
+        marker in (type(exc).__name__ + str(exc)).lower()
+        for marker in ("connectionerror", "connection error", "timeout", "timed out"))
 
 
 def refresh_live_secrets(*, full=False) -> set[str]:
     """Read the notebook service directly, even for values copied at startup."""
-    global _LIVE_CHECKED, _KAGGLE_CLIENT_CACHE
+    global _LIVE_CHECKED, _KAGGLE_CLIENT_CACHE, _SERVICE_DOWN
     groups = {
-        "MEGA_PASSWORD": MEGA_PASSWORD_NAMES,
         "MEGA_EMAIL": MEGA_EMAIL_NAMES,
+        "MEGA_PASSWORD": MEGA_PASSWORD_NAMES,
         "KAGGLE_USERNAME": KAGGLE_USER_NAMES,
         "KAGGLE_KEY": KAGGLE_KEY_NAMES,
         "KAGGLE_API_TOKEN": KAGGLE_TOKEN_NAMES,
@@ -120,13 +158,15 @@ def refresh_live_secrets(*, full=False) -> set[str]:
         with _KAGGLE_CLIENT_LOCK:
             _KAGGLE_CLIENT_CACHE = _KAGGLE_CLIENT_UNSET
         client = _resolve_client(force_refresh=True)
-        if client is None:
-            return set()
+        unavailable = client is None
         updates = {}
         failures = []
         for key, aliases in groups.items():
+            if unavailable:
+                break
             # Prefer exact labels. Probe whitespace variants and remember successful aliases.
-            names = [key, _LIVE_NAMES.get(key)]
+            previous = _LIVE_NAMES.get(key)
+            names = [key, previous if previous != "MEGA" else None]
             if key in ("MEGA_PASSWORD", "MEGA_EMAIL", "KAGGLE_USERNAME", "KAGGLE_KEY"):
                 names.append(" " + key)
             if full:
@@ -139,6 +179,9 @@ def refresh_live_secrets(*, full=False) -> set[str]:
                 try:
                     raw = client.get_secret(name)
                 except Exception as exc:
+                    if _unreachable(exc):
+                        unavailable = True
+                        break
                     msg = str(exc).lower()
                     if not any(x in msg for x in ("not found", "does not exist", "no user secrets exist", "no user secret exists")):
                         failures.append(key)
@@ -147,6 +190,12 @@ def refresh_live_secrets(*, full=False) -> set[str]:
                     updates[key] = raw.strip()
                     _LIVE_NAMES[key] = name
                     break
+        if unavailable:
+            for key, value in _notebook_fallback().items():
+                if key not in updates:
+                    updates[key] = value
+                    _LIVE_NAMES[key] = key
+            failures.extend(key for key in _CORE_KEYS if key not in updates)
         if "MEGA" in updates:
             parsed = _parse_combined_mega(updates["MEGA"])
             for field, key in (("email", "MEGA_EMAIL"), ("password", "MEGA_PASSWORD"), ("folder", "MEGA_FOLDER")):
@@ -158,9 +207,11 @@ def refresh_live_secrets(*, full=False) -> set[str]:
         os.environ.update(updates)
         with _KAGGLE_CLIENT_LOCK:
             _LIVE_CHECKED = time.time()
+            _SERVICE_DOWN = unavailable
             failed = sorted(set(failures) - updates.keys())
             _KAGGLE_DIAG["failed_names"] = failed
-            _KAGGLE_DIAG["lookup_error"] = "Some labels could not be read" if failed else ""
+            _KAGGLE_DIAG["lookup_error"] = ("Kaggle Secrets service unreachable. Retrying automatically."
+                                             if unavailable and failed else "Some labels could not be read" if failed else "")
         return changed
 
 
@@ -200,6 +251,7 @@ def secret_diagnostics() -> dict[str, Any]:
         "has_secrets_token_env": has_tok_env,
         "client_ready": client_ready,
         "last_poll": _LIVE_CHECKED,
+        "service_unavailable": _SERVICE_DOWN,
         "client_error": client_err,
         "lookup_error": lookup_err,
         "failed_names": failed_names,
@@ -269,6 +321,8 @@ def _lookup_secret(candidates: tuple[str, ...], client=None, *, force_refresh: b
                     _KAGGLE_DIAG["lookup_error"] = type(exc).__name__
                     if name not in _KAGGLE_DIAG["failed_names"]:
                         _KAGGLE_DIAG["failed_names"].append(name)
+            if _unreachable(exc):
+                return "", "", ""
             val_clean = ""
         if use_cache:
             with _KAGGLE_CLIENT_LOCK:
