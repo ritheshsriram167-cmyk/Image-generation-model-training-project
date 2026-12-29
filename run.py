@@ -171,7 +171,11 @@ def main() -> None:
     else:
         print(f"Local lab link: {url}/?token={token}", flush=True)
     try:
-        uvicorn.run(app, host="127.0.0.1", port=port, access_log=False)
+        print("[SERVER] v2-stable | non-blocking startup | secret-cache | /api/ping ready | keep-alive=65s", flush=True)
+        uvicorn.run(
+            app, host="127.0.0.1", port=port, access_log=False,
+            timeout_keep_alive=65, limit_concurrency=128,
+        )
     finally:
         stop_event.set()
         if tunnel_thread is not None:

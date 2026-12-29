@@ -187,7 +187,10 @@ def _grad_norm_and_clip(net, grad_clip: float | None) -> torch.Tensor:
         return torch.zeros((), device=next(net.parameters()).device, dtype=torch.float32)
     if grad_clip is not None and float(grad_clip) > 0.0:
         return torch.nn.utils.clip_grad_norm_(params, float(grad_clip), error_if_nonfinite=False)
-    norms = [p.grad.detach().float().norm(2) for p in params]
+    grads = [p.grad.detach() for p in params]
+    if hasattr(torch, "_foreach_norm") and all(g.dtype == torch.float32 and g.device == grads[0].device for g in grads):
+        return torch.stack(list(torch._foreach_norm(grads, 2.0))).norm(2)
+    norms = [g.float().norm(2) for g in grads]
     return torch.stack(norms).norm(2)
 
 
@@ -237,12 +240,14 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
             if weight > 0:
                 dino = torch.randn((candidate, tokens, m.get("repa_dim", 768)), device=device, dtype=torch.float16)
 
+            lt = str(t.get("loss_type", "mse")).lower()
+            is_schfr = lt == "sc_hfr_latent"
+            probe_cal = SCHFRCalibration(device) if is_schfr else None
+            probe_l6 = L6Balance(device) if lt == "l6_norm_adaptive" else None
+
             def probe_loss():
-                lt = str(t.get("loss_type", "mse")).lower()
-                is_schfr = lt == "sc_hfr_latent"
-                cal = SCHFRCalibration(device) if is_schfr else None
                 return flow_losses(
-                    net, z, h, mask, dino_feats=dino, schfr_cal=cal,
+                    net, z, h, mask, dino_feats=dino, l6_balance=probe_l6, schfr_cal=probe_cal,
                     self_correct=is_schfr,
                     loss_type=t.get("loss_type", "mse"), time_shift=t.get("time_shift", 0.0),
                     min_snr_gamma=t.get("min_snr_gamma", 0.0), direction_weight=t.get("direction_loss_weight", 0.0),
@@ -356,6 +361,7 @@ def _make_loader(data_run_dir: Path, manifest: dict, c: dict, rank: int, world: 
     num_workers = 0 if c.get("tiny") else min(8,max(1, cpu_count() // max(1, world)))
     prefetch = max(1,int(c["train"].get("prefetch_factor",4)))
     if num_workers and os.name=="posix" and Path("/dev/shm").is_dir():
+        req_workers = num_workers
         m = c["model"]
         row_bytes = 16*m["latent"]**2 + (2*m["text_dim"]+1)*c["text"]["max_tokens"]
         if c["train"].get("repa_weight",0)>0:
@@ -366,6 +372,14 @@ def _make_loader(data_run_dir: Path, manifest: dict, c: dict, rank: int, world: 
         num_workers = min(num_workers,max(0,slots-1))
         if num_workers:
             prefetch = min(prefetch,(slots-1)//num_workers)
+        if rank == 0 and num_workers < req_workers:
+            free_mb = (shm.f_bavail * shm.f_frsize) / (1024 * 1024)
+            print(
+                f"Warning: /dev/shm ({free_mb:.0f} MiB free) clamped DataLoader num_workers "
+                f"from {req_workers} to {num_workers} (prefetch={prefetch}). "
+                "Increase /dev/shm or lower batch_per_gpu if data_wait_pct rises.",
+                flush=True,
+            )
     ds = _StepShardDataset(data_run_dir, manifest, c, rank, world, start_pos=start_pos)
     loader_kw: dict[str, Any] = dict(
         batch_size=batch_size,

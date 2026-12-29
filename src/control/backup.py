@@ -30,9 +30,9 @@ def _read_secret(name: str) -> str:
     if env_val:
         return env_val
     try:
-        from kaggle_secrets import UserSecretsClient
-        val = UserSecretsClient().get_secret(name)
-        return val.strip() if isinstance(val, str) else ""
+        from src.control.secrets_scanner import _get_kaggle_client, _lookup_secret
+        val, _src, _matched = _lookup_secret((name,), _get_kaggle_client())
+        return val
     except Exception:
         return ""
 

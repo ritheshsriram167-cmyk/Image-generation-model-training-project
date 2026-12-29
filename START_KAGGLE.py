@@ -339,6 +339,8 @@ def launch_lab() -> None:
     git("clone", "-q", "--depth=1", "-b", "main", REPO, ".")
     current = git("rev-parse", "HEAD")
     print(f"[SETUP] Cloned {REPO} @ {current[:8]} into {folder}", flush=True)
+    has_v2 = "api/ping" in (folder / "src" / "server" / "api.py").read_text(encoding="utf-8", errors="replace")
+    print(f"[SETUP] Connection engine: {'v2-stable (/api/ping + cached secrets + 25s timeout)' if has_v2 else 'LEGACY COMMIT — push latest local edits to GitHub main!'}", flush=True)
     version = [current, ""]
     stop = threading.Event()
     def _on_sigterm(*_):
@@ -423,9 +425,9 @@ def launch_lab() -> None:
                         show("Connecting to dataset service…", url)
                         next_status_print = 0.0
 
-                    def api(path: str):
+                    def api(path: str, timeout_s: float = 25.0):
                         resp = local.get(
-                            base + path, timeout=25, allow_redirects=False,
+                            base + path, timeout=timeout_s, allow_redirects=False,
                             cookies={"lab_v2_token": token},
                         )
                         resp.raise_for_status()
@@ -433,18 +435,24 @@ def launch_lab() -> None:
 
                     try:
                         from urllib.parse import quote
-                        status = api(f"status?cursor={cursor}&seen={quote(str(seen), safe='')}")
+                        status = api(f"status?cursor={cursor}&seen={quote(str(seen), safe='')}", timeout_s=25.0)
                         try:
-                            datasets = api("datasets")
+                            datasets = api("datasets", timeout_s=15.0)
                         except (requests.RequestException, ValueError):
                             datasets = last_datasets
                         cursor = status.get("cursor", 0)
                         seen = status.get("seen", "")
                         last_status, last_datasets = status, datasets
                     except (requests.RequestException, ValueError) as exc:
-                        show(f"Reconnecting to the lab… ({type(exc).__name__})", url)
+                        ping_state = "down"
+                        try:
+                            if api("ping", timeout_s=5.0).get("ok"):
+                                ping_state = "alive-slow-status"
+                        except Exception:
+                            pass
+                        show(f"Reconnecting to the lab… ({type(exc).__name__} · {ping_state})", url)
                         if now >= next_status_print:
-                            print(f"[STATUS {time.strftime('%H:%M:%S')}] API unreachable: {_scrub(exc, token)}", flush=True)
+                            print(f"[STATUS {time.strftime('%H:%M:%S')}] API unreachable ({ping_state}): {_scrub(exc, token)}", flush=True)
                             next_status_print = now + STATUS_PRINT_SECONDS
                         time.sleep(3)
                         continue

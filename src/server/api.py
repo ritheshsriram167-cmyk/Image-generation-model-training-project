@@ -1,11 +1,14 @@
 """JSON-only FastAPI backend implementing MASTER_PROMPT (2).md §10 plus seeded subset confirmation."""
 import asyncio
 import copy
+import os
+import time
 from contextlib import asynccontextmanager
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from safetensors import SafetensorError
@@ -148,13 +151,17 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             await asyncio.to_thread(ctrl.shutdown)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    server_started_at = time.monotonic()
 
     @app.middleware("http")
     async def guard_recovery(request: Request, call_next):
         if (starting or startup_error) and request.method == "POST":
             msg = startup_error or "Checking saved work. Please wait for recovery to finish."
             return JSONResponse({"error": msg, "detail": msg}, status_code=503)
-        return await call_next(request)
+        resp = await call_next(request)
+        resp.headers["X-Lab-Server"] = "v2-stable"
+        return resp
 
     install_auth_middleware(app, token, secure=secure)
 
@@ -196,6 +203,30 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         request.state.remember_lab = (await asyncio.to_thread(ctrl.mega.is_connected))
         return FileResponse(ROOT / "web/index.html")
 
+    @app.get("/api/ping")
+    async def ping():
+        """Zero-lock, zero-RPC async event-loop heartbeat for instant connectivity checks."""
+        return {
+            "ok": True,
+            "pid": os.getpid(),
+            "uptime_s": round(time.monotonic() - server_started_at, 1),
+            "ts": time.time(),
+            "resuming": bool(starting),
+            "server": "v2-stable",
+        }
+
+    @app.get("/api/health")
+    async def health():
+        return {
+            "ok": not bool(startup_error),
+            "uptime_s": round(time.monotonic() - server_started_at, 1),
+            "busy": ctrl.is_busy(),
+            "mega_connected": ctrl.mega.is_connected(),
+            "stage": ctrl.state.get().get("stage", "not_started"),
+            "error": startup_error,
+            "server": "v2-stable",
+        }
+
     @app.get("/api/status")
     async def status(req: Request, cursor: int | None = None, seen: str | None = None, charts: str | None = None):
         recovering = starting
@@ -222,8 +253,9 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         data = await asyncio.to_thread(ctrl._cached,path)
         if not data:
             return empty
-        start = next((i for i,s in enumerate(data["step"]) if s>after),len(data["step"]))
-        return {k:v[start:] for k,v in data.items()}
+        steps = data.get("step") or []
+        start = next((i for i, s in enumerate(steps) if s > after), len(steps))
+        return {k: (v[start:] if isinstance(v, list) else v) for k, v in data.items()}
 
     @app.get("/api/datasets")
     async def datasets():

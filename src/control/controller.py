@@ -117,6 +117,7 @@ class Controller:
             self.monitor.margin_seconds = 0
         self._lock = threading.RLock()
         self._log_lock = threading.RLock()
+        self._cache_lock = threading.Lock()
         self._bootstrap_thread: threading.Thread | None = None
         self._lease = FileLock(str(self.scratch/"controller.lock"),thread_local=False)
         self._owner = secrets.token_hex(12)
@@ -946,12 +947,14 @@ class Controller:
         imported = []
         active = self.projects.get_active()
         for idx_i, rp in enumerate(remote_projects):
-            set_act = (active is None and idx_i == 0)
-            rec = self.projects.import_remote_project(rp, set_active=set_act)
-            if set_act:
-                cfg = self._size_config(int(rec["image_size"]))
-                self._activate_project(rec, cfg)
-                active = rec
+            rec = self.projects.import_remote_project(rp, set_active=False)
+            if active is None and idx_i == 0:
+                with self._lock:
+                    if not self._closing and not self.is_busy() and self.projects.get_active() is None:
+                        cfg = self._size_config(int(rec["image_size"]))
+                        rec = self.projects.select_project(rec["id"])
+                        self._activate_project(rec, cfg)
+                        active = rec
             imported.append(rec)
         return imported
 
@@ -2226,7 +2229,7 @@ class Controller:
                         break
                     if failure and self._stop_event.is_set() and self.state.get()["stage"] != "failed":
                         hb = read_json(train_dir / "heartbeats/train-rank0.json", {})
-                        if (hb.get("attempt") == self._attempt and
+                        if (hb.get("attempt") in (None, self._attempt) and
                                 (hb.get("phase") == "checking_data" or str(hb.get("phase", "")).startswith("Checking shards"))):
                             self.state.update(stage="stopped", error=None)
                             self.log("Stopped before training during dataset verification.")
@@ -2457,21 +2460,23 @@ class Controller:
             stamp = (stat.st_mtime_ns,stat.st_size,stat.st_ino)
         except FileNotFoundError:
             return {}
-        cached = self._status_cache.get(path)
-        if cached and cached[0] == stamp:
-            return cached[1]
+        with self._cache_lock:
+            cached = self._status_cache.get(path)
+            if cached and cached[0] == stamp:
+                return cached[1]
         doc = read_json(path)
         if not isinstance(doc,dict):
             return {}
-        if len(self._status_cache)>512:
-            self._status_cache.clear()
-        self._status_cache[path] = (stamp,doc)
+        with self._cache_lock:
+            if len(self._status_cache)>512:
+                self._status_cache.clear()
+            self._status_cache[path] = (stamp,doc)
         return doc
 
     def _read_logs_cursor(self, cursor: int) -> tuple[list[str], int]:
         if not self.log_file.is_file():
             return [], 0
-        with self.log_file.open("rb") as fh:
+        with self._log_lock, self.log_file.open("rb") as fh:
             fh.seek(0, 2)
             size = fh.tell()
             start = cursor if 0 < cursor <= size else max(0, size - 32000)

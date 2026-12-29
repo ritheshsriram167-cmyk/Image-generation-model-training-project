@@ -585,6 +585,10 @@ def test_projects_mega_kaggle_api_and_no_gdrive_ui(tmp_path, monkeypatch):
         assert st["mega"]["no_raw_data_policy"] is True
         assert "kaggle_guard" in st
 
+        assert client.get("/api/ping").status_code == 200
+        assert client.get("/api/ping").json()["ok"] is True
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/health").json()["server"] == "v2-stable"
         assert client.get("/api/mega/status").status_code == 200
         assert client.get("/api/kaggle/status").status_code == 200
         beacon = client.post("/api/kaggle/handoff", json={})
@@ -753,3 +757,39 @@ def test_secret_scanner_ttl_cache_prevents_status_rpc_storm(tmp_path, monkeypatc
         assert calls["n"] == first_calls, "Repeated status polls must NOT spam Kaggle Secrets RPCs!"
     finally:
         ss.reset_secret_cache()
+
+
+def test_kaggle_guard_status_never_blocks_during_api_verify(tmp_path, monkeypatch):
+    import threading, time
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowApi:
+        CONFIG_NAME_USER = "username"
+        def authenticate(self):
+            started.set()
+            release.wait(timeout=3.0)
+        def get_config_value(self, _k):
+            return "alice"
+
+    import sys
+    from types import SimpleNamespace
+    fake_mod = SimpleNamespace(KaggleApi=SlowApi)
+    monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "kaggle.api", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "kaggle.api.kaggle_api_extended", fake_mod)
+    monkeypatch.setenv("KAGGLE_USERNAME", "alice")
+    monkeypatch.setenv("KAGGLE_KEY", "KGAT_dummy_value")
+
+    guard = KaggleGuard(tmp_path, use_kaggle_secrets=False)
+    th = threading.Thread(target=guard.scan_and_verify_api, daemon=True)
+    th.start()
+    assert started.wait(timeout=2.0)
+    t0 = time.perf_counter()
+    st = guard.public_status()
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    release.set()
+    th.join(timeout=2.0)
+    assert dt_ms < 200.0, f"public_status blocked for {dt_ms:.1f}ms during scan_and_verify_api!"
+    assert "api_configured" in st
+    assert guard.public_status()["api_verified"] is True

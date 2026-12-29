@@ -41,12 +41,23 @@ def _to_bchw01(img: Image.Image | np.ndarray | Tensor) -> Tensor:
     return t.clamp(0.0, 1.0)
 
 
+_GAUSS_KERNEL_CACHE: dict[tuple[int, int, float, str], Tensor] = {}
+
+
 def _gauss_kernel(channels: int, k: int, sigma: float, device: torch.device) -> Tensor:
+    key = (int(channels), int(k), round(float(sigma), 4), str(device))
+    cached = _GAUSS_KERNEL_CACHE.get(key)
+    if cached is not None:
+        return cached
     coords = torch.arange(-(k // 2), k // 2 + 1, dtype=torch.float32, device=device)
     g = torch.exp(-0.5 * (coords / max(sigma, 1e-4)) ** 2)
     g = g / g.sum()
     k2 = (g[:, None] * g[None, :]).view(1, 1, k, k)
-    return k2.expand(channels, 1, k, k).contiguous()
+    kernel = k2.expand(channels, 1, k, k).contiguous()
+    if len(_GAUSS_KERNEL_CACHE) > 64:
+        _GAUSS_KERNEL_CACHE.clear()
+    _GAUSS_KERNEL_CACHE[key] = kernel
+    return kernel
 
 
 def ssim_2pass_components(

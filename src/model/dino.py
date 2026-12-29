@@ -74,6 +74,7 @@ class RealDINOv2:
         self.target_grid = patch_grid(c["model"]["latent"], c["model"]["patch"])
         self.processor = AutoImageProcessor.from_pretrained(name, revision=revision)
         self.net = AutoModel.from_pretrained(name, revision=revision, use_safetensors=True).eval().requires_grad_(False).to(device)
+        self._norm_cache: dict[str, tuple[Tensor, Tensor]] = {}
 
     def to_device(self, device: torch.device) -> None:
         self.device = device
@@ -100,10 +101,16 @@ class RealDINOv2:
                     x, size=(self.image_size, self.image_size),
                     mode="bicubic", align_corners=False, antialias=True,
                 ).clamp(0.0, 1.0)
-            mean_vals = getattr(self.processor, "image_mean", (0.485, 0.456, 0.406))
-            std_vals = getattr(self.processor, "image_std", (0.229, 0.224, 0.225))
-            mean = torch.tensor(mean_vals, device=self.device, dtype=torch.float32).view(1, 3, 1, 1)
-            std = torch.tensor(std_vals, device=self.device, dtype=torch.float32).view(1, 3, 1, 1)
+            dev_key = str(self.device)
+            cached_norm = self._norm_cache.get(dev_key)
+            if cached_norm is None:
+                mean_vals = getattr(self.processor, "image_mean", (0.485, 0.456, 0.406))
+                std_vals = getattr(self.processor, "image_std", (0.229, 0.224, 0.225))
+                mean = torch.tensor(mean_vals, device=self.device, dtype=torch.float32).view(1, 3, 1, 1)
+                std = torch.tensor(std_vals, device=self.device, dtype=torch.float32).view(1, 3, 1, 1)
+                cached_norm = (mean, std)
+                self._norm_cache[dev_key] = cached_norm
+            mean, std = cached_norm
             inputs = {"pixel_values": (x - mean) / std}
         else:
             pil = [im.convert("RGB") for im in images]

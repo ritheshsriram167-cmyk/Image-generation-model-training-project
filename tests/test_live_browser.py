@@ -53,7 +53,7 @@ def test_authenticated_lifecycle(tmp_path,monkeypatch):
         await wait(()=>selection().same&&!$("prepare").disabled);
         phase="prepare";await $("prepare").onclick();
         await wait(()=>!$("start").disabled);
-        phase="stop";await $("start").onclick();await $("stop").onclick();
+        phase="stop";await $("start").onclick();await wait(()=>s.running&&s.step>0);await $("stop").onclick();
         await wait(()=>!s.running&&s.step>0);
         phase="resume";await $("start").onclick();
         await wait(()=>!s.running&&!s.busy&&s.step>=s.total&&!$("gen").disabled);

@@ -43,7 +43,8 @@ class KaggleGuard:
         self.handoff_path = self.scratch / "kaggle_handoff.json"
         self._http_client = http_client
         self._use_kaggle_secrets = use_kaggle_secrets
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()     # fast in-memory state only (never blocks /api/status!)
+        self._op_lock = threading.RLock()  # serialized Kaggle API / webhook network calls
         raw_cap = os.getenv("LAB_MAX_AUTO_RESUMES") if max_auto_resumes is None else str(max_auto_resumes)
         try:
             self.max_auto_resumes = max(0, int(raw_cap)) if raw_cap is not None else DEFAULT_MAX_AUTO_RESUMES
@@ -69,12 +70,13 @@ class KaggleGuard:
 
     def scan_and_verify_api(self) -> dict[str, Any]:
         """Scan all enabled Kaggle secrets and verify official KaggleApi authentication."""
-        with self._lock:
+        with self._op_lock:
             kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets, force_refresh=True)
-            self._cached_api_configured = bool(kg["configured"])
-            self._cached_kernel_slug = str(kg["kernel_slug"])
-            self._cached_notify_configured = bool(kg["notify"])
-            self._cached_status_at = 0.0
+            with self._lock:
+                self._cached_api_configured = bool(kg["configured"])
+                self._cached_kernel_slug = str(kg["kernel_slug"])
+                self._cached_notify_configured = bool(kg["notify"])
+                self._cached_status_at = 0.0
             if kg["api_token"]:
                 os.environ["KAGGLE_API_TOKEN"] = kg["api_token"]
             if kg["username"]:
@@ -82,9 +84,10 @@ class KaggleGuard:
             if kg["key"]:
                 os.environ["KAGGLE_KEY"] = kg["key"]
             if not kg["configured"]:
-                self._api_verified = False
-                self._api_username = ""
-                self._api_error = "Enable KAGGLE_API_TOKEN or (KAGGLE_USERNAME + KAGGLE_KEY) in Kaggle Secrets for API handoff."
+                with self._lock:
+                    self._api_verified = False
+                    self._api_username = ""
+                    self._api_error = "Enable KAGGLE_API_TOKEN or (KAGGLE_USERNAME + KAGGLE_KEY) in Kaggle Secrets for API handoff."
                 return self.public_status()
             try:
                 from kaggle.api.kaggle_api_extended import KaggleApi
@@ -98,13 +101,16 @@ class KaggleGuard:
                         ref = str(getattr(lst[0], "ref", "") or "")
                         if "/" in ref:
                             owner = ref.split("/", 1)[0]
-                self._api_verified = True
-                self._api_username = str(owner or "")
-                self._api_error = None
+                with self._lock:
+                    self._api_verified = True
+                    self._api_username = str(owner or "")
+                    self._api_error = None
             except Exception as exc:
-                self._api_verified = False
-                self._api_username = kg["username"]
-                self._api_error = scrub_secrets(str(exc), extra=(kg["key"], kg["api_token"]))
+                err_txt = scrub_secrets(str(exc), extra=(kg["key"], kg["api_token"]))
+                with self._lock:
+                    self._api_verified = False
+                    self._api_username = kg["username"]
+                    self._api_error = err_txt
             return self.public_status()
 
     def build_handoff_message(
@@ -261,9 +267,10 @@ class KaggleGuard:
 
     def trigger_official_kernel_resume(self, *, resume_count: int = 0, reason: str = "3h session limit") -> dict[str, Any]:
         """Optionally push the configured Kaggle notebook for a clean fresh run via official Kaggle API."""
-        with self._lock:
-            if self._resume_triggered:
-                return {"triggered": False, "reason": "Already triggered in this session."}
+        with self._op_lock:
+            with self._lock:
+                if self._resume_triggered:
+                    return {"triggered": False, "reason": "Already triggered in this session."}
             kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets)
             slug = kg["kernel_slug"].strip()
             auto_flag = os.getenv("LAB_AUTO_RESUME_ON_SHUTDOWN", "1").strip().lower() not in ("0", "false", "no")
@@ -300,7 +307,8 @@ class KaggleGuard:
                     meta["enable_internet"] = bool(meta.get("enable_internet", True))
                     write_json(meta_file, meta)
                     api.kernels_push(str(tmp_path))
-                self._resume_triggered = True
+                with self._lock:
+                    self._resume_triggered = True
                 return {
                     "triggered": True,
                     "kernel_slug": slug,
@@ -309,7 +317,8 @@ class KaggleGuard:
                 }
             except Exception as exc:
                 msg = scrub_secrets(str(exc), extra=(kg["key"], kg["api_token"]))
-                self._api_error = msg
+                with self._lock:
+                    self._api_error = msg
                 return {"triggered": False, "reason": msg}
 
     def public_status(self) -> dict[str, Any]:

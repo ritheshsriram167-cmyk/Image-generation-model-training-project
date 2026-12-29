@@ -17,6 +17,21 @@ def pseudo_charbonnier(err: Tensor, delta: float = 0.5) -> Tensor:
     return (2.0 * d) * squared / (torch.sqrt(squared + d * d) + d)
 
 
+_LOSS_KERNEL_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
+def _get_bin_arange(bins: int, device: torch.device) -> Tensor:
+    key = ("bin_arange", int(bins), str(device))
+    cached = _LOSS_KERNEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ar = torch.arange(int(bins), device=device, dtype=torch.long)
+    if len(_LOSS_KERNEL_CACHE) > 64:
+        _LOSS_KERNEL_CACHE.clear()
+    _LOSS_KERNEL_CACHE[key] = ar
+    return ar
+
+
 class L6Balance:
     """Causal time-bin statistics. Commit only after a successful optimizer update."""
 
@@ -44,7 +59,7 @@ class L6Balance:
         u = self.history[bins].clamp_min(1e-4).log().clamp_(-0.8, 1.5)
         w = torch.rsqrt(1.0 + (ell / (3.0 * self.history[-1]).clamp_min(1e-4)).square())
         # Tiny dense reduction also avoids per-bin host synchronization on CUDA.
-        members = (bins[:, None] == torch.arange(16, device=t.device)).float()
+        members = (bins[:, None] == _get_bin_arange(16, t.device)).float()
         totals = torch.cat(((members * ell[:, None]).sum(0), members.sum(0), w.sum().view(1)))
         if self.distributed:
             dist.all_reduce(totals)
@@ -64,8 +79,6 @@ class L6Balance:
 # ---------------------------------------------------------------------------
 # SC-HFR Latent: Hierarchical Self-Correcting Flow Refinement + Calibration
 # ---------------------------------------------------------------------------
-
-_LOSS_KERNEL_CACHE: dict[tuple[Any, ...], Any] = {}
 
 
 def _get_gauss_kernel(c: int, sigma: float, device: torch.device) -> tuple[Tensor, int]:
@@ -93,13 +106,16 @@ def _gaussian_blur_2d(x: Tensor, sigma: float) -> Tensor:
 
 
 def _get_sobel_kernel(c: int, device: torch.device) -> Tensor:
-    key = ("sobel", c, str(device))
+    key = ("sobel_interleaved", c, str(device))
     k = _LOSS_KERNEL_CACHE.get(key)
     if k is not None:
         return k
     kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=device, dtype=torch.float32) / 8.0
     ky = kx.t().contiguous()
-    k = torch.cat([kx.view(1, 1, 3, 3).expand(c, 1, 3, 3), ky.view(1, 1, 3, 3).expand(c, 1, 3, 3)], dim=0).contiguous()
+    # Interleaved [kx, ky] per channel lets groups=c compute both axes without sp.repeat(1, 2, 1, 1).
+    k = torch.stack((kx, ky), dim=0)[:, None].repeat(c, 1, 1, 1).contiguous()
+    if len(_LOSS_KERNEL_CACHE) > 64:
+        _LOSS_KERNEL_CACHE.clear()
     _LOSS_KERNEL_CACHE[key] = k
     return k
 
@@ -120,7 +136,7 @@ def _latent_sobel_pyramid(pred: Tensor, target: Tensor, scales: int = 3) -> Tens
         b = p.size(0)
         stacked = torch.cat([p, tgt], dim=0)
         sp = F.pad(stacked, (1, 1, 1, 1), mode="reflect")
-        g_all = F.conv2d(sp.repeat(1, 2, 1, 1), kernel, groups=2 * c)
+        g_all = F.conv2d(sp, kernel, groups=c)
         edge = (g_all[:b] - g_all[b:]).abs().mean() * 2.0
         total = total + w * (0.50 * l1 + 0.50 * edge)
         w_sum += w
@@ -286,20 +302,17 @@ class SCHFRCalibration:
     @torch.no_grad()
     def weights(self, err_per_sample: Tensor, t: Tensor) -> Tensor:
         bins = ((1.0 - t) * self.bins).long().clamp_(0, self.bins - 1)
-        members = (bins[:, None] == torch.arange(self.bins, device=t.device)).float()
-        totals = torch.cat(((members * err_per_sample[:, None]).sum(0), members.sum(0)))
-        if self.distributed:
-            dist.all_reduce(totals)
-        self.pending.add_(totals.view(2, self.bins))
+        members = (bins[:, None] == _get_bin_arange(self.bins, t.device)).float()
         # Mild inverse outlier damping anchored on prior global error history.
         ref = (3.0 * self.global_error).clamp_min(1e-4)
         w = torch.rsqrt(1.0 + (err_per_sample / ref).square())
-        w_sum = w.sum()
-        cnt = torch.tensor(float(err_per_sample.numel()), device=t.device, dtype=torch.float32)
+        # Single fused all_reduce cuts DDP collective latency in half vs two separate reductions.
+        totals = torch.cat(((members * err_per_sample[:, None]).sum(0), members.sum(0), w.sum().view(1)))
         if self.distributed:
-            pair = torch.stack((w_sum, cnt))
-            dist.all_reduce(pair)
-            w_sum, cnt = pair[0], pair[1]
+            dist.all_reduce(totals)
+        self.pending.add_(totals[: 2 * self.bins].view(2, self.bins))
+        w_sum = totals[-1]
+        cnt = totals[self.bins : 2 * self.bins].sum()
         return w / (w_sum / cnt.clamp_min(1.0) + 1e-6)
 
     @torch.no_grad()
