@@ -724,8 +724,7 @@ class MegaSync:
         self._last_upload_label: str | None = None
         self._connected_at: float | None = None
 
-    def _refresh_secret_info(self, *, force_refresh: bool = False) -> dict[str, Any]:
-        info = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets, force_refresh=force_refresh)
+    def _set_secret_info(self, info: dict) -> None:
         self._folder_name = info["folder_name"]
         self._raw_email = info["email"]
         self._raw_password = info["password"]
@@ -737,7 +736,6 @@ class MegaSync:
             "has_mega_secret": info["has_mega_secret"],
             "sources": info["sources"],
         }
-        return info
 
     def _scrub(self, msg: str) -> str:
         return scrub_secrets(msg, extra=(self._raw_password, self._client.sid if self._client else ""))
@@ -770,11 +768,12 @@ class MegaSync:
                 raise
             return fn(self._require_client())
 
-    def auto_connect(self) -> dict[str, Any]:
+    def auto_connect(self, *, from_env=False) -> dict[str, Any]:
         """Scan Kaggle Secrets / env and log into MEGA automatically (zero login UI)."""
         with self._op_lock:
+            info = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets and not from_env, force_refresh=True)
             with self._lock:
-                info = self._refresh_secret_info(force_refresh=True)
+                self._set_secret_info(info)
                 if not info["configured"]:
                     self._connected = False
                     self._client = None
@@ -1362,7 +1361,7 @@ class MegaSync:
     def public_status(self) -> dict[str, Any]:
         with self._lock:
             if not self._secret_report:
-                self._refresh_secret_info()
+                self._set_secret_info(scan_mega_secrets(_use_kaggle=False))
             return {
                 "provider": "mega",
                 "configured": bool(self._secret_report.get("configured")),

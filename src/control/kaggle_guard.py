@@ -68,15 +68,18 @@ class KaggleGuard:
     def _owns_client(self) -> bool:
         return self._http_client is None
 
-    def scan_and_verify_api(self) -> dict[str, Any]:
+    def scan_and_verify_api(self, *, from_env=False) -> dict[str, Any]:
         """Scan all enabled Kaggle secrets and verify official KaggleApi authentication."""
         with self._op_lock:
-            kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets, force_refresh=True)
+            kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets and not from_env, force_refresh=True)
+            mg = scan_mega_secrets(_use_kaggle=False)
             with self._lock:
+                self._cached_status_sources = {**mg["sources"], **kg["sources"]}
+                self._api_verified = False
                 self._cached_api_configured = bool(kg["configured"])
                 self._cached_kernel_slug = str(kg["kernel_slug"])
                 self._cached_notify_configured = bool(kg["notify"])
-                self._cached_status_at = 0.0
+                self._cached_status_at = time.monotonic()
             if kg["api_token"]:
                 os.environ["KAGGLE_API_TOKEN"] = kg["api_token"]
             if kg["username"]:
@@ -94,8 +97,9 @@ class KaggleGuard:
                 api = KaggleApi()
                 api.authenticate()
                 owner = api.get_config_value(api.CONFIG_NAME_USER) or kg["username"]
+                # Loading a configured username alone cannot establish that the key works.
+                items = api.dataset_list(mine=True)
                 if not owner:
-                    items = api.dataset_list(mine=True, page_size=1)
                     lst = items if isinstance(items, list) else list(getattr(items, "datasets", None) or ())
                     if lst:
                         ref = str(getattr(lst[0], "ref", "") or "")
@@ -105,8 +109,8 @@ class KaggleGuard:
                     self._api_verified = True
                     self._api_username = str(owner or "")
                     self._api_error = None
-            except Exception as exc:
-                err_txt = scrub_secrets(str(exc), extra=(kg["key"], kg["api_token"]))
+            except (Exception, SystemExit) as exc:
+                err_txt = f"Kaggle API verification failed ({type(exc).__name__}). Check credentials and network access."
                 with self._lock:
                     self._api_verified = False
                     self._api_username = kg["username"]
@@ -324,10 +328,10 @@ class KaggleGuard:
     def public_status(self) -> dict[str, Any]:
         with self._lock:
             now = time.monotonic()
-            ttl = 3600.0 if (self._api_verified and self._cached_api_configured) else 30.0
+            ttl = 30.0
             if not self._cached_status_sources or (now - self._cached_status_at) >= ttl:
-                kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets, force_refresh=False)
-                mg = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets, force_refresh=False)
+                kg = scan_kaggle_secrets(_use_kaggle=False)
+                mg = scan_mega_secrets(_use_kaggle=False)
                 self._cached_status_sources = {**mg["sources"], **kg["sources"]}
                 self._cached_api_configured = bool(kg["configured"])
                 self._cached_kernel_slug = str(kg["kernel_slug"])

@@ -483,6 +483,7 @@ tr:last-child td{border-bottom:none}
       <div class="codeBox" id="megaFolderDisplay">Folder: /ImageTrainingLab/</div>
       <small>Retention: Keep latest <b id="megaKeepLabel">10</b> .pt models in <code>models/</code> (older auto-deleted). Permanent: <code>logs/</code>, <code>specs/</code>, <code>graphs/</code>, <code>calibration/</code>, <code>final/</code>. ZERO raw dataset images uploaded.</small>
       <div class="secretGrid" id="megaSecretChips"></div>
+      <small id="secretPollStatus" role="status" hidden></small>
       <div class="controls">
         <button class="btn" id="megaReconnectBtn">Reconnect via Secrets</button>
         <button class="btn ghost sm" id="megaScanBtn" disabled>Scan MEGA Projects</button>
@@ -864,6 +865,11 @@ function renderProjectsAndMega(busy){
   $("megaFolderDisplay").textContent="Remote Folder: "+folderPath+"  {models/ (last "+(mg.keep_versions||10)+") · logs/ · specs/ · graphs/ · calibration/ · final/}";
 
   renderSecretChips("megaSecretChips",mg.secrets,["MEGA_EMAIL","MEGA_PASSWORD","MEGA","MEGA_FOLDER"]);
+  const diag=kg.secret_diag||mg.secret_diag||{};
+  $("secretPollStatus").hidden=!s.kaggle;
+  $("secretPollStatus").textContent=diag.client_error?diag.hint+" Retrying automatically.":
+    (diag.last_poll?"Last secret check "+new Date(diag.last_poll*1000).toLocaleTimeString():"Waiting for the first background check")+
+    " · Rechecks every 30 seconds"+(diag.lookup_error?" · "+diag.lookup_error:"");
   $("megaReconnectBtn").disabled=busy;
   $("megaReconnectTop").disabled=busy;
   $("megaScanBtn").disabled=busy||!mg.connected;

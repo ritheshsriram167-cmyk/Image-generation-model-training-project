@@ -32,6 +32,7 @@ MEGA_EMAIL_NAMES = (
 )
 MEGA_PASSWORD_NAMES = (
     "MEGA_PASSWORD",
+    " MEGA_PASSWORD",
     "MEGA_PASS",
     "Mega_Password",
     "Mega_password",
@@ -85,13 +86,82 @@ _KAGGLE_CLIENT_UNSET = object()
 _KAGGLE_CLIENT_CACHE: Any = _KAGGLE_CLIENT_UNSET
 _KAGGLE_CLIENT_RETRY_AT = 0.0
 _KAGGLE_SECRET_CACHE: dict[str, tuple[float, str]] = {}
-_KAGGLE_SECRET_TTL_S = 3600.0        # Positive secret hits are stable for the kernel run.
+_KAGGLE_SECRET_TTL_S = 60.0
 _KAGGLE_SECRET_NEG_TTL_S = 30.0      # Retry missing/failed secrets quickly (never stick for 1 hour!).
 _KAGGLE_DIAG: dict[str, Any] = {
     "client_error": "",
     "lookup_error": "",
     "failed_names": [],
 }
+
+
+_LIVE_LOCK = threading.Lock()
+_LIVE_NAMES: dict[str, str] = {}
+_LIVE_CHECKED = 0.0
+
+
+def refresh_live_secrets(*, full=False) -> set[str]:
+    """Read the notebook service directly, even for values copied at startup."""
+    global _LIVE_CHECKED, _KAGGLE_CLIENT_CACHE
+    groups = {
+        "MEGA_PASSWORD": MEGA_PASSWORD_NAMES,
+        "MEGA_EMAIL": MEGA_EMAIL_NAMES,
+        "KAGGLE_USERNAME": KAGGLE_USER_NAMES,
+        "KAGGLE_KEY": KAGGLE_KEY_NAMES,
+        "KAGGLE_API_TOKEN": KAGGLE_TOKEN_NAMES,
+        "MEGA": MEGA_COMBINED_NAMES,
+        "MEGA_FOLDER": MEGA_FOLDER_NAMES,
+        "KAGGLE_KERNEL_SLUG": KAGGLE_SLUG_NAMES,
+        "HF_TOKEN": ("HF_TOKEN",),
+        **NOTIFY_SECRET_GROUPS,
+    }
+    with _LIVE_LOCK:
+        # Recreate the client to pick up a renewed notebook session token.
+        with _KAGGLE_CLIENT_LOCK:
+            _KAGGLE_CLIENT_CACHE = _KAGGLE_CLIENT_UNSET
+        client = _resolve_client(force_refresh=True)
+        if client is None:
+            return set()
+        updates = {}
+        failures = []
+        for key, aliases in groups.items():
+            # Prefer exact labels. Probe whitespace variants and remember successful aliases.
+            names = [key, _LIVE_NAMES.get(key)]
+            if key in ("MEGA_PASSWORD", "MEGA_EMAIL", "KAGGLE_USERNAME", "KAGGLE_KEY"):
+                names.append(" " + key)
+            if full:
+                names.extend(aliases)
+                if key in ("MEGA_PASSWORD", "MEGA_EMAIL", "KAGGLE_USERNAME", "KAGGLE_KEY"):
+                    names.extend((key + " ", " " + key + " "))
+            for name in dict.fromkeys(names):
+                if not name:
+                    continue
+                try:
+                    raw = client.get_secret(name)
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if not any(x in msg for x in ("not found", "does not exist", "no user secrets exist", "no user secret exists")):
+                        failures.append(key)
+                    continue
+                if isinstance(raw, str) and raw.strip() and "\x00" not in raw:
+                    updates[key] = raw.strip()
+                    _LIVE_NAMES[key] = name
+                    break
+        if "MEGA" in updates:
+            parsed = _parse_combined_mega(updates["MEGA"])
+            for field, key in (("email", "MEGA_EMAIL"), ("password", "MEGA_PASSWORD"), ("folder", "MEGA_FOLDER")):
+                if parsed.get(field) and key not in updates and (not os.getenv(key) or _LIVE_NAMES.get(key) == "MEGA"):
+                    updates[key] = parsed[field]
+                    _LIVE_NAMES[key] = "MEGA"
+        # Preserve working credentials on a temporary service failure.
+        changed = {k for k, v in updates.items() if os.getenv(k) != v}
+        os.environ.update(updates)
+        with _KAGGLE_CLIENT_LOCK:
+            _LIVE_CHECKED = time.time()
+            failed = sorted(set(failures) - updates.keys())
+            _KAGGLE_DIAG["failed_names"] = failed
+            _KAGGLE_DIAG["lookup_error"] = "Some labels could not be read" if failed else ""
+        return changed
 
 
 def reset_secret_cache() -> None:
@@ -116,7 +186,7 @@ def secret_diagnostics() -> dict[str, Any]:
         lookup_err = str(_KAGGLE_DIAG["lookup_error"])
         failed_names = list(_KAGGLE_DIAG["failed_names"][:6])
     hint = ""
-    if is_kaggle_env and not has_tok_env:
+    if is_kaggle_env and not has_tok_env and not client_ready:
         hint = (
             "KAGGLE_USER_SECRETS_TOKEN is missing in this session. After toggling secrets ON in "
             "Add-ons -> Secrets, restart the Kaggle kernel (Run -> Restart & run all) so Kaggle attaches them."
@@ -129,6 +199,7 @@ def secret_diagnostics() -> dict[str, Any]:
         "kaggle_env": is_kaggle_env,
         "has_secrets_token_env": has_tok_env,
         "client_ready": client_ready,
+        "last_poll": _LIVE_CHECKED,
         "client_error": client_err,
         "lookup_error": lookup_err,
         "failed_names": failed_names,
@@ -148,7 +219,7 @@ def _get_kaggle_client():
             except Exception as exc:
                 _KAGGLE_CLIENT_CACHE = None
                 _KAGGLE_CLIENT_RETRY_AT = now + 10.0
-                _KAGGLE_DIAG["client_error"] = scrub_secrets(f"{type(exc).__name__}: {exc}")[:140]
+                _KAGGLE_DIAG["client_error"] = type(exc).__name__
         return _KAGGLE_CLIENT_CACHE
 
 
@@ -164,12 +235,14 @@ def _resolve_client(*, force_refresh: bool = False):
 def _lookup_secret(candidates: tuple[str, ...], client=None, *, force_refresh: bool = False, use_cache: bool = True) -> tuple[str, str, str]:
     """Return (value, source, matched_name) where source is 'env', 'kaggle_secret', or ''.
 
-    Environment lookups are always live; positive Kaggle secret hits cache for 1 hour, while
+    Environment lookups are always live; positive Kaggle secret hits cache for 60 s, while
     missing/error results retry after 30 s (or immediately on force_refresh).
     """
     for name in candidates:
         val = os.getenv(name)
         if isinstance(val, str) and val.strip():
+            if name in _LIVE_NAMES:
+                return val.strip(), "kaggle_secret", _LIVE_NAMES[name]
             return val.strip(), "env", name
     if client is None:
         return "", "", ""
@@ -193,7 +266,7 @@ def _lookup_secret(candidates: tuple[str, ...], client=None, *, force_refresh: b
             err_txt = scrub_secrets(f"{type(exc).__name__}: {exc}")[:140]
             with _KAGGLE_CLIENT_LOCK:
                 if "not found" not in err_txt.lower() and "does not exist" not in err_txt.lower():
-                    _KAGGLE_DIAG["lookup_error"] = err_txt
+                    _KAGGLE_DIAG["lookup_error"] = type(exc).__name__
                     if name not in _KAGGLE_DIAG["failed_names"]:
                         _KAGGLE_DIAG["failed_names"].append(name)
             val_clean = ""
@@ -315,7 +388,7 @@ def scan_kaggle_secrets(*, client=None, _use_kaggle: bool = True, force_refresh:
 
 
 def load_secrets_into_env(*, client=None, _use_kaggle: bool = True) -> dict[str, Any]:
-    """Hydrate standard environment variables from Kaggle Secrets once at runtime setup."""
+    """Hydrate defaults at startup. The controller refreshes live credentials afterward."""
     kc = client if client is not None else (_get_kaggle_client() if _use_kaggle else None)
     mega = scan_mega_secrets(client=kc, _use_kaggle=False, force_refresh=True)
     kaggle = scan_kaggle_secrets(client=kc, _use_kaggle=False, force_refresh=True)
@@ -336,7 +409,7 @@ def load_secrets_into_env(*, client=None, _use_kaggle: bool = True) -> dict[str,
         os.environ["KAGGLE_KERNEL_SLUG"] = kaggle["kernel_slug"]
     if kaggle["hf_token"] and not os.getenv("HF_TOKEN"):
         os.environ["HF_TOKEN"] = kaggle["hf_token"]
-    return public_secret_report(client=kc, _use_kaggle=False)
+    return _secret_report(kc, mega, kaggle)
 
 
 def public_secret_report(*, client=None, _use_kaggle: bool = True) -> dict[str, Any]:
@@ -344,6 +417,10 @@ def public_secret_report(*, client=None, _use_kaggle: bool = True) -> dict[str, 
     kc = client if client is not None else (_get_kaggle_client() if _use_kaggle else None)
     mega = scan_mega_secrets(client=kc, _use_kaggle=False, force_refresh=True)
     kaggle = scan_kaggle_secrets(client=kc, _use_kaggle=False, force_refresh=True)
+    return _secret_report(kc, mega, kaggle)
+
+
+def _secret_report(kc, mega, kaggle):
     sources = {**mega["sources"], **kaggle["sources"]}
     found_names = [
         info["matched_name"] or key

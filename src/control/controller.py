@@ -161,6 +161,7 @@ class Controller:
         self._log_sessions: dict[str, tuple[int,int]] = {}
         self._sample_sessions: dict[str, str] = {}
         self._watchdog_stop = threading.Event()
+        self._secret_thread = None
         self._watchdog_thread: threading.Thread | None = None
         self._last_stall_hb: float | None = None
         self._watchdog_restart_train = False
@@ -344,9 +345,46 @@ class Controller:
             self._bootstrap_thread = threading.Thread(target=self._network_bootstrap_worker, daemon=True, name="net-bootstrap")
             self._bootstrap_thread.start()
 
+    def _watch_secrets(self) -> None:
+        from src.control.secrets_scanner import refresh_live_secrets, scan_kaggle_secrets, scan_mega_secrets
+        retry_mega = retry_api = 0.0
+        cycle = 0
+        while not self._watchdog_stop.wait(30):
+            try:
+                cycle += 1
+                changed = refresh_live_secrets(full=cycle % 10 == 0)
+                if self._closing:
+                    return
+                now = time.monotonic()
+                mega = scan_mega_secrets(_use_kaggle=False)
+                if any(k.startswith("MEGA") for k in changed) or (
+                    mega["configured"] and not self.mega.is_connected() and now >= retry_mega
+                ):
+                    retry_mega = now + 300
+                    result = self.mega.auto_connect(from_env=True)
+                    self.log("MEGA connected after secret refresh." if result.get("connected")
+                             else "MEGA connection pending. Check the Secrets panel.")
+                if self._closing:
+                    return
+                kg = scan_kaggle_secrets(_use_kaggle=False)
+                if changed.intersection({"KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"}) or (
+                    kg["configured"] and not self.kaggle_guard.public_status()["api_verified"] and now >= retry_api
+                ):
+                    retry_api = now + 300
+                    result = self.kaggle_guard.scan_and_verify_api(from_env=True)
+                    self.log("Kaggle API verified after secret refresh." if result.get("api_verified")
+                             else "Kaggle API verification pending. Check the Secrets panel.")
+            except (Exception, SystemExit):
+                self.log("Secret refresh interrupted. Retrying in the background.")
+
     def _network_bootstrap_worker(self) -> None:
         if self._closing or self.c.get("offline_benchmark"):
             return
+        if self._kaggle:
+            with self._lock:
+                if self._secret_thread is None:
+                    self._secret_thread = threading.Thread(target=self._watch_secrets, daemon=True, name="secret-refresh")
+                    self._secret_thread.start()
         try:
             mg_st = self.mega.auto_connect()
             if mg_st.get("connected"):
@@ -610,6 +648,8 @@ class Controller:
             raise RuntimeError("Shutdown incomplete. The active operation still owns the scratch directory.")
         if self._watchdog_thread:
             self._watchdog_thread.join(timeout=5)
+        if self._secret_thread:
+            self._secret_thread.join(timeout=2)
         if self._bootstrap_thread and self._bootstrap_thread.is_alive():
             self._bootstrap_thread.join(timeout=10)
         for bk in self._backup_managers.values():

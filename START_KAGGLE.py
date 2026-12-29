@@ -87,14 +87,14 @@ def _hydrate_kaggle_secrets() -> list[str]:
         client = UserSecretsClient()
     except Exception as exc:
         client = None
-        client_err = _scrub(f"{type(exc).__name__}: {exc}")
+        client_err = type(exc).__name__
     for canonical, candidates in groups.items():
         if os.getenv(canonical, "").strip():
             found.append(canonical)
             continue
         if client is None:
             continue
-        for name in candidates:
+        for name in (canonical, " " + canonical, *candidates[1:]):
             try:
                 val = client.get_secret(name)
                 if isinstance(val, str) and val.strip():
@@ -104,7 +104,7 @@ def _hydrate_kaggle_secrets() -> list[str]:
             except Exception as exc:
                 msg = _scrub(f"{type(exc).__name__}: {exc}")
                 if not lookup_err and "not found" not in msg.lower() and "does not exist" not in msg.lower():
-                    lookup_err = f"{name} -> {msg}"
+                    lookup_err = f"{name} -> {type(exc).__name__}"
                 continue
     if not found:
         if not has_tok_env:
