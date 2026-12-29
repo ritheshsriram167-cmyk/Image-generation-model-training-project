@@ -273,7 +273,7 @@ class KaggleGuard:
                     return {"triggered": False, "reason": "Already triggered in this session."}
             kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets)
             slug = kg["kernel_slug"].strip()
-            auto_flag = os.getenv("LAB_AUTO_RESUME_ON_SHUTDOWN", "1").strip().lower() not in ("0", "false", "no")
+            auto_flag = os.getenv("LAB_AUTO_RESUME_ON_SHUTDOWN", "0").strip().lower() in ("1", "true", "yes")
             if not slug or "/" not in slug:
                 return {
                     "triggered": False,
@@ -340,7 +340,7 @@ class KaggleGuard:
                 "username": self._api_username,
                 "kernel_slug": self._cached_kernel_slug,
                 "auto_resume_enabled": bool(
-                    self._cached_kernel_slug and os.getenv("LAB_AUTO_RESUME_ON_SHUTDOWN", "1").strip().lower() not in ("0", "false", "no")
+                    self._cached_kernel_slug and os.getenv("LAB_AUTO_RESUME_ON_SHUTDOWN", "0").strip().lower() in ("1", "true", "yes")
                 ),
                 "max_auto_resumes": self.max_auto_resumes,
                 "resume_triggered": self._resume_triggered,

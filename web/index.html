@@ -1503,6 +1503,15 @@ addEventListener("resize",()=>{chartsDirty=true;render()});
 addEventListener("online",()=>{failures=0;void poll()});
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)void poll()});
 if(location.hash==="#projects")show("projects",false);
+if(location.hostname==="127.0.0.1"||location.hostname==="localhost"){
+  fetch("/api/bridge/status",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(b=>{
+    if(b&&$("connBadge")){
+      $("connBadge").style.cursor="pointer";
+      $("connBadge").title="Click to open Local Kaggle Bridge settings (/bridge)";
+      $("connBadge").onclick=()=>{location.href="/bridge"};
+    }
+  }).catch(()=>{});
+}
 updateCanvasDisplay();
 void refreshCatalog();
 poll();

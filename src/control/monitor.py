@@ -5,7 +5,7 @@ import threading
 import time
 from pathlib import Path
 
-from src.config import cpu_count, free_disk_gb
+from src.config import core_plan, free_disk_gb
 
 
 class HardwareMonitor:
@@ -71,7 +71,7 @@ class HardwareMonitor:
                 pass
         try:
             load = os.getloadavg()[0]
-            self._cpu_pct = round(min(100.0, 100.0 * load / max(1, cpu_count())), 1)
+            self._cpu_pct = round(min(100.0, 100.0 * load / max(1, core_plan()["total"])), 1)
         except (AttributeError, OSError):
             self._cpu_pct = 0.0
 

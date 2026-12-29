@@ -1,8 +1,9 @@
 # ============================================================
-# IMAGE TRAINING LAB — LIVE KAGGLE LAUNCHER
+# IMAGE TRAINING LAB — KAGGLE JUPYTER BRIDGE LAUNCHER (v2-stable)
+# ZERO Cloudflare · ZERO Loading Animation · Dedicated CPU 0 Control
 # ============================================================
 
-# PASTE YOUR DATASET PATH BETWEEN THESE QUOTES (leave empty for auto-discovery)
+# PASTE YOUR DATASET PATH BETWEEN THESE QUOTES (leave "" for auto-discovery)
 DATASET_PATH = "/kaggle/input/datasets/starktony45/image-dataset/train2014"
 
 PROFILE = "full"
@@ -13,9 +14,10 @@ PROFILE = "full"
 
 IMAGE_SIZE = None           # Optional fixed size: 128, 192, 256, 384, or 512 (None = config default)
 TRAIN_STEPS = None          # Optional int (overrides cycles with exact optimizer steps)
-CYCLES = None               # Optional int or "max"
+CYCLES = None               # Optional int or "max" (overrides default cycles: 1000)
 SESSION_MAX_HOURS = 3.0     # Kaggle 3h shutdown guard (flushes checkpoint + specs + calibration before cutoff)
-POLL = 10                   # GitHub check interval (seconds)
+USE_TUNNEL = False          # False = ZERO Cloudflare! Connect via official Kaggle Jupyter Server + START_LOCAL.bat
+POLL = 60                   # GitHub check interval (seconds)
 STATUS_PRINT_SECONDS = 300  # Print full status summary every 5 minutes (300 s)
 
 REPO = "https://github.com/ritheshsriram167-cmyk/Image-generation-model-training-project.git"
@@ -24,6 +26,7 @@ REPO = "https://github.com/ritheshsriram167-cmyk/Image-generation-model-training
 # AUTOMATIC SYSTEM
 # ============================================================
 
+import json
 import os
 import re
 import sys
@@ -35,6 +38,7 @@ import subprocess as sp
 from collections import deque
 from html import escape
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 import yaml
@@ -98,24 +102,36 @@ def _hydrate_kaggle_secrets() -> list[str]:
     return found
 
 
-def show(text: str, url: str = "", done: int = 0, total: int = 0, note: str = "") -> None:
+def show(text: str, url: str = "", done: int = 0, total: int = 0, note: str = "", extra: str = "") -> None:
+    """Static numeric status card — ZERO bouncing/indeterminate loading animation."""
     global last_card
-    key = (text, url, done, total, note)
+    pct = max(0.0, min(100.0, (100.0 * done / total) if total > 0 else 0.0))
+    counts_txt = f"{done:,} / {total:,} ({pct:.1f}%)" if total > 0 else (f"{done:,}" if done > 0 else "0 / 0")
+    key = (text, url, done, total, note, extra)
     if key == last_card:
         return
     last_card = key
-    value = f'max="{total}" value="{done}"' if total else ""
     link = (
-        f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">'
-        f'Open Image Training Lab ↗</a><br>'
+        f'<div style="margin-bottom:10px;font-size:15px;"><a href="{escape(url)}" target="_blank" rel="noopener noreferrer">'
+        f'Open Image Training Lab ↗</a></div>'
     ) if url else ""
+    extra_html = f'<div style="margin-top:8px;font-size:12px;color:#12365e;background:#dcecff;padding:8px 10px;border-radius:8px;font-family:monospace;">{escape(extra)}</div>' if extra else ""
     card = HTML(f"""
-    <div style="max-width:660px;padding:20px;border-radius:16px;background:#edf5ff;border:1px solid #c5ddfa;font-family:Arial,sans-serif;color:#12365e;">
-        <div style="font-size:20px;font-weight:bold;margin-bottom:14px;">Image Training Lab</div>
-        <div style="margin-bottom:12px;font-size:16px;">{link}</div>
-        <div style="margin-bottom:10px"><b>{escape(text)}</b></div>
-        <progress style="width:100%;height:16px;accent-color:#1479ef;" {value}></progress>
-        <div style="margin-top:10px;font-size:12px;color:#496789;">{escape(note)}</div>
+    <div style="max-width:680px;padding:18px 20px;border-radius:14px;background:#edf5ff;border:1px solid #b9d6f3;font-family:Arial,sans-serif;color:#0b2545;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px;">
+            <span style="font-size:18px;font-weight:bold;">Image Training Lab</span>
+            <span style="font-size:12px;font-weight:bold;color:#0753c4;background:#dcecff;padding:3px 9px;border-radius:999px;">{"Tunnel" if USE_TUNNEL else "Kaggle Jupyter Bridge · No Cloudflare"}</span>
+        </div>
+        {link}
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:14px;">
+            <b>{escape(text)}</b>
+            <span style="font-family:monospace;font-weight:bold;color:#0753c4;">{escape(counts_txt)}</span>
+        </div>
+        <div style="width:100%;height:14px;background:#cfe4f9;border-radius:999px;overflow:hidden;">
+            <div style="width:{pct:.1f}%;height:100%;background:#0b72e7;"></div>
+        </div>
+        {extra_html}
+        <div style="margin-top:8px;font-size:12px;color:#44638c;">{escape(note)}</div>
     </div>
     """)
     if panel is None:
@@ -132,8 +148,6 @@ def build_runtime_config(folder: Path) -> tuple[Path, int]:
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     if IMAGE_SIZE is not None:
         sz = int(IMAGE_SIZE)
-        if sz not in (128, 192, 256, 320, 360, 384, 480, 512):
-            raise ValueError("IMAGE_SIZE must be one of 128, 192, 256, 320, 360, 384, 480, 512.")
         cfg["data"]["image_size"] = sz
         cfg["model"]["latent"] = sz // 8
     if PROFILE == "lean":
@@ -151,15 +165,14 @@ def build_runtime_config(folder: Path) -> tuple[Path, int]:
             caption_dropout=0.0, short_caption_ratio=0.0, medium_caption_ratio=0.0,
             checkpoint_every=250, eval_every=250, kid_every=0,
         )
-        cfg["sample"]["guidance"] = 1.0
         cfg["data"]["flips"] = False
     if CYCLES is not None:
         cfg["train"]["cycles"] = "max" if CYCLES == "max" else int(CYCLES)
     if TRAIN_STEPS is not None:
         cfg["train"]["cycles"] = None
         cfg["train"]["total_steps"] = int(TRAIN_STEPS)
-    cfg.setdefault("session", {})["max_hours"] = float(SESSION_MAX_HOURS)
-    cfg["session"].setdefault("stop_margin_minutes", 15)
+    if SESSION_MAX_HOURS is not None:
+        cfg.setdefault("session", {})["max_hours"] = float(SESSION_MAX_HOURS)
     out = folder / ".launcher_cfg.yaml"
     out.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     return out, int(cfg["server"]["port"])
@@ -168,7 +181,7 @@ def build_runtime_config(folder: Path) -> tuple[Path, int]:
 def print_full_status(
     status: dict,
     datasets: list[dict],
-    url: str,
+    endpoint_label: str,
     current: str,
     started_at: float,
     warning: str = "",
@@ -179,47 +192,37 @@ def print_full_status(
     prep = status.get("prep") or {}
     counts = prep.get("counts") or {}
     perf = status.get("perf") or {}
-    proj = status.get("project") or {}
+    res = status.get("results") or {}
     mg = status.get("mega") or {}
-    mg_st = mg.get("storage") or {}
+    st_q = mg.get("storage") or {}
     kg = status.get("kaggle_guard") or {}
     sess = status.get("session") or {}
-    res = status.get("results") or {}
+    cpu_iso = status.get("cpu_isolation") or {}
     gpu = status.get("gpu")
     gpu_txt = " / ".join(f"{v}%" for v in gpu) if gpu else "N/A"
     mem = perf.get("gpu_mem") or status.get("memory")
     mem_txt = " / ".join(str(v) for v in mem) if mem else "N/A"
-    indexed = sum(int(d.get("images", 0)) for d in datasets)
     rem_s = sess.get("remaining_s")
-    rem_txt = f"{int(rem_s) // 3600:02d}:{(int(rem_s) % 3600) // 60:02d}" if rem_s is not None else "N/A"
+    rem_txt = f"{int(rem_s) // 60}m" if rem_s is not None else "unlimited"
+    indexed = sum(int(d.get("images", 0)) for d in datasets)
     print("=" * 72, flush=True)
     print(
         f"[STATUS {time.strftime('%H:%M:%S')}] Uptime: {h:02d}:{m:02d}:{s:02d} | "
-        f"3h Guard Left: {rem_txt} | Commit: {current[:8]}" + (f" ({warning})" if warning else ""),
+        f"Commit: {current[:8]} | Guard remaining: {rem_txt}" + (f" ({warning})" if warning else ""),
         flush=True,
     )
-    print(f"Web UI URL (private): {url or 'not ready yet'}", flush=True)
-    print(
-        f"Project: {proj.get('name') or 'none'} | Fixed Size: {status.get('image_size', 256)}x{status.get('image_size', 256)} | "
-        f"Version: {mg.get('latest_version') or 'v0000'} ({mg.get('version_count', 0)} saved) | Loss={status.get('active_loss') or status.get('default_loss_type')}",
-        flush=True,
-    )
-    print(
-        f"MEGA Storage: connected={bool(mg.get('connected'))} | account={mg.get('email') or 'N/A'} | "
-        f"used={mg_st.get('used_label', 'N/A')} / {mg_st.get('total_label', 'N/A')} "
-        f"(free={mg_st.get('free_label', 'N/A')}) | folder=/{mg.get('folder_name', 'ImageTrainingLab')} | "
-        f"error={mg.get('error') or 'none'}",
-        flush=True,
-    )
-    print(
-        f"Kaggle Guard: api_verified={bool(kg.get('api_verified'))} | "
-        f"auto_resume={bool(kg.get('auto_resume_enabled'))} | "
-        f"secrets={', '.join(kg.get('found_secret_names') or []) or 'none'}",
-        flush=True,
-    )
+    print(f"Endpoint: {endpoint_label} | Cores: {cpu_iso.get('label', 'shared')}", flush=True)
     print(
         f"Stage: {status.get('stage', 'unknown')} | Job: {status.get('job') or 'idle'} | "
-        f"Busy: {bool(status.get('busy'))} | Checkpoint: {status.get('checkpoint') or 'none'}",
+        f"Busy: {bool(status.get('busy'))} | Algorithm: {status.get('active_loss') or status.get('default_loss_type')} | "
+        f"Checkpoint: {status.get('checkpoint') or 'none'}",
+        flush=True,
+    )
+    print(
+        f"MEGA: {'CONNECTED' if mg.get('connected') else 'DISCONNECTED'} | "
+        f"Free: {st_q.get('free_label', 'N/A')} / {st_q.get('total_label', 'N/A')} | "
+        f"Keep last: {mg.get('keep_versions', 10)} models | Latest: {mg.get('latest_version') or 'v0000'} | "
+        f"Kaggle API: {'VERIFIED' if kg.get('api_verified') else 'pending'}",
         flush=True,
     )
     print(
@@ -237,6 +240,7 @@ def print_full_status(
     )
     print(
         f"Train: step={status.get('step', 0):,}/{status.get('total', 0):,} | "
+        f"cycle={status.get('cycle', 0)}/{status.get('total_cycles') or 'max'} | "
         f"loss={status.get('loss')} | val={status.get('val')} | "
         f"siglip={status.get('clip')} | kid={status.get('kid')} | "
         f"CQI={res.get('cqi')} | L-CQI={res.get('l_cqi')}",
@@ -256,6 +260,19 @@ def print_full_status(
     if status.get("error"):
         print(f"Error: {status['error']}", flush=True)
     print("=" * 72, flush=True)
+
+
+def _find_bridge_token(pid: int) -> str:
+    for p in (Path("/kaggle/temp/lab_bridge.json"), Path("/kaggle/temp/image-lab-v2/lab_bridge.json")):
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            if doc.get("token") and int(doc.get("pid") or -1) == pid:
+                return str(doc["token"])
+        except Exception:
+            continue
+    return ""
 
 
 def launch_lab() -> None:
@@ -320,12 +337,16 @@ def launch_lab() -> None:
                     state["token"] = m[0].split("?token=", 1)[1].strip()
                     print(f"[LINK] {m[0]}", flush=True)
                 continue
+            if text.startswith("[CORES]") or text.startswith("[SERVER]") or "Local bridge ready" in text:
+                print(text, flush=True)
             cleaned = _scrub(text, state.get("token", ""))
             tail.append(cleaned)
+            if "MEGA connected" in text or "MEGA auto-connect" in text or "MEGA project scan" in text or "MEGA synced" in text or "Auto-recovered project" in text or "Kaggle API verified" in text or "[KAGGLE-GUARD]" in text:
+                print(text, flush=True)
             if "Select GPU" in text:
                 state["error"] = "Select GPU T4 x2 and restart."
             elif "Another controller" in text:
-                state["error"] = "Stop the previous launcher cell or restart the Kaggle session first."
+                state["error"] = "Stop the previous launcher cell first."
             elif "Low scratch disk" in text or "Insufficient temporary disk" in text:
                 state["error"] = "Insufficient Kaggle temporary storage."
             elif "ModuleNotFoundError" in text or "ImportError" in text:
@@ -334,19 +355,23 @@ def launch_lab() -> None:
                 state["error"] = "Port 8000 is already in use. Stop the previous cell first."
             elif "Tunnel ERR:" in text or "Tunnel did not register" in text or "checksum mismatch" in text:
                 print(f"[TUNNEL] {cleaned}", flush=True)
+            elif "Tunnel disconnected" in text:
+                print("[TUNNEL] Disconnected; retrying…", flush=True)
 
-    show("Connecting to GitHub…")
+    show("Connecting to GitHub…", done=0, total=0)
     git("clone", "-q", "--depth=1", "-b", "main", REPO, ".")
     current = git("rev-parse", "HEAD")
     print(f"[SETUP] Cloned {REPO} @ {current[:8]} into {folder}", flush=True)
-    has_v2 = "api/ping" in (folder / "src" / "server" / "api.py").read_text(encoding="utf-8", errors="replace")
-    print(f"[SETUP] Connection engine: {'v2-stable (CPU-0 ctrl + one-time scan + /api/ping + 25s timeout)' if has_v2 else 'LEGACY COMMIT — push latest local edits to GitHub main!'}", flush=True)
+    has_bridge = (folder / "src" / "server" / "bridge.py").is_file()
+    print(f"[SETUP] Mode: {'Cloudflare Tunnel' if USE_TUNNEL else 'Kaggle Jupyter Server Bridge (ZERO Cloudflare)'} | engine={'v2-stable' if has_bridge else 'LEGACY — push latest repo!'}", flush=True)
     version = [current, ""]
     stop = threading.Event()
+
     def _on_sigterm(*_):
-        print("[SHUTDOWN] SIGTERM received; triggering graceful checkpoint + MEGA handoff…", flush=True)
+        print("[SHUTDOWN] SIGTERM received; triggering graceful checkpoint + MEGA flush…", flush=True)
         stop.set()
         raise KeyboardInterrupt()
+
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _on_sigterm)
 
@@ -377,7 +402,7 @@ def launch_lab() -> None:
             state = {}
             live = False
             try:
-                show("Checking and installing dependencies…")
+                show("Installing dependencies…", done=0, total=0)
                 requirements = (folder / "requirements.txt").read_bytes()
                 if installed != requirements:
                     installed = None
@@ -392,11 +417,15 @@ def launch_lab() -> None:
 
                 cfg_file, port = build_runtime_config(folder)
                 base = f"http://127.0.0.1:{port}/api/"
-                show("Checking GPUs and opening Cloudflare tunnel…")
+                show("Starting backend on CPU 0 (zero Cloudflare)…", done=0, total=0)
+
+                serve_cmd = [sys.executable, "-u", "run.py", "serve"]
+                if USE_TUNNEL:
+                    serve_cmd.append("--tunnel")
+                serve_cmd.extend(["--config", str(cfg_file), *flags])
 
                 process = sp.Popen(
-                    [sys.executable, "-u", "run.py", "serve", "--tunnel", "--config", str(cfg_file), *flags],
-                    cwd=folder, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, start_new_session=True,
+                    serve_cmd, cwd=folder, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, start_new_session=True,
                 )
                 reader_t = threading.Thread(target=read_server, args=(process.stdout, state), daemon=True)
                 reader_t.start()
@@ -405,26 +434,38 @@ def launch_lab() -> None:
                 next_wait_log = time.monotonic() + 60
                 cursor = 0
                 seen = ""
-                last_url_shown = ""
+                announced = False
+                endpoint_label = f"local-bridge (http://127.0.0.1:8080 -> :{port})"
 
                 while process.poll() is None:
                     now = time.monotonic()
                     url = state.get("url", "")
                     token = state.get("token", "")
+                    if not USE_TUNNEL and not token:
+                        found_tok = _find_bridge_token(process.pid)
+                        if found_tok:
+                            token = state["token"] = found_tok
+                            url = state["url"] = "bridge://kaggle-jupyter"
                     if not url:
                         if now > deadline:
                             tail = "\n".join(state.get("tail", []))
-                            raise RuntimeError(f"Timed out waiting for tunnel URL. Last output:\n{tail}")
+                            raise RuntimeError(f"Timed out waiting for backend startup. Last output:\n{tail}")
                         if now >= next_wait_log:
-                            print(f"[WAIT {time.strftime('%H:%M:%S')}] Still waiting for Cloudflare tunnel URL…", flush=True)
+                            print(f"[WAIT {time.strftime('%H:%M:%S')}] Waiting for {'tunnel URL' if USE_TUNNEL else 'local backend on port ' + str(port)}…", flush=True)
                             next_wait_log = now + 60
                         time.sleep(0.5)
                         continue
 
-                    if url != last_url_shown:
-                        last_url_shown = url
-                        show("Connecting to dataset service…", url)
+                    if not announced:
+                        announced = True
                         next_status_print = 0.0
+                        if not USE_TUNNEL:
+                            print("=" * 72, flush=True)
+                            print(f"[READY] Backend live on 127.0.0.1:{port} inside Kaggle (ZERO Cloudflare!)", flush=True)
+                            print("[STEP 1] Menu: Run -> Kaggle Jupyter Server -> Copy 'VS Code Compatible URL'", flush=True)
+                            print("[STEP 2] On your PC: double-click START_LOCAL.bat (or: python LOCAL_BRIDGE.py)", flush=True)
+                            print("[STEP 3] Paste the URL -> dashboard opens at http://127.0.0.1:8080", flush=True)
+                            print("=" * 72, flush=True)
 
                     def api(path: str, timeout_s: float = 25.0):
                         resp = local.get(
@@ -435,12 +476,11 @@ def launch_lab() -> None:
                         return resp.json()
 
                     try:
-                        from urllib.parse import quote
                         status = api(f"status?cursor={cursor}&seen={quote(str(seen), safe='')}", timeout_s=25.0)
                         new_v, _warn_v = version
                         pending_upd = new_v not in (current, failed)
                         was_scanning = any(item.get("state") == "scanning" for item in last_datasets)
-                        # Only poll /api/datasets when needed (initial, scanning, update check, or status print).
+                        # Poll /api/datasets ONLY when needed (initial, update check, scanning@10s, or 5-min summary).
                         if (not last_datasets) or pending_upd or (was_scanning and now >= next_dataset_poll) or now >= next_status_print:
                             try:
                                 last_datasets = api("datasets", timeout_s=15.0)
@@ -458,7 +498,12 @@ def launch_lab() -> None:
                                 ping_state = "alive-slow-status"
                         except Exception:
                             pass
-                        show(f"Reconnecting to the lab… ({type(exc).__name__} · {ping_state})", url)
+                        show(
+                            f"Reconnecting ({type(exc).__name__} · {ping_state})",
+                            url if USE_TUNNEL else "",
+                            done=0, total=0,
+                            note="Local backend probe running (no animation).",
+                        )
                         if now >= next_status_print:
                             print(f"[STATUS {time.strftime('%H:%M:%S')}] API unreachable ({ping_state}): {_scrub(exc, token)}", flush=True)
                             next_status_print = now + STATUS_PRINT_SECONDS
@@ -468,37 +513,54 @@ def launch_lab() -> None:
                     live = True
                     new, warning = version
                     update = new not in (current, failed)
-                    scanning = any(item["state"] == "scanning" for item in datasets)
+                    scanning = any(item.get("state") == "scanning" for item in datasets)
                     active_stage = status.get("stage") in ("listing", "processing", "verifying", "training")
                     if update and not (status.get("job") or status.get("busy") or active_stage or scanning):
-                        show("Applying GitHub update…", url)
+                        show("Applying GitHub update…", url if USE_TUNNEL else "", done=0, total=0)
                         print("[UPDATE] Idle detected; applying GitHub update…", flush=True)
                         break
 
                     if now >= next_status_print:
-                        print_full_status(status, datasets, url, current, started_at, warning)
+                        print_full_status(
+                            status, datasets,
+                            url if USE_TUNNEL else endpoint_label,
+                            current, started_at, warning,
+                        )
                         next_status_print = now + STATUS_PRINT_SECONDS
 
+                    chosen = [item for item in datasets if not paths or item.get("id") in paths]
+                    image_count = sum(int(item.get("images", 0)) for item in chosen)
+                    done = total = 0
+                    if status.get("error") and not status.get("job"):
+                        label, done, total = "Job interrupted · check logs", 0, 1
+                    elif status.get("job") == "prepare":
+                        st_prep = status.get("prep") or {}
+                        done, total = int(st_prep.get("done", 0)), int(st_prep.get("total", 0))
+                        label = f"Preparing · {st_prep.get('stage', 'working')}"
+                    elif status.get("job") == "train":
+                        done, total = int(status.get("step", 0)), int(status.get("total", 0))
+                        label = f"Training · loss={status.get('loss') if status.get('loss') is not None else '–'}"
+                    elif status.get("job"):
+                        label, done, total = "Generating image", 1, 1
+                    elif len(chosen) < len(paths) or any(item.get("state") == "failed" for item in chosen):
+                        label, done, total = "Dataset unavailable · check Datasets tab", 0, 1
+                    elif scanning:
+                        label, done, total = f"One-time scan · {image_count:,} images found", image_count, 0
+                    else:
+                        label = f"Ready · {image_count:,} images cached" if image_count else "Ready · add dataset in UI"
+                        done = total = 1
+
+                    cpu_iso = status.get("cpu_isolation") or {}
                     note = warning or (
                         "Update queued until idle" if update
                         else "Update rolled back" if new == failed
-                        else f"GitHub · {current[:8]} · Status every {STATUS_PRINT_SECONDS // 60}m"
+                        else f"Commit {current[:8]} · {cpu_iso.get('label', 'shared')} · Status every {STATUS_PRINT_SECONDS // 60}m"
                     )
-                    done = total = 0
-                    if status.get("error") and not status.get("job"):
-                        label, total = "Job interrupted · check lab logs", 1
-                    elif status.get("job") == "prepare":
-                        st_prep = status.get("prep", {})
-                        done, total = int(st_prep.get("done", 0)), int(st_prep.get("total", 0))
-                        label = str(st_prep.get("stage", "preparing")).capitalize()
-                    elif status.get("job") == "train":
-                        label, done, total = "Training model", int(status.get("step", 0)), int(status.get("total", 0))
-                    elif status.get("job"):
-                        label = "Generating image…"
-                    else:
-                        label = "Ready"
-                        done = total = 1
-                    show(label, url, done, total, note)
+                    bridge_hint = (
+                        "Connect: Run -> Kaggle Jupyter Server -> Copy VS Code Compatible URL -> paste in START_LOCAL.bat (http://127.0.0.1:8080/bridge)"
+                        if not USE_TUNNEL else ""
+                    )
+                    show(label, url if USE_TUNNEL else "", done, total, note, bridge_hint)
                     time.sleep(3)
                 else:
                     reader_t.join(timeout=3.0)
@@ -512,7 +574,7 @@ def launch_lab() -> None:
                     raise
                 failed = current
                 new = previous
-                show("Restoring previous working version…")
+                show("Restoring previous working version…", done=0, total=0)
             finally:
                 if process and process.poll() is None:
                     try:
@@ -538,7 +600,7 @@ def launch_lab() -> None:
             previous, current = (None if failed == current else current), new
     finally:
         if last_status:
-            print_full_status(last_status, last_datasets, state.get("url", ""), current, started_at, "exiting")
+            print_full_status(last_status, last_datasets, state.get("url", "") if USE_TUNNEL else "local-bridge", current, started_at, "exiting")
         stop.set()
         local.close()
 

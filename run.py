@@ -153,6 +153,24 @@ def main() -> None:
     port = int(c["server"]["port"])
     url = f"http://127.0.0.1:{port}"
     app = create_app(c, token, secure=args.tunnel)
+    import json as _json, time as _time
+    bridge_files = [resolve_scratch(c) / "lab_bridge.json"]
+    if os.name == "posix" and os.path.isdir("/kaggle/temp"):
+        bridge_files.append(Path("/kaggle/temp/lab_bridge.json"))
+    bridge_payload = _json.dumps({
+        "port": port, "token": token, "pid": os.getpid(),
+        "ts": _time.time(), "mode": "tunnel" if args.tunnel else "local_bridge",
+    })
+    for bf in bridge_files:
+        try:
+            bf.parent.mkdir(parents=True, exist_ok=True)
+            tmp_bf = bf.with_suffix(".tmp")
+            tmp_bf.write_text(bridge_payload, encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(tmp_bf, 0o600)
+            tmp_bf.replace(bf)
+        except OSError:
+            pass
     stop_event = threading.Event()
     tunnel_thread = None
     if args.tunnel:
@@ -173,7 +191,7 @@ def main() -> None:
         tunnel_thread = threading.Thread(target=_tunnel_after_bind, daemon=True)
         tunnel_thread.start()
     else:
-        print(f"Local lab link: {url}/?token={token}", flush=True)
+        print(f"Local bridge ready on 127.0.0.1:{port} (zero Cloudflare tunnel).", flush=True)
     try:
         print("[SERVER] v2-stable | non-blocking startup | secret-cache | /api/ping ready | keep-alive=65s", flush=True)
         uvicorn.run(
@@ -182,6 +200,11 @@ def main() -> None:
         )
     finally:
         stop_event.set()
+        for bf in bridge_files:
+            try:
+                bf.unlink(missing_ok=True)
+            except OSError:
+                pass
         if tunnel_thread is not None:
             tunnel_thread.join(timeout=8)
 
