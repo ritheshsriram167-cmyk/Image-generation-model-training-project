@@ -491,7 +491,13 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.post("/api/mega/connect")
     async def mega_connect(request: Request):
+        from src.control.secrets_scanner import reset_secret_cache
+        reset_secret_cache()
         info = await asyncio.to_thread(ctrl.mega.auto_connect)
+        try:
+            await asyncio.to_thread(ctrl.kaggle_guard.scan_and_verify_api)
+        except Exception as exc:
+            ctrl.log(f"Kaggle secret re-verify skipped: {scrub(str(exc))}")
         if info.get("connected"):
             try:
                 await asyncio.to_thread(ctrl.scan_and_import_mega_projects)

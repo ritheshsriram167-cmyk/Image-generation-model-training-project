@@ -83,35 +83,89 @@ def scrub_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
 _KAGGLE_CLIENT_LOCK = threading.Lock()
 _KAGGLE_CLIENT_UNSET = object()
 _KAGGLE_CLIENT_CACHE: Any = _KAGGLE_CLIENT_UNSET
+_KAGGLE_CLIENT_RETRY_AT = 0.0
 _KAGGLE_SECRET_CACHE: dict[str, tuple[float, str]] = {}
-_KAGGLE_SECRET_TTL_S = 3600.0  # Kaggle secrets are fixed per kernel run; refresh explicitly on Reconnect.
+_KAGGLE_SECRET_TTL_S = 3600.0        # Positive secret hits are stable for the kernel run.
+_KAGGLE_SECRET_NEG_TTL_S = 30.0      # Retry missing/failed secrets quickly (never stick for 1 hour!).
+_KAGGLE_DIAG: dict[str, Any] = {
+    "client_error": "",
+    "lookup_error": "",
+    "failed_names": [],
+}
 
 
 def reset_secret_cache() -> None:
-    """Clear cached Kaggle Secrets client and secret lookup TTL cache."""
-    global _KAGGLE_CLIENT_CACHE
+    """Clear cached Kaggle Secrets client, negative/positive TTL cache, and diagnostics."""
+    global _KAGGLE_CLIENT_CACHE, _KAGGLE_CLIENT_RETRY_AT
     with _KAGGLE_CLIENT_LOCK:
         _KAGGLE_CLIENT_CACHE = _KAGGLE_CLIENT_UNSET
+        _KAGGLE_CLIENT_RETRY_AT = 0.0
         _KAGGLE_SECRET_CACHE.clear()
+        _KAGGLE_DIAG["client_error"] = ""
+        _KAGGLE_DIAG["lookup_error"] = ""
+        _KAGGLE_DIAG["failed_names"] = []
+
+
+def secret_diagnostics() -> dict[str, Any]:
+    """Return strictly non-sensitive diagnostics explaining why secrets were or weren't readable."""
+    has_tok_env = bool(os.getenv("KAGGLE_USER_SECRETS_TOKEN", "").strip())
+    is_kaggle_env = bool(os.getenv("KAGGLE_KERNEL_RUN_TYPE", "").strip() or os.path.isdir("/kaggle/working"))
+    with _KAGGLE_CLIENT_LOCK:
+        client_ready = _KAGGLE_CLIENT_CACHE not in (_KAGGLE_CLIENT_UNSET, None)
+        client_err = str(_KAGGLE_DIAG["client_error"])
+        lookup_err = str(_KAGGLE_DIAG["lookup_error"])
+        failed_names = list(_KAGGLE_DIAG["failed_names"][:6])
+    hint = ""
+    if is_kaggle_env and not has_tok_env:
+        hint = (
+            "KAGGLE_USER_SECRETS_TOKEN is missing in this session. After toggling secrets ON in "
+            "Add-ons -> Secrets, restart the Kaggle kernel (Run -> Restart & run all) so Kaggle attaches them."
+        )
+    elif client_err:
+        hint = f"UserSecretsClient error: {client_err}"
+    elif lookup_err:
+        hint = f"Kaggle secret lookup error: {lookup_err}"
+    return {
+        "kaggle_env": is_kaggle_env,
+        "has_secrets_token_env": has_tok_env,
+        "client_ready": client_ready,
+        "client_error": client_err,
+        "lookup_error": lookup_err,
+        "failed_names": failed_names,
+        "hint": hint,
+    }
 
 
 def _get_kaggle_client():
-    global _KAGGLE_CLIENT_CACHE
+    global _KAGGLE_CLIENT_CACHE, _KAGGLE_CLIENT_RETRY_AT
+    now = time.monotonic()
     with _KAGGLE_CLIENT_LOCK:
         if _KAGGLE_CLIENT_CACHE is _KAGGLE_CLIENT_UNSET:
             try:
                 from kaggle_secrets import UserSecretsClient
                 _KAGGLE_CLIENT_CACHE = UserSecretsClient()
-            except Exception:
+                _KAGGLE_DIAG["client_error"] = ""
+            except Exception as exc:
                 _KAGGLE_CLIENT_CACHE = None
+                _KAGGLE_CLIENT_RETRY_AT = now + 10.0
+                _KAGGLE_DIAG["client_error"] = scrub_secrets(f"{type(exc).__name__}: {exc}")[:140]
         return _KAGGLE_CLIENT_CACHE
+
+
+def _resolve_client(*, force_refresh: bool = False):
+    global _KAGGLE_CLIENT_CACHE
+    now = time.monotonic()
+    with _KAGGLE_CLIENT_LOCK:
+        if _KAGGLE_CLIENT_CACHE is None and (force_refresh or now >= _KAGGLE_CLIENT_RETRY_AT):
+            _KAGGLE_CLIENT_CACHE = _KAGGLE_CLIENT_UNSET
+    return _get_kaggle_client()
 
 
 def _lookup_secret(candidates: tuple[str, ...], client=None, *, force_refresh: bool = False, use_cache: bool = True) -> tuple[str, str, str]:
     """Return (value, source, matched_name) where source is 'env', 'kaggle_secret', or ''.
 
-    Environment lookups are always live; Kaggle UserSecretsClient RPCs are TTL-cached so
-    frequent `/api/status` polls never stall on network metadata calls.
+    Environment lookups are always live; positive Kaggle secret hits cache for 1 hour, while
+    missing/error results retry after 30 s (or immediately on force_refresh).
     """
     for name in candidates:
         val = os.getenv(name)
@@ -124,16 +178,24 @@ def _lookup_secret(candidates: tuple[str, ...], client=None, *, force_refresh: b
         if use_cache and not force_refresh:
             with _KAGGLE_CLIENT_LOCK:
                 cached = _KAGGLE_SECRET_CACHE.get(name)
-                if cached is not None and (now - cached[0]) < _KAGGLE_SECRET_TTL_S:
-                    if cached[1]:
-                        return cached[1], "kaggle_secret", name
-                    continue
+                if cached is not None:
+                    ttl = _KAGGLE_SECRET_TTL_S if cached[1] else _KAGGLE_SECRET_NEG_TTL_S
+                    if (now - cached[0]) < ttl:
+                        if cached[1]:
+                            return cached[1], "kaggle_secret", name
+                        continue
         val_clean = ""
         try:
             raw_val = client.get_secret(name)
             if isinstance(raw_val, str) and raw_val.strip():
                 val_clean = raw_val.strip()
-        except Exception:
+        except Exception as exc:
+            err_txt = scrub_secrets(f"{type(exc).__name__}: {exc}")[:140]
+            with _KAGGLE_CLIENT_LOCK:
+                if "not found" not in err_txt.lower() and "does not exist" not in err_txt.lower():
+                    _KAGGLE_DIAG["lookup_error"] = err_txt
+                    if name not in _KAGGLE_DIAG["failed_names"]:
+                        _KAGGLE_DIAG["failed_names"].append(name)
             val_clean = ""
         if use_cache:
             with _KAGGLE_CLIENT_LOCK:
@@ -181,7 +243,7 @@ def _parse_combined_mega(raw: str) -> dict[str, str]:
 def scan_mega_secrets(*, client=None, _use_kaggle: bool = True, force_refresh: bool = False) -> dict[str, Any]:
     """Resolve MEGA credentials & metadata from env / Kaggle Secrets without exposing values in reports."""
     explicit = client is not None
-    kc = client if explicit else (_get_kaggle_client() if _use_kaggle else None)
+    kc = client if explicit else (_resolve_client(force_refresh=force_refresh) if _use_kaggle else None)
     use_cache = not explicit
     email, email_src, email_name = _lookup_secret(MEGA_EMAIL_NAMES, kc, force_refresh=force_refresh, use_cache=use_cache)
     password, pw_src, pw_name = _lookup_secret(MEGA_PASSWORD_NAMES, kc, force_refresh=force_refresh, use_cache=use_cache)
@@ -217,7 +279,7 @@ def scan_mega_secrets(*, client=None, _use_kaggle: bool = True, force_refresh: b
 def scan_kaggle_secrets(*, client=None, _use_kaggle: bool = True, force_refresh: bool = False) -> dict[str, Any]:
     """Scan Kaggle API secrets and optional continuation/notification secrets."""
     explicit = client is not None
-    kc = client if explicit else (_get_kaggle_client() if _use_kaggle else None)
+    kc = client if explicit else (_resolve_client(force_refresh=force_refresh) if _use_kaggle else None)
     use_cache = not explicit
     token, tok_src, tok_name = _lookup_secret(KAGGLE_TOKEN_NAMES, kc, force_refresh=force_refresh, use_cache=use_cache)
     user, usr_src, usr_name = _lookup_secret(KAGGLE_USER_NAMES, kc, force_refresh=force_refresh, use_cache=use_cache)

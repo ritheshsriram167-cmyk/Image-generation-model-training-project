@@ -369,9 +369,9 @@ def coordinate(
     # Warm-start the first 2*gpus units at <=128 images so GPUs begin immediately instead of idling.
     warm_unit_size = min(unit_size, max(16, 128 * 256**2 // max(256, c["data"]["image_size"])**2))
     warm_units_limit = gpus * 2
-    # Scanning/header/SHA-256 is mostly FUSE I/O wait with GIL released; never choke to 2 threads on T4 x2.
+    # Scanning/header/SHA-256 is mostly FUSE I/O wait with GIL released; use large concurrent batches.
     workers = resolve_scan_workers(c)
-    max_in_flight = max(64, workers * 8)
+    max_in_flight = min(512, max(128, workers * 8))
     # Recount cleanly from the stream on resume while skipping re-emission of already-emitted hashes.
     # This guarantees zero duplicate units, zero double-counted rejections, and never negative rejected counts.
     seen_hashes: set[str] = set()

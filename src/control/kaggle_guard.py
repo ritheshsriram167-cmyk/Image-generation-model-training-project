@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from src.config import read_json, write_json
-from src.control.secrets_scanner import scan_kaggle_secrets, scan_mega_secrets, scrub_secrets
+from src.control.secrets_scanner import scan_kaggle_secrets, scan_mega_secrets, scrub_secrets, secret_diagnostics
 
 DEFAULT_MAX_AUTO_RESUMES = 10
 
@@ -324,7 +324,8 @@ class KaggleGuard:
     def public_status(self) -> dict[str, Any]:
         with self._lock:
             now = time.monotonic()
-            if not self._cached_status_sources or (now - self._cached_status_at) >= 3600.0:
+            ttl = 3600.0 if (self._api_verified and self._cached_api_configured) else 30.0
+            if not self._cached_status_sources or (now - self._cached_status_at) >= ttl:
                 kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets, force_refresh=False)
                 mg = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets, force_refresh=False)
                 self._cached_status_sources = {**mg["sources"], **kg["sources"]}
@@ -346,6 +347,7 @@ class KaggleGuard:
                 "resume_triggered": self._resume_triggered,
                 "found_secret_names": found_names,
                 "secrets": all_sources,
+                "secret_diag": secret_diagnostics(),
                 "notify_configured": self._cached_notify_configured,
                 "last_notify_status": self._last_notify_status,
                 "last_beacon": self._last_beacon,

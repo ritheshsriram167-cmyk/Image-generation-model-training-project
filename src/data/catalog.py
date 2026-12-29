@@ -123,7 +123,7 @@ def _iter_entries(path: Path, pool, skipped, subtrees):
             stack.extend(children)
             if pool is not None:
                 for next_dir in reversed(stack):
-                    if len(ahead) >= 2:
+                    if len(ahead) >= 8:
                         break
                     if next_dir not in ahead and next_dir not in subtrees:
                         ahead[next_dir] = pool.submit(_list_directory, next_dir)
@@ -137,10 +137,10 @@ _read_buffers = threading.local()
 
 
 def hash_stream(stream) -> tuple[int, str]:
-    # Reuse one buffer per thread, including for a directory with millions of small JPEGs.
+    # Reuse a large 2 MiB buffer per thread to slash FUSE syscall round-trips on large datasets.
     buf = getattr(_read_buffers, "view", None)
     if buf is None:
-        buf = _read_buffers.view = memoryview(bytearray(256 * 1024))
+        buf = _read_buffers.view = memoryview(bytearray(2 * 1024 * 1024))
     h = hashlib.sha256()
     size = 0
     while count := stream.readinto(buf):
@@ -178,8 +178,8 @@ def resolve_scan_workers(c: dict | None = None) -> int:
     raw = (c or {}).get("data", {}).get("scan_workers", "auto")
     if type(raw) is int and raw >= 1:
         return raw
-    # Mounted images spend much of their time waiting for storage. Limit outstanding reads.
-    return min(32, max(8, scan_cpu_count() * 4))
+    # High concurrency overlaps FUSE network latency across many large batches off CPU 0.
+    return min(64, max(16, scan_cpu_count() * 12))
 
 
 def _image_row(entry, fingerprint_files):
@@ -244,7 +244,7 @@ def inventory_local(
         if str(parent) in subtrees:
             yield from _cached_tree(subtrees[str(parent)], path)
             return
-    window = max(16, n * 4)
+    window = min(512, max(64, n * 8))
     # Listing for preparation already has its own parallel image readers.
     owned = executor is None and fingerprint_files and n > 1
     context = ThreadPoolExecutor(n, initializer=pin_scan_thread) if owned else nullcontext(executor)
@@ -371,7 +371,7 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
                 pending.append((file_path, member, size, bytes.fromhex(stamp) if member == -1 else None))
                 total += size
                 count += 1
-                if count % 4096 == 0:
+                if count % 16384 == 0:
                     db.executemany("INSERT INTO images VALUES(?,?,?,?)", pending)
                     pending.clear()
                     db.commit()

@@ -757,11 +757,21 @@ class Controller:
             return lines
 
     def dataset_names(self, *, discover_fn=None) -> list[str]:
-        found = list(self._presets)
+        explicit = list(dict.fromkeys(
+            x for x in (*self._presets, *self._added, *self.state.get().get("datasets", [])) if x
+        ))
+        found = list(explicit)
         if discover_fn is not None:
-            found.extend(discover_fn())
-        found.extend(self._added)
-        found.extend(self.state.get().get("datasets", []))
+            explicit_abs = [Path(x).resolve() for x in explicit if Path(x).is_absolute()]
+            for item in discover_fn():
+                if not item or item in found:
+                    continue
+                if Path(item).is_absolute():
+                    cand = Path(item).resolve()
+                    # Never auto-scan a parent mount when a child dataset subfolder is already configured.
+                    if any(ep != cand and ep.is_relative_to(cand) for ep in explicit_abs):
+                        continue
+                found.append(item)
         return list(dict.fromkeys(x for x in found if x))
 
     def add_dataset(self, name: str) -> dict:

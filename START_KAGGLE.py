@@ -79,11 +79,15 @@ def _hydrate_kaggle_secrets() -> list[str]:
         "TELEGRAM_CHAT_ID": ("TELEGRAM_CHAT_ID",),
         "WEBHOOK_URL": ("WEBHOOK_URL", "LAB_WEBHOOK_URL"),
     }
+    has_tok_env = bool(os.getenv("KAGGLE_USER_SECRETS_TOKEN", "").strip())
+    client_err = ""
+    lookup_err = ""
     try:
         from kaggle_secrets import UserSecretsClient
         client = UserSecretsClient()
-    except Exception:
+    except Exception as exc:
         client = None
+        client_err = _scrub(f"{type(exc).__name__}: {exc}")
     for canonical, candidates in groups.items():
         if os.getenv(canonical, "").strip():
             found.append(canonical)
@@ -97,8 +101,20 @@ def _hydrate_kaggle_secrets() -> list[str]:
                     os.environ[canonical] = val.strip()
                     found.append(name)
                     break
-            except Exception:
+            except Exception as exc:
+                msg = _scrub(f"{type(exc).__name__}: {exc}")
+                if not lookup_err and "not found" not in msg.lower() and "does not exist" not in msg.lower():
+                    lookup_err = f"{name} -> {msg}"
                 continue
+    if not found:
+        if not has_tok_env:
+            print("[SECRETS-DIAG] KAGGLE_USER_SECRETS_TOKEN is missing from this kernel environment! After toggling secrets ON in Add-ons -> Secrets, run 'Restart & run all' so Kaggle attaches them.", flush=True)
+        elif client_err:
+            print(f"[SECRETS-DIAG] UserSecretsClient init failed: {client_err}", flush=True)
+        elif lookup_err:
+            print(f"[SECRETS-DIAG] get_secret failed: {lookup_err}", flush=True)
+        else:
+            print("[SECRETS-DIAG] Client reachable, but none of the expected secret labels returned a value. Check exact secret names & checkmarks in Add-ons -> Secrets, then restart the kernel.", flush=True)
     return found
 
 

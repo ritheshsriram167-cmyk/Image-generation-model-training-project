@@ -865,3 +865,63 @@ def test_core_plan_and_worker_env():
     env = worker_env(world=2)
     assert int(env["OMP_NUM_THREADS"]) >= 1
     assert int(env["MKL_NUM_THREADS"]) >= 1
+
+
+def test_secret_scanner_retries_after_client_and_lookup_failure(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from src.control import secrets_scanner as ss
+
+    ss.reset_secret_cache()
+    monkeypatch.delenv("MEGA_EMAIL", raising=False)
+    monkeypatch.delenv("MEGA_PASSWORD", raising=False)
+
+    attempts = [0]
+    class FlakyClient:
+        def __init__(self):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise RuntimeError("transient secrets outage")
+        def get_secret(self, name):
+            if name == "MEGA_EMAIL":
+                return "user@example.com"
+            if name == "MEGA_PASSWORD":
+                return "supersecretpw"
+            raise KeyError("not found")
+
+    monkeypatch.setitem(sys.modules, "kaggle_secrets", SimpleNamespace(UserSecretsClient=FlakyClient))
+    # First call fails -> client is None, diagnostic recorded (no secret values).
+    r1 = ss.scan_mega_secrets(_use_kaggle=True, force_refresh=False)
+    assert r1["configured"] is False
+    diag1 = ss.secret_diagnostics()
+    assert "transient secrets outage" in diag1["client_error"]
+    # Explicit force_refresh MUST retry instantiating UserSecretsClient instead of caching None forever!
+    r2 = ss.scan_mega_secrets(_use_kaggle=True, force_refresh=True)
+    assert r2["configured"] is True
+    assert r2["email"] == "user@example.com"
+    assert attempts[0] == 2
+    assert "supersecretpw" not in str(ss.secret_diagnostics())
+    ss.reset_secret_cache()
+
+
+def test_dataset_names_skips_parent_of_preset(tmp_path):
+    from src.config import load_config
+    from src.control.controller import Controller
+
+    parent = tmp_path / "image-dataset"
+    child = parent / "train2014"
+    other = tmp_path / "other-dataset"
+    child.mkdir(parents=True)
+    other.mkdir(parents=True)
+    cfg = load_config(tiny=True, overrides={
+        "storage": {"scratch_dir": str(tmp_path / "scratch")},
+        "data": {"sources": [str(child)], "input_root": str(tmp_path)},
+    })
+    ctrl = Controller(cfg)
+    try:
+        names = ctrl.dataset_names(discover_fn=lambda: [str(parent), str(other)])
+        assert str(child) in names
+        assert str(other) in names
+        assert str(parent) not in names, "Parent mount must not duplicate configured child preset!"
+    finally:
+        ctrl.shutdown()

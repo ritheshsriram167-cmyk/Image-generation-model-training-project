@@ -34,7 +34,7 @@ import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from src.config import read_json, write_json
-from src.control.secrets_scanner import mask_email, scan_mega_secrets, scrub_secrets
+from src.control.secrets_scanner import mask_email, scan_mega_secrets, scrub_secrets, secret_diagnostics
 
 MEGA_API_URL = "https://g.api.mega.co.nz/cs"
 VERSION_RE = re.compile(r"^v(\d+)_step-(\d+)\.pt$")
@@ -784,8 +784,10 @@ class MegaSync:
                         missing.append("MEGA_EMAIL")
                     if not info["has_password"]:
                         missing.append("MEGA_PASSWORD")
+                    diag = secret_diagnostics()
+                    detail = f" ({diag['hint']})" if diag.get("hint") else ""
                     self._last_error = (
-                        f"Missing Kaggle secret(s): {', '.join(missing)}. Enable them in Kaggle Secrets to auto-connect."
+                        f"Missing Kaggle secret(s): {', '.join(missing)}. Enable them in Kaggle Secrets to auto-connect.{detail}"
                     )
                     return self.public_status()
             client = MegaClient(http_client=self._http_client)
@@ -1372,6 +1374,7 @@ class MegaSync:
                 "keep_versions": self._keep_versions,
                 "permanent_folders": list(PERMANENT_SUBFOLDERS),
                 "secrets": self._secret_report.get("sources", {}),
+                "secret_diag": secret_diagnostics(),
                 "connected_at": self._connected_at,
                 "last_upload_at": self._last_upload_at,
                 "last_upload_label": self._last_upload_label,
