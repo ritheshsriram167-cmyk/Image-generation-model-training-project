@@ -340,7 +340,7 @@ def launch_lab() -> None:
     current = git("rev-parse", "HEAD")
     print(f"[SETUP] Cloned {REPO} @ {current[:8]} into {folder}", flush=True)
     has_v2 = "api/ping" in (folder / "src" / "server" / "api.py").read_text(encoding="utf-8", errors="replace")
-    print(f"[SETUP] Connection engine: {'v2-stable (/api/ping + cached secrets + 25s timeout)' if has_v2 else 'LEGACY COMMIT — push latest local edits to GitHub main!'}", flush=True)
+    print(f"[SETUP] Connection engine: {'v2-stable (CPU-0 ctrl + one-time scan + /api/ping + 25s timeout)' if has_v2 else 'LEGACY COMMIT — push latest local edits to GitHub main!'}", flush=True)
     version = [current, ""]
     stop = threading.Event()
     def _on_sigterm(*_):
@@ -366,6 +366,7 @@ def launch_lab() -> None:
     local.trust_env = False
     installed = previous = failed = None
     next_status_print = 0.0
+    next_dataset_poll = 0.0
     last_status: dict = {}
     last_datasets: list[dict] = []
     state: dict = {}
@@ -436,13 +437,20 @@ def launch_lab() -> None:
                     try:
                         from urllib.parse import quote
                         status = api(f"status?cursor={cursor}&seen={quote(str(seen), safe='')}", timeout_s=25.0)
-                        try:
-                            datasets = api("datasets", timeout_s=15.0)
-                        except (requests.RequestException, ValueError):
-                            datasets = last_datasets
+                        new_v, _warn_v = version
+                        pending_upd = new_v not in (current, failed)
+                        was_scanning = any(item.get("state") == "scanning" for item in last_datasets)
+                        # Only poll /api/datasets when needed (initial, scanning, update check, or status print).
+                        if (not last_datasets) or pending_upd or (was_scanning and now >= next_dataset_poll) or now >= next_status_print:
+                            try:
+                                last_datasets = api("datasets", timeout_s=15.0)
+                            except (requests.RequestException, ValueError):
+                                pass
+                            next_dataset_poll = now + 10.0
+                        datasets = last_datasets
                         cursor = status.get("cursor", 0)
                         seen = status.get("seen", "")
-                        last_status, last_datasets = status, datasets
+                        last_status = status
                     except (requests.RequestException, ValueError) as exc:
                         ping_state = "down"
                         try:

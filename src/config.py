@@ -28,6 +28,111 @@ def is_kaggle() -> bool:
         or bool(os.environ.get("KAGGLE_KERNEL_RUN_TYPE")))
 
 
+_ALL_CPUS: tuple[int, ...] = tuple(
+    sorted(os.sched_getaffinity(0))
+    if hasattr(os, "sched_getaffinity")
+    else range(os.cpu_count() or 1)
+)
+
+
+def core_plan() -> dict[str, Any]:
+    """Reserve CPU 0 for the API server/tunnel/control loop; assign remaining cores to workers."""
+    cpus = list(_ALL_CPUS)
+    env_ctrl = os.environ.get("LAB_CONTROL_CORE", "").strip()
+    env_work = os.environ.get("LAB_WORKER_CORES", "").strip()
+    if env_ctrl.isdigit() and env_work:
+        workers = [int(x) for x in env_work.split(",") if x.strip().isdigit()]
+        if workers:
+            return {
+                "isolated": True,
+                "total": max(len(cpus), len(workers) + 1),
+                "control_core": int(env_ctrl),
+                "worker_cores": workers,
+                "label": f"CPU {env_ctrl} ctrl · CPUs {workers[0]}-{workers[-1]} train",
+            }
+    can_pin = hasattr(os, "sched_setaffinity")
+    if can_pin and len(cpus) >= 2:
+        ctrl = cpus[0]
+        workers = cpus[1:]
+        w_label = str(workers[0]) if len(workers) == 1 else f"{workers[0]}-{workers[-1]}"
+        return {
+            "isolated": True,
+            "total": len(cpus),
+            "control_core": ctrl,
+            "worker_cores": workers,
+            "label": f"CPU {ctrl} ctrl · CPUs {w_label} train",
+        }
+    return {
+        "isolated": False,
+        "total": max(1, len(cpus)),
+        "control_core": None,
+        "worker_cores": cpus or [0],
+        "label": f"{max(1, len(cpus))} CPU core{'s' if len(cpus) != 1 else ''} (shared)",
+    }
+
+
+def pin_control_thread() -> bool:
+    """Pin the calling thread (and child tunnel) to the dedicated control CPU core on Linux."""
+    plan = core_plan()
+    if not plan["isolated"] or plan["control_core"] is None:
+        return False
+    try:
+        os.sched_setaffinity(0, {int(plan["control_core"])})
+        return True
+    except (AttributeError, OSError):
+        return False
+
+
+def pin_worker_thread() -> bool:
+    """Pin the calling thread/process to worker CPU cores, leaving CPU 0 free for UI/API."""
+    plan = core_plan()
+    if not plan["isolated"] or not plan["worker_cores"]:
+        return False
+    try:
+        os.sched_setaffinity(0, {int(x) for x in plan["worker_cores"]})
+        return True
+    except (AttributeError, OSError):
+        return False
+
+
+def worker_env(base_env: dict[str, str] | None = None, *, world: int = 1) -> dict[str, str]:
+    """Build subprocess environment declaring the core split and clamping BLAS/OMP threads."""
+    env = dict(os.environ if base_env is None else base_env)
+    plan = core_plan()
+    n_workers = max(1, len(plan["worker_cores"]))
+    threads = str(max(1, n_workers // max(1, int(world))))
+    if plan["isolated"] and plan["control_core"] is not None:
+        env["LAB_CONTROL_CORE"] = str(plan["control_core"])
+        env["LAB_WORKER_CORES"] = ",".join(str(x) for x in plan["worker_cores"])
+    for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        env[key] = threads
+    return env
+
+
+def worker_cpu_count() -> int:
+    """Return CPU cores available for training/prep/scanning (excluding dedicated control core)."""
+    plan = core_plan()
+    count = len(plan["worker_cores"]) if plan["isolated"] else cpu_count()
+    root = Path("/sys/fs/cgroup")
+    try:
+        quota, period = (root / "cpu.max").read_text().split()
+    except (OSError, ValueError):
+        try:
+            quota, period = (
+                (root / "cpu" / f"cpu.cfs_{k}_us").read_text()
+                for k in ("quota", "period")
+            )
+        except OSError:
+            return max(1, count)
+    if quota.strip().isdigit() and int(period) > 0:
+        cg = (int(quota) + int(period) - 1) // int(period)
+        if plan["isolated"]:
+            count = min(count, max(1, cg - 1))
+        else:
+            count = min(count, max(1, cg))
+    return max(1, count)
+
+
 def cpu_count() -> int:
     """Respect Linux affinity and cgroup quotas even when the host exposes more cores."""
     count = os.cpu_count() or 1

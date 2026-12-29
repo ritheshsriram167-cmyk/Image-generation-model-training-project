@@ -12,7 +12,7 @@ from src.config import read_json
 import threading
 from pathlib import Path
 
-from src.config import is_kaggle, load_config, resolve_scratch, setup_runtime, temporary_path
+from src.config import core_plan, is_kaggle, load_config, pin_control_thread, pin_worker_thread, resolve_scratch, setup_runtime, temporary_path
 
 
 def _controller(config):
@@ -57,6 +57,7 @@ def main() -> None:
     setup_runtime(c)
 
     if args.command in ("_prep_worker","_train_worker"):
+        pin_worker_thread()
         scratch = resolve_scratch(c)
         if is_kaggle():
             for folder in (args.data_dir, args.train_dir):
@@ -145,6 +146,9 @@ def main() -> None:
     import uvicorn
     from src.server.api import create_app
     from src.server.auth import make_access_token, start_tunnel
+    cp = core_plan()
+    pinned = pin_control_thread()
+    print(f"[CORES] {cp['label']} | control_pin={'on' if pinned else 'os-managed'}", flush=True)
     token = make_access_token()
     port = int(c["server"]["port"])
     url = f"http://127.0.0.1:{port}"

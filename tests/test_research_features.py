@@ -793,3 +793,75 @@ def test_kaggle_guard_status_never_blocks_during_api_verify(tmp_path, monkeypatc
     assert dt_ms < 200.0, f"public_status blocked for {dt_ms:.1f}ms during scan_and_verify_api!"
     assert "api_configured" in st
     assert guard.public_status()["api_verified"] is True
+
+
+def test_catalog_one_time_scan_persists_across_restart(tmp_path, monkeypatch):
+    import time
+    from PIL import Image
+    from src.config import load_config
+    from src.data.catalog import Catalog, inventory_versions
+
+    ds_dir = tmp_path / "data" / "imgs"
+    ds_dir.mkdir(parents=True)
+    for i in range(4):
+        Image.new("RGB", (32, 32), (i * 40, 80, 120)).save(ds_dir / f"im_{i}.png")
+
+    cfg = load_config(tiny=True, overrides={
+        "storage": {"scratch_dir": str(tmp_path / "scratch")},
+        "data": {"sources": [str(ds_dir)], "input_root": str(tmp_path / "data")},
+    })
+
+    calls = [0]
+    from src.data import catalog as cat_mod
+    real_scan = cat_mod.scan_source
+    real_inv = cat_mod.inventory_local
+
+    def spy_scan(c, name, progress=None):
+        calls[0] += 1
+        return real_scan(c, name, progress)
+
+    inv_calls = [0]
+    def spy_inv(*args, **kwargs):
+        inv_calls[0] += 1
+        return real_inv(*args, **kwargs)
+
+    monkeypatch.setattr(cat_mod, "scan_source", spy_scan)
+    monkeypatch.setattr(cat_mod, "inventory_local", spy_inv)
+
+    cat1 = Catalog(cfg)
+    cat1.schedule([str(ds_dir)])
+    for _ in range(100):
+        row = cat1.rows[str(ds_dir)]
+        if row["state"] != "scanning":
+            break
+        time.sleep(0.02)
+    assert cat1.rows[str(ds_dir)]["state"] == "ready"
+    assert cat1.rows[str(ds_dir)]["images"] == 4
+    assert calls[0] == 1, f"Expected strictly 1 scan_source call, got {calls[0]}"
+    assert inv_calls[0] == 1, f"Expected strictly 1 directory walk (no duplicate pre-count!), got {inv_calls[0]}"
+
+    # Simulate server restart: persisted index.json hydrates instantly with ZERO rescans.
+    cat2 = Catalog(cfg)
+    rows = cat2.schedule([str(ds_dir)], refresh=False)
+    time.sleep(0.05)
+    assert rows[0]["state"] == "ready"
+    assert rows[0]["images"] == 4
+    assert calls[0] == 1, "Restart must NOT rescan already-cached dataset"
+
+    # Read-only /kaggle/input fast path check for inventory_versions (unit-mocked safely).
+    monkeypatch.setattr(cat_mod, "_is_readonly_kaggle_path", lambda p: p is not None)
+    before_inv = inv_calls[0]
+    vers = inventory_versions(cfg, [str(ds_dir)])
+    assert vers[str(ds_dir)] == rows[0]["version"]
+    assert inv_calls[0] == before_inv, "Read-only cached dataset must reuse version without re-walking!"
+
+
+def test_core_plan_and_worker_env():
+    from src.config import core_plan, worker_cpu_count, worker_env
+    plan = core_plan()
+    assert plan["total"] >= 1
+    assert isinstance(plan["worker_cores"], list) and len(plan["worker_cores"]) >= 1
+    assert worker_cpu_count() >= 1
+    env = worker_env(world=2)
+    assert int(env["OMP_NUM_THREADS"]) >= 1
+    assert int(env["MKL_NUM_THREADS"]) >= 1

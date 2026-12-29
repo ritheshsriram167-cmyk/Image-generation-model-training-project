@@ -17,7 +17,7 @@ from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Iterator
 
-from src.config import check_disk, cpu_count, digest, resolve_input_root, resolve_scratch
+from src.config import check_disk, core_plan, digest, pin_worker_thread, read_json, resolve_input_root, resolve_scratch, worker_cpu_count, write_json
 
 EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif", ".avif"}
 
@@ -173,8 +173,8 @@ def resolve_scan_workers(c: dict | None = None) -> int:
     raw = (c or {}).get("data", {}).get("scan_workers", "auto")
     if isinstance(raw, int) and raw >= 1:
         return raw
-    # Balance FUSE latency hiding against GIL contention so FastAPI polls stay responsive.
-    return min(16, max(4, cpu_count() * 2))
+    # Use only worker CPU cores so background scans never starve the control core (CPU 0).
+    return min(12, max(3, worker_cpu_count() * 2))
 
 
 def inventory_local(
@@ -189,7 +189,7 @@ def inventory_local(
     max_in_flight = max(32, n_workers * 4)
     is_root_zip = path.is_file() and path.suffix.lower() == ".zip"
 
-    with ThreadPoolExecutor(n_workers) if (fingerprint_files and n_workers > 1) else nullcontext(None) as maybe_pool:
+    with (ThreadPoolExecutor(n_workers, initializer=pin_worker_thread) if (fingerprint_files and n_workers > 1) else nullcontext(None)) as maybe_pool:
         pool = maybe_pool if isinstance(maybe_pool, ThreadPoolExecutor) else None
         in_flight: deque = deque()
 
@@ -261,6 +261,14 @@ def _catalog_path(c: dict, version: str) -> Path:
     return resolve_scratch(c) / "catalog" / f"{version}.sqlite"
 
 
+def _catalog_index_path(c: dict) -> Path:
+    return resolve_scratch(c) / "catalog" / "index.json"
+
+
+def _is_readonly_kaggle_path(path: Path | None) -> bool:
+    return path is not None and os.name == "posix" and str(path).startswith("/kaggle/input/")
+
+
 def _hash_hf_row(name: str, idx: int, val: dict) -> tuple[str, int, int, str]:
     data = val.get("bytes")
     if data is not None:
@@ -296,7 +304,7 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
 
                 def _hf_iter():
                     max_in_flight = min(32, n_workers * 2)
-                    with ThreadPoolExecutor(n_workers) as pool:
+                    with ThreadPoolExecutor(n_workers, initializer=pin_worker_thread) as pool:
                         in_flight: deque = deque()
                         try:
                             for idx, row in enumerate(ds):
@@ -334,7 +342,11 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
             partial.unlink(missing_ok=True)
         else:
             partial.replace(final)
-        return dict(id=name, images=count, bytes=total, version=tag, state="ready", license=src_license, skipped=skipped[0])
+        return dict(
+            id=name, images=count, bytes=total, version=tag, state="ready",
+            license=src_license, skipped=skipped[0], scanned_at=time.time(),
+            readonly=_is_readonly_kaggle_path(path),
+        )
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
@@ -343,10 +355,21 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
 def inventory_versions(c, ids, selection=None, *, progress=None):
     versions = {}
     known = {r["id"]:r["version"] for r in selection["sources"]} if selection else {}
+    saved_index = read_json(_catalog_index_path(c), {}) or {}
     seen = 0
     for name in sorted(set(ids)):
         path = validate_source(name, allowed_roots(c))
-        tag = known.get(name) or (c.get("inventory") or {}).get(name)
+        cached_row = saved_index.get(name) if isinstance(saved_index, dict) else None
+        cached_tag = cached_row.get("version") if isinstance(cached_row, dict) else None
+        tag = known.get(name) or (c.get("inventory") or {}).get(name) or cached_tag
+        # Read-only /kaggle/input datasets never mutate mid-session; reuse the one-time scan cache directly.
+        if _is_readonly_kaggle_path(path) and tag and _catalog_path(c, tag).is_file():
+            versions[name] = tag
+            count = int((cached_row or {}).get("images", 0))
+            seen += count
+            if progress:
+                progress(name, seen)
+            continue
         if path is not None and tag and _catalog_path(c,tag).is_file():
             version = hashlib.sha256(name.encode("utf8"))
             count = 0
@@ -374,7 +397,7 @@ def inventory_versions(c, ids, selection=None, *, progress=None):
 
 
 class Catalog:
-    """Background metadata scanner so browsing and subset sizing never block the API."""
+    """One-time persistent metadata scanner pinned to worker CPU cores."""
 
     def __init__(self, c: dict):
         self.c = c
@@ -383,6 +406,27 @@ class Catalog:
         self.pending: list[str] = []
         self.thread: threading.Thread | None = None
         self._drainers = 0
+        self._load_index()
+
+    def _load_index(self) -> None:
+        raw = read_json(_catalog_index_path(self.c), {})
+        if not isinstance(raw, dict):
+            return
+        for name, row in raw.items():
+            if not isinstance(row, dict) or row.get("state") != "ready" or not row.get("version"):
+                continue
+            if not _catalog_path(self.c, str(row["version"])).is_file():
+                continue
+            if Path(name).is_absolute() and not Path(name).exists():
+                continue
+            self.rows[name] = dict(row)
+
+    def _save_index(self) -> None:
+        ready = {name: row for name, row in self.rows.items() if row.get("state") == "ready" and row.get("version")}
+        try:
+            write_json(_catalog_index_path(self.c), ready)
+        except OSError:
+            pass
 
     def schedule(self, names: list[str], *, refresh: bool = False) -> list[dict]:
         with self.lock:
@@ -390,7 +434,7 @@ class Catalog:
                 row = self.rows.get(name)
                 if row and (not refresh or row["state"] == "scanning"):
                     continue
-                self.rows[name] = dict(id=name, state="scanning", images=0, bytes=0, license="unknown")
+                self.rows[name] = dict(id=name, state="scanning", images=0, bytes=0, license="unknown", phase="scanning")
                 self.pending.append(name)
             while self._drainers < min(2, len(self.pending)):
                 self.thread = threading.Thread(target=self._drain, daemon=True)
@@ -402,6 +446,7 @@ class Catalog:
             ]
 
     def _drain(self) -> None:
+        pin_worker_thread()
         while True:
             with self.lock:
                 if not self.pending:
@@ -414,37 +459,20 @@ class Catalog:
             def _progress(count, size):
                 with self.lock:
                     if name in self.rows:
-                        self.rows[name].update(images=max(int(self.rows[name].get("total_images", 0)), count), hashed=count, bytes=size, phase="hashing")
+                        self.rows[name].update(images=count, bytes=size, phase="scanning")
 
             try:
                 cfg = self.c
                 if self._drainers > 1:
                     cfg = dict(cfg, data=dict(cfg["data"], scan_workers=max(2, resolve_scan_workers(cfg) // 2)))
-                # Fast metadata pass first so large FUSE datasets immediately report real count & byte size.
-                try:
-                    resolved = validate_source(name, allowed_roots(cfg))
-                except Exception:
-                    resolved = None
-                if resolved is not None:
-                    fast_count = fast_bytes = 0
-                    fast_skipped = [0]
-                    last_fast = time.monotonic()
-                    for _fp, _mem, fsz, _st in inventory_local(resolved, fingerprint_files=False, workers=1, skipped=fast_skipped):
-                        fast_count += 1
-                        fast_bytes += fsz
-                        if (time.monotonic() - last_fast) >= 0.35:
-                            last_fast = time.monotonic()
-                            with self.lock:
-                                if name in self.rows:
-                                    self.rows[name].update(images=fast_count, total_images=fast_count, bytes=fast_bytes, skipped=fast_skipped[0], phase="counting")
-                    with self.lock:
-                        if name in self.rows:
-                            self.rows[name].update(images=fast_count, total_images=fast_count, bytes=fast_bytes, skipped=fast_skipped[0], phase="hashing", hashed=0)
+                # Strictly ONE pass per dataset (no duplicate pre-count walk).
                 row = scan_source(cfg, name, _progress)
             except Exception as exc:
                 row = dict(id=name, state="failed", error=str(exc), images=0, bytes=0, license="unknown")
             with self.lock:
                 self.rows[name] = row
+                if row.get("state") == "ready":
+                    self._save_index()
 
     def selected(self, ids: list[str]) -> list[dict]:
         with self.lock:

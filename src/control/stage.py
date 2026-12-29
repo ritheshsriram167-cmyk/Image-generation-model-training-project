@@ -3,10 +3,11 @@ import sys
 import time
 from pathlib import Path
 from filelock import FileLock
-from src.config import read_json, write_json, resolve_scratch
+from src.config import pin_worker_thread, read_json, write_json, resolve_scratch
 
 
 def main(path):
+    pin_worker_thread()
     job = read_json(path)
     c = job["config"]
     root = resolve_scratch(c)

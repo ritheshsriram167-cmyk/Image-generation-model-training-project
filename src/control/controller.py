@@ -19,7 +19,7 @@ from typing import Any
 
 import yaml
 
-from src.config import DEFAULT_CONFIG, ROOT, TRAINING_SIZES, load_config, read_json, resolve_scratch, run_id, train_run_id, validate_config, with_image_size, write_json
+from src.config import DEFAULT_CONFIG, ROOT, TRAINING_SIZES, core_plan, load_config, read_json, resolve_scratch, run_id, train_run_id, validate_config, with_image_size, worker_cpu_count, worker_env, write_json
 from src.control.backup import BackupManager, scrub
 from src.control.kaggle_guard import KaggleGuard
 from src.control.mega_sync import MegaSync
@@ -1391,7 +1391,10 @@ class Controller:
                 if gi is not None:
                     cmd.extend(["--gpu", str(gi)])
                 try:
-                    proc = subprocess.Popen(cmd, cwd=ROOT, stdout=lf, stderr=subprocess.STDOUT, **pg_kw)
+                    proc = subprocess.Popen(
+                        cmd, cwd=ROOT, stdout=lf, stderr=subprocess.STDOUT,
+                        env=worker_env(world=max(1, gpu_count)), **pg_kw,
+                    )
                     procs.append(proc)
                     with self._lock:
                         self._prep_procs = list(procs)
@@ -1473,7 +1476,8 @@ class Controller:
                              verified_inventory=verified_inventory))
         with self.log_file.open("ab") as lf:
             proc = subprocess.Popen([sys.executable,"-u","-m","src.control.stage",str(path)],
-                                    cwd=ROOT,stdout=lf,stderr=subprocess.STDOUT,start_new_session=os.name=="posix")
+                                    cwd=ROOT,stdout=lf,stderr=subprocess.STDOUT,
+                                    env=worker_env(world=1),start_new_session=os.name=="posix")
             self._stage_proc = proc
             last = None
             deadline = time.monotonic()+self.c["server"].get("startup_timeout",900)
@@ -1890,7 +1894,8 @@ class Controller:
         before = list_checkpoints(train)
         last = before[0] if before else None
         with self.log_file.open("ab") as out:
-            proc = subprocess.Popen(cmd,cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,start_new_session=os.name=="posix")
+            proc = subprocess.Popen(cmd,cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,
+                                    env=worker_env(world=max(1, world)),start_new_session=os.name=="posix")
             with self._lock:
                 self._active_proc = proc
             try:
@@ -2519,7 +2524,7 @@ class Controller:
         prep = dict(st.get("prep", {}))
         has_dino = bool(self.c.get("dino", {}).get("cache_features") or self.c["train"].get("repa_weight", 0) > 0)
         prep.setdefault("counts", {"found": 0, "rejected": 0, "cleaned": 0, "captioned": 0, "encoded": 0})
-        prep["cpus"] = cpu_count()
+        prep["cpus"] = worker_cpu_count()
         gpu_workers = max(1, len(hw["gpu"])) if hw.get("gpu") else 1
         if data_dir and (data_dir / "manifest.json").is_file() and prep.get("stage") == "ready":
             m = self._cached(data_dir / "summary.json")
@@ -2817,6 +2822,7 @@ class Controller:
             "presets": self._presets,
             "seed": self.c["data"]["sample_seed"],
             "tiny": bool(self.c.get("tiny")),
+            "cpu_isolation": core_plan(),
             "session": {
                 "elapsed_s": hw["session_elapsed_s"],
                 "remaining_s": hw["session_remaining_s"],

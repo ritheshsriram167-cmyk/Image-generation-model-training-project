@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from safetensors import SafetensorError
 
-from src.config import ROOT, read_json, resolve_input_root
+from src.config import ROOT, core_plan, read_json, resolve_input_root
 from src.control.backup import scrub
 from src.control.controller import Controller
 from src.control.models import list_exported_models
@@ -213,6 +213,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             "ts": time.time(),
             "resuming": bool(starting),
             "server": "v2-stable",
+            "cpu_isolation": core_plan(),
         }
 
     @app.get("/api/health")
@@ -225,6 +226,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             "stage": ctrl.state.get().get("stage", "not_started"),
             "error": startup_error,
             "server": "v2-stable",
+            "cpu_isolation": core_plan(),
         }
 
     @app.get("/api/status")
