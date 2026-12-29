@@ -6,15 +6,17 @@ import re
 import secrets
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from src.config import read_json, write_json
+from src.config import TRAINING_SIZES, read_json, write_json
 
-ALLOWED_IMAGE_SIZES = (128, 192, 256, 384, 512)
+ALLOWED_IMAGE_SIZES = TRAINING_SIZES
 
 
-def _sha256_file(path: Path) -> str:
+@lru_cache(maxsize=32)
+def _sha256_file(path: Path, inode: int, modified_ns: int, size: int) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(4 * 1024 * 1024), b""):
@@ -139,7 +141,7 @@ class ProjectStore:
                 raise ValueError(f"Unknown project: {project_id}")
             rec = idx["projects"][project_id]
             for k, v in fields.items():
-                if k in ("gdrive_folder_id", "model_config", "last_dataset_ids", "last_subset_id", "loss_type", "arch_preset"):
+                if k in ("gdrive_folder_id", "model_config", "last_dataset_ids", "last_subset_id", "loss_type", "arch_preset", "lr_schedule", "ema_update_every", "cycles"):
                     rec[k] = v
             rec["updated_at"] = time.time()
             self._save_index(idx)
@@ -166,12 +168,17 @@ class ProjectStore:
         version_override: int | None = None,
     ) -> dict[str, Any]:
         """Append a new immutable version record (never deletes prior version entries)."""
+        stat = ckpt_path.stat()
+        size_b = stat.st_size
+        stamp = (stat.st_ino, stat.st_mtime_ns, size_b)
+        sha = _sha256_file(ckpt_path, *stamp)
         with self._lock:
+            current = ckpt_path.stat()
+            if (current.st_ino, current.st_mtime_ns, current.st_size) != stamp:
+                raise RuntimeError("Checkpoint changed during registration")
             rows = self.list_versions(project_id)
             next_v = int(version_override) if version_override else ((rows[0]["version"] + 1) if rows else 1)
             # Reuse existing record if exact same filename/step already registered.
-            sha = _sha256_file(ckpt_path) if ckpt_path.is_file() else ""
-            size_b = ckpt_path.stat().st_size if ckpt_path.is_file() else 0
             for existing in rows:
                 if existing.get("step") == int(step) and existing.get("sha256") == sha and sha:
                     if drive_file_id and not existing.get("drive_file_id"):

@@ -116,12 +116,14 @@ class RealDINOv2:
         with torch.autocast("cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
             out = self.net(**inputs).last_hidden_state
         cls = F.normalize(out[:, 0].float(), dim=-1, eps=1e-6).cpu()
-        patches = out[:, 1:].float()
+        registers = int(getattr(self.net.config, "num_register_tokens", 0) or 0)
+        patches = out[:, 1 + registers:].float()
         want_tokens = self.target_grid * self.target_grid
         if patches.shape[1] != want_tokens:
             side = int(round(patches.shape[1] ** 0.5))
-            if side * side == patches.shape[1]:
-                grid = patches.transpose(1, 2).reshape(patches.shape[0], patches.shape[2], side, side)
-                grid = F.interpolate(grid, size=(self.target_grid, self.target_grid), mode="bilinear", align_corners=False)
-                patches = grid.flatten(2).transpose(1, 2)
+            if side * side != patches.shape[1]:
+                raise ValueError("DINO patch tokens do not form a square spatial grid")
+            grid = patches.transpose(1, 2).reshape(patches.shape[0], patches.shape[2], side, side)
+            grid = F.interpolate(grid, size=(self.target_grid, self.target_grid), mode="bilinear", align_corners=False)
+            patches = grid.flatten(2).transpose(1, 2)
         return patches.cpu().contiguous(), cls.contiguous()

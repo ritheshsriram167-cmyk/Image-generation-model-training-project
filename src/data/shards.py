@@ -92,9 +92,9 @@ def pack_embeddings(seqs: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tenso
     offsets = [0]
     packed_parts = []
     for s in seqs:
-        if not torch.isfinite(s).all():
-            raise ValueError("Non-finite text embedding detected before packing.")
         t = s.detach().cpu().to(torch.float16).contiguous()
+        if not torch.isfinite(t).all():
+            raise ValueError("Non-finite FP16 text embedding detected before packing.")
         if t.ndim != 2 or t.shape[1] != dim or t.shape[0] < 1:
             raise ValueError(f"Invalid text embedding shape: {tuple(t.shape)}")
         packed_parts.append(t)
@@ -158,7 +158,7 @@ class ShardStore:
         self._handles: OrderedDict[str, Any] = OrderedDict()
         self._views = {}
         self._keys_cache: OrderedDict[str, frozenset[str]] = OrderedDict()
-        self._offset_cache: OrderedDict[str, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
+        self._offset_cache: OrderedDict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
         self._max_open = max(1, max_open)
 
     def _open(self, shard_name: str):
@@ -208,6 +208,9 @@ class ShardStore:
 
     def has_dino(self, shard_name: str) -> bool:
         return "dino_patch" in self._keys(shard_name)
+
+    def dino_cls(self, shard_name: str, row: int) -> torch.Tensor:
+        return self._open(shard_name).get_slice("dino_cls")[row]
 
     def get_item(
         self,

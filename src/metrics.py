@@ -23,7 +23,7 @@ def _to_bchw01(img: Image.Image | np.ndarray | Tensor) -> Tensor:
         return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
     if isinstance(img, np.ndarray):
         arr = img.astype(np.float32)
-        if arr.max() > 1.5:
+        if img.dtype == np.uint8 or arr.max() > 1.5:
             arr = arr / 255.0
         t = torch.from_numpy(arr)
         if t.ndim == 3 and t.shape[-1] in (1, 3, 4):
@@ -32,6 +32,8 @@ def _to_bchw01(img: Image.Image | np.ndarray | Tensor) -> Tensor:
     t = img.detach().float()
     if t.ndim == 3:
         t = t.unsqueeze(0)
+    if img.dtype == torch.uint8:
+        return t / 255.0
     if t.min() < -0.05:
         t = (t.clamp(-1.0, 1.0) + 1.0) * 0.5
     elif t.max() > 1.5:
@@ -126,9 +128,9 @@ def _sobel_grads(x: Tensor) -> tuple[Tensor, Tensor]:
     c = x.shape[1]
     kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=x.device, dtype=torch.float32) / 8.0
     ky = kx.T.contiguous()
-    w = torch.cat([kx.view(1, 1, 3, 3).expand(c, 1, 3, 3), ky.view(1, 1, 3, 3).expand(c, 1, 3, 3)], dim=0)
+    w = torch.stack((kx, ky))[:, None].repeat(c, 1, 1, 1)
     out = F.conv2d(F.pad(x, (1, 1, 1, 1), mode="reflect"), w, groups=c)
-    return out[:, :c], out[:, c:]
+    return out[:, 0::2], out[:, 1::2]
 
 
 def _fft_phase_coherence(p: Tensor, t: Tensor) -> float:
@@ -148,7 +150,7 @@ def _lap_var(x: Tensor) -> float:
     if x.shape[-2] < 3 or x.shape[-1] < 3:
         return 0.0
     lap = x[..., :-2, 1:-1] + x[..., 2:, 1:-1] + x[..., 1:-1, :-2] + x[..., 1:-1, 2:] - 4.0 * x[..., 1:-1, 1:-1]
-    return float(lap.var().item())
+    return float(lap.var(unbiased=False).item())
 
 
 def _ms_ssim_score(p: Tensor, t: Tensor, *, data_range: float = 1.0) -> float:

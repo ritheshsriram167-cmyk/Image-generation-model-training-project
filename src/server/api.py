@@ -2,6 +2,7 @@
 import asyncio
 import copy
 from contextlib import asynccontextmanager
+from html import escape
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
@@ -49,23 +50,26 @@ class ConfirmBody(BaseModel):
     versions: dict[str, str]
 
 
-class PrepareStartBody(BaseModel):
+class TrainingOptions(BaseModel):
+    loss_type: Literal["mse", "l3_dual_space", "l6_norm_adaptive"] | None = None
+    lr_schedule: Literal["wsd", "hold_cosine", "cosine"] | None = None
+    ema_update_every: int | None = Field(default=None, ge=1, le=64)
+
+
+class PrepareStartBody(TrainingOptions):
     datasets: list[str] = Field(min_length=1, max_length=100)
     image_size: int | None = Field(default=None, gt=0, strict=True)
     train_when_ready: bool = False
     selection: str | None = None
 
 
-class TrainStartBody(BaseModel):
+class TrainStartBody(TrainingOptions):
     datasets: list[str] = Field(min_length=1, max_length=100)
     image_size: int | None = Field(default=None, gt=0, strict=True)
     force: bool = False
     selection: str | None = None
     cycles: int | Literal["max"] | None = None
     add_cycles: int | None = Field(default=None, ge=1)
-    loss_type: Literal["mse", "l3_dual_space", "l6_norm_adaptive"] | None = None
-    lr_schedule: Literal["wsd", "hold_cosine", "cosine"] | None = None
-    ema_update_every: int | None = Field(default=None, ge=1, le=64)
 
 
 class GenerateBody(BaseModel):
@@ -159,7 +163,8 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             return discovered
 
     @app.get("/")
-    async def home():
+    async def home(request: Request):
+        request.state.remember_lab = (await asyncio.to_thread(ctrl.gdrive.public_status))["renewable"]
         return FileResponse(ROOT / "web/index.html")
 
     @app.get("/api/status")
@@ -245,7 +250,9 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             raise HTTPException(400, "Invalid dataset identifier.")
         try:
             return await asyncio.to_thread(ctrl.start_prepare, body.datasets, train_when_ready=body.train_when_ready,
-                                           selection=body.selection, image_size=body.image_size)
+                                           selection=body.selection, image_size=body.image_size,
+                                           loss_type=body.loss_type, lr_schedule=body.lr_schedule,
+                                           ema_update_every=body.ema_update_every)
         except (ValueError, RuntimeError, InterruptedError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -294,8 +301,8 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
                 autoguidance_weight=body.autoguidance_weight, best_of=body.best_of,
             )
             return {"image": image}
-        except RuntimeError as exc:
-            raise HTTPException(409, str(exc)) from exc
+        except (RuntimeError, ValueError, FileNotFoundError) as exc:
+            raise HTTPException(409, scrub(str(exc))) from exc
 
     @app.post("/api/generate/{token}/cancel")
     async def cancel(token: str):
@@ -365,9 +372,9 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         return info
 
     @app.post("/api/gdrive/config")
-    async def gdrive_config(body: DriveConfigBody):
+    async def gdrive_config(body: DriveConfigBody, request: Request):
         try:
-            return await asyncio.to_thread(
+            info = await asyncio.to_thread(
                 ctrl.gdrive.save_config,
                 client_id=body.client_id,
                 client_secret=body.client_secret,
@@ -375,8 +382,16 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
                 folder_name=body.folder_name,
                 auto_sync=body.auto_sync,
             )
+            request.state.remember_lab = info["renewable"]
+            return info
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/gdrive/resume")
+    async def gdrive_resume(request: Request):
+        info = await asyncio.to_thread(ctrl.gdrive.resume)
+        request.state.remember_lab = info["renewable"]
+        return info
 
     @app.post("/api/gdrive/auth-url")
     async def gdrive_auth_url():
@@ -386,25 +401,32 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/gdrive/exchange")
-    async def gdrive_exchange(body: DriveExchangeBody):
+    async def gdrive_exchange(body: DriveExchangeBody, request: Request):
         try:
-            return await asyncio.to_thread(ctrl.gdrive.exchange_code, body.code, state=body.state)
+            info = await asyncio.to_thread(ctrl.gdrive.exchange_code, body.code, state=body.state)
+            request.state.remember_lab = info["renewable"]
+            return info
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(400, scrub(str(exc))) from exc
 
     @app.get("/api/gdrive/callback")
-    async def gdrive_callback(code: str = "", state: str = "", error: str = ""):
+    async def gdrive_callback(request: Request, code: str = "", state: str = "", error: str = ""):
         if error:
-            return HTMLResponse(f"<h3>Google sign-in cancelled: {scrub(error)}</h3><a href='/'>Return to lab</a>", status_code=400)
+            return HTMLResponse("<h3>Google sign-in cancelled</h3><a href='/'>Return to lab</a>", status_code=400)
         try:
-            await asyncio.to_thread(ctrl.gdrive.exchange_code, code, state=state or None)
+            if not state:
+                raise ValueError("Missing OAuth state. Open Google Sign-In again.")
+            info = await asyncio.to_thread(ctrl.gdrive.exchange_code, code, state=state)
+            request.state.remember_lab = info["renewable"]
             return RedirectResponse(url="/#projects", status_code=302)
         except Exception as exc:
-            return HTMLResponse(f"<h3>Google Drive connection failed: {scrub(str(exc))}</h3><a href='/'>Return to lab</a>", status_code=400)
+            return HTMLResponse(f"<h3>Google Drive connection failed: {escape(scrub(str(exc)))}</h3><a href='/'>Return to lab</a>", status_code=400)
 
     @app.post("/api/gdrive/disconnect")
-    async def gdrive_disconnect():
-        return await asyncio.to_thread(ctrl.gdrive.disconnect)
+    async def gdrive_disconnect(request: Request):
+        info = await asyncio.to_thread(ctrl.gdrive.disconnect)
+        request.state.remember_lab = False
+        return info
 
     @app.post("/api/gdrive/sync")
     async def gdrive_sync(project_id: str | None = None):

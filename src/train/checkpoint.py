@@ -152,6 +152,7 @@ def snapshot_checkpoint(
         "model_config_hash": digest(c["model"], 20),
         "manifest_hash": manifest_hash,
         "flow_convention": "noise_t1_data_t0",
+        "time_shift": float(c["train"].get("time_shift", 0.0)),
         "loss_type": str(c["train"].get("loss_type", "mse")),
         "image_size": int(c["data"]["image_size"]),
         "project_id": c.get("project_id"),
@@ -185,6 +186,21 @@ def write_named_checkpoint(train_dir: Path, name: str, src_path_or_state: Path |
         tmp.unlink(missing_ok=True)
         raise
     return dest
+
+
+def publish_verified_checkpoint(train_dir: Path, name: str, source: Path) -> None:
+    """Publish an already verified immutable numbered checkpoint under a second name."""
+    if name not in ("last", "best"):
+        raise ValueError("Unsupported checkpoint alias")
+    dest = checkpoints_dir(train_dir) / f"{name}.pt"
+    link = dest.with_suffix(f".{os.getpid()}.{threading.get_ident()}.link")
+    try:
+        os.link(source, link)
+        link.replace(dest)
+    except OSError:
+        write_named_checkpoint(train_dir, name, source)
+    finally:
+        link.unlink(missing_ok=True)
 
 
 def write_checkpoint(
@@ -239,7 +255,8 @@ def write_checkpoint(
         if is_pending_upload is not None and is_pending_upload(old):
             continue
         old.unlink(missing_ok=True)
-    write_named_checkpoint(train_dir, "last", dest)
+    # The numbered checkpoint has already been verified and is only ever replaced atomically.
+    publish_verified_checkpoint(train_dir, "last", dest)
     print(f"Checkpoint saved: {dest.name}", flush=True)
     return dest
 
@@ -280,9 +297,19 @@ def _validate_state(state, net, optimizer, scaler):
     if not 0 < float(state.get("lr_factor",1)) < math.inf:
         raise ValueError("Invalid learning rate")
     scheduler = state["scheduler"]
+    if "schedule_batch" in scheduler and (type(scheduler["schedule_batch"]) is not int or scheduler["schedule_batch"] < 1):
+        raise ValueError("Invalid initial effective batch")
+    if "l6_history" in scheduler:
+        history = scheduler["l6_history"]
+        if (not isinstance(history, torch.Tensor) or history.shape != (17,) or history.dtype != torch.float32
+                or not torch.isfinite(history).all() or not (history > 0).all()):
+            raise ValueError("Invalid L6 loss history")
+    origin = scheduler.get("dataset_start_step", 0)
+    if type(origin) is not int or not 0 <= origin <= state["step"]:
+        raise ValueError("Invalid dataset start step")
     if "trained_images" in scheduler:
         count = scheduler["trained_images"]
-        if type(count) is not int or not state["step"] <= count <= state["data_pos"]:
+        if type(count) is not int or not state["step"] - origin <= count <= state["data_pos"]:
             raise ValueError("Invalid number of trained images")
     if scheduler.get("topology") is not None:
         topo = scheduler["topology"]
@@ -383,13 +410,21 @@ def load_checkpoint(
                 raise ValueError("Checkpoint filename and saved step disagree")
             if state.get("flow_convention") and state["flow_convention"] != "noise_t1_data_t0":
                 raise ValueError(f"Incompatible flow convention in checkpoint: {state['flow_convention']}")
+            if "time_shift" in state and state["time_shift"] != float(c["train"].get("time_shift", 0.0)):
+                raise ValueError(f"Checkpoint requires train.time_shift={state['time_shift']}")
+            if c.get("project_id") and state.get("project_id") and c["project_id"] != state["project_id"]:
+                raise ValueError("Checkpoint belongs to a different project")
             if state["model_config_hash"] != expected_model_hash:
                 raise ValueError("Model config changed since the last checkpoint")
             if not force and state["manifest_hash"] != manifest_hash:
                 raise ValueError("Dataset manifest changed since the last checkpoint")
+            new_dataset = bool(topology and c.get("project_id") and state["manifest_hash"] != manifest_hash)
             _validate_state(state,base_net,optimizer,scaler)
             if topology:
                 old = state["scheduler"].get("topology")
+                if (str(c["train"].get("loss_type", "")).lower() == "l6_norm_adaptive"
+                        and not new_dataset and "l6_history" not in state["scheduler"]):
+                    raise ValueError("L6 checkpoint lacks time-bin history. Start a new training run.")
                 if old and any(old.get(k) != topology[k] for k in ("world","accum","recipe")):
                     raise ValueError("Training topology or recipe changed. Start a new run.")
                 if old and old["batch"] != topology["batch"] and not (
@@ -397,9 +432,11 @@ def load_checkpoint(
                     raise ValueError("Effective batch changed. Restore the original batch.")
                 if not old and topology["world"] > 1:
                     raise ValueError("Cannot exactly resume legacy distributed RNG")
-                if not allow_extend_horizon and old and state["scheduler"].get("horizon",state["step"]) > c["train"]["total_steps"]:
+                origin = state["step"] if new_dataset else state["scheduler"].get("dataset_start_step", 0)
+                horizon = origin + c["train"]["total_steps"]
+                if not new_dataset and not allow_extend_horizon and old and state["scheduler"].get("horizon",state["step"]) > horizon:
                     raise ValueError("Refusing to shorten the saved training horizon")
-                if not allow_extend_horizon and state["step"] > c["train"]["total_steps"]:
+                if not allow_extend_horizon and state["step"] > horizon:
                     raise ValueError("Checkpoint beyond requested horizon")
         except Exception as exc:
             failures.append(f"{file.name}: {exc}")
@@ -407,7 +444,9 @@ def load_checkpoint(
             continue
         base_net.load_state_dict(state["model"])
         if base_ema is not None:
-            base_ema.load_state_dict(state["ema"])
+            use_fast = (base_net is base_ema and optimizer is None and "ema_fast" in state
+                        and str(state["scheduler"].get("best_ema")) == str(c["train"].get("ema_decay_fast", .999)))
+            base_ema.load_state_dict(state["ema_fast" if use_fast else "ema"])
         if base_ema_fast is not None and "ema_fast" in state:
             base_ema_fast.load_state_dict(state["ema_fast"])
         if optimizer is not None:
@@ -416,12 +455,16 @@ def load_checkpoint(
             scaler.load_state_dict(state["scaler"])
         if optimizer is not None or gen is not None:
             restore_rng_states(state.get("rng"), gen=None if state["scheduler"].get("noise_schema") else gen)
+        scheduler = state["scheduler"]
+        if new_dataset:
+            scheduler = dict(dataset_start_step=state["step"], trained_images=0, autoguidance_saved=False)
         return {
+            "new_dataset": new_dataset,
             "attempts": state.get("attempts",state["step"]),
             "step": int(state.get("step", 0)),
-            "data_pos": int(state.get("data_pos", 0)),
+            "data_pos": 0 if new_dataset else int(state.get("data_pos", 0)),
             "lr_factor": float(state.get("lr_factor", 1.0)),
-            "scheduler": state.get("scheduler", {}),
+            "scheduler": scheduler,
             "path": file,
         }
     if candidates:

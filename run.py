@@ -51,6 +51,9 @@ def main() -> None:
     if args.cycles is not None:
         overrides.setdefault("train", {})["cycles"] = "max" if args.cycles == "max" else int(args.cycles)
     c = load_config(args.config, tiny=args.tiny, overrides=overrides or None)
+    if args.cycles is not None:
+        c["requested_cycles"] = overrides["train"]["cycles"]
+        c["train"]["cycles"] = c["requested_cycles"]
     setup_runtime(c)
 
     if args.command in ("_prep_worker","_train_worker"):
@@ -81,6 +84,12 @@ def main() -> None:
         train_dir = args.train_dir or ctrl._train_dir(st)
         if not data_dir:
             raise SystemExit("No prepared dataset found to diagnose.")
+        manifest = read_json(data_dir / "manifest.json", {})
+        if manifest.get("image_size"):
+            cfg = ctrl._size_config(manifest["image_size"])
+            c.update(data=cfg["data"], model=cfg["model"])
+        if args.train_dir is None and st.get("project_id"):
+            c["project_id"] = st["project_id"]
         out_dir = temporary_path(args.out_dir, resolve_scratch(c) / "diagnosis")
         rep = run_diagnosis(c, data_dir, train_dir, out_dir, overfit_steps=20 if c.get("tiny") else 80)
         print(format_table(rep), flush=True)
@@ -115,7 +124,7 @@ def main() -> None:
                 if not same:
                     ctrl.start_prepare(datasets,train_when_ready=True,force=args.force)
                 elif stage in ("ready","finished") or (stage in ("stopped","failed") and has_manifest):
-                    ctrl.start_train(datasets, force=args.force)
+                    ctrl.start_train(datasets, force=args.force, cycles=c.get("requested_cycles"))
                 elif stage in ("not_started", "stopped", "failed"):
                     ctrl.start_prepare(datasets, train_when_ready=True, selection=st.get("subset_id"), force=args.force)
             while True:

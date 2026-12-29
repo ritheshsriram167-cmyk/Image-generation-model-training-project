@@ -91,17 +91,17 @@ train:
   muon_lr: 1.0e-4
   muon_momentum: 0.95
   lr: 1.0e-4
-  final_lr: 1.0e-5
+  final_lr: 1.0e-6          # Profile C default floor, 1% of peak in finite runs
   warmup_steps: 1000
   weight_decay: 0.01
   grad_clip: 1.0            # 0 or null disables clipping
-  loss_type: l3_dual_space  # mse | l3_dual_space (winning T4 loss) | l6_norm_adaptive
-  min_snr_gamma: 0.0        # optional Min-SNR-gamma weight (e.g. 5.0; 0 disables)
-  time_shift: 0.0           # corrected SD3 resolution time shift (>0 shifts toward noise)
+  loss_type: l3_dual_space  # mse baseline | experimental l3_dual_space or l6_norm_adaptive
+  min_snr_gamma: 0.0        # experimental capped (1 + SNR) weight for flow. 0 disables.
+  time_shift: 0.0           # SD3 alpha for training and sampling. 0 disables, 1 is identity, >1 favors noise.
   direction_loss_weight: 0.0  # E1 test: 1.0 adds (1 - cosine(pred, target))
   repa_weight: 0.0          # E2 test: 0.5 aligns block 4 with clean DINOv2 features
   repa_off_after: 0.8
-  perceptual_weight: 0.0    # last-phase experiment only (requires VAE decode)
+  perceptual_weight: 0.0    # reserved, must remain zero
   perceptual_start_frac: 0.9
   caption_dropout: 0.1
   medium_caption_ratio: 0.25 # 3-tier mix: 25% short, 25% medium, 50% long (minus dropout)

@@ -409,10 +409,13 @@ class DiT(nn.Module):
     ) -> Tensor | tuple[Tensor, Tensor | None]:
         b, _, h, w = z.shape
         p = self.patch
-        if self.edge_pad:
-            z = F.pad(z, (0, self.edge_pad, 0, self.edge_pad))
+        pad_h, pad_w = (-h) % p, (-w) % p
+        if pad_h or pad_w:
+            z = F.pad(z, (0, pad_w, 0, pad_h))
         x = self.patches(z).flatten(2).transpose(1, 2)
         if not self.rope_2d:
+            if z.shape[-2:] != (self.grid_size * p, self.grid_size * p):
+                raise ValueError("Fixed positional embeddings require the configured patch grid")
             x = x + self.position.to(z.dtype)
         ph, pw = z.shape[-2:]
         rope = self._get_rope(ph // p, pw // p, z.device) if self.rope_2d else None
@@ -470,10 +473,13 @@ class DiT(nn.Module):
         y = self.out(self.norm(x) * (1.0 + scale) + shift)
         y = y.reshape(b, ph // p, pw // p, 4, p, p)
         vel = y.permute(0, 3, 1, 4, 2, 5).reshape(b, 4, ph, pw)
-        if self.edge_pad:
+        if pad_h or pad_w:
             vel = vel[:, :, :h, :w]
         if return_proj:
             return vel, proj
+        if self.training and self.repa_proj is not None and torch.is_grad_enabled():
+            # Keep DDP gradient hooks active without running the unused patch projector.
+            vel = vel + sum(p.reshape(-1)[0] * 0.0 for p in self.repa_proj.parameters())
         return vel
 
 

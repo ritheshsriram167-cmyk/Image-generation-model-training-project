@@ -227,8 +227,8 @@ class RealCaptioner:
             return 48
         return 32 if total_gb >= 12 else 16
 
-    def preprocess(self, images: list[Image.Image]) -> dict:
-        inputs = self.processor(text=[self.task] * len(images), images=images, padding=True, return_tensors="pt")
+    def preprocess(self, images: list[Image.Image], *, task: str | None = None) -> dict:
+        inputs = self.processor(text=[task or self.task] * len(images), images=images, padding=True, return_tensors="pt")
         out = {}
         for k, v in inputs.items():
             if torch.is_tensor(v):
@@ -255,8 +255,10 @@ class RealCaptioner:
         return self.processor.batch_decode(out.cpu(), skip_special_tokens=True)
 
     @torch.inference_mode()
-    def caption_batch(self, images: list[Image.Image], *, num_beams: int = 1, no_repeat_ngram_size: int = 4) -> list[str]:
-        return self.caption_inputs(self.preprocess(images), num_beams=num_beams, no_repeat_ngram_size=no_repeat_ngram_size)
+    def caption_batch(self, images: list[Image.Image], *, num_beams: int = 1, no_repeat_ngram_size: int = 4,
+                      task: str | None = None) -> list[str]:
+        return self.caption_inputs(self.preprocess(images, task=task), num_beams=num_beams,
+                                   no_repeat_ngram_size=no_repeat_ngram_size)
 
 
 class RealTextEncoder:
@@ -394,12 +396,16 @@ def _shrink_batch(size: int) -> int:
 
 
 def _run_adaptive(items: list, batch_size: int, fn, label: str) -> tuple[list, int]:
+    if batch_size < 1:
+        raise ValueError(f"{label} requires a positive batch size")
     results = []
     pos = 0
     while pos < len(items):
         chunk = items[pos : pos + batch_size]
         try:
             out = fn(chunk)
+            if len(out) != len(chunk):
+                raise ValueError(f"{label} returned {len(out)} rows for {len(chunk)} inputs")
             results.extend(out)
             pos += len(chunk)
         except Exception as exc:
@@ -625,18 +631,12 @@ def process_unit(
 
                 native_meds: list[str | None] = [None] * len(good)
                 if three_tier and bool(c["caption"].get("dual_florence_pass", False)) and hasattr(captioner, "task"):
-                    orig_task = captioner.task
-                    try:
-                        captioner.task = "<CAPTION>"
-                        m_caps, _ = _run_adaptive(
-                            [g["cap_im"] for g in good],
-                            cap_bs,
-                            lambda imgs: captioner.caption_batch(imgs, num_beams=1),
-                            "Captioner-medium",
-                        )
-                        native_meds = list(m_caps)
-                    finally:
-                        captioner.task = orig_task
+                    native_meds, cap_bs = _run_adaptive(
+                        [g["cap_im"] for g in good], cap_bs,
+                        lambda imgs: captioner.caption_batch(imgs, num_beams=1, task="<CAPTION>"),
+                        "Captioner-medium",
+                    )
+                    captioner.batch_size = cap_bs
 
                 valid_entries = []
                 for entry, raw, nat_m in zip(good, raw_caps, native_meds, strict=True):
@@ -652,7 +652,8 @@ def process_unit(
                             "reason": "bad_caption",
                         })
                     else:
-                        valid_entries.append((entry, norm, med_cap, short_cap, flippable(norm)))
+                        flip_ok = flippable(norm) and (not flips or (flippable(med_cap) and flippable(short_cap)))
+                        valid_entries.append((entry, norm, med_cap, short_cap, flip_ok))
 
                 if valid_entries:
                     report("image_encoding",before,decoded=processed,captioned=processed)
@@ -699,14 +700,13 @@ def process_unit(
                         unique.sort(key=len)
                     packed, text_enc.safe_batch = _run_adaptive(unique,t5_bs,text_enc.encode,"T5")
                     by_text = dict(zip(unique,packed,strict=True))
-                    n_val = len(valid_entries)
                     det_embs = [by_text[t] for t in long_texts]
                     med_embs = [by_text[t] for t in med_texts] if three_tier else det_embs
                     short_embs = [by_text[t] for t in short_texts]
 
                     dino_patches = dino_clss = None
                     if dino is not None:
-                        report("dino",before,decoded=processed,captioned=processed,latents=processed)
+                        report("dino",before,decoded=processed,captioned=processed,latents=processed,text_encoded=processed)
                         raw_dbs = c.get("dino", {}).get("batch_size", "auto")
                         default_dbs = int(raw_dbs) if str(raw_dbs).isdigit() else (32 if (torch.cuda.is_available() and not c.get("tiny")) else 16)
                         d_bs = getattr(dino, "safe_batch", default_dbs)

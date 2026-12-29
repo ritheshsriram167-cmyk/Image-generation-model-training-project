@@ -17,6 +17,7 @@ from src.control.backup import scrub
 
 COOKIE_NAME = "lab_v2_token"
 SESSION_COOKIE = "lab_v2_sid"
+REMEMBER_BROWSER_SECONDS = 30 * 24 * 60 * 60
 RELEASE_URL = "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64"
 RELEASE_SHA256 = "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
 REGISTER_DEADLINE_SECONDS = 75.0
@@ -44,6 +45,11 @@ def install_auth_middleware(app, token: str, *, secure: bool = False) -> None:
             return JSONResponse({"error": msg, "detail": msg}, status_code=415)
         else:
             resp = await call_next(request)
+            remember = getattr(request.state, "remember_lab", None)
+            if remember is not None and resp.status_code < 400:
+                # This cookie only opens this server instance. Google credentials stay on the server.
+                resp.set_cookie(COOKIE_NAME, token, httponly=True, secure=secure, samesite="lax",
+                                max_age=REMEMBER_BROWSER_SECONDS if remember else None)
             if request.url.path == "/" and not request.cookies.get(SESSION_COOKIE):
                 resp.set_cookie(SESSION_COOKIE, secrets.token_hex(12), httponly=True, secure=secure, samesite="lax")
         resp.headers["Referrer-Policy"] = "no-referrer"

@@ -1,6 +1,10 @@
 # Image Training Lab v2
 
-The lab trains a 39.8M-parameter DiT from scratch on 256×256 images. It uses frozen Florence-2 captions, T5-small embeddings, SD-VAE latents, SigLIP prompt scores and Inception KID. Use the authenticated blue dashboard or the same controller in headless mode. The tiny CPU profile uses stand-ins.
+See the [training research review](docs/RESEARCH_CHANGES.md) for the corrected L3 and L6 formulas, schedule changes, checkpoint compatibility and [schedule forecast script](research_schedule.py). The new loss revisions require a separate training run when an existing checkpoint uses an earlier recipe.
+
+The lab trains a text-conditioned diffusion transformer from scratch. The default is 256 × 256. Each project uses a fixed square size of 128, 192, 256, 320, 360, 384, 480 or 512 pixels per side. The pipeline uses frozen Florence-2 captions, T5-small embeddings, SD-VAE latents, SigLIP prompt scores and Inception KID. Use the dashboard or the same controller in headless mode. The tiny CPU profile uses stand-ins.
+
+If you previously prepared three caption tiers with `dual_florence_pass: true`, prepare the dataset again to replace potentially mixed caption levels. New preparations use a separate cache key for this mode.
 
 **Start with a fresh scratch directory for this revision.** Preparation schema 2 includes the source inventory, selection and a checksum ledger. See [verification, migration and rollback](docs/VERIFICATION.md) before opening existing runs. [Performance](PERFORMANCE.md) gives measured CPU results, schedule options and the outstanding two-T4 tests. [Architecture](ARCHITECTURE.md) describes the files, API and recovery rules.
 
@@ -41,9 +45,15 @@ python run.py --compare-beams --bench-ngram
 
 Local inputs must be inside `data.input_root` or the scratch data directory. You may also supply a supported Hugging Face dataset ID. Repeat `--dataset` for multiple inputs. The beam check reports its actual sample size and crop source.
 
+## Remembering Google Drive
+
+In **Projects & Drive**, save the OAuth settings and approve offline access once. Reopening the same lab restores the Drive connection. Changing the backup folder or auto-sync setting keeps the sign-in. With Drive connected, the browser remembers access to this running lab for 30 days. Anyone using that browser profile can reopen the lab. **Disconnect** removes the saved Google tokens and resets this browser to session-only access. It leaves existing Drive files intact.
+
+Google credentials stay in the server's private `.secrets` directory inside the workspace scratch directory. Keep that directory private and out of shared archives. Restarting the server requires its new private link. It can reuse Drive authorization if the same scratch directory survives. A new Kaggle runtime clears temporary storage and requires a fresh sign-in. Google can also expire or revoke access. [Google's refresh token rules](https://developers.google.com/identity/protocols/oauth2#expiration) cover the seven-day limit for external apps in Testing that request Drive access.
+
 ## Storage and stopping
 
-On Kaggle, the lab keeps prepared datasets, caches, logs and recovery checkpoints under `/kaggle/temp`. It disables cloud backups and writes one SafeTensors file to `/kaggle/working` when training finishes. Open **Models** to see the file size and download the final EMA weights. The file includes the model settings and identifies the separate text encoder and VAE needed for generation. Save the output before ending the session. Temporary checkpoints expire with the session and cannot be recovered from the inference file.
+On Kaggle, the lab keeps prepared datasets, caches, logs and recovery checkpoints under `/kaggle/temp`. It writes the final SafeTensors file to `/kaggle/working` when training finishes. Project checkpoints can also sync to a connected Google Drive when auto-sync is enabled. Open **Models** to see the file size and download the final EMA weights. The file includes the model settings and identifies the separate text encoder and VAE needed for generation. Save the output before ending the session. Temporary checkpoints expire with the session and cannot be recovered from the inference file.
 
 Copy [the full YAML](configs/default.yaml) before tuning. Set `session.remaining_seconds` to the budget left after environment setup. A null value starts the configured timer at runtime setup.
 

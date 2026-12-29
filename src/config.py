@@ -193,6 +193,8 @@ def validate_config(c: dict) -> None:
         raise ValueError("train.muon_momentum must be in [0, 1)")
     for key in ("direction_loss_weight", "repa_weight", "perceptual_weight"):
         positive(t.get(key, 0.0), key, zero=True, integer=False)
+    if t.get("perceptual_weight", 0.0):
+        raise ValueError("Perceptual training is not implemented. Set train.perceptual_weight to 0.")
     if not (0 <= float(t.get("repa_off_after", 0.8)) <= 1 and 0 <= float(t.get("perceptual_start_frac", 0.9)) <= 1):
         raise ValueError("repa_off_after and perceptual_start_frac must be in [0, 1]")
     if not (0 <= float(t.get("autoguidance_frac", 0.125)) <= 1):
@@ -212,6 +214,10 @@ def validate_config(c: dict) -> None:
         raise ValueError("sample.guidance_interval must be [low, high] inside [0, 1]")
     positive(c["sample"].get("autoguidance_weight", 0.0), "autoguidance_weight", zero=True, integer=False)
     positive(c["sample"].get("best_of", 1), "best_of")
+    if c["sample"].get("best_of", 1) > 8:
+        raise ValueError("sample.best_of must be between 1 and 8")
+    if c["sample"].get("autoguidance_weight", 0.0) > 10:
+        raise ValueError("sample.autoguidance_weight must be between 0 and 10")
     positive(m.get("text_adapter_layers", 0), "text_adapter_layers", zero=True)
     positive(m.get("registers", 0), "registers", zero=True)
     positive(m.get("pad_text_mult", 0), "pad_text_mult", zero=True)
@@ -248,7 +254,9 @@ def validate_config(c: dict) -> None:
     for k in ("spool_gb", "upload_timeout", "max_pending"):
         positive(c["storage"].get(k, 1), k, integer=(k != "spool_gb"))
     positive(c["storage"].get("backup_minutes",0), "backup_minutes", zero=True, integer=False)
-    if not c["score"]["prompts"] or not 0 <= d["near_bits"] <= 3:
+    prompts = c["score"]["prompts"]
+    if (not isinstance(prompts, list) or not prompts or any(not isinstance(p, str) or not p.strip() for p in prompts)
+            or type(d["near_bits"]) is not int or not 0 <= d["near_bits"] <= 3):
         raise ValueError("Need score prompts and near_bits between 0 and 3")
     if d["image_size"] != m["latent"] * 8:
         raise ValueError("data.image_size must equal model.latent * 8")
@@ -300,6 +308,19 @@ def resolve_output_dir(c: dict) -> Path:
     return resolve_scratch(c) / "output"
 
 
+def with_image_size(c: dict, size: int, *, default_size=None, min_side=None) -> dict:
+    default_size = c["data"]["image_size"] if default_size is None else default_size
+    min_side = c["data"]["min_short_side"] if min_side is None else min_side
+    sizes = sorted({default_size, *TRAINING_SIZES})
+    if type(size) is not int or size not in sizes:
+        raise ValueError(f"Unsupported training size. Choose one of {sizes}.")
+    minimum = min(min_side, size) if size < default_size else min_side
+    cfg = dict(c, data=dict(c["data"], image_size=size, min_short_side=minimum),
+               model=dict(c["model"], latent=size // 8))
+    validate_config(cfg)
+    return cfg
+
+
 def run_id(c: dict, dataset_ids: list[str], subset: dict | None = None) -> str:
     payload = {
         "schema": 2,
@@ -310,15 +331,33 @@ def run_id(c: dict, dataset_ids: list[str], subset: dict | None = None) -> str:
         "caption": {k: v for k, v in c["caption"].items() if k != "batch_size"},
         "text": c["text"],
         "vae": {k: v for k, v in c["vae"].items() if k != "batch_size"},
-        "dino": ({k: v for k, v in c["dino"].items() if k not in ("batch_size", "copy_threshold")}
+        "dino": (dict({k: v for k, v in c["dino"].items() if k not in ("batch_size", "copy_threshold")},
+                      patch_grid=patch_grid(c["model"]["latent"], c["model"]["patch"]))
                  if c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0 else None),
         "tiny": bool(c.get("tiny")),
     }
+    if c["caption"].get("three_tier", True) and c["caption"].get("dual_florence_pass"):
+        payload["caption_task_isolation"] = 1
     return digest(payload, 16)
+
+
+def objective_tags(t: dict) -> dict:
+    tags = {}
+    if t.get("time_shift", 0.0):
+        tags["time_shift_rule"] = "sd3-alpha-v1"
+    if t.get("min_snr_gamma", 0.0) not in (0.0, 5.0):
+        tags["snr_rule"] = "uniform-flow-cap-v2"
+    loss = str(t.get("loss_type", "")).lower()
+    if loss == "l3_dual_space":
+        tags["l3_rule"] = "quadratic-charbonnier-v2"
+    if loss == "l6_norm_adaptive":
+        tags["l6_rule"] = "causal-16bin-ddp-v3"
+    return tags
 
 
 def train_run_id(c: dict, data_run_id: str) -> str:
     payload = {
+        **objective_tags(c["train"]),
         "data_run": data_run_id,
         "model": c["model"],
         "tiny": bool(c.get("tiny")),

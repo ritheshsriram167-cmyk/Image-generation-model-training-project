@@ -13,9 +13,8 @@ from src.config import read_json, write_json
 from src.data.shards import ShardStore
 from src.metrics import compute_cqi, compute_latent_cqi
 from src.model.dino import RealDINOv2, TinyDINOv2, laplacian_variance
-from src.model.flow import flow_loss
+from src.model.flow import flow_loss, sd3_time_shift
 from src.model.sample import decode_latents, generate_images, image_to_data_url, sample_latents
-from src.tiny import TinyScorer
 
 
 def _sample_batch(c, maximum):
@@ -91,6 +90,8 @@ class Evaluator:
         self.inception = None
         self.inc_transform = None
         self._real_cache = {}
+        self.kid_count = 0
+        self.kid_backend = "tiny_pixels" if c.get("tiny") else None
 
     def _sync_error(self, err: Exception | None) -> str | None:
         """Keep DDP collectives symmetric: if any rank fails, all ranks observe the failure."""
@@ -126,7 +127,8 @@ class Evaluator:
                     rec = store.get_item(item["shard"],item["row"],use_short=False,flipped=False)
                     rng = torch.Generator(device=self.device).manual_seed(seed+self.rank+index*self.world)
                     noises.append(torch.randn((1,*rec["mean"].shape),device=self.device,generator=rng))
-                    times.append(torch.randn(1,device=self.device,generator=rng).sigmoid())
+                    draw = torch.randn(1,device=self.device,generator=rng).sigmoid()
+                    times.append(sd3_time_shift(draw, self.c["train"].get("time_shift", 0.0)))
                     rows.append(rec)
                 z = torch.stack([r["mean"] for r in rows]).to(self.device,dtype=torch.float32)*self.scaling_factor
                 emb = torch.nn.utils.rnn.pad_sequence([r["emb"] for r in rows],batch_first=True).to(self.device,dtype=torch.float32)
@@ -173,7 +175,7 @@ class Evaluator:
         active_vae = self.vae
         try:
             _move_to(self.text_enc, self.device)
-            if use_preview_decoder and not self.c.get("tiny") and str(self.c.get("sample", {}).get("preview_decoder", "sd")) == "taesd":
+            if use_preview_decoder and not self.c.get("tiny"):
                 try:
                     from src.data.worker import RealTAESD
                     taesd = RealTAESD(self.c, self.device)
@@ -183,7 +185,7 @@ class Evaluator:
             _move_to(active_vae, self.device)
             rank_fn = None
             if int(best_of) > 1:
-                rank_fn = lambda ps, imgs: self.siglip_logits(ps, imgs).diagonal().tolist()
+                rank_fn = lambda ps, imgs: self.siglip_logits(ps[:1], imgs)[:, 0].tolist()
             images = []
             batch = _sample_batch(self.c, 8)
             for start in range(0, len(prompts), batch):
@@ -235,11 +237,13 @@ class Evaluator:
                 steps=steps,
                 guidance=guidance,
                 sampler=s_cfg.get("sampler", "euler"),
+                time_shift=float(self.c["train"].get("time_shift", 0.0)),
                 guidance_interval=tuple(s_cfg.get("guidance_interval", (0.0, 1.0))),
                 rescale_cfg=float(s_cfg.get("rescale_cfg", 0.0)),
             )
         return decode_latents(vae, z)
 
+    @torch.inference_mode()
     def siglip_logits(self, prompts: list[str], images: list[Image.Image]) -> torch.Tensor:
         """Return (len(images), len(prompts)) similarity logits for prompt-accuracy & best-of-N."""
         if self.c.get("tiny"):
@@ -287,7 +291,7 @@ class Evaluator:
                     if hasattr(f, "pooler_output"):
                         f = f.pooler_output
                 txt_feats.append(torch.nn.functional.normalize(f.float(), dim=-1, eps=1e-6).cpu())
-            scale = float(self.scorer.logit_scale.detach().float().exp().clamp(max=100.0).cpu().item()) if hasattr(self.scorer, "logit_scale") else 10.0
+            scale = float(self.scorer.logit_scale.detach().float().exp().cpu().item()) if hasattr(self.scorer, "logit_scale") else 10.0
             bias = float(self.scorer.logit_bias.detach().float().cpu().item()) if hasattr(self.scorer, "logit_bias") else 0.0
             return torch.cat(im_feats, dim=0) @ torch.cat(txt_feats, dim=0).T * scale + bias
         finally:
@@ -295,29 +299,25 @@ class Evaluator:
                 self.scorer.cpu()
                 _maybe_empty_cache(self.device)
 
+    def _paired_logits(self, prompts, images):
+        n = len(prompts)
+        if not n or n != len(images):
+            raise ValueError("Expected one image per prompt")
+        logits = self.siglip_logits(prompts, images).float()
+        if logits.shape != (n, n) or not torch.isfinite(logits).all():
+            raise ValueError("Invalid SigLIP similarity matrix")
+        return logits
+
+    def siglip_metrics(self, prompts, images) -> tuple[float, float | None]:
+        logits = self._paired_logits(prompts, images)
+        paired = logits.diagonal().sigmoid().mean().item()
+        if len(prompts) < 2:
+            return paired, None
+        matches = logits.argmax(dim=1) == torch.arange(len(prompts), device=logits.device)
+        return paired, round(100.0 * matches.float().mean().item(), 2)
+
     def siglip_score(self, prompts: list[str], images: list[Image.Image]) -> float | None:
-        if self.c.get("tiny"):
-            return TinyScorer(self.c, self.device).score(prompts, images)
-        if self.scorer is None:
-            from transformers import AutoProcessor, SiglipModel
-            name = self.c["score"]["model"]
-            revision = self.c["score"].get("revision")
-            self.processor = AutoProcessor.from_pretrained(name, revision=revision)
-            self.scorer = SiglipModel.from_pretrained(name, revision=revision, use_safetensors=True).eval().requires_grad_(False)
-        try:
-            # Pad text to max_length=64 as specified by google/siglip-base-patch16-224 model card.
-            inputs = self.processor(
-                text=prompts, images=images, padding="max_length", max_length=64,
-                truncation=True, return_tensors="pt",
-            ).to(self.device)
-            with torch.autocast("cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
-                logits = self.scorer.to(self.device)(**inputs).logits_per_image
-            val = logits.float().diagonal().sigmoid().mean().item()
-            return val if math.isfinite(val) else None
-        finally:
-            if self.scorer is not None:
-                self.scorer.cpu()
-                _maybe_empty_cache(self.device)
+        return self.siglip_metrics(prompts, images)[0]
 
     def quality_results(
         self,
@@ -372,6 +372,8 @@ class Evaluator:
 
         prompts = [str(it["caption"]) for it in items]
         real_imgs: list[Image.Image] = []
+        references = []
+        work = 4 * len(items) + 3
         vae_real_sharp: list[float] = []
         gen_imgs: list[Image.Image] = []
         seed = int(self.c["score"]["seed"])
@@ -386,21 +388,23 @@ class Evaluator:
             decode_batch = min(sample_batch,max(1,int(self.c["score"].get("validation_batch",1))))
             for idx in range(0,len(items),decode_batch):
                 if progress:
-                    progress(idx,2*len(items))
+                    progress(idx, work)
                 means = []
                 for it in items[idx:idx+decode_batch]:
                     with Image.open(val_dir / f"{it['id']}.png") as im:
                         real_imgs.append(im.convert("RGB").copy())
                     rec = store.get_item(it["shard"], it["row"], use_short=False, flipped=False)
                     means.append(rec["mean"])
-                z_real = torch.stack(means).to(self.device,dtype=torch.float32) * self.scaling_factor
+                reference = torch.stack(means).cpu().float() * self.scaling_factor
+                references.append(reference)
+                z_real = reference.to(self.device)
                 vae_real_sharp.extend(laplacian_variance(im) for im in decode_latents(self.vae,z_real))
 
             # Generate 1 image per held-out prompt (best_of=1 strictly forced!).
             rescale_val = float(self.c.get("sample", {}).get("rescale_cfg", 0.0))
             for start in range(0, len(prompts), sample_batch):
                 if progress:
-                    progress(len(items)+start,2*len(items))
+                    progress(len(items) + start, work)
                 chunk_p = prompts[start : start + sample_batch]
                 imgs = generate_images(
                     self.c, net, self.text_enc, self.vae, chunk_p,
@@ -411,21 +415,26 @@ class Evaluator:
                 gen_imgs.extend(imgs)
             # Compute Latent CQI (L-CQI) by re-encoding generated images against validation latents.
             lcqi_vals: list[float] = []
-            for idx in range(0, len(items), decode_batch):
-                chunk_items = items[idx : idx + decode_batch]
+            _move_cpu(self.text_enc)
+            for batch_idx, ref_z in enumerate(references):
+                idx = batch_idx * decode_batch
+                if progress:
+                    progress(2 * len(items) + idx, work)
                 chunk_gen = gen_imgs[idx : idx + decode_batch]
                 try:
-                    ref_z = torch.stack([
-                        store.get_item(it["shard"], it["row"], use_short=False, flipped=False)["mean"]
-                        for it in chunk_items
-                    ]).to(self.device, dtype=torch.float32) * self.scaling_factor
-                    arr = np.stack([np.asarray(im.convert("RGB"), dtype=np.float32) / 127.5 - 1.0 for im in chunk_gen])
+                    arr = np.stack([np.asarray(im.convert("RGB"), dtype=np.uint8) for im in chunk_gen])
                     x_gen = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
                     gm, _ = self.vae.encode(x_gen)
-                    gen_z = gm.to(self.device, dtype=torch.float32) * self.scaling_factor
+                    gen_z = gm.cpu().float() * self.scaling_factor
+                    if gen_z.shape != ref_z.shape or not torch.isfinite(gen_z).all():
+                        raise ValueError("Invalid generated latents")
                     for gz, rz in zip(gen_z, ref_z):
                         lcqi_vals.append(compute_latent_cqi(gz, rz))
-                except Exception:
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    lcqi_vals.clear()
+                    out["l_cqi_error"] = type(exc).__name__
                     break
         finally:
             _move_cpu(self.text_enc)
@@ -441,7 +450,12 @@ class Evaluator:
         out["gen_sharpness"] = round(med_gen, 2)
         out["vae_real_sharpness"] = round(med_real, 2)
         out["sharpness_pct"] = round(100.0 * med_gen / max(med_real, 1e-6), 2)
-        cqi_vals = [compute_cqi(g_im, r_im) for g_im, r_im in zip(gen_imgs, real_imgs)]
+        cqi_vals = []
+        for idx, (g_im, r_im) in enumerate(zip(gen_imgs, real_imgs)):
+            if progress and idx % decode_batch == 0:
+                progress(3 * len(items) + idx, work)
+            cqi_vals.append(compute_cqi(g_im, r_im))
+        out["l_cqi_count"] = len(lcqi_vals)
         if cqi_vals:
             out["cqi"] = round(sum(cqi_vals) / len(cqi_vals), 2)
         if lcqi_vals:
@@ -455,28 +469,38 @@ class Evaluator:
             top5 = (mat.topk(k5,dim=1).indices==expected[:,None]).any(dim=1).sum().item()
             return round(100.0 * top1 / n, 2), round(100.0 * top5 / n, 2)
 
-        if progress:
-            progress(2*len(items),2*len(items))
-        g_logits = self.siglip_logits(prompts, gen_imgs)
-        r_logits = self.siglip_logits(prompts, real_imgs)
-        out["prompt_top1_pct"], out["prompt_top5_pct"] = _topk_pct(g_logits)
-        out["real_top1_pct"], out["real_top5_pct"] = _topk_pct(r_logits)
+        for i, (name, images) in enumerate((("prompt", gen_imgs), ("real", real_imgs))):
+            if progress:
+                progress(work - 3 + i, work)
+            if len(items) < 2:
+                continue
+            try:
+                logits = self._paired_logits(prompts, images)
+                out[name + "_top1_pct"], out[name + "_top5_pct"] = _topk_pct(logits)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                out[name + "_error"] = type(exc).__name__
 
         # Copy check: nearest training image DINOv2 cosine similarity when cached.
         if manifest.get("has_dino") and any(store.has_dino(s) for s in manifest.get("shards", {})):
-            dino = TinyDINOv2(self.c, self.device) if self.c.get("tiny") else RealDINOv2(self.c, self.device)
+            dino = None
             try:
+                dino = TinyDINOv2(self.c, self.device) if self.c.get("tiny") else RealDINOv2(self.c, self.device)
                 _move_to(dino, self.device)
                 gen_cls_parts = []
                 for start in range(0, len(gen_imgs), 16):
-                    _, cls = dino.extract(gen_imgs[start : start + 16])
+                    pixels = np.stack([np.asarray(im.convert("RGB"), dtype=np.uint8) for im in gen_imgs[start:start + 16]])
+                    _, cls = dino.extract(torch.from_numpy(pixels).permute(0, 3, 1, 2))
                     gen_cls_parts.append(cls.float().cpu())
+                _move_cpu(dino)
                 gen_cls = torch.cat(gen_cls_parts, dim=0)
                 train_vecs = []
-                for it in manifest.get("train_items", [])[:5000]:
+                for idx, it in enumerate(manifest.get("train_items", [])[:5000]):
+                    if progress and idx % 256 == 0:
+                        progress(work - 1, work)
                     if store.has_dino(it["shard"]):
-                        row = store.get_item(it["shard"], it["row"], with_dino=True)
-                        train_vecs.append(row["dino_cls"].float())
+                        train_vecs.append(store.dino_cls(it["shard"], it["row"]).float())
                 if train_vecs:
                     t_mat = torch.nn.functional.normalize(torch.stack(train_vecs, dim=0), dim=-1, eps=1e-6)
                     g_mat = torch.nn.functional.normalize(gen_cls, dim=-1, eps=1e-6)
@@ -490,10 +514,16 @@ class Evaluator:
                         "max_sim": round(float(max_sims.max().item()), 4),
                         "flagged_near_copies": flagged,
                     }
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                out["copy_check_error"] = type(exc).__name__
             finally:
                 _move_cpu(dino)
                 del dino
                 _maybe_empty_cache(self.device)
+        if progress:
+            progress(work, work)
         return out
 
     def _extract_features(self, imgs: list[Image.Image]) -> torch.Tensor:
@@ -509,6 +539,7 @@ class Evaluator:
                 from torchmetrics.image.fid import NoTrainInceptionV3
                 self.inception = NoTrainInceptionV3(name="inception-v3-compat", features_list=["2048"]).eval().requires_grad_(False)
                 self.inc_transform = None
+                self.kid_backend = "torch-fidelity"
             except Exception:
                 from torchvision.models import Inception_V3_Weights, inception_v3
                 weights = Inception_V3_Weights.DEFAULT
@@ -516,6 +547,7 @@ class Evaluator:
                 net = inception_v3(weights=weights).eval().requires_grad_(False)
                 net.fc = torch.nn.Identity()
                 self.inception = net
+                self.kid_backend = "torchvision"
 
         try:
             self.inception.to(self.device)
@@ -574,6 +606,7 @@ class Evaluator:
     ) -> float | None:
         """Compute KID across DDP ranks without rank 1 owning text_enc or gathering raw RGB arrays."""
         items = manifest.get("val_items", [])[: int(self.c["score"]["kid_images"])]
+        self.kid_count = 0
         if len(items) < 2:
             return None
         val_dir = data_run_dir / "val_images"
@@ -620,6 +653,7 @@ class Evaluator:
             real_imgs: list[Image.Image] = []
             fake_imgs: list[Image.Image] = []
             sample_batch = _sample_batch(self.c, 4)
+            real_indices = []
             for start in range(0, len(my_indices), sample_batch):
                 if heartbeat_cb:
                     heartbeat_cb()
@@ -633,6 +667,7 @@ class Evaluator:
                         valid_idxs.append(gi)
                 if not valid_idxs:
                     continue
+                real_indices.extend(valid_idxs)
                 fake_imgs.extend(
                     self._samples_from_embeddings(
                         net,
@@ -649,7 +684,7 @@ class Evaluator:
 
             if heartbeat_cb:
                 heartbeat_cb()
-            cache_key = (manifest.get("manifest_hash"),self.world,self.rank,len(items),len(real_imgs),bool(self.c.get("tiny")))
+            cache_key = (manifest.get("manifest_hash"), tuple(real_indices), bool(self.c.get("tiny")))
             if self.c["score"].get("cache_features") and cache_key in self._real_cache:
                 real_feats = self._real_cache[cache_key]
             else:
@@ -669,7 +704,8 @@ class Evaluator:
                 net.train()
             _maybe_empty_cache(self.device)
 
-        if not multi and isinstance(err,InterruptedError):
+        if not multi and err is not None:
+            print(f"KID unavailable ({type(err).__name__})", flush=True)
             return None
         sync_msg = self._sync_error(err)
         if sync_msg is not None:
@@ -679,23 +715,31 @@ class Evaluator:
         if multi:
             gathered_r: list = [None] * self.world
             gathered_f: list = [None] * self.world
-            dist.all_gather_object(gathered_r, real_feats)
+            dist.all_gather_object(gathered_r, (self.kid_backend, real_feats))
             dist.all_gather_object(gathered_f, fake_feats)
             if self.rank != 0:
                 return None
-            non_empty_r = [t for t in gathered_r if t is not None and len(t) > 0]
+            backends = {backend for backend, features in gathered_r if len(features)}
+            if len(backends) != 1:
+                print("Skipping KID because the ranks have no common feature extractor", flush=True)
+                return None
+            self.kid_backend = backends.pop()
+            non_empty_r = [t for _, t in gathered_r if len(t) > 0]
             non_empty_f = [t for t in gathered_f if t is not None and len(t) > 0]
             if not non_empty_r or not non_empty_f:
                 return None
             real_feats = torch.cat(non_empty_r, dim=0)
             fake_feats = torch.cat(non_empty_f, dim=0)
 
-        if len(real_feats) < 2 or len(fake_feats) < 2:
+        if len(real_feats) < 2 or len(fake_feats) != len(real_feats):
             return None
         val = _polynomial_kid(real_feats, fake_feats)
-        return val if math.isfinite(val) else None
+        if not math.isfinite(val):
+            return None
+        self.kid_count = len(real_feats)
+        return val
 
-    def serve_requests(self, net, train_dir: Path, *, manifest_hash: str | None = None) -> None:
+    def serve_requests(self, net, train_dir: Path, *, manifest_hash: str | None = None, model_step: int | None = None) -> None:
         req_dir = train_dir / "requests"
         if not req_dir.is_dir():
             return
@@ -711,16 +755,20 @@ class Evaluator:
                 raw_ag = body.get("autoguidance_weight")
                 ag_w = float(s_cfg.get("autoguidance_weight", 0.0) if raw_ag is None else raw_ag)
                 ag_pt = train_dir / "checkpoints" / "autoguidance.pt"
-                if ag_w > 0.0 and ag_pt.is_file() and manifest_hash:
+                if ag_w > 0.0:
+                    if not ag_pt.is_file() or not manifest_hash:
+                        raise ValueError("Autoguidance requires an earlier checkpoint. Set its weight to zero to use CFG.")
                     from src.model.dit import build_dit
                     from src.train.checkpoint import load_checkpoint
                     m = self.c["model"]
                     repa_flag = bool(m.get("repa") or float(self.c["train"].get("repa_weight", 0.0)) > 0.0)
                     guide_net = build_dit(m, repa=repa_flag).to(self.device)
-                    load_checkpoint(
+                    guide = load_checkpoint(
                         self.c, train_dir, guide_net, guide_net, None, None,
                         manifest_hash, path=ag_pt,
                     )
+                    if not guide["step"] or (model_step is not None and guide["step"] >= model_step):
+                        raise ValueError("Autoguidance requires a guide trained for fewer steps than the selected model.")
                     guide_net.eval()
                 imgs = self.samples(
                     net,
@@ -734,7 +782,7 @@ class Evaluator:
                     guide_net=guide_net,
                     autoguidance_weight=ag_w,
                     best_of=int(body.get("best_of", s_cfg.get("best_of", 1))),
-                    use_preview_decoder=(body.get("preview_decoder") == "taesd"),
+                    use_preview_decoder=((body.get("preview_decoder") or s_cfg.get("preview_decoder")) == "taesd"),
                 )
                 if req_file.exists():
                     write_json(reply_file, {"image": image_to_data_url(imgs[0])})

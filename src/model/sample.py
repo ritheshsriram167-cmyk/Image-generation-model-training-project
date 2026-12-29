@@ -6,6 +6,15 @@ import io
 import torch
 from PIL import Image
 from torch import Tensor
+from src.model.flow import shift_time
+
+
+def _time_grid(steps: int, shift: float):
+    times = [shift_time((steps - i) / steps, shift) for i in range(steps + 1)]
+    for start, end in zip(times, times[1:]):
+        if start <= end:
+            raise ValueError("The time shift produces indistinguishable sampling steps")
+        yield start, end, start - end
 
 
 def _pad_pair(
@@ -53,6 +62,10 @@ def _predict_velocity(
     autoguidance_weight: float = 0.0,
 ) -> Tensor:
     batch = x.size(0)
+    lo, hi = guidance_interval
+    if not lo <= t_val <= hi:
+        t = torch.full((batch,), t_val, device=x.device, dtype=torch.float32)
+        return net(x, t, hidden_text, mask_text).float()
     if guide_net is not None and autoguidance_weight > 0.0:
         t = torch.full((batch,), t_val, device=x.device, dtype=torch.float32)
         v_final = net(x, t, hidden_text, mask_text).float()
@@ -61,12 +74,10 @@ def _predict_velocity(
         return _apply_rescale_cfg(v_ag, v_final, float(rescale_cfg))
 
     # K1 fix: single-pass bypass at guidance=1.0 (conditional-only) and guidance=0.0 (unconditional-only).
-    lo, hi = float(guidance_interval[0]), float(guidance_interval[1])
     if guidance == 0.0:
         t = torch.full((batch,), t_val, device=x.device, dtype=torch.float32)
         return net(x, t, hidden_empty, mask_empty).float()
-    use_cfg = (guidance != 1.0) and (lo <= t_val <= hi)
-    if not use_cfg:
+    if guidance == 1.0:
         t = torch.full((batch,), t_val, device=x.device, dtype=torch.float32)
         return net(x, t, hidden_text, mask_text).float()
     t = torch.full((2 * batch,), t_val, device=x.device, dtype=torch.float32)
@@ -90,15 +101,14 @@ def euler_sample(
     rescale_cfg: float = 0.0,
     guide_net=None,
     autoguidance_weight: float = 0.0,
+    time_shift: float = 0.0,
 ) -> Tensor:
     """Integrate dx/dt = v(x, t) from t=1 down to t=0 using Euler steps."""
     if type(steps) is not int or steps < 1:
         raise ValueError("steps must be a positive integer >= 1")
     x = noise.float()
-    dt = 1.0 / steps
     hidden, mask = _pad_pair(hidden_empty, mask_empty, hidden_text, mask_text)
-    for i in range(steps):
-        t_val = 1.0 - i * dt
+    for t_val, _, dt in _time_grid(steps, time_shift):
         v = _predict_velocity(
             net, x, t_val, hidden, mask, hidden_empty, mask_empty, hidden_text, mask_text,
             guidance=guidance, guidance_interval=guidance_interval, rescale_cfg=rescale_cfg,
@@ -125,31 +135,26 @@ def heun_sample(
     rescale_cfg: float = 0.0,
     guide_net=None,
     autoguidance_weight: float = 0.0,
+    time_shift: float = 0.0,
 ) -> Tensor:
     """2nd-order Heun predictor-corrector sampler from t=1 (noise) to t=0 (data)."""
     if type(steps) is not int or steps < 1:
         raise ValueError("steps must be a positive integer >= 1")
     x = noise.float()
-    dt = 1.0 / steps
     hidden, mask = _pad_pair(hidden_empty, mask_empty, hidden_text, mask_text)
-    for i in range(steps):
-        t_val = 1.0 - i * dt
-        t_next = max(0.0, t_val - dt)
+    for t_val, t_next, dt in _time_grid(steps, time_shift):
         v1 = _predict_velocity(
             net, x, t_val, hidden, mask, hidden_empty, mask_empty, hidden_text, mask_text,
             guidance=guidance, guidance_interval=guidance_interval, rescale_cfg=rescale_cfg,
             guide_net=guide_net, autoguidance_weight=autoguidance_weight,
         )
         x_pred = x - v1 * dt
-        if i + 1 == steps:
-            x = x_pred
-        else:
-            v2 = _predict_velocity(
-                net, x_pred, t_next, hidden, mask, hidden_empty, mask_empty, hidden_text, mask_text,
-                guidance=guidance, guidance_interval=guidance_interval, rescale_cfg=rescale_cfg,
-                guide_net=guide_net, autoguidance_weight=autoguidance_weight,
-            )
-            x = x - 0.5 * (v1 + v2) * dt
+        v2 = _predict_velocity(
+            net, x_pred, t_next, hidden, mask, hidden_empty, mask_empty, hidden_text, mask_text,
+            guidance=guidance, guidance_interval=guidance_interval, rescale_cfg=rescale_cfg,
+            guide_net=guide_net, autoguidance_weight=autoguidance_weight,
+        )
+        x = x - 0.5 * (v1 + v2) * dt
     if not torch.isfinite(x).all():
         raise ValueError("Non-finite sample encountered. Lower guidance or check checkpoint health.")
     return x
@@ -170,26 +175,29 @@ def ab2_sample(
     rescale_cfg: float = 0.0,
     guide_net=None,
     autoguidance_weight: float = 0.0,
+    time_shift: float = 0.0,
 ) -> Tensor:
     """Adams-Bashforth 2nd-order multistep ODE solver (1 NFE/step; Euler startup)."""
     if type(steps) is not int or steps < 1:
         raise ValueError("steps must be a positive integer >= 1")
     x = noise.float()
-    dt = 1.0 / steps
     hidden, mask = _pad_pair(hidden_empty, mask_empty, hidden_text, mask_text)
     v_prev: Tensor | None = None
-    for i in range(steps):
-        t_val = 1.0 - i * dt
+    previous_dt = previous_guided = None
+    for t_val, _, dt in _time_grid(steps, time_shift):
+        guided = guidance_interval[0] <= t_val <= guidance_interval[1]
         v_cur = _predict_velocity(
             net, x, t_val, hidden, mask, hidden_empty, mask_empty, hidden_text, mask_text,
             guidance=guidance, guidance_interval=guidance_interval, rescale_cfg=rescale_cfg,
             guide_net=guide_net, autoguidance_weight=autoguidance_weight,
         )
-        if v_prev is None:
+        if v_prev is None or previous_guided != guided:
             x = x - v_cur * dt
         else:
-            x = x - (1.5 * v_cur - 0.5 * v_prev) * dt
+            ratio = dt / (2.0 * previous_dt)
+            x = x - ((1.0 + ratio) * v_cur - ratio * v_prev) * dt
         v_prev = v_cur
+        previous_dt, previous_guided = dt, guided
     if not torch.isfinite(x).all():
         raise ValueError("Non-finite sample encountered. Lower guidance or check checkpoint health.")
     return x
@@ -211,13 +219,16 @@ def sample_latents(
     rescale_cfg: float = 0.0,
     guide_net=None,
     autoguidance_weight: float = 0.0,
+    time_shift: float = 0.0,
 ) -> Tensor:
     if sampler == "heun":
         fn = heun_sample
     elif sampler == "ab2":
         fn = ab2_sample
-    else:
+    elif sampler == "euler":
         fn = euler_sample
+    else:
+        raise ValueError(f"Unknown sampler: {sampler}")
     return fn(
         net,
         noise,
@@ -229,6 +240,7 @@ def sample_latents(
         guidance=guidance,
         guidance_interval=guidance_interval,
         rescale_cfg=rescale_cfg,
+        time_shift=time_shift,
         guide_net=guide_net,
         autoguidance_weight=autoguidance_weight,
     )
@@ -268,6 +280,7 @@ def generate_images(
     autoguidance_weight: float | None = None,
     best_of: int = 1,
     rank_fn=None,
+    shared_noise: bool = False,
     device: torch.device | None = None,
 ) -> list[Image.Image]:
     dev = device or next(net.parameters()).device
@@ -298,11 +311,14 @@ def generate_images(
     candidates: list[list[Image.Image]] = []
     for k in range(n_cand):
         gen = torch.Generator(device=dev).manual_seed(int(seed) + k * 9973)
-        noise = torch.randn((batch, 4, size, size), device=dev, dtype=torch.float32, generator=gen)
+        noise = torch.randn((1 if shared_noise else batch, 4, size, size), device=dev, dtype=torch.float32, generator=gen)
+        if shared_noise:
+            noise = noise.expand(batch, -1, -1, -1).contiguous()
         with torch.autocast("cuda", enabled=(dev.type == "cuda"), dtype=torch.float16):
             z = sample_latents(
                 net, noise, h_empty, m_empty, h_text, m_text,
                 steps=steps, guidance=guidance, sampler=use_sampler,
+                time_shift=float(c.get("train", {}).get("time_shift", 0.0)),
                 guidance_interval=iv, rescale_cfg=r_cfg,
                 guide_net=guide_net, autoguidance_weight=ag_w,
             )

@@ -16,39 +16,51 @@ def checksum(path):
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
+def _finite(x):
+    # Bound temporary masks when several large shards are checked concurrently.
+    return all(torch.isfinite(block).all() for block in x.flatten().split(2**21))
+
+
+def _check_embedding(c, f, tier, n, *, check_values=True):
+    keys = set(f.keys())
+    if not {tier + "_emb", tier + "_off"} <= keys:
+        raise ValueError(f"Missing {tier} embedding or offsets")
+    off, emb = f.get_tensor(tier + "_off"), f.get_tensor(tier + "_emb")
+    if (off.dtype != torch.long or off.shape != (n+1,) or off[0] != 0
+            or emb.ndim != 2 or emb.shape[1] != c["model"]["text_dim"] or emb.dtype != torch.float16
+            or off[-1] != len(emb) or (off.diff() <= 0).any() or (off.diff() > c["text"]["max_tokens"]).any()
+            or (check_values and not _finite(emb))):
+        raise ValueError(f"Invalid {tier} embedding or offsets")
+
+
 def tensors_ok(c, path, n):
     with safe_open(str(path), framework="pt", device="cpu") as f:
         side = c["model"]["latent"]
-        dim = c["model"]["text_dim"]
         latent = ["mean","logvar"] + (["flip_mean","flip_logvar"] if c["data"]["flips"] else [])
         want_dino = bool(c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0)
         dino_keys = ["dino_patch", "dino_cls"] if want_dino else []
         present = set(f.keys())
-        med_keys = ["med_emb", "med_off"] if "med_emb" in present or "med_off" in present else []
+        med_keys = ["med_emb", "med_off"] if c["caption"].get("three_tier", True) else []
         if present != set(latent + dino_keys + med_keys + ["flip_ok","det_emb","det_off","short_emb","short_off"]):
             raise ValueError("Invalid shard keys")
         for k in latent:
             x = f.get_tensor(k)
-            if x.shape != (n,4,side,side) or x.dtype != torch.float16 or not torch.isfinite(x).all():
+            if x.shape != (n,4,side,side) or x.dtype != torch.float16 or not _finite(x):
                 raise ValueError(f"Invalid {k}")
         if want_dino:
             dino_dim = int(c.get("dino", {}).get("dim", 768))
             dp = f.get_tensor("dino_patch")
             dc = f.get_tensor("dino_cls")
             grid = patch_grid(side, c["model"]["patch"])
-            if dp.ndim != 3 or dp.shape[0] != n or dp.shape[1] != grid * grid or dp.shape[2] != dino_dim or dp.dtype != torch.float16 or not torch.isfinite(dp).all():
+            if dp.shape != (n, grid * grid, dino_dim) or dp.dtype != torch.float16 or not _finite(dp):
                 raise ValueError("Invalid dino_patch")
             if dc.shape != (n, dino_dim) or dc.dtype != torch.float16 or not torch.isfinite(dc).all():
                 raise ValueError("Invalid dino_cls")
         flips = f.get_tensor("flip_ok")
         if flips.shape != (n,) or flips.dtype != torch.bool:
             raise ValueError("Invalid flips")
-        for k in ("det", "short"):
-            off, emb = f.get_tensor(k+"_off"), f.get_tensor(k+"_emb")
-            if (off.dtype != torch.long or off.shape != (n+1,) or off[0] != 0 or off[-1] != len(emb)
-                    or (off.diff() <= 0).any() or (off.diff() > c["text"]["max_tokens"]).any()
-                    or emb.shape != (len(emb),dim) or emb.dtype != torch.float16 or not torch.isfinite(emb).all()):
-                raise ValueError(f"Invalid {k} embedding or offsets")
+        for k in (("det", "short", "med") if med_keys else ("det", "short")):
+            _check_embedding(c, f, k, n)
         return flips.tolist()
 
 
@@ -98,6 +110,9 @@ def reconcile(c, root, coord, existing=None, progress=None):
             if not existing or existing.get("checksums", {}).get(shard_name) != shard_hash:
                 if tensors_ok(c, path, n) != [r["flip_ok"] for r in kept]:
                     raise ValueError("Flip flags disagree")
+            elif c["caption"].get("three_tier", True):
+                with safe_open(str(path), framework="pt", device="cpu") as f:
+                    _check_embedding(c, f, "med", n, check_values=False)
         return ids, meta.name, meta_hash, shard_name, shard_hash, len(rows)
 
     items_sorted = sorted(expected.items())

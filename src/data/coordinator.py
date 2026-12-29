@@ -166,21 +166,11 @@ def _stream_candidates(
     dataset_ids: list[str],
     run_dir: Path,
     subset: dict | None,
-    done_hashes: set[str] | None = None,
 ) -> Iterator[tuple]:
-    def _stage_hf_bytes(source_id: str, idx: int, raw: bytes) -> tuple[str, bool, bytes | None]:
+    def _hf_candidate(source_id: str, idx: int, raw: bytes) -> tuple[str, bool, bytes]:
         raw_dir = run_dir / "hf_raw" / digest(source_id, 12)
         raw_file = raw_dir / f"{idx}"
-        if done_hashes and hashlib.sha256(raw).hexdigest() in done_hashes and not raw_file.exists():
-            # Inspect directly from memory so completed HF items are not rewritten to disk on resume.
-            return str(raw_file), False, raw
-        check_disk(c, run_dir)
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        if not raw_file.exists():
-            tmp = raw_file.with_suffix(".part")
-            tmp.write_bytes(raw)
-            tmp.replace(raw_file)
-        return str(raw_file), True, None
+        return str(raw_file), True, raw
 
     if subset is not None:
         hf_cache = {}
@@ -193,7 +183,7 @@ def _stream_candidates(
                 ds, real_lic = hf_cache[source_id]
                 val = ds[member][c["data"]["hf_column"]] or {}
                 if val.get("bytes") is not None:
-                    staged, is_temp, mem = _stage_hf_bytes(source_id, member, val["bytes"])
+                    staged, is_temp, mem = _hf_candidate(source_id, member, val["bytes"])
                     yield source_id, real_lic, staged, -1, is_temp, mem
                 else:
                     yield source_id, real_lic, str(val.get("path") or ""), -1, False
@@ -211,10 +201,20 @@ def _stream_candidates(
             for idx, row in enumerate(ds):
                 val = row[col] or {}
                 if val.get("bytes") is not None:
-                    staged, is_temp, mem = _stage_hf_bytes(name, idx, val["bytes"])
+                    staged, is_temp, mem = _hf_candidate(name, idx, val["bytes"])
                     yield name, src_lic, staged, -1, is_temp, mem
                 else:
                     yield name, src_lic, str(val.get("path") or ""), -1, False
+
+
+def _write_hf_bytes(c, run_dir: Path, path: Path, raw: bytes) -> None:
+    if not path.resolve().is_relative_to((run_dir / "hf_raw").resolve()):
+        raise ValueError("Prepared HF bytes belong to another workspace")
+    check_disk(c, run_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".part")
+    tmp.write_bytes(raw)
+    tmp.replace(path)
 
 
 def _load_existing_state(run_dir: Path) -> tuple[set[str], int, dict[str, int], int, dict[str, str]]:
@@ -249,11 +249,31 @@ def _load_existing_state(run_dir: Path) -> tuple[set[str], int, dict[str, int], 
     return seen_hashes, unit_seq, reasons, int(prev.get("accepted", 0)), sources
 
 
+def _restore_hf_inputs(c, run_dir, ledger, datasets):
+    for item in ledger["items"]:
+        if not item.get("hf_temp"):
+            continue
+        path = Path(item["path"])
+        source = item["source"]
+        root = (run_dir / "hf_raw" / digest(source, 12)).resolve()
+        if path.resolve().parent != root or not path.name.isdecimal():
+            raise ValueError("Prepared HF bytes belong to another workspace")
+        if path.is_file():
+            continue
+        if source not in datasets:
+            datasets[source], _ = hf_dataset(source, c["data"])
+        raw = datasets[source][int(path.name)][c["data"]["hf_column"]]["bytes"]
+        if raw is None or hashlib.sha256(raw).hexdigest() != item["sha256"]:
+            raise ValueError("Remote source changed")
+        _write_hf_bytes(c, run_dir, path, raw)
+
+
 def _recover_units(c,run_dir,summary):
     from src.data.integrity import checksum
     expected = run_dir/"units/expected"
     old = read_json(run_dir/"manifest.json",{})
     checks = old.get("checksums",{})
+    datasets = {}
     for uid,fingerprint in summary.get("ledger",{}).items():
         ledger = read_json(expected/(uid+".json"))
         if not ledger or digest([(it["id"],it["sha256"]) for it in ledger["items"]],64)!=fingerprint:
@@ -266,17 +286,7 @@ def _recover_units(c,run_dir,summary):
         if done.get("unit_id")==uid and all((run_dir/"shards"/name).is_file() and
                (name not in checks or checksum(run_dir/"shards"/name)==checks[name]) for name in files):
             continue
-        for item in ledger["items"]:
-            if item.get("hf_temp") and not Path(item["path"]).exists():
-                p = Path(item["path"])
-                if not p.resolve().is_relative_to((run_dir/"hf_raw").resolve()):
-                    raise ValueError("Prepared HF bytes belong to another workspace")
-                ds,_ = hf_dataset(item["source"],c["data"])
-                raw = ds[int(p.name)][c["data"]["hf_column"]]["bytes"]
-                if hashlib.sha256(raw).hexdigest() != item["sha256"]:
-                    raise ValueError("Remote source changed")
-                p.parent.mkdir(parents=True,exist_ok=True)
-                p.write_bytes(raw)
+        _restore_hf_inputs(c, run_dir, ledger, datasets)
         marker.unlink(missing_ok=True)
         write_json(run_dir/"units/pending"/(uid+".json"),ledger)
 
@@ -321,15 +331,18 @@ def coordinate(
     if existing and existing.get("failed"):
         summary_path.unlink(missing_ok=True)
 
+    datasets = {}
     for record in (run_dir / "units/expected").glob("*.json"):
         if (run_dir/"units/done"/(record.stem+".done")).is_file():
             continue
         pending = run_dir/"units/pending"/record.name
+        payload = read_json(record)
+        if not payload or payload.get("unit_id") != record.stem or not payload.get("items"):
+            raise ValueError(f"Damaged work ledger for {record.stem}")
+        _restore_hf_inputs(c, run_dir, payload, datasets)
         if not pending.exists():
-            payload = read_json(record)
-            if not payload or payload.get("unit_id") != record.stem or not payload.get("items"):
-                raise ValueError(f"Damaged work ledger for {record.stem}")
             write_json(pending,payload)
+    datasets.clear()
     emitted_hashes, unit_seq, _prev_reasons, _prev_accepted, sources_info = _load_existing_state(run_dir)
     pixel_budget = int(c["data"]["work_unit_images"]) * 256**2
     unit_size = max(1, pixel_budget // max(256, c["data"]["image_size"])**2)
@@ -349,31 +362,31 @@ def coordinate(
     start = time.monotonic()
     last_cb = start
 
-    # Collect strictly completed hashes so pending/claimed HF bytes are still guaranteed on disk.
-    done_hashes: set[str] = set()
-    for df in (run_dir / "units/done").glob("*.done"):
-        marker = read_json(df, {})
-        for sha in marker.get("sha256s") or ():
-            if sha:
-                done_hashes.add(str(sha))
+    # Backpressure on compressed HF bytes as well as job count. Allow one large row to make progress.
+    queued_bytes = 0
+    byte_limit = 64 * 1024**2
     try:
         with ThreadPoolExecutor(workers) as pool:
+            in_flight: deque = deque()
             try:
-                stream = _stream_candidates(c, dataset_ids, run_dir, subset, done_hashes=done_hashes)
-                in_flight: deque = deque()
+                stream = _stream_candidates(c, dataset_ids, run_dir, subset)
                 exhausted = False
                 while not exhausted or in_flight:
                     if (stop_event and stop_event.is_set()) or (run_dir / "stop").exists():
                         raise InterruptedError("Preparation stopped during listing.")
-                    while not exhausted and len(in_flight) < max_in_flight:
+                    while not exhausted and len(in_flight) < max_in_flight and queued_bytes < byte_limit:
                         cand = next(stream, None)
                         if cand is None:
                             exhausted = True
                             break
-                        in_flight.append(pool.submit(inspect_candidate, cand, c["data"]))
+                        raw = cand[5] if len(cand) > 5 else None
+                        queued_bytes += len(raw) if raw is not None else 0
+                        in_flight.append((pool.submit(inspect_candidate, cand, c["data"]), raw))
                     if not in_flight:
                         break
-                    res = in_flight.popleft().result()
+                    future, raw = in_flight.popleft()
+                    queued_bytes -= len(raw) if raw is not None else 0
+                    res = future.result()
                     sources_info[res["source"]] = res.get("license", "unknown")
                     found += 1
                     if not res["ok"]:
@@ -386,6 +399,8 @@ def coordinate(
                             seen_hashes.add(sha)
                             accepted += 1
                             if sha not in emitted_hashes:
+                                if raw is not None and res.get("hf_temp"):
+                                    _write_hf_bytes(c, run_dir, Path(res["path"]), raw)
                                 buffer.append(res)
                                 emitted_hashes.add(sha)
                                 target_sz = warm_unit_size if unit_seq < warm_units_limit else unit_size
@@ -409,7 +424,7 @@ def coordinate(
                             "elapsed": round(time.monotonic() - start, 2),
                         })
             finally:
-                for fut in in_flight:
+                for fut, _ in in_flight:
                     fut.cancel()
                 # The pool ends here. Each worker's thread-local ZipFile cache dies with it.
         # Tail-aware splitting so multiple GPUs finish the last images together.

@@ -18,41 +18,17 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset
 
-from src.config import record_timing, resolve_scratch, check_disk, cpu_count, digest, patch_grid, read_json, write_json, validate_config
-from src.train.schedule import Event, events, trim_history
+from src.config import record_timing, resolve_scratch, check_disk, cpu_count, digest, patch_grid, read_json, write_json, validate_config, objective_tags
+from src.train.schedule import Event, events, lr_at_step, periodic_events, trim_history
 from src.data.shards import ShardStore
 from src.data.worker import RealTextEncoder, RealVAE
 from src.model.dit import build_dit, count_parameters
-from src.model.flow import flow_loss, flow_losses
+from src.model.flow import L6Balance, flow_losses
 from src.model.sample import image_to_data_url
 from src.tiny import TinyTextEncoder, TinyVAE
-from src.train.checkpoint import load_checkpoint, snapshot_checkpoint, unwrap_model, write_checkpoint, write_named_checkpoint
+from src.train.checkpoint import load_checkpoint, publish_verified_checkpoint, snapshot_checkpoint, unwrap_model, write_checkpoint, write_named_checkpoint
 from src.train.evaluate import Evaluator, _maybe_empty_cache, append_history
 from src.train.optim import CPUAdamW, CombinedOptimizer, EMAUpdater, build_optimizer
-
-
-def lr_at_step(t: dict, step: int, lr_factor: float = 1.0, *, total_override: int | None = None, no_decay: bool = False) -> float:
-    """Linear warmup -> hold/WSD stable -> cosine decay to final_lr (or hold flat when cycles='max')."""
-    total = max(1, int(total_override if total_override is not None else t["total_steps"]))
-    warmup = min(int(t["warmup_steps"]), max(1, total // 2))
-    peak = float(t["lr"]) * lr_factor
-    floor = float(t["final_lr"]) * lr_factor
-    if step <= warmup:
-        return peak * step / max(1, warmup)
-    if no_decay:
-        return peak
-    sched = str(t.get("lr_schedule", "hold_cosine")).lower()
-    if sched == "cosine":
-        decay_start = warmup
-    elif sched == "wsd":
-        decay_start = max(warmup, int(total * 0.70))
-    else:
-        decay_start = max(warmup, int(total * 0.80))
-    if step < decay_start:
-        return peak
-    frac = (step - decay_start) / max(1, total - decay_start)
-    frac = min(1.0, max(0.0, frac))
-    return floor + 0.5 * (peak - floor) * (1.0 + math.cos(math.pi * frac))
 
 
 def _feistel_permute(idx: int, n: int, seed: int) -> int:
@@ -84,6 +60,7 @@ class _StepShardDataset(Dataset):
         self.manifest = {"shards": manifest["shards"]}
         self.group_reads = c["train"].get("group_shard_reads")
         self.repa = float(c["train"].get("repa_weight", 0.0)) > 0.0
+        self.read_dino = torch.ones((), dtype=torch.bool) if self.repa else None
         shard_names = {name: name for name in manifest["shards"]}
         self.items = [(shard_names[item["shard"]], item["row"], item.get("flip_ok", False))
                       for item in manifest["train_items"]]
@@ -98,7 +75,7 @@ class _StepShardDataset(Dataset):
         self.start_pos = int(start_pos)
         self._store: ShardStore | None = None
         self._perm_epoch: int = -1
-        self._perm: list[int] | None = None
+        self._perm = None
 
     def _get_store(self) -> ShardStore:
         if self._store is None:
@@ -112,9 +89,9 @@ class _StepShardDataset(Dataset):
             return _feistel_permute(offset, self.n, self.seed + epoch * 7919)
         if self._perm_epoch != epoch or self._perm is None:
             g = torch.Generator().manual_seed(self.seed + epoch * 7919 + 1)
-            self._perm = torch.randperm(self.n, generator=g).tolist()
+            self._perm = torch.randperm(self.n, generator=g).numpy()
             self._perm_epoch = epoch
-        return self._perm[offset]
+        return int(self._perm[offset])
 
     def __len__(self) -> int:
         return (1 << 62)  # sequential indices, epoch is derived from the durable cursor
@@ -156,7 +133,8 @@ class _StepShardDataset(Dataset):
             tier = "medium"
         else:
             tier = "long"
-        rec = store.get_item(shard, row, caption_tier=tier, flipped=do_flip, with_dino=repa_on)
+        rec = store.get_item(shard, row, caption_tier=tier, flipped=do_flip,
+                             with_dino=repa_on and bool(self.read_dino))
         emb = store.empty_emb if u_drop < self.drop_prob else rec["emb"]
         out = {"mean": rec["mean"], "logvar": rec["logvar"], "emb": emb}
         if "dino_patch" in rec:
@@ -196,6 +174,9 @@ def _clear_opt_state(optimizer) -> None:
         optimizer.muon.state.clear()
     elif isinstance(optimizer, CPUAdamW):
         optimizer.inner.state.clear()
+        with torch.no_grad():
+            for master, live in zip(optimizer.masters, optimizer.param_groups[0]["params"], strict=True):
+                master.copy_(live)
     else:
         optimizer.state.clear()
 
@@ -236,7 +217,7 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
     torch.cuda.empty_cache()
     while candidates:
         candidate = candidates.pop(0)
-        z = h = mask = loss = None
+        z = h = mask = loss = dino = None
         try:
             torch.cuda.reset_peak_memory_stats(device)
             if net is None:
@@ -251,10 +232,21 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
             z = torch.randn((candidate, 4, m["latent"], m["latent"]), device=device, dtype=torch.float32)
             h = torch.randn((candidate, seq_len, m["text_dim"]), device=device, dtype=torch.float16)
             mask = torch.ones((candidate, seq_len), device=device, dtype=torch.bool)
+            t = c["train"]
+            weight = float(t.get("repa_weight", 0.0))
+            if weight > 0:
+                dino = torch.randn((candidate, tokens, m.get("repa_dim", 768)), device=device, dtype=torch.float16)
+
+            def probe_loss():
+                return flow_losses(net, z, h, mask, dino_feats=dino,
+                    loss_type=t.get("loss_type", "mse"), time_shift=t.get("time_shift", 0.0),
+                    min_snr_gamma=t.get("min_snr_gamma", 0.0), direction_weight=t.get("direction_loss_weight", 0.0),
+                    repa_weight=weight, use_repa=weight > 0)[0]
+
             for _ in range(2):
                 opt.zero_grad(set_to_none=True)
                 with torch.autocast("cuda", dtype=torch.float16):
-                    loss = flow_loss(net, z, h, mask)
+                    loss = probe_loss()
                 loss.backward()
                 opt.step()
             torch.cuda.synchronize(device)
@@ -262,7 +254,7 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
             for _ in range(3):
                 opt.zero_grad(set_to_none=True)
                 with torch.autocast("cuda", dtype=torch.float16):
-                    loss = flow_loss(net, z, h, mask)
+                    loss = probe_loss()
                 loss.backward()
                 opt.step()
             torch.cuda.synchronize(device)
@@ -287,7 +279,7 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
             net = opt = ema_buf = ema_buf2 = None
             fits = False
         finally:
-            del z, h, mask, loss
+            del z, h, mask, loss, dino
         if not fits:
             if best is not None or fallback == 0:
                 break
@@ -324,7 +316,7 @@ def _reinit_model(c: dict, net, ema, optimizer, scaler, amp: bool, seed: int, em
     """Reset weights cleanly when 10 consecutive NaNs happen before the first checkpoint."""
     torch.manual_seed(seed)
     m = c["model"]
-    fresh = build_dit(m, repa=(float(c["train"].get("repa_weight", 0.0)) > 0.0))
+    fresh = build_dit(m, repa=bool(m.get("repa") or float(c["train"].get("repa_weight", 0.0)) > 0.0))
     base_net = unwrap_model(net)
     base_net.load_state_dict(fresh.state_dict())
     if ema is not None:
@@ -338,7 +330,7 @@ def _reinit_model(c: dict, net, ema, optimizer, scaler, amp: bool, seed: int, em
 def _swap_in_ema_across_ranks(net, ema, *, rank: int, multi: bool):
     """Temporarily place rank 0's EMA weights on EVERY rank's canonical model for identical evaluation."""
     base_net = unwrap_model(net)
-    saved_live = {k: v.detach().cpu().clone() for k, v in base_net.state_dict().items()}
+    saved_live = {k: v.detach().to("cpu", copy=True) for k, v in base_net.state_dict().items()}
     if rank == 0 and ema is not None:
         base_net.load_state_dict(unwrap_model(ema).state_dict())
     if multi:
@@ -351,7 +343,7 @@ def _swap_in_ema_across_ranks(net, ema, *, rank: int, multi: bool):
 
 def _restore_live_weights(net, saved_live: dict[str, torch.Tensor]) -> None:
     base_net = unwrap_model(net)
-    base_net.load_state_dict({k: v.to(next(base_net.parameters()).device) for k, v in saved_live.items()})
+    base_net.load_state_dict(saved_live)
 
 
 def _make_loader(data_run_dir: Path, manifest: dict, c: dict, rank: int, world: int, start_pos: int, batch_size: int, amp: bool):
@@ -378,6 +370,8 @@ def _make_loader(data_run_dir: Path, manifest: dict, c: dict, rank: int, world: 
         drop_last=False,
     )
     if num_workers > 0:
+        if ds.read_dino is not None:
+            ds.read_dino.share_memory_()
         loader_kw["timeout"] = int(c["server"]["heartbeat_timeout_seconds"])
         loader_kw["persistent_workers"] = True
         loader_kw["prefetch_factor"] = prefetch
@@ -533,7 +527,7 @@ def train_loop(
         )
         return {"world":world,"batch":batch_size,"accum":accum,"effective":effective,
                 "oom":read_json(oom_batch_file,{}).get("batch_per_gpu")==batch_size,
-                "recipe":digest({k:t.get(k) for k in fields})}
+                "recipe":digest({k:t.get(k) for k in fields} | objective_tags(t))}
 
     if main:
         _write_heartbeat(train_dir,rank,0,0,"restoring")
@@ -545,8 +539,20 @@ def train_loop(
     step = loaded["step"]
     attempts = loaded["attempts"]
     data_pos = loaded["data_pos"]
-    start_cursor = data_pos
     saved_sched = loaded.get("scheduler", {})
+    loss_type = str(t.get("loss_type", "mse")).lower()
+    balance = (L6Balance(dev, saved_sched.get("l6_history"), distributed=multi)
+               if loss_type == "l6_norm_adaptive" else None)
+
+    def schedule_state():
+        extra = {"schedule_batch": schedule_batch}
+        if balance is not None:
+            extra["l6_history"] = balance.snapshot()
+        return extra
+
+    dataset_start = int(saved_sched.get("dataset_start_step", 0))
+    if total_cycles is None:
+        total_steps += dataset_start
     best_score = float(saved_sched["best_score"]) if saved_sched.get("best_score") is not None else float("-inf")
     best_val_score = float(saved_sched["best_val_score"]) if saved_sched.get("best_val_score") is not None else float("-inf")
     best_kid_score = float(saved_sched["best_kid_score"]) if saved_sched.get("best_kid_score") is not None else float("-inf")
@@ -556,7 +562,9 @@ def train_loop(
     ag_saved = bool(saved_sched.get("autoguidance_saved", (train_dir / "checkpoints" / "autoguidance.pt").is_file()))
     # Count successful images across batch changes. Rejected updates only advance data_pos.
     saved_batch = (saved_sched.get("topology") or {}).get("effective", effective)
+    schedule_batch = saved_sched.get("schedule_batch", saved_batch)
     trained_images = int(saved_sched.get("trained_images", min(data_pos, step * saved_batch)))
+    start_images = trained_images
     cycle = trained_images // rows_per_cycle
     if total_cycles is not None:
         total_steps = step + math.ceil((total_cycles*rows_per_cycle-trained_images)/effective)
@@ -566,6 +574,14 @@ def train_loop(
         raise ValueError(f"Checkpoint step {step} exceeds requested cycles target ({total_steps} steps). Use Add more cycles or a larger cycle count.")
     history_file = train_dir / "eval/history.json"
     if main:
+        if loaded.get("new_dataset"):
+            for path in (history_file, train_dir / "eval/results.json", train_dir / "eval/samples.json",
+                         train_dir / "stats.json", train_dir / "events.json"):
+                if path.is_file():
+                    prior = path.with_name(f"{path.stem}-through-{step}.json")
+                    if not prior.exists():
+                        write_json(prior, read_json(path, {}))
+                    write_json(path, {key: [] for key in ("step", "loss", "clip", "val", "kid")} if path == history_file else {})
         previous = trim_history(read_json(history_file),step)
         if previous:
             write_json(history_file,previous)
@@ -588,7 +604,7 @@ def train_loop(
     if (not max_cycles_mode) and step >= total_steps and not replay_final:
         if main:
             print(f"Training already finished at step {step}/{total_steps}.", flush=True)
-        result = {"step": step, "total": total_steps, "cycle": cycle, "total_cycles": total_cycles, "status": "finished", "data_pos": data_pos}
+        result = {"step": step, "total": total_steps, "cycle": cycle, "total_cycles": total_cycles, "status": "finished", "data_pos": data_pos, "dataset_start_step": dataset_start}
         if main:
             write_json(train_dir / "exit_status.json", result)
         return result
@@ -620,9 +636,11 @@ def train_loop(
     copy_stream = torch.cuda.Stream(device=dev) if amp else None
     compute_stream = torch.cuda.current_stream(device=dev) if amp else None
 
-    def _fetch_next():
+    def _fetch_next(*, with_dino=True):
         t_wait = time.perf_counter()
         batch_tuple = next(data_iter)
+        if not with_dino:
+            batch_tuple = batch_tuple[:4]
         wait_s = time.perf_counter() - t_wait
         if copy_stream is not None:
             with torch.cuda.stream(copy_stream):
@@ -667,13 +685,29 @@ def train_loop(
             return None
         return pending_ref
 
+    last_ema_step = step
+    ema_interval = int(t.get("ema_update_every", 1))
+
+    def _advance_ema(pool=None):
+        nonlocal last_ema_step
+        if ema_updater is None or step <= last_ema_step:
+            return
+        elapsed = step - last_ema_step
+        ramp = (1.0 + step) / (10.0 + step)
+        ema_updater(min(float(t["ema_decay"]), ramp) ** elapsed, pool=pool)
+        if ema_fast_updater is not None:
+            ema_fast_updater(min(float(t.get("ema_decay_fast", 0.999)), ramp) ** elapsed, pool=pool)
+        last_ema_step = step
+
     def _finish_ema() -> None:
+        _advance_ema()
         if ema_updater is not None:
             ema_updater.finish()
         if ema_fast_updater is not None:
             ema_fast_updater.finish()
 
-    def _save_state(save_pool: ThreadPoolExecutor, pending_ref: Future | None, s_val: int, pos_val: int, factor_val: float, sync: bool = False):
+    def _save_state(save_pool: ThreadPoolExecutor, pending_ref: Future | None, s_val: int, pos_val: int,
+                    factor_val: float, sync: bool = False, *, best=False, numbered=True):
         if not main:
             return None
         nonlocal last_ckpt_time
@@ -684,22 +718,28 @@ def train_loop(
             c, net, ema, optimizer, scaler, {
                "lr_factor": factor_val, "lr_scale": lr_scale, "attempts": attempts,
                "noise_schema": 1, "topology": topology(), "horizon": max(total_steps, s_val),
-               "cycle": cycle, "total_cycles": total_cycles, "trained_images":trained_images,
+               "cycle": cycle, "total_cycles": total_cycles, "trained_images":trained_images, "dataset_start_step":dataset_start,
                "best_score": best_score if math.isfinite(best_score) else None,
                "best_val_score": best_val_score if math.isfinite(best_val_score) else None,
                "best_kid_score": best_kid_score if math.isfinite(best_kid_score) else None,
                "stale_checks": stale_checks, "best_ema": best_ema_name,
                "autoguidance_saved": ag_saved,
-               "completed": dict(last_completed), "deferred": pending_events},
+               "completed": dict(last_completed), "deferred": pending_events, **schedule_state()},
             step=s_val, data_pos=pos_val, manifest_hash=manifest["manifest_hash"],
             lr_factor=factor_val, gen=gen, ema_fast=ema_fast,
         )
         def commit():
             start = time.perf_counter()
-            write_checkpoint(c, train_dir, snap, backup_cb=None if sync else backup_cb, is_pending_upload=is_pending_upload)
+            if numbered:
+                path = write_checkpoint(c, train_dir, snap, backup_cb=None if sync else backup_cb,
+                                        is_pending_upload=is_pending_upload)
+                if best:
+                    publish_verified_checkpoint(train_dir, "best", path)
+            else:
+                write_named_checkpoint(train_dir, "best", snap)
             if c.get("supervised"):
                 record_timing(resolve_scratch(c), "save", time.perf_counter()-start)
-            return time.monotonic()
+            return time.monotonic() if numbered else last_ckpt_time
         if sync:
             last_ckpt_time = commit()
             return None
@@ -734,8 +774,13 @@ def train_loop(
                 pending_save = _poll_pending(pending_save)
                 t_step0 = time.perf_counter()
                 eff_lr_factor = lr_factor * lr_scale
-                lr = lr_at_step(t, step if replay_final else step + 1, eff_lr_factor,
-                                total_override=total_steps, no_decay=max_cycles_mode)
+                local_step = step - dataset_start + int(not replay_final)
+                horizon = total_steps - dataset_start
+                next_count = trained_images + (0 if replay_final else effective)
+                progress = min(1.0, next_count / (total_cycles * rows_per_cycle)) if total_cycles else None
+                lr_horizon = math.ceil(total_cycles * rows_per_cycle / schedule_batch) if total_cycles else horizon
+                lr = lr_at_step(t, local_step, eff_lr_factor, total_override=lr_horizon,
+                                no_decay=max_cycles_mode, progress=progress)
                 if isinstance(optimizer, CombinedOptimizer):
                     for g in optimizer.adamw.param_groups:
                         g["lr"] = lr
@@ -748,8 +793,9 @@ def train_loop(
                         g["lr"] = lr
                 loss_acc = torch.zeros((), device=dev, dtype=torch.float32)
                 oom_hit = False
-                use_repa_step = (repa_weight > 0.0) and (max_cycles_mode or (step + 1) <= float(t.get("repa_off_after", 0.8)) * total_steps)
-                loss_type = str(t.get("loss_type", "mse"))
+                repa_end = float(t.get("repa_off_after", 0.8))
+                fraction = progress if progress is not None else local_step / max(1, horizon)
+                use_repa_step = repa_weight > 0 and repa_end > 0 and (max_cycles_mode or fraction <= repa_end)
                 min_snr_g = float(t.get("min_snr_gamma", 0.0))
                 t_shift = float(t.get("time_shift", 0.0))
 
@@ -764,7 +810,7 @@ def train_loop(
                             means, logvars, hidden, mask = batch
                             dino_feats = None
                         # Counter-based stream per global microbatch start and rank.
-                        seed = digest([1, t["seed"], data_pos + j*batch_size*world, rank], 16)
+                        seed = digest([1, t["seed"], data_pos + j*batch_size*world, rank] + ([dataset_start] if dataset_start else []), 16)
                         gen.manual_seed(int(seed, 16))
                         eps = torch.randn(means.shape, device=dev, dtype=torch.float32, generator=gen)
                         std = (0.5 * logvars.float().clamp(-30.0, 20.0)).exp()
@@ -774,7 +820,7 @@ def train_loop(
                             with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
                                 loss, _parts = flow_losses(
                                     wrapped, latents, hidden, mask,
-                                    dino_feats=dino_feats, rng=gen,
+                                    dino_feats=dino_feats, rng=gen, l6_balance=balance,
                                     loss_type=loss_type,
                                     min_snr_gamma=min_snr_g,
                                     time_shift=t_shift,
@@ -788,7 +834,7 @@ def train_loop(
                         if (not max_cycles_mode) and step + 1 == total_steps and j + 1 == accum:
                             next_batch = None
                         else:
-                            next_batch, w_s = _fetch_next()
+                            next_batch, w_s = _fetch_next(with_dino=use_repa_step)
                             data_wait_acc += w_s
                         if _step_hook is not None:
                             _step_hook(step, net, optimizer, loss_acc)
@@ -802,6 +848,8 @@ def train_loop(
                         torch.cuda.empty_cache()
 
                 if oom_hit:
+                    if balance is not None:
+                        balance.pending.zero_()
                     oom_shrinks += 1
                     new_bs = max(1, int(batch_size * 0.75))
                     if multi:
@@ -840,11 +888,15 @@ def train_loop(
                     else:
                         skipped = bool(bad.item())
                     if skipped:
+                        if balance is not None:
+                            balance.pending.zero_()
                         if amp:
                             scaler.update(new_scale=scaler.get_scale() * scaler.get_backoff_factor())
                     else:
                         scaler.step(optimizer)
                         scaler.update()
+                        if balance is not None:
+                            balance.commit()
                     optimizer.zero_grad(set_to_none=True)
                     # Rejected attempts consume their inputs but never advance optimizer time.
                     data_pos += effective
@@ -882,6 +934,7 @@ def train_loop(
                         if reloaded_on_nan:
                             raise FloatingPointError("Repeated NaN losses even after halving LR; stopping safely.")
                         reloaded_on_nan = True
+                        _finish_ema()
                         nan_streak = 0
                         lr_factor *= 0.5
                         if pending_save is not None:
@@ -910,6 +963,9 @@ def train_loop(
                             step = restored["step"]
                             data_pos = restored["data_pos"]
                             r_sched = restored.get("scheduler", {})
+                            if balance is not None:
+                                balance.restore(r_sched.get("l6_history"))
+                            dataset_start = int(r_sched.get("dataset_start_step", 0))
                             best_score = float(r_sched["best_score"]) if r_sched.get("best_score") is not None else float("-inf")
                             best_val_score = float(r_sched["best_val_score"]) if r_sched.get("best_val_score") is not None else float("-inf")
                             best_kid_score = float(r_sched["best_kid_score"]) if r_sched.get("best_kid_score") is not None else float("-inf")
@@ -918,6 +974,7 @@ def train_loop(
                             best_ema_name = r_sched.get("best_ema") or str(t["ema_decay"])
                             ag_saved = bool(r_sched.get("autoguidance_saved", (train_dir / "checkpoints" / "autoguidance.pt").is_file()))
                             saved_batch = (r_sched.get("topology") or {}).get("effective", effective)
+                            schedule_batch = r_sched.get("schedule_batch", saved_batch)
                             trained_images = int(r_sched.get("trained_images", min(data_pos, step * saved_batch)))
                             cycle = trained_images // rows_per_cycle
                             last_completed = dict(r_sched.get("completed",{}))
@@ -926,13 +983,19 @@ def train_loop(
                             if main:
                                 print(f"No checkpoint yet; re-initializing weights with halved LR factor={lr_factor}", flush=True)
                             _reinit_model(c, net, ema, optimizer, scaler, amp, int(t["seed"]), ema_fast=ema_fast)
-                            step = attempts = 0
+                            if balance is not None:
+                                balance.restore()
+                            step = attempts = dataset_start = 0
+                            schedule_batch = effective
+                            ag_saved = False
+                            best_ema_name = str(t["ema_decay"])
                             trained_images = cycle = stale_checks = 0
                             lr_scale = 1.0
                             best_score = best_val_score = best_kid_score = float("-inf")
                             data_pos = 0
                             last_completed = {}
                             last_ckpt_time = time.monotonic()
+                        last_ema_step = step
                         if main:
                             previous = trim_history(read_json(history_file),step)
                             if previous:
@@ -945,7 +1008,7 @@ def train_loop(
                         durations.clear()
                         times = dict.fromkeys(times,0.0)
                         last_step_start = step
-                        start_cursor = data_pos
+                        start_images = trained_images
                         started = time.monotonic()
                         # Recreate DataLoader from restored data_pos so shards match checkpoint state.
                         loader, data_iter = _make_loader(data_run_dir, manifest, c, rank, world, data_pos, batch_size, amp)
@@ -959,46 +1022,38 @@ def train_loop(
                     step += 1
                     trained_images += effective
                     cycle = trained_images // rows_per_cycle
-                if not replay_final and main and ema is not None:
-                    ema_k = max(1, int(t.get("ema_update_every", 1)))
-                    if ema_k == 1 or step % ema_k == 0 or (not max_cycles_mode and step >= total_steps):
-                        eff_k = 1 if ema_k == 1 else (step % ema_k or ema_k)
-                        decay = min(float(t["ema_decay"]), (1.0 + step) / (10.0 + step)) ** eff_k
-                        ema_updater(decay, pool=ema_pool)
-                        if ema_fast_updater is not None:
-                            decay_f = min(float(t.get("ema_decay_fast", 0.999)), (1.0 + step) / (10.0 + step)) ** eff_k
-                            ema_fast_updater(decay_f, pool=ema_pool)
+                    if repa_weight > 0 and not use_repa_step and loader.dataset.read_dino is not None:
+                        # Only switch off after success. A retry with a smaller batch may need these features.
+                        if bool(loader.dataset.read_dino):
+                            loader.dataset.read_dino.fill_(False)
+                if main and step % ema_interval == 0:
+                    _advance_ema(ema_pool)
 
                 # Save early autoguidance checkpoint once at ~1/8 of training.
-                ag_target = max(1, int(total_steps * float(t.get("autoguidance_frac", 0.125))))
-                if main and not ag_saved and step >= ag_target and float(t.get("autoguidance_frac", 0.125)) > 0 and not cancelled():
+                ag_fraction = float(t.get("autoguidance_frac", 0.125))
+                if (main and not ag_saved and ag_fraction > 0 and fraction >= ag_fraction
+                        and (max_cycles_mode or step < total_steps) and not cancelled()):
                     _finish_ema()
                     ag_snap = snapshot_checkpoint(
                         c, net, ema, optimizer, scaler, {
+                            **schedule_state(),
                             "lr_factor": lr_factor, "lr_scale": lr_scale, "attempts": attempts,
                             "noise_schema": 1, "topology": topology(), "horizon": max(total_steps, step),
-                            "cycle": cycle, "total_cycles": total_cycles, "trained_images":trained_images, "autoguidance_saved": True,
+                            "cycle": cycle, "total_cycles": total_cycles, "trained_images":trained_images, "dataset_start_step":dataset_start, "autoguidance_saved": True,
                         },
                         step=step, data_pos=data_pos, manifest_hash=manifest["manifest_hash"],
                         lr_factor=lr_factor, gen=gen, ema_fast=ema_fast,
                     )
                     write_named_checkpoint(train_dir, "autoguidance", ag_snap)
+                    del ag_snap
                     ag_saved = True
 
                 # The control tick was agreed by all ranks in the finite-value reduction.
-                check_stop = (step % 10 == 0 or (not max_cycles_mode and step == total_steps))
+                at_end = not max_cycles_mode and step >= total_steps
                 cycle_eval_due = raw_cycles is not None and cycle // eval_every_cycles > prior_cycle // eval_every_cycles
                 report_due = bool(report_interval and cycle // report_interval > prior_cycle // report_interval)
-                check_due = (control_tick or step == 1 or step == t.get("first_save")
-                             or cycle_eval_due or report_due
-                             or step % int(t["log_every"]) == 0
-                             or step % int(t["checkpoint_every"]) == 0
-                             or step % int(t["eval_every"]) == 0
-                             or step % int(t["score_every"]) == 0
-                             or (int(t["kid_every"]) > 0 and step % int(t["kid_every"]) == 0)
-                             or (t.get("preview_every") and step % int(t["preview_every"]) == 0)
-                             or check_stop)
-                if check_due:
+                scheduled = periodic_events(t, local_step, final=at_end, cycle_due=cycle_eval_due, report_due=report_due)
+                if control_tick or scheduled or local_step % 10 == 0:
                     now = time.monotonic()
                     command = torch.zeros((), dtype=torch.int32, device=dev)
                     if main:
@@ -1007,7 +1062,7 @@ def train_loop(
                             _write_heartbeat(train_dir, rank, step, total_steps)
                             last_hb = now
                         stop_requested = ((train_dir/"user_stop").exists() or (train_dir/"cancel").exists()
-                                          or (check_stop and (train_dir/"stop").exists()))
+                                          or (train_dir/"stop").exists())
                         if now - last_disk >= 2:
                             last_disk = now
                             try:
@@ -1015,12 +1070,9 @@ def train_loop(
                             except OSError as exc:
                                 print(f"Disk guard triggered: {exc}", flush=True)
                                 stop_requested = True
-                        ev_cfg = dict(t, total_steps=(step + 1 if max_cycles_mode else total_steps))
-                        due = events(ev_cfg, step, now, last_ckpt_time, stop=stop_requested, deadline=session_deadline,
-                                     pending=pending_save is not None,cycle_due=cycle_eval_due,
+                        due = events(t, local_step, now, last_ckpt_time, stop=stop_requested, deadline=session_deadline,
+                                     pending=pending_save is not None, scheduled=scheduled, final=at_end,
                                      request=any((train_dir/"requests").glob("request-*.json")))
-                        if report_due and not due & Event.STOP:
-                            due = (due | Event.REPORT | Event.VALIDATE | Event.LOG) & ~Event.REQUEST
                         if due & Event.KID and session_deadline is not None and session_deadline-now < t.get("kid_reserve_seconds", 0):
                             due |= Event.DEFER_KID
                         command.fill_(int(due))
@@ -1042,19 +1094,19 @@ def train_loop(
                 save_before_eval = times["save"]
                 if main and (do_preview or do_score or do_kid or due & Event.REQUEST):
                     ensure_helpers()
+                selected_ema = ema_fast if dual_ema and best_ema_name == str(t.get("ema_decay_fast", 0.999)) else ema
                 if main and due & Event.REQUEST and not cancelled():
                     _write_heartbeat(train_dir,rank,step,total_steps,"generating")
                     _finish_ema()
-                    moved_req = ema is not None and ema_dev != dev
+                    moved_req = selected_ema is not None and ema_dev != dev
                     if moved_req:
-                        ema.to(dev)
+                        selected_ema.to(dev)
                     try:
-                        evaluator.serve_requests(ema, train_dir, manifest_hash=manifest["manifest_hash"])
+                        evaluator.serve_requests(selected_ema, train_dir, manifest_hash=manifest["manifest_hash"], model_step=step)
                     finally:
                         if moved_req:
-                            ema.to(ema_dev)
-                val_loss = clip_val = kid_val = None
-                selected_ema = ema
+                            selected_ema.to(ema_dev)
+                val_loss = clip_val = clip_top1 = clip_error = kid_val = None
                 if do_eval or do_kid:
                     _finish_ema()
                     _write_heartbeat(train_dir, rank, step, total_steps, "eval")
@@ -1064,6 +1116,7 @@ def train_loop(
                             val_loss = evaluator.validation_loss(unwrap_model(net), eval_store, manifest)
                         finally:
                             _restore_live_weights(net, saved_live)
+                            del saved_live
                             net.train()
                         # Symmetric across all DDP ranks: ema_fast lives on rank 0 and broadcasts to peers.
                         if dual_ema:
@@ -1072,12 +1125,14 @@ def train_loop(
                                 val_fast = evaluator.validation_loss(unwrap_model(net), eval_store, manifest)
                             finally:
                                 _restore_live_weights(net, saved_live_f)
+                                del saved_live_f
                                 net.train()
                             if val_fast is not None and (val_loss is None or val_fast < val_loss):
                                 val_loss = val_fast
                                 selected_ema = ema_fast
                                 best_ema_name = str(t.get("ema_decay_fast", 0.999))
                             else:
+                                selected_ema = ema
                                 best_ema_name = str(t["ema_decay"])
                     if do_kid:
                         saved_live_k = _swap_in_ema_across_ranks(net, selected_ema, rank=rank, multi=multi)
@@ -1091,51 +1146,32 @@ def train_loop(
                             )
                         finally:
                             _restore_live_weights(net, saved_live_k)
+                            del saved_live_k
                             net.train()
 
                 # Update best checkpoint & max-cycles patience symmetrically across all DDP ranks.
                 patience_stop = False
+                save_best = False
                 if do_eval or do_kid:
                     p_ctrl = torch.tensor([0, 0], dtype=torch.int32, device=dev)
                     if main:
-                        improved = False
-                        if kid_val is not None and math.isfinite(kid_val):
-                            kid_score = -kid_val
-                            if kid_score > best_kid_score:
-                                best_kid_score = kid_score
-                                best_score = kid_score
-                                improved = True
-                        elif val_loss is not None and math.isfinite(val_loss):
-                            val_score = -val_loss
-                            if val_score > best_val_score:
-                                best_val_score = val_score
-                                if not math.isfinite(best_kid_score):
-                                    best_score = val_score
-                                improved = True
-                        has_metric = (kid_val is not None and math.isfinite(kid_val)) or (val_loss is not None and math.isfinite(val_loss))
-                        if has_metric:
-                            if improved:
+                        has_kid = kid_val is not None and math.isfinite(kid_val)
+                        has_val = val_loss is not None and math.isfinite(val_loss)
+                        kid_improved = has_kid and -kid_val > best_kid_score
+                        val_improved = has_val and -val_loss > best_val_score
+                        if val_improved:
+                            best_val_score = -val_loss
+                        if kid_improved:
+                            best_kid_score = -kid_val
+                        if has_val or has_kid:
+                            use_kid = math.isfinite(best_kid_score)
+                            best_score = best_kid_score if use_kid else best_val_score
+                            improved = kid_improved if use_kid else val_improved
+                            if improved or val_improved:
                                 stale_checks = 0
-                                if pending_save is not None:
-                                    last_ckpt_time = pending_save.result(timeout=timeout)
-                                    pending_save = None
-                                _finish_ema()
-                                best_snap = snapshot_checkpoint(
-                                    c, net, selected_ema, optimizer, scaler, {
-                                        "lr_factor": lr_factor, "lr_scale": lr_scale, "attempts": attempts,
-                                        "noise_schema": 1, "topology": topology(), "horizon": max(total_steps, step),
-                                        "cycle": cycle, "total_cycles": total_cycles, "trained_images":trained_images,
-                                        "best_score": best_score if math.isfinite(best_score) else None,
-                                        "best_val_score": best_val_score if math.isfinite(best_val_score) else None,
-                                        "best_kid_score": best_kid_score if math.isfinite(best_kid_score) else None,
-                                        "stale_checks": stale_checks,
-                                        "best_ema": best_ema_name, "autoguidance_saved": ag_saved,
-                                    },
-                                    step=step, data_pos=data_pos, manifest_hash=manifest["manifest_hash"],
-                                    lr_factor=lr_factor, gen=gen, ema_fast=ema_fast,
-                                )
-                                write_named_checkpoint(train_dir, "best", best_snap)
-                            else:
+                            if improved:
+                                save_best = True
+                            elif not val_improved:
                                 stale_checks += 1
                                 if max_cycles_mode and stale_checks >= patience:
                                     if lr_scale <= 0.25:
@@ -1157,12 +1193,14 @@ def train_loop(
                 is_final = stop_now or patience_stop or ((not max_cycles_mode) and step >= total_steps)
                 if patience_stop:
                     do_ckpt = True
-                if main and do_ckpt:
+                if main and (do_ckpt or save_best):
                     before_save = time.perf_counter()
                     _write_heartbeat(train_dir,rank,step,total_steps,"saving")
-                    pending_save = _save_state(save_pool, pending_save, step, data_pos, lr_factor, sync=is_final)
+                    pending_save = _save_state(save_pool, pending_save, step, data_pos, lr_factor,
+                                               sync=is_final, best=save_best, numbered=do_ckpt)
                     times["save"] += time.perf_counter()-before_save
-                    last_completed["save_requested"] = step
+                    if do_ckpt:
+                        last_completed["save_requested"] = step
 
                 # Samples & SigLIP fire independently on do_eval / do_score on rank 0.
                 if main and (do_preview or do_score) and cancelled():
@@ -1179,7 +1217,7 @@ def train_loop(
                         imgs = evaluator.samples(
                             selected_ema, prompts, int(c["score"]["seed"]),
                             int(c["sample"]["steps"] if do_score else (t.get("preview_steps") or c["sample"]["steps"])), float(c["sample"]["guidance"]),
-                            use_preview_decoder=(do_preview and not do_score),
+                            use_preview_decoder=(do_preview and not do_score and c["sample"].get("preview_decoder") == "taesd"),
                         )
                     finally:
                         if moved_ema:
@@ -1195,7 +1233,11 @@ def train_loop(
                         deferred |= int(Event.SCORE)
                         do_score = False
                     if do_score:
-                        clip_val = evaluator.siglip_score(prompts, imgs)
+                        try:
+                            clip_val, clip_top1 = evaluator.siglip_metrics(prompts, imgs)
+                        except Exception as exc:
+                            clip_error = type(exc).__name__
+                            print(f"SigLIP scoring skipped ({clip_error})", flush=True)
                 run_report = not stop_requested and (bool(due & Event.REPORT) or
                     (is_final and t.get("show_results_after_training", True)))
                 if main and run_report and cancelled():
@@ -1249,10 +1291,14 @@ def train_loop(
                                 last_completed[name] = step
                     if do_preview:
                         last_completed["preview"] = step
+                    if do_score or deferred & Event.SCORE:
+                        metrics.update(clip_step=step, clip=None, clip_top1_pct=clip_top1,
+                            clip_count=len(c["score"]["prompts"]) if clip_val is not None else 0,
+                            clip_error="stopped" if deferred & Event.SCORE else clip_error)
                     if do_kid or deferred & Event.KID:
                         metrics.update(kid_step=step, kid=None,
-                            kid_backend="tiny_pixels" if c.get("tiny") else "inception",
-                            kid_count=min(len(manifest.get("val_items",[])), c["score"]["kid_images"]),
+                            kid_backend=evaluator.kid_backend if kid_val is not None else None,
+                            kid_count=evaluator.kid_count if kid_val is not None else 0,
                             kid_skip="stopped" if stop_now and deferred & Event.KID else
                                      "budget" if deferred & Event.KID else
                                      ("insufficient data or evaluator unavailable" if kid_val is None else None))
@@ -1262,15 +1308,19 @@ def train_loop(
                     if not math.isfinite(norm_item):
                         norm_item = None
                     elapsed = max(time.monotonic() - started, 1e-6)
-                    ips = (data_pos - start_cursor) / elapsed
+                    ips = (trained_images - start_images) / elapsed
                     data_wait_pct = 100.0 * data_wait_acc / max(step_time_acc, 1e-6)
-                    eta_s = round(elapsed * max(0, total_steps - step) / max(1, step - last_step_start))
+                    eta_s = None if max_cycles_mode else round(elapsed * max(0, total_steps - step) / max(1, step - last_step_start))
                     metrics.update({
                         "step": step,
                         "total": total_steps,
                         "cycle": cycle,
                         "trained_images": trained_images,
+                        "dataset_start_step": dataset_start,
+                        "manifest_hash": manifest["manifest_hash"],
                         "total_cycles": total_cycles,
+                        "open_ended": max_cycles_mode,
+                        "loss_type": loss_type,
                         "steps_per_cycle": steps_per_cycle,
                         "best_score": round(best_score, 6) if math.isfinite(best_score) else None,
                         "stale_checks": stale_checks,
@@ -1283,7 +1333,9 @@ def train_loop(
                         "images_per_sec": round(ips, 2),
                         "data_wait_pct": round(min(100.0, data_wait_pct), 2),
                         "eta_seconds": eta_s,
-                        "eta": f"{eta_s // 3600} h {(eta_s % 3600) // 60} min" if eta_s >= 3600 else f"{eta_s // 60} min {eta_s % 60} s",
+                        "eta": ("Open-ended" if eta_s is None else
+                                f"{eta_s // 3600} h {(eta_s % 3600) // 60} min" if eta_s >= 3600 else
+                                f"{eta_s // 60} min {eta_s % 60} s"),
                         "batch_per_gpu": batch_size,
                         "effective_batch": effective,
                         "image_size": c["data"]["image_size"],
@@ -1331,6 +1383,7 @@ def train_loop(
             if backup_cb:
                 backup_cb(final_file, step)
             write_json(train_dir / "exit_status.json", {"status":final_status,"step":step,"total":total_steps,
+                       "dataset_start_step": dataset_start,
                        "cycle": cycle, "total_cycles": total_cycles,
                        "data_pos":data_pos,"attempts":attempts,"phase_seconds":times,
                        "step_seconds":durations if c.get("benchmark") else []})

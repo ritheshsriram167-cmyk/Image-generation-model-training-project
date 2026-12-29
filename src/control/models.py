@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -25,14 +26,23 @@ def model_info(c, model_id):
     path = model_path(c, model_id)
     if path.is_symlink() or not path.is_file():
         raise FileNotFoundError("Model file unavailable")
+    stat = path.stat()
+    return dict(_read_model_info(path, model_id, stat.st_ino, stat.st_mtime_ns, stat.st_size))
+
+
+@lru_cache(maxsize=256)
+def _read_model_info(path, model_id, inode, modified_ns, size):
     with safe_open(str(path), framework="pt", device="cpu") as weights:
         meta = weights.metadata() or {}
         if meta.get("image_lab") != model_id or not weights.keys():
             raise ValueError("Invalid model file")
     stat = path.stat()
+    if (stat.st_ino, stat.st_mtime_ns, stat.st_size) != (inode, modified_ns, size):
+        raise ValueError("Model changed while reading metadata")
     return dict(id=model_id, name=path.name, size_bytes=stat.st_size,
                 image_size=int(meta["image_size"]), step=int(meta["step"]),
-                run_id=meta["run_id"], created=stat.st_mtime, tiny=meta.get("tiny") == "true")
+                run_id=meta["run_id"], project_id=meta.get("project_id", ""),
+                created=stat.st_mtime, tiny=meta.get("tiny") == "true")
 
 
 def _publish(source: Path, dest: Path):
@@ -63,28 +73,13 @@ def list_exported_models(c) -> list[dict]:
     if not out.is_dir():
         return []
     rows = []
-    for p in sorted(out.glob("image-lab-*.safetensors"), key=lambda x: x.stat().st_mtime, reverse=True):
+    for p in out.glob("image-lab-*.safetensors"):
         mid = p.stem.removeprefix("image-lab-")
-        if not re.fullmatch(r"[0-9a-zA-Z_-]+", mid):
-            continue
         try:
-            with safe_open(str(p), framework="pt", device="cpu") as weights:
-                meta = weights.metadata() or {}
-            st = p.stat()
-            rows.append({
-                "id": mid,
-                "name": p.name,
-                "size_bytes": st.st_size,
-                "image_size": int(meta.get("image_size", 0)),
-                "step": int(meta.get("step", 0)),
-                "run_id": str(meta.get("run_id", "")),
-                "project_id": str(meta.get("project_id", "")),
-                "created": st.st_mtime,
-                "tiny": meta.get("tiny") == "true",
-            })
+            rows.append(model_info(c, mid))
         except Exception:
             continue
-    return rows
+    return sorted(rows, key=lambda row: row["created"], reverse=True)
 
 
 def export_final(c, data_dir, train_dir, step):
@@ -123,8 +118,11 @@ def export_final(c, data_dir, train_dir, step):
     architecture["repa"] = bool(architecture.get("repa") or c["train"].get("repa_weight", 0) > 0)
     helpers = {name: {k: c[name][k] for k in ("model", "revision", "max_tokens") if k in c[name]}
                for name in ("text", "vae")}
-    metadata = dict(format="pt", image_lab=model_id, run_id=train_dir.name,
+    run_id = f"project-{c['project_id']}" if c.get("project_id") else train_dir.name
+    metadata = dict(format="pt", image_lab=model_id, run_id=run_id,
                     project_id=str(c.get("project_id") or ""),
+                    time_shift=str(state.get("time_shift", c["train"].get("time_shift", 0.0))),
+                    sampler=str(c["sample"].get("sampler", "euler")),
                     flow_convention="noise_t1_data_t0", step=str(step),
                     image_size=str(c["data"]["image_size"]), weights=key,
                     tiny=json.dumps(bool(c.get("tiny"))), manifest_hash=manifest["manifest_hash"],

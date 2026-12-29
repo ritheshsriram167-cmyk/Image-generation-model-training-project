@@ -107,7 +107,7 @@ figure img{width:100%;border-radius:8px;display:block;aspect-ratio:1;object-fit:
 .modelFile strong{display:block;font-size:15px;overflow-wrap:anywhere}
 .modelFile p,#modelNote{color:var(--dim);font-size:12.5px;margin:4px 0}
 #modelAlert{color:var(--bad);font-weight:600}
-#modelSummary[hidden],#backupPanel[hidden]{display:none}
+#modelSummary[hidden],#backupPanel[hidden],#startDriveAuth[hidden],#disconnectDrive[hidden],#driveAuthBox[hidden]{display:none}
 .banner{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:13px 16px;border-radius:12px;background:linear-gradient(120deg,#e4f2ff,#f2f8ff);border:1px solid #a9cef6;margin-bottom:14px}
 .banner strong{display:block;font-size:14.5px}
 .banner span{font-size:12.5px;color:var(--dim)}
@@ -192,8 +192,8 @@ tr:last-child td{border-bottom:none}
       <select class="resolution" id="trainSize" disabled aria-describedby="sizeHint"></select>
       <label for="lossPreset" style="margin:0">Loss</label>
       <select id="lossPreset" aria-label="Research loss function">
-        <option value="l3_dual_space">L3 Dual-Space (Research Best)</option>
-        <option value="l6_norm_adaptive">L6 Norm-Adaptive (DDP-Safe)</option>
+        <option value="l3_dual_space">L3 Dual-Space (experimental)</option>
+        <option value="l6_norm_adaptive">L6 Norm-Adaptive (experimental)</option>
         <option value="mse">Baseline MSE (L0)</option>
       </select>
       <label for="lrSched" style="margin:0">Schedule</label>
@@ -217,7 +217,7 @@ tr:last-child td{border-bottom:none}
   <div class="card compact modelFile" id="driveMiniCard">
     <div>
       <small>Google Drive Append-Only Model Backup (every weight update / 10 min)</small>
-      <strong id="driveMiniStatus">Not connected · Configure Client ID in Projects &amp; Drive</strong>
+      <strong id="driveMiniStatus">Checking saved Google Drive connection…</strong>
       <p id="driveMiniMeta">Old versions are never deleted. Restart recovers the highest valid version number.</p>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -238,14 +238,14 @@ tr:last-child td{border-bottom:none}
   </div>
 
   <div class="grid stats">
-    <div class="card stat"><small>Step / Cycle</small><b id="step">0</b><div class="bar"><i id="prog"></i></div></div>
+    <div class="card stat"><small>Training steps</small><b id="step">0</b><div class="bar"><i id="prog"></i></div></div>
     <div class="card stat"><small>Training loss</small><b id="loss">–</b><div class="sub" id="lossName">L3 Dual-Space</div></div>
-    <div class="card stat"><small>Validation loss</small><b id="val">–</b></div>
-    <div class="card stat"><small>CQI (0–100%)</small><b id="cqi">–</b><div class="sub">Pixel composite quality</div></div>
-    <div class="card stat"><small>L-CQI (0–100%)</small><b id="lcqi">–</b><div class="sub">Latent composite quality</div></div>
-    <div class="card stat"><small>SigLIP prompt match</small><b id="clip">–</b></div>
-    <div class="card stat"><small>Top-1 retrieval</small><b id="top1">–</b></div>
-    <div class="card stat"><small>KID (lower is better)</small><b id="kid">–</b></div>
+    <div class="card stat"><small>Validation velocity MSE</small><b id="val">–</b></div>
+    <div class="card stat"><small>CQI (0–100%)</small><b id="cqi">–</b><div class="sub">Paired pixel similarity</div></div>
+    <div class="card stat"><small>L-CQI (0–100%)</small><b id="lcqi">–</b><div class="sub" id="latentDetail">Paired latent similarity</div></div>
+    <div class="card stat"><small>SigLIP paired score</small><b id="clip">–</b><div class="sub" id="clipDetail"></div></div>
+    <div class="card stat"><small>Validation top-1 retrieval</small><b id="top1">–</b><div class="sub" id="top1Detail"></div></div>
+    <div class="card stat"><small>KID (lower is better)</small><b id="kid">–</b><div class="sub" id="kidDetail"></div></div>
     <div class="card stat"><small>Time left</small><b id="eta">–</b></div>
     <div class="card stat"><small>GPU 0 / GPU 1</small><b id="gpu">– / –</b></div>
     <div class="card stat"><small>Peak VRAM (GiB)</small><b id="memory">–</b></div>
@@ -356,7 +356,10 @@ tr:last-child td{border-bottom:none}
             <option value="128">128 × 128</option>
             <option value="192">192 × 192</option>
             <option value="256" selected>256 × 256</option>
+            <option value="320">320 × 320</option>
+            <option value="360">360 × 360</option>
             <option value="384">384 × 384</option>
+            <option value="480">480 × 480</option>
             <option value="512">512 × 512</option>
           </select>
         </label>
@@ -377,14 +380,15 @@ tr:last-child td{border-bottom:none}
     <div class="card">
       <div class="sectionTitle">
         <h3>Google Drive OAuth (Client ID)</h3>
-        <span class="badge" id="driveBadge">Disconnected</span>
+        <span class="badge" id="driveBadge">Checking connection…</span>
       </div>
       <p style="font-size:12.5px;color:var(--dim);margin-bottom:10px">
-        Uses least-privilege scope <code>drive.file</code> (only files created by this app). Tokens stay strictly in local <code>0o600</code> storage and are never returned to the browser.
+        Sign in once for this workspace. Google Drive access renews automatically while the server retains your credentials. This browser can reopen the same running lab for 30 days. Use Disconnect on a shared computer.
       </p>
+      <p id="drivePersistence" class="resolutionHint" role="status"></p>
       <label for="driveClientId">Google OAuth Client ID</label>
       <input id="driveClientId" placeholder="123456789-abc.apps.googleusercontent.com" autocomplete="off">
-      <label for="driveClientSecret">Client Secret (optional for Web OAuth clients; leave blank to keep saved)</label>
+      <label for="driveClientSecret">Client secret for web OAuth clients (leave blank to keep the saved secret for this ID)</label>
       <input id="driveClientSecret" type="password" placeholder="Optional — never shown back" autocomplete="new-password">
       <div class="row">
         <label>Redirect URI
@@ -399,7 +403,7 @@ tr:last-child td{border-bottom:none}
         <label for="driveAutoSync" style="margin:0">Auto-upload append-only version on every weight update (never delete old versions)</label>
       </div>
       <div class="controls">
-        <button class="btn" id="saveDriveCfg">Save Client ID</button>
+        <button class="btn" id="saveDriveCfg">Save Drive settings</button>
         <button class="btn ghost" id="startDriveAuth" disabled>Open Google Sign-In</button>
         <button class="btn danger sm" id="disconnectDrive" hidden>Disconnect</button>
       </div>
@@ -500,7 +504,7 @@ tr:last-child td{border-bottom:none}
             <option value="4">4 (SigLIP ranked)</option>
           </select>
         </label>
-        <label>Autoguidance<input id="agWeight" type="number" value="0" step="0.1" min="0" max="10"></label>
+        <label>Autoguidance (0 for CFG)<input id="agWeight" type="number" value="0" step="0.1" min="0" max="10"></label>
       </div>
       <button class="btn" id="gen" disabled>Generate fixed-size image</button>
       <p id="msg"></p>
@@ -522,7 +526,7 @@ tr:last-child td{border-bottom:none}
 const $=id=>document.getElementById(id);
 let s={prep:{datasets:[],stage:"not_started",done:0,total:0},total:0,step:0},datasets=[],losses=[],clips=[];
 let polling=false,connected=false,initial=true,generating=false,reviewKey="",sampleRun="",pending=false;
-const selected=new Set(),stages=["loading","cleaning","decoding","captioning","image_encoding","encoding","writing","verifying"];
+const selected=new Set(),stages=["loading","cleaning","decoding","captioning","image_encoding","encoding","dino","writing","verifying"];
 const labels={
   loading:"Loading inputs",cleaning:"Checking images",decoding:"Decoding to fixed size",
   captioning:"3-tier captions (Short/Med/Long)",image_encoding:"VAE image encoding",
@@ -535,7 +539,7 @@ const labels={
   generating:"Generating",helpers:"Loading evaluation models",text_encoding:"T5 text encoding",
   loading_dino:"Loading DINOv2",dino:"Extracting DINOv2 features"
 };
-const phaseName=k=>labels[k]||k;
+const phaseName=k=>k==="captioning"&&!s.three_tier_captions?"Short and long captions":labels[k]||k;
 let catalogBusy=false,previewBusy=false,pollTimer,repeatPoll=false,failures=0,sourceError="",actionLabel="",catalogEpoch=0;
 const testNav=document.querySelector('nav [data-p="test"]');
 let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,driveLoaded=false,modelListKey="",verKey="",projKey="",stageKey="",chartsDirty=true;
@@ -675,6 +679,17 @@ function draw(id,data,a){
   line();x.strokeStyle=a;x.lineWidth=2;x.lineJoin="round";x.stroke();
   const e=p[p.length-1];x.fillStyle=a;x.beginPath();x.arc(e[0],e[1],3.5,0,7);x.fill();
 }
+let driveRefreshing=false,driveRetryAt=0,driveOpening=false;
+async function refreshDriveIfDue(gd){
+  if(!gd?.refresh_due||driveRefreshing||Date.now()<driveRetryAt)return;
+  driveRefreshing=true;
+  driveRetryAt=Date.now()+60000;
+  try{
+    const info=await api("/api/gdrive/resume",{});
+    if(!info.refresh_due)driveRetryAt=0;
+  }catch(e){log("Drive refresh will retry automatically.")}
+  finally{driveRefreshing=false;void poll()}
+}
 function renderProjectsAndDrive(busy){
   const active=s.project,gd=s.gdrive||{},vers=s.versions||[],plist=s.projects?.projects||[];
   $("sideProjName").textContent=active?active.name:"No project selected";
@@ -685,14 +700,28 @@ function renderProjectsAndDrive(busy){
     :"Create a project in Projects & Drive so every session keeps training the exact same model.";
   $("bannerVersion").textContent=gd.latest_version||"v0000";
 
-  $("driveBadge").textContent=gd.connected?"Connected"+(gd.email?" · "+gd.email:""):gd.configured?"Client ID saved · Sign in":"Disconnected";
-  $("driveBadge").className="badge "+(gd.connected?"ok":gd.configured?"warn":"");
-  $("driveMiniStatus").textContent=gd.connected
-    ?"Connected to Google Drive ("+(gd.email||"OAuth")+") · "+(gd.version_count||0)+" version(s) preserved"
-    :gd.configured?"Client ID saved · Click Open Google Sign-In in Projects & Drive":"Not connected · Add your Google OAuth Client ID in Projects & Drive";
+  const checking=!connected||!s.gdrive;
+  const driveLabel=checking?"Checking connection…":gd.refresh_due?(gd.error?"Sign-in saved · retry pending":"Refreshing access…"):
+    gd.connected?(gd.renewable?"Connected":"Temporary access")+(gd.email?" · "+gd.email:""):gd.configured?"Sign in to Drive":"Disconnected";
+  $("driveBadge").textContent=driveLabel;
+  $("driveBadge").className="badge "+(checking?"":gd.renewable&&!gd.refresh_due?"ok":gd.configured?"warn":"");
+  $("driveMiniStatus").textContent=checking||gd.refresh_due?driveLabel:gd.connected
+    ?"Google Drive · "+driveLabel+" · "+(gd.version_count||0)+" version(s) preserved"
+    :gd.configured?"Drive settings saved · Sign in from Projects & Drive":"Set up Google Drive in Projects & Drive";
+  $("drivePersistence").textContent=checking?"":gd.error||(
+    gd.renewable?(s.kaggle?"Sign-in saved for this Kaggle runtime. A new runtime clears temporary credentials.":"Sign-in saved in this workspace. Google tokens stay on the server."):
+    gd.connected?"Sign in once more to grant offline access.":"Drive access is limited to files created or opened by the app.");
   $("driveMiniMeta").textContent=gd.error?gd.error:(gd.last_upload_at?"Last uploaded: "+new Date(gd.last_upload_at*1000).toLocaleString()+" · Append-only (zero deletes)":"Append-only v0001, v0002, … — old versions are never deleted.");
-  $("startDriveAuth").disabled=busy||!gd.configured;
-  $("disconnectDrive").hidden=!gd.connected;
+  $("saveDriveCfg").disabled=checking||busy||driveOpening;
+  $("startDriveAuth").hidden=checking||!!gd.renewable;
+  $("startDriveAuth").disabled=checking||busy||driveOpening||!gd.configured||!!gd.renewable;
+  $("disconnectDrive").hidden=checking||!gd.connected;
+  $("disconnectDrive").disabled=busy;
+  if(!gd.connected&&gd.error&&$("driveAuthBox").hidden)$("driveMsg").textContent="";
+  if(gd.renewable&&!$("driveAuthBox").hidden){
+    $("driveAuthBox").hidden=true;$("driveAuthCode").value="";$("driveAuthUrlDisplay").textContent="";
+    $("driveMsg").textContent="Google Drive connected. Sign-in saved.";
+  }
   for(const b of [$("driveSyncBtn"),$("driveSyncTop"),$("driveRestoreBtn"),$("driveRestoreTop")]){
     b.disabled=busy||!gd.connected||!active;
   }
@@ -724,8 +753,15 @@ function renderProjectsAndDrive(busy){
     }
   }
 
-  $("verCount").textContent=vers.length+" version"+(vers.length===1?"":"s")+" preserved";
-  const nextVerKey=JSON.stringify([active?.id,vers.map(v=>[v.version,v.step,v.drive_file_id,v.size_bytes])]);
+  $("verCount").textContent=vers.length+" version"+(vers.length===1?"":"s")+" recorded";
+  const nextVerKey=JSON.stringify([active?.id,vers.map(v=>[v.version,v.step,v.drive_file_id,v.size_bytes,v.available])]);
+  const versionLink=(v,style)=>{
+    if(!v.available)return node("span",v.drive_file_id?"Drive only":"No local copy","sub");
+    const dl=node("a","Download .pt",style);
+    dl.href="/api/projects/"+encodeURIComponent(active.id)+"/checkpoints/"+encodeURIComponent(v.filename)+"/download";
+    dl.download=v.drive_filename||v.filename;
+    return dl;
+  };
   if(nextVerKey!==verKey){
     verKey=nextVerKey;
     if(!vers.length){
@@ -737,10 +773,8 @@ function renderProjectsAndDrive(busy){
       $("versionRows").replaceChildren(...vers.map(v=>{
         const tr=document.createElement("tr");
         const met=Object.entries(v.metrics||{}).map(([k,val])=>k+"="+val).join(" · ")||"–";
-        const dBadge=node("span",v.drive_file_id?"Synced to Drive":"Local only","badge "+(v.drive_file_id?"ok":"warn"));
-        const dl=node("a","Download .pt","btn ghost sm");
-        dl.href="/api/projects/"+encodeURIComponent(active.id)+"/checkpoints/"+encodeURIComponent(v.filename)+"/download";
-        dl.download=v.drive_filename||v.filename;
+        const dBadge=node("span",v.drive_file_id?"Synced to Drive":v.available?"Local only":"Expired","badge "+(v.drive_file_id?"ok":"warn"));
+        const dl=versionLink(v,"btn ghost sm");
         const tdS=document.createElement("td");tdS.append(dBadge);
         const tdD=document.createElement("td");tdD.append(dl);
         tr.append(node("td",v.label),node("td",fmt(v.step)),node("td",v.drive_filename||v.filename),node("td",bytes(v.size_bytes)),node("td",met),tdS,tdD);
@@ -748,11 +782,9 @@ function renderProjectsAndDrive(busy){
       }));
       $("modelCkptRows").replaceChildren(...vers.map(v=>{
         const tr=document.createElement("tr");
-        const dl=node("a","Download .pt","btn sm");
-        dl.href="/api/projects/"+encodeURIComponent(active.id)+"/checkpoints/"+encodeURIComponent(v.filename)+"/download";
-        dl.download=v.drive_filename||v.filename;
+        const dl=versionLink(v,"btn sm");
         const tdD=document.createElement("td");tdD.append(dl);
-        const tdB=document.createElement("td");tdB.append(node("span",v.drive_file_id?"Preserved in Drive":"Local only","badge "+(v.drive_file_id?"ok":"warn")));
+        const tdB=document.createElement("td");tdB.append(node("span",v.drive_file_id?"Preserved in Drive":v.available?"Local only":"Expired","badge "+(v.drive_file_id?"ok":"warn")));
         tr.append(node("td",v.label),node("td",fmt(v.step)),node("td",bytes(v.size_bytes)),node("td",(v.sha256||"").slice(0,12)||"–"),tdB,tdD);
         return tr;
       }));
@@ -761,7 +793,8 @@ function renderProjectsAndDrive(busy){
 }
 function renderModels(busy){
   const files=s.models||[],saving=s.job==="export";
-  const current=files.find(m=>m.id===s.final_model_id&&m.run_id===s.run_id&&m.step===s.completed_step);
+  const current=files.find(m=>m.id===s.final_model_id&&m.step===s.completed_step&&
+    (m.run_id===s.run_id||(m.project_id&&m.project_id===s.project?.id)));
   const complete=s.stage==="finished"&&!s.resuming&&!saving;
   const ready=complete&&!!current&&!s.export_error;
   $("modelCount").textContent=files.length===1?"1 exported model":fmt(files.length)+" exported models";
@@ -822,9 +855,10 @@ function render(){
   $("prepCompute").hidden=!check&&!actionLabel&&s.job!=="prepare";
   $("prepCompute").textContent=[checking?check.source:actionLabel,p.cpus?p.cpus+" CPU cores":"",util,p.eta?"ETA "+p.eta:""].filter(Boolean).join(" · ");
   $("space").textContent=s.free!=null?s.free+" GiB free":"";
-  $("profileNote").textContent=s.profile?s.profile+" profile · 3-tier captions (Short/Medium/Long) · checkpoint every "+(s.checkpoint_minutes||10)+" min":"";
-  $("start").textContent=same&&!ready?"Prepare & train":"Start training";
+  $("profileNote").textContent=s.profile?s.profile+" profile · "+phaseName("captioning")+" · checkpoint every "+(s.checkpoint_minutes||10)+" min":"";
+  $("start").textContent=same&&!ready?"Prepare & train":s.project&&s.stage==="finished"&&s.default_cycles!=="max"?"Train 1 more cycle":"Start training";
   $("start").disabled=busy||!same||(ready&&s.stage==="finished"&&!s.project&&s.default_cycles!=="max"&&s.step>=s.total);
+  for(const id of ["lossPreset","lrSched","emaK"])$(id).disabled=busy;
   $("stop").disabled=(!s.running&&s.job!=="prepare")||pending;
   $("prepare").disabled=busy||!same||ready;
   $("prepare").textContent=p.stage==="failed"&&same&&!resized?"Resume & retry preparation":"Start captioning & encoding";
@@ -832,37 +866,48 @@ function render(){
   $("prepLogBox").hidden=!(s.job==="prepare"||same&&p.stage==="failed"||s.error);
   $("cancel").disabled=s.job!=="prepare"||pending;
   $("add").disabled=busy||!connected;
-  $("step").textContent=fmt(s.step)+" / "+fmt(s.total);
-  $("prog").style.width=Math.min(100,100*s.step/(s.total||1))+"%";
+  const origin=s.dataset_start_step||0;
+  const finished=s.stage==="finished";
+  $("step").textContent=s.open_ended?fmt(s.step)+" · "+fmt(s.cycle)+" cycles":fmt(s.step)+" / "+fmt(s.total);
+  $("prog").parentElement.hidden=!!s.open_ended&&!finished;
+  $("prog").style.width=(finished?100:Math.max(0,Math.min(100,100*(s.step-origin)/Math.max(1,s.total-origin))))+"%";
   $("loss").textContent=format(s.loss);
-  $("lossName").textContent=$("lossPreset").selectedOptions[0]?.textContent||"L3 Dual-Space";
+  const lossOption=Array.from($("lossPreset").options).find(o=>o.value===s.active_loss);
+  $("lossName").textContent=lossOption?.textContent||$("lossPreset").selectedOptions[0]?.textContent||"L3 Dual-Space";
   $("val").textContent=format(s.val);
   $("clip").textContent=format(s.clip);
   $("kid").textContent=format(s.kid);
   const res=s.results||{};
+  const measured=(step,count,error)=>step==null?"":`Step ${step} · ${error||((count??0)+" pairs")}`;
+  $("clipDetail").textContent=measured(s.clip_step,s.clip_count,s.clip_error)
+    +(Number.isFinite(s.clip_top1_pct)?` · Top-1 ${s.clip_top1_pct}%`:"");
+  $("kidDetail").textContent=measured(s.kid_step,s.kid_count,s.kid_skip)+(s.kid_backend?" · "+s.kid_backend:"");
+  $("top1Detail").textContent=measured(res.step,res.n_eval,res.prompt_error);
+  $("latentDetail").textContent=res.l_cqi_error||"Paired latent similarity";
   $("cqi").textContent=Number.isFinite(res.cqi)?res.cqi.toFixed(1)+"%":"–";
   $("lcqi").textContent=Number.isFinite(res.l_cqi)?res.l_cqi.toFixed(1)+"%":"–";
   $("top1").textContent=Number.isFinite(res.prompt_top1_pct)?res.prompt_top1_pct.toFixed(1)+"%":"–";
-  $("eta").textContent=s.eta||"–";
+  $("eta").textContent=finished?"Complete":s.open_ended?"Open-ended":s.eta||"–";
   $("gpu").textContent=s.gpu?.length?s.gpu.join("% / ")+"%":"– / –";
   $("memory").textContent=s.memory?.join(" / ")||"–";
   $("speed").textContent=s.throughput!=null?s.throughput.toFixed(2):"–";
   $("cpuWait").textContent=(Number.isFinite(s.perf?.cpu_pct)?s.perf.cpu_pct+"%":"–")+" / "+(Number.isFinite(s.perf?.data_wait_pct)?s.perf.data_wait_pct.toFixed(1)+"%":"–");
   $("state").textContent=s.resuming?"Recovering":s.job==="export"?"Exporting":s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
-    s.error?"Stopped":s.step&&s.step>=s.total?"Finished":s.step?"Stopped":"Idle";
+    s.error?"Stopped":finished?"Finished":s.step?"Stopped":"Idle";
   $("state").classList.toggle("run",!!s.running);
   $("ckpt").textContent=s.checkpoint?s.checkpoint+(s.running?" · live EMA":""):"No checkpoint yet";
   testNav.disabled=!s.checkpoint||!connected||s.resuming||s.recovery_failed||s.job==="prepare";
   $("gen").disabled=testNav.disabled||generating||s.job==="generate"||s.job==="export";
+  $("cfg").disabled=+$("agWeight").value>0;
   $("error").textContent=notice||sourceError||(same&&p.error)||s.error||(!connected?"Connecting to backend…":"");
   const m=same&&!resized&&p.counts;
   $("counts").textContent=m?fmt(m.train)+" train · "+fmt(m.validation)+" val · "+fmt(m.rejected)+" rejected"+
     (Object.keys(m.reasons||{}).length?" · "+Object.entries(m.reasons).map(([k,v])=>k+" "+v).join(" · "):""):"";
   const showStages=(same&&!resized)||s.job==="prepare";
-  const nextStageKey=JSON.stringify(showStages&&p.stages);
+  const nextStageKey=JSON.stringify([showStages&&p.stages,s.three_tier_captions]);
   if(nextStageKey!==stageKey){
     stageKey=nextStageKey;
-    $("stages").replaceChildren(...stages.map(k=>{
+    $("stages").replaceChildren(...stages.filter(k=>k!=="dino"||p.stages?.dino).map(k=>{
       const r=showStages&&p.stages?.[k],box=document.createElement("div"),bar=document.createElement("progress");
       const complete=r&&r.total>0&&r.done>=r.total;
       box.append(node("b",phaseName(k)+(complete?" ✓":"")));
@@ -889,7 +934,7 @@ function pairCard(row){
   figure.className="card";figure.style.padding="12px";
   const tiers=node("div",null,"tierList");
   if(shortCap){const d=node("div",null,"tier short");d.append(node("b","Short"),document.createTextNode(shortCap));tiers.append(d)}
-  if(medCap){const d=node("div",null,"tier med");d.append(node("b","Medium"),document.createTextNode(medCap));tiers.append(d)}
+  if(medCap&&s.three_tier_captions){const d=node("div",null,"tier med");d.append(node("b","Medium"),document.createTextNode(medCap));tiers.append(d)}
   const dl=node("div",null,"tier long");dl.append(node("b","Long"),document.createTextNode(longCap));tiers.append(dl);
   figure.append(img,tiers);return figure;
 }
@@ -935,14 +980,27 @@ async function poll(){
       $("preview").replaceChildren();sampleRun=key;reviewKey="";
       losses=[];clips=[];chartsDirty=true;
     }
-    if(!connected&&initial){
+    if((!connected&&initial)||d.project?.id!==s.project?.id){
       if(d.default_loss_type)$("lossPreset").value=d.default_loss_type;
       if(d.default_lr_schedule)$("lrSched").value=d.default_lr_schedule;
-      if(d.default_ema_update_every)$("emaK").value=String(d.default_ema_update_every);
+      if(d.default_ema_update_every){
+        const interval=String(d.default_ema_update_every);
+        if(![...$("emaK").options].some(o=>o.value===interval))$("emaK").add(new Option(interval,interval));
+        $("emaK").value=interval;
+      }
+    }
+    if(!connected&&initial){
       if(d.default_sampler)$("sampler").value=d.default_sampler;
       if(d.default_steps)$("steps").value=String(d.default_steps);
       if(d.default_guidance!=null)$("cfg").value=String(d.default_guidance);
       if(d.default_rescale_cfg!=null)$("rescaleCfg").value=String(d.default_rescale_cfg);
+      if(d.default_preview_decoder)$("decoder").value=d.default_preview_decoder;
+      if(d.default_autoguidance_weight!=null)$("agWeight").value=String(d.default_autoguidance_weight);
+      if(d.default_best_of){
+        const n=String(d.default_best_of);
+        if(![...$("bestOf").options].some(o=>o.value===n))$("bestOf").add(new Option(n+" (SigLIP ranked)",n));
+        $("bestOf").value=n;
+      }
       if(!d.running)show("data");
     }
     s=d;connected=true;failures=0;
@@ -954,6 +1012,7 @@ async function poll(){
       chartsDirty=true;
     }
     if(!d.resuming&&!d.recovery_failed){
+      void refreshDriveIfDue(d.gdrive);
       if(initial||sourceError||datasets.some(r=>r.state==="scanning"))void refreshCatalog();
       if(d.plan&&d.prep.stage==="ready"&&reviewKey!==key&&!previewBusy&&$("data").classList.contains("on"))void refreshPreview(key);
     }
@@ -998,8 +1057,10 @@ function startJob(train){
   if(!s.plan||!selection().same)return;
   const image_size=lockedSize()??selectedSize??s.image_size;
   const body={datasets:[...selected],selection:s.plan.id,image_size};
+  if(train)Object.assign(body,{loss_type:$("lossPreset").value,lr_schedule:$("lrSched").value,ema_update_every:Number($("emaK").value)});
   if(train&&s.prep.stage==="ready"&&image_size===s.image_size){
-    return action("train/start",{...body,loss_type:$("lossPreset").value,lr_schedule:$("lrSched").value,ema_update_every:Number($("emaK").value)});
+    if(s.project&&s.stage==="finished"&&s.default_cycles!=="max")body.add_cycles=1;
+    return action("train/start",body);
   }
   return action("prepare/start",{...body,train_when_ready:train});
 }
@@ -1054,11 +1115,18 @@ $("saveDriveCfg").onclick=async()=>{
     auto_sync:$("driveAutoSync").checked
   });
   $("driveClientSecret").value="";
-  $("driveMsg").textContent=res?"Client ID saved securely. Click Open Google Sign-In.":notice;
+  if(res){
+    $("driveAuthBox").hidden=true;$("driveAuthUrlDisplay").textContent="";$("driveAuthCode").value="";
+  }
+  $("driveMsg").textContent=res?(res.renewable?"Settings saved. Google Drive stays connected.":"Settings saved. Open Google Sign-In to connect."):notice;
 };
 $("startDriveAuth").onclick=async()=>{
+  if(driveOpening||s.gdrive?.renewable)return;
+  driveOpening=true;render();
   const res=await api("/api/gdrive/auth-url",{}).catch(e=>{notice=e.message;return null});
+  driveOpening=false;render();
   if(!res){$("driveMsg").textContent=notice;return}
+  if(res.connected){$("driveMsg").textContent="Google Drive is already connected.";void poll();return}
   $("driveAuthUrlDisplay").textContent=res.url;
   $("driveAuthBox").hidden=false;
   $("driveMsg").textContent="Opened Google Sign-In. Paste the redirected URL or code below after approving.";
@@ -1068,11 +1136,14 @@ $("completeDriveAuth").onclick=async()=>{
   const parsed=parseCode($("driveAuthCode").value);
   if(!parsed.code){$("driveMsg").textContent="Paste a valid authorization code or redirect URL.";return}
   const res=await action("gdrive/exchange",{code:parsed.code,state:parsed.state});
-  if(res?.connected){$("driveAuthCode").value="";$("driveAuthBox").hidden=true;$("driveMsg").textContent="Connected to Google Drive ("+(res.email||"verified")+")."}
+  if(res?.connected){$("driveAuthCode").value="";$("driveAuthBox").hidden=true;$("driveAuthUrlDisplay").textContent="";$("driveMsg").textContent="Connected to Google Drive ("+(res.email||"verified")+"). Sign-in saved."}
   else $("driveMsg").textContent=notice;
 };
 $("disconnectDrive").onclick=async()=>{
-  await action("gdrive/disconnect",{});$("driveMsg").textContent="Google Drive disconnected. Preserved Drive versions remain safe.";
+  const res=await action("gdrive/disconnect",{});
+  if(!res){$("driveMsg").textContent=notice;return}
+  $("driveAuthBox").hidden=true;$("driveAuthCode").value="";$("driveAuthUrlDisplay").textContent="";
+  $("driveMsg").textContent="Google Drive disconnected. Saved Drive versions remain available.";
 };
 async function triggerSync(){
   $("driveMsg").textContent="Uploading latest version to Google Drive…";
@@ -1098,6 +1169,7 @@ function updateCanvasDisplay(){
     :"Shown at exact native "+c.width+" × "+c.height+" px resolution without upscaling.";
 }
 $("nativeSize").onclick=()=>{fitPanel=!fitPanel;updateCanvasDisplay()};
+$("agWeight").oninput=()=>{$("cfg").disabled=+$("agWeight").value>0};
 $("gen").onclick=async()=>{
   const prompt=$("prompt").value.trim();
   if(!prompt){$("msg").textContent="Type a prompt first.";return}

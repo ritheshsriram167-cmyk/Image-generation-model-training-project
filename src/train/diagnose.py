@@ -1,5 +1,6 @@
 """QUALITY_PROMPT.md §1 diagnostic suite: runs all 9 checks, saves PNG grids, and prints pass/fail table."""
 import math
+import pickle
 from pathlib import Path
 from typing import Any
 
@@ -7,7 +8,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-from src.config import ROOT, read_json, write_json
+from src.config import ROOT, digest, read_json, write_json
 from src.data.shards import ShardStore
 from src.data.worker import RealTextEncoder, RealVAE
 from src.model.dino import laplacian_variance
@@ -122,9 +123,10 @@ def run_diagnosis(
         # 2. Sharpness of training images (variance of Laplacian + up to 50 images grid).
         sharp_pairs = []
         pairs_dir = data_dir / "pairs"
-        preview_paths = [val_dir / f"{it['id']}.png" for it in manifest.get("val_items", [])]
+        train_ids = {it["id"] for it in manifest["train_items"]}
+        preview_paths = []
         for row in read_json(pairs_dir / "pairs.json", []):
-            if row and isinstance(row, list):
+            if isinstance(row, list) and row and row[0] in train_ids:
                 preview_paths.append(pairs_dir / f"{row[0]}.png")
         seen_paths = set()
         for fp in preview_paths:
@@ -148,7 +150,7 @@ def run_diagnosis(
             checks.append({
                 "name": "Training image sharpness",
                 "status": "PASS" if (med_s >= 20.0 or c.get("tiny")) else "FAIL",
-                "detail": f"median LapVar={med_s:.2f}, manifest={m_sharp} ({p.name})",
+                "detail": f"n={len(sharp_pairs)} training previews, median LapVar={med_s:.2f}, full dataset={m_sharp} ({p.name})",
                 "median_sharpness": round(med_s, 2),
             })
         else:
@@ -157,25 +159,44 @@ def run_diagnosis(
         # 3. Images, steps, and cycles actually trained.
         ckpt_path = None
         state = None
+        failure = "No checkpoint found."
         if train_dir and train_dir.is_dir():
-            for cand in [train_dir / "checkpoints" / "last.pt"] + list_checkpoints(train_dir):
-                if cand.is_file():
-                    ckpt_path = cand
+            for cand in list_checkpoints(train_dir) + [train_dir / "checkpoints" / "last.pt"]:
+                if not cand.is_file():
+                    continue
+                try:
+                    saved = torch.load(cand, weights_only=True, map_location="cpu", mmap=True)
+                    if (not isinstance(saved, dict) or not {"step", "data_pos", "model", "ema"} <= saved.keys()
+                            or not isinstance(saved.get("scheduler"), dict)):
+                        failure = f"Incomplete checkpoint {cand.name}"
+                        continue
+                    if (saved.get("manifest_hash") != manifest["manifest_hash"]
+                            or saved.get("model_config_hash") != digest(c["model"], 20)
+                            or ("time_shift" in saved and saved["time_shift"] != float(c["train"].get("time_shift", 0.0)))
+                            or (c.get("project_id") and saved.get("project_id") != c["project_id"])
+                            or saved.get("flow_convention", "noise_t1_data_t0") != "noise_t1_data_t0"):
+                        failure = "Checkpoint and selected dataset, architecture, project, time shift or flow convention differ."
+                        continue
+                    ckpt_path, state = cand, saved
+                    del saved
                     break
-        stats = read_json(train_dir / "stats.json", {}) if train_dir else {}
+                except (OSError, ValueError, RuntimeError, EOFError, pickle.UnpicklingError) as exc:
+                    failure = f"Unreadable checkpoint {cand.name} ({type(exc).__name__})"
         if ckpt_path is not None:
-            state = torch.load(ckpt_path, weights_only=True, map_location="cpu")
             n_train = len(manifest["train_items"])
             step = int(state["step"])
-            eff = int(stats.get("effective_batch") or state.get("scheduler", {}).get("topology", {}).get("effective", 1))
-            cyc = state["data_pos"] / max(1, n_train)
+            sched = state.get("scheduler", {})
+            eff = int(sched.get("topology", {}).get("effective", 1))
+            local_steps = step - int(sched.get("dataset_start_step", 0))
+            trained = sched.get("trained_images", min(state["data_pos"], local_steps * eff))
+            cyc = trained / max(1, n_train)
             checks.append({
                 "name": "Trained images / steps / cycles",
-                "status": "PASS" if (c.get("tiny") or step >= 50000) else "WARN",
-                "detail": f"train_images={n_train}, step={step}, effective_batch={eff}, cycles={cyc:.2f} (ckpt={ckpt_path.name})",
+                "status": "PASS" if local_steps > 0 and 0 < trained <= state["data_pos"] else "WARN",
+                "detail": f"train_images={n_train}, trained={trained}, step={step}, dataset_steps={local_steps}, effective_batch={eff}, cycles={cyc:.2f} (ckpt={ckpt_path.name})",
             })
         else:
-            checks.append({"name": "Trained images / steps / cycles", "status": "FAIL", "detail": "No checkpoint found."})
+            checks.append({"name": "Trained images / steps / cycles", "status": "FAIL", "detail": failure})
 
         # 4 & 5. Raw vs EMA weights + Precision audit.
         if state is not None:
@@ -198,6 +219,7 @@ def run_diagnosis(
             seed = int(c["score"]["seed"])
             s_steps = int(c["sample"]["steps"])
             raw_imgs = generate_images(c, raw_net, text_enc, vae, prompts, seed=seed, steps=s_steps, guidance=float(c["sample"]["guidance"]), device=dev)
+            del raw_net
             ema_imgs = generate_images(c, ema_net, text_enc, vae, prompts, seed=seed, steps=s_steps, guidance=float(c["sample"]["guidance"]), device=dev)
             p_re = out_dir / "raw_vs_ema.png"
             rows, labels = [raw_imgs, ema_imgs], ["raw", "ema"]
@@ -205,7 +227,8 @@ def run_diagnosis(
                 fast_net = build_dit(c["model"], repa=bool(c["model"].get("repa") or float(c["train"].get("repa_weight", 0)) > 0)).to(dev).eval()
                 fast_net.load_state_dict(state["ema_fast"])
                 rows.append(generate_images(c, fast_net, text_enc, vae, prompts, seed=seed, steps=s_steps, guidance=float(c["sample"]["guidance"]), device=dev))
-                labels.append("ema_0.999")
+                labels.append(f"ema_{c['train'].get('ema_decay_fast', .999)}")
+                del fast_net
             _make_grid(rows, labels).save(p_re)
             images_saved.append(p_re.name)
             r_sh = sorted(laplacian_variance(i) for i in raw_imgs)[len(raw_imgs) // 2]
@@ -216,6 +239,11 @@ def run_diagnosis(
                 "detail": f"raw LapVar={r_sh:.2f}, ema LapVar={e_sh:.2f} ({p_re.name})",
             })
 
+            if ("ema_fast" in state and str(sched.get("best_ema")) == str(c["train"].get("ema_decay_fast", .999))):
+                ema_net.load_state_dict(state["ema_fast"])
+            convention = state.get("flow_convention")
+            saved_shift = state.get("time_shift")
+            del state
             # 6. Sampler vs training step sweep (10, 40, 100 on real; 2, 4, 8 on tiny).
             sf_match = abs(scale - float(vae.config.scaling_factor)) < 1e-5
             step_list = [2, 4, 8] if c.get("tiny") else [10, 40, 100]
@@ -228,8 +256,8 @@ def run_diagnosis(
             images_saved.append(p_st.name)
             checks.append({
                 "name": "Sampler vs training",
-                "status": "PASS" if sf_match else "FAIL",
-                "detail": f"t=1->0 matched, scaling_factor match={sf_match} ({scale} vs {vae.config.scaling_factor}), sweep={step_list} ({p_st.name})",
+                "status": "FAIL" if not sf_match else ("PASS" if convention and saved_shift is not None else "WARN"),
+                "detail": f"flow={convention or 'unspecified'}, checkpoint time shift={saved_shift}, scaling_factor match={sf_match} ({scale} vs {vae.config.scaling_factor}), sweep={step_list} ({p_st.name})",
             })
 
             # 7. Prompt sensitivity & CFG sweep (2 very different prompts, guidance 1,2,4,6,8).
@@ -237,7 +265,8 @@ def run_diagnosis(
             cfgs = [1.0, 2.0, 4.0, 6.0, 8.0]
             row1, row2, diffs = [], [], []
             for g in cfgs:
-                im1, im2 = generate_images(c, ema_net, text_enc, vae, [p1, p2], seed=seed, steps=s_steps, guidance=g, device=dev)
+                im1, im2 = generate_images(c, ema_net, text_enc, vae, [p1, p2], seed=seed, steps=s_steps,
+                                           guidance=g, shared_noise=True, autoguidance_weight=0.0, device=dev)
                 row1.append(im1)
                 row2.append(im2)
                 diffs.append(round(float(np.mean(np.abs(np.asarray(im1, dtype=np.float32) - np.asarray(im2, dtype=np.float32)))), 2))
@@ -247,14 +276,18 @@ def run_diagnosis(
             checks.append({
                 "name": "Prompt sensitivity / CFG sweep",
                 "status": "PASS" if max(diffs) > 1.0 else "FAIL",
-                "detail": f"CFG {cfgs} mean L1 diffs={diffs} ({p_cfg.name})",
+                "detail": f"Shared initial noise, CFG {cfgs} mean pixel differences={diffs} ({p_cfg.name})",
             })
+            del ema_net
         else:
             for nm in ("Precision (fp32 weights/EMA)", "Raw vs EMA weights", "Sampler vs training", "Prompt sensitivity / CFG sweep"):
                 checks.append({"name": nm, "status": "SKIP", "detail": "No checkpoint provided."})
 
         # 8. Overfit up to 100 training images (no EMA, no caption dropout).
+        del text_enc, vae
         ov_items = manifest["train_items"][:overfit_limit]
+        if not ov_items or overfit_limit < 1 or overfit_steps < 1:
+            raise ValueError("The overfit diagnostic requires training images and a positive step count")
         ov_rows = [store.get_item(it["shard"], it["row"], use_short=False, flipped=False) for it in ov_items]
         ov_net = build_dit(c["model"], repa=False).to(dev)
         ov_opt = torch.optim.AdamW(ov_net.parameters(), lr=1e-3 if c.get("tiny") else 3e-4)
@@ -266,21 +299,30 @@ def run_diagnosis(
             h_all[i, : len(r["emb"])] = r["emb"].to(dev, dtype=torch.float32)
             m_all[i, : len(r["emb"])] = True
         rng = torch.Generator(device=dev).manual_seed(42)
-        losses = []
         bs = min(len(ov_rows), 16)
+        @torch.no_grad()
+        def fixed_mse():
+            probe = torch.Generator(device=dev).manual_seed(43)
+            total = torch.zeros((), device=dev)
+            for i in range(0, len(ov_rows), bs):
+                z = z_all[i:i + bs]
+                total += len(z) * flow_loss(ov_net, z, h_all[i:i + bs], m_all[i:i + bs], rng=probe)
+            return (total / len(ov_rows)).item()
+
         ov_net.train()
-        for step_i in range(max(1, overfit_steps)):
-            idx = torch.arange(step_i * bs, step_i * bs + bs) % len(ov_rows)
+        initial_mse = fixed_mse()
+        for step_i in range(overfit_steps):
+            idx = torch.arange(step_i * bs, step_i * bs + bs, device=dev) % len(ov_rows)
             ov_opt.zero_grad(set_to_none=True)
             loss = flow_loss(ov_net, z_all[idx], h_all[idx], m_all[idx], rng=rng)
             loss.backward()
             ov_opt.step()
-            losses.append(float(loss.item()))
-        ov_ok = losses[-1] < losses[0] * 0.7
+        final_mse = fixed_mse()
+        ov_ok = final_mse < initial_mse * 0.7
         checks.append({
             "name": f"Overfit {len(ov_rows)} images (no EMA/dropout)",
             "status": "PASS" if ov_ok else "FAIL",
-            "detail": f"steps={overfit_steps}, loss {losses[0]:.4f} -> {losses[-1]:.4f}",
+            "detail": f"steps={overfit_steps}, fixed-noise velocity MSE {initial_mse:.4f} -> {final_mse:.4f}",
         })
 
         # 9. Test page display check.
