@@ -261,30 +261,40 @@ def _train(stage, spec, work, status, parent_best):
                peak_gib=round(torch.cuda.max_memory_allocated()/2**30,3))
     # The extra sweep is outside time-to-target. Never backdate an achievement
     # at a different sampling cost to an earlier four-step checkpoint.
-    stage.ema.load_state_dict(best_state)
-    row["sweep"] = []
-    for steps in ((4,) if stop == "manual" else (1,2,4,8,16)):
+    def manual_end():
+        return stop == "manual" or read_json(advance, {}).get("reason") == "manual"
+
+    # Keep the actual measured checkpoint even if the user stops mid-sweep.
+    row["sweep"] = [{k:best[k] for k in ("steps","cqi","minimum","ms_image")}]
+    if not manual_end():
+        stage.ema.load_state_dict(best_state)
+    for steps in (1,2,8,16):
+        if manual_end():
+            break
         status(f"Checking best weights at {steps} sampling steps", **spec, cycles=stage.step,
                train_s=stage.elapsed, best=best, milestones=milestones, stop=stop, stale_checks=stale_checks)
-        if steps == 4:
-            rec = {k:best[k] for k in ("steps","cqi","minimum","ms_image")}
-        else:
-            rec, _ = stage.score(steps)
+        rec, _ = stage.score(steps)
         row["sweep"].append(rec)
+    row["sweep"].sort(key=lambda sample:sample["steps"])
     row["min_steps"] = min((r["steps"] for r in row["sweep"] if r["minimum"] >= 90), default=None)
     # A held-back draw is never used to choose weights, milestones or generation cost.
     row["alternate_seed"] = None
-    if stop != "manual":
+    if not manual_end():
+        status("Checking alternate seed", **spec, cycles=stage.step, train_s=stage.elapsed,
+               best=best, milestones=milestones, stop=stop, stale_checks=stale_checks)
         other = torch.Generator(device=DEVICE).manual_seed(stage.seed+1702)
         noise = torch.randn(stage.fixed_noise[:1].shape, device=DEVICE, generator=other)
         stage.fixed_noise = noise.expand_as(stage.fixed_noise).contiguous()
         row["alternate_seed"], _ = stage.score()
         row["alternate_seed"]["seed"] = stage.seed+1702
+    status("Saving stage", **spec, cycles=stage.step, train_s=stage.elapsed,
+           best=best, milestones=milestones, stop=stop, saving=True)
+    row["manual_end"] = manual_end()
     for i, image in enumerate(best_images, 1):
         image.save(work / f"fidelity_{spec['id']}_{i}.png")
     row["stage_s"] = round(time.monotonic()-start,3)
     write_json(work / f"row_{spec['id']}.json", row)
-    if spec["count"] == 1 and cfg["continue"]:
+    if spec["count"] == 1 and cfg["continue"] and (not row["manual_end"] or best["cycles"] > 0):
         return {k:v.cpu() for k,v in best_state.items()}, best
     return None
 

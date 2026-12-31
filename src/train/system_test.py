@@ -446,7 +446,7 @@ class _DiagRunner:
         self.run_id = run_id
         self.options = options
         self.cancel = cancel_event or threading.Event()
-        self.fidelity_advance: str | None = None
+        self.fidelity_advance: Callable[[str], None] | None = None
         self.progress_cb = progress_cb
         self.context = context or {}
         self.secrets = _collect_secret_values()

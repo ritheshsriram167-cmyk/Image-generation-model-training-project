@@ -15,7 +15,7 @@ from src.train.system_test import FIDELITY_PROTOCOL, _kill_proc_quiet, scrub_dia
 
 PATIENCE = 5
 STOP_LABELS = {"target": "90% reached", "plateau": "No improvement", "limit": "Time limit",
-               "manual": "Stage ended manually"}
+               "manual": "Completed manually"}
 
 
 def check_progress(score: float, previous_best: float | None, stale: int, *, timed_out: bool):
@@ -41,6 +41,17 @@ def _cases(include_160):
 
 def _describe(row):
     return f"Test {row['arm']} / {row['count']} image(s) / {row['height']}p"
+
+
+def _request_stage_end(work, specs, stage_id):
+    """Check the actual worker rather than relying on an earlier dashboard snapshot."""
+    state = read_json(work/"status_0.json", {})
+    if (stage_id not in specs or state.get("id") != stage_id or state.get("saving")
+            or (work/f"row_{stage_id}.json").is_file()):
+        raise RuntimeError("This stage has already ended. The next stage was left running.")
+    marker = work/f"advance_{stage_id}.json"
+    if read_json(marker, {}).get("reason") != "manual":
+        write_json(marker, {"reason":"manual"})
 
 
 def _compare(rows):
@@ -87,9 +98,16 @@ def _accept(runner, work, report, row, usage):
               f"Best minimum pixel CQI {row['best']['minimum']:.2f}% at cycle {row['best']['cycles']}.")
     hit = row["stop"] == "target"
     reason = STOP_LABELS[row["stop"]]
+    if row.get("manual_end") and row["stop"] != "manual":
+        reason += " · remaining sampling checks stopped manually"
     if row["stop"] == "plateau":
         reason += f" for {row['stale_checks']} consecutive checks"
-    runner.add_check("fidelity", _describe(row), "PASS" if hit else "WARN", f"{reason}. {detail}")
+    runner.add_check("fidelity", _describe(row), "PASS" if hit else "WARN",
+                     f"{reason}. {detail}")
+    if row.get("manual_end"):
+        following = report["cases"][len(report["rows"]):]
+        runner.log(f"{_describe(row)} · completed manually. " +
+                   (f"Starting {_describe(following[0])}." if following else "Plan complete. Preparing the report."))
     if row["arm"] == 2:
         _grid(runner, report, row)
 
@@ -221,6 +239,13 @@ def _supervise(runner, work, cfg, report, device):
                 break
             _accept(runner, work, report, row, usage[spec["id"]])
 
+    def advance(stage_id):
+        if runner.cancel.is_set() or proc.poll() is not None:
+            raise RuntimeError("The fidelity test is no longer running.")
+        _request_stage_end(work, checkpoints.specs, stage_id)
+        runner.log(f"{_describe(checkpoints.specs[stage_id])} · force stop requested. Keeping the best measurement.")
+
+    runner.fidelity_advance = advance
     try:
         while not runner.cancel.is_set():
             now = time.monotonic()
@@ -232,13 +257,10 @@ def _supervise(runner, work, cfg, report, device):
             state = read_json(work/"status_0.json", {})
             if state and state.get("protocol") != FIDELITY_PROTOCOL:
                 raise RuntimeError("The fidelity worker is out of date. Restart the lab on Kaggle with the updated repository.")
-            if (state.get("id") and state["id"] == runner.fidelity_advance
-                    and state["id"] in checkpoints.specs and not state.get("stop")):
-                marker = work / f"advance_{state['id']}.json"
-                if not marker.exists():
-                    write_json(marker, {"reason":"manual"})
-                    runner.log(f"{_describe(state)} · end requested. Keeping the best measured checkpoint.")
+            completed = len(report["rows"])
             collect()
+            if len(report["rows"]) != completed or state.get("id") != (previous or {}).get("id"):
+                sample_at = 0.
             if code is not None:
                 if code:
                     tail = (work/"worker_0.log").read_text(encoding="utf8",errors="replace")[-3500:]
@@ -278,6 +300,7 @@ def _supervise(runner, work, cfg, report, device):
                 log_at = now + 20
             runner.cancel.wait(.4)
     finally:
+        runner.fidelity_advance = None
         _kill_proc_quiet(proc)
         if runner.cancel.is_set():
             report["interrupted"] = "Stopped by user or session guard"
@@ -362,7 +385,10 @@ def fidelity_summary(report):
     for r in report["rows"]:
         hit = r["milestones"]
         scores = ", ".join(f"{x:.2f}" for x in r["best"]["cqi"])
-        lines.append(f"| {r['arm']} | {r['count']} | {r['height']}p | {STOP_LABELS[r['stop']]} | {point(hit.get('43'))} | {point(hit.get('90'))} | "
+        reason = STOP_LABELS[r["stop"]]
+        if r.get("manual_end") and r["stop"] != "manual":
+            reason += " (sampling ended manually)"
+        lines.append(f"| {r['arm']} | {r['count']} | {r['height']}p | {reason} | {point(hit.get('43'))} | {point(hit.get('90'))} | "
                      f"{r['cycles']} | {r['train_s']:.2f} | {r['wall_s']:.2f} | {r['mean_cycle_ms'] or '-'} | "
                      f"{r['total_cycles']} / {r['total_train_s']:.2f} | {scores} | "
                      + (f"{r['alternate_seed']['minimum']:.2f}" if r.get("alternate_seed") else "skipped")

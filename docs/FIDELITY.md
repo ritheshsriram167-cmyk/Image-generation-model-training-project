@@ -34,7 +34,9 @@ Look for **Fidelity v2** in the startup log. The dashboard checks that it is con
 
 The stage plan shows the current and next stages. Each completed measurement has a log entry with the cycle, measured score, best score and count of checks without improvement. The supervisor counts completed measurements independently from the saved trace. Refreshes and recurring status messages cannot increment the counter.
 
-Use **End stage & continue** after the first measurement to keep this stage's best four-step result, skip its extra sampling and alternate-seed checks, and proceed to the next stage. **Stop entire test** cancels the remaining plan and makes the partial report available.
+Click **Force stop & start next** in the Test toolbar or above the stage plan. The button becomes available once a stage starts, after shared setup. The worker finishes the current GPU operation, keeps the best measured result and skips remaining sampling checks. If you stop during warm-up, it records a baseline before advancing. The stage shows **Completed manually** and the next stage starts automatically. A manual stop alone never counts as reaching 90%.
+
+For the last stage, **Force stop & finish** saves the results and prepares the report. **Cancel entire test** requires confirmation and stops the whole plan. Only use that action if you want to cancel all remaining stages.
 
 ## Training plan
 

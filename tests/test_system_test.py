@@ -232,6 +232,69 @@ def test_fidelity_supervisor_counts_each_completed_check_once(tmp_path):
     assert not (tmp_path / f"advance_{cases[1]['id']}.json").exists()
 
 
+def test_force_stop_ends_only_the_requested_fidelity_stage(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import torch
+    from PIL import Image
+    from src.config import read_json, write_json
+    from src.train.fidelity_trial import _cases, _request_stage_end
+    from src.train.fidelity_worker import _train
+
+    # Exercise the real API, stage marker and results writer with a CPU-only stand-in.
+    for name in ("reset_peak_memory_stats", "synchronize", "max_memory_allocated"):
+        monkeypatch.setattr(torch.cuda, name, lambda: 0)
+    cfg = load_config(tiny=True)
+    cfg["storage"].update(scratch_dir=str(tmp_path/"scratch"), output_dir=str(tmp_path/"out"), backup="none")
+    token = "test-fidelity-stage-control"
+    app = create_app(cfg, token)
+    cases = _cases(False)
+    specs = {spec["id"]:spec for spec in cases}
+    first, second = cases[:2]
+    report = dict(cases=cases, rows=[], live=first)
+    runner = SimpleNamespace(run_id="run1", options=DiagOptions(preset="fidelity"),
+                             fidelity_advance=lambda key: _request_stage_end(tmp_path,specs,key))
+    with TestClient(app) as client:
+        client.cookies.set(COOKIE_NAME, token)
+        ctrl = app.state.controller
+        ctrl._diag_state.update(running=True, run_id="run1", preset="fidelity", telemetry={"fidelity":report})
+        ctrl._diag_runner_ref.append(runner)
+        body = {"run_id":"run1", "stage_id":first["id"]}
+        url = "/api/diagnostics/end-stage"
+        try:
+            def status(phase, **fields):
+                report["live"] = dict(phase=phase, **fields)
+                write_json(tmp_path/"status_0.json",report["live"])
+
+            def update(elapsed):
+                stage.step += 1
+                assert stage.step == 1
+                assert client.post(url,json=body).status_code == 200
+                assert client.post(url,json=body).status_code == 200
+
+            def score(steps=4):
+                assert steps == 4 and stage.step == 0
+                return dict(steps=4,cqi=[89.41],minimum=89.41,ms_image=1.), [Image.new("RGB",(8,8))]
+
+            stage = SimpleNamespace(cfg={"every":100,"limit_s":3600,"continue":False}, step=0,
+                                    train_count=1, elapsed=0., coarse_steps=0, skipped=0,
+                                    ema=torch.nn.Identity(), initial_hash="fixture", last_loss=None,
+                                    _update=update, score=score)
+            _train(stage,first,tmp_path,status,None)
+            row = read_json(tmp_path/f"row_{first['id']}.json")
+            assert row["stop"] == "manual" and row["cycles"] == 1
+            assert row["best"]["minimum"] == 89.41 and "90" not in row["milestones"]
+            assert row["alternate_seed"] is None
+            report["rows"].append(row)
+            status("Loading and warming up",**second)
+            assert ctrl._diag_summary()["fidelity_stage"]["id"] == second["id"]
+            assert client.post(url,json=body).status_code == 409
+            assert not ctrl._diag_stop.is_set()
+            assert not (tmp_path/f"advance_{second['id']}.json").exists()
+        finally:
+            ctrl._diag_runner_ref.remove(runner)
+            ctrl._diag_state["running"] = False
+
+
 def test_fidelity_comparison_requires_a_joint_hit_and_counts_prior_work():
     from src.train.fidelity_trial import _cases, _compare
 

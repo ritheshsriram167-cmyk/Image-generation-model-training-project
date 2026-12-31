@@ -2469,8 +2469,18 @@ class Controller:
     def _diag_summary(self) -> dict[str, Any]:
         with self._lock:
             ds = self._diag_state
+            stage = None
+            if ds.get("running") and ds.get("preset") == "fidelity":
+                trial = (ds.get("telemetry") or {}).get("fidelity") or {}
+                live = trial.get("live") or {}
+                cases = trial.get("cases") or []
+                index = len(trial.get("rows") or [])
+                if index < len(cases) and live.get("id") == cases[index]["id"]:
+                    stage = dict(**cases[index], last=index+1==len(cases), saving=bool(live.get("saving")),
+                                 ending=ds.get("ending_stage_id")==live["id"])
             return {
                 "running": bool(ds.get("running")),
+                "fidelity_stage": stage,
                 "phase": ds.get("phase") or "idle",
                 "done": int(ds.get("done") or 0),
                 "total": int(ds.get("total") or 0),
@@ -2739,13 +2749,22 @@ class Controller:
             live = fidelity.get("live") or {}
             if (not ds.get("running") or self._diag_stop.is_set() or ds.get("run_id") != run_id
                     or ds.get("preset") != "fidelity" or live.get("id") != stage_id
-                    or live.get("stop") or not live.get("best")
+                    or live.get("saving")
                     or any(row["id"] == stage_id for row in fidelity.get("rows", []))):
                 raise RuntimeError("That stage is no longer training. Check the current stage before trying again.")
             for runner in list(self._diag_runner_ref):
-                if runner.run_id == run_id and runner.options.preset == "fidelity":
-                    runner.fidelity_advance = stage_id
-                    return {"ok": True, "run_id": run_id, "stage_id": stage_id}
+                if runner.run_id != run_id or runner.options.preset != "fidelity":
+                    continue
+                advance = runner.fidelity_advance
+                if advance is None:
+                    break
+                if ds.get("ending_stage_id") != stage_id:
+                    try:
+                        advance(stage_id)
+                    except OSError as exc:
+                        raise RuntimeError("Could not signal the current stage. Retry if it is still running.") from exc
+                    ds["ending_stage_id"] = stage_id
+                return {"ok": True, "run_id": run_id, "stage_id": stage_id}
         raise RuntimeError("The fidelity worker has already finished.")
 
     def stop_diagnostics(self) -> dict[str, Any]:
