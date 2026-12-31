@@ -115,6 +115,12 @@ input,textarea,select{width:100%;background:var(--field);color:var(--text);borde
 #fidelityPlan li{border:1px solid var(--line);background:#f7fbff;border-radius:10px;padding:10px;font-size:13px}
 #fidelityPlan li[aria-current=step]{border-color:var(--blue);background:#e4f2ff}
 #fidelityPlan small{display:block;margin-top:4px}
+#fidelityPlan button{margin-top:9px;width:100%}
+#fidelityResult .btn.danger:enabled{background:var(--bad);color:#fff;border-color:var(--bad)}
+#fidelityResult .btn.danger:disabled{opacity:1;color:#6b4650;background:#f4eef0;border-color:#cdb9bf}
+#fidelityAdvanceHint{display:block;font-weight:600}
+#fidelityActiveRow td{background:#e4f2ff;border-bottom:1px solid var(--line)}
+#fidelityActiveRow button{position:sticky;left:8px;margin-right:12px}
 #fidelityHistory{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
 #fidelityHistory span{background:#edf5ff;padding:6px 9px;border-radius:6px;font-size:12px;font-variant-numeric:tabular-nums}
 #fidelityDecisions{padding-left:20px}
@@ -822,16 +828,26 @@ tr:last-child td{border-bottom:none}
   <div class="card compact" id="fidelityResult" hidden>
     <div class="sectionTitle"><h3>Time to 90% pixel CQI</h3><small id="fidelityMeta"></small></div>
     <p id="fidelityStatus" role="status"></p>
-    <div id="fidelityAdvancePanel" class="controls" hidden>
-      <button class="btn danger" id="fidelityAdvanceBtn" type="button" disabled>Force stop &amp; start next</button>
-      <small id="fidelityAdvanceHint" role="status"></small>
-    </div>
+    <small id="fidelityAdvanceHint" role="status" hidden></small>
     <div id="fidelityHistory" aria-label="Recent scores by cycle"></div>
     <h4>Stage plan</h4>
+    <template id="fidelityStageTemplate">
+      <li>
+        <strong></strong>
+        <small></small>
+        <button class="btn danger sm" type="button" aria-describedby="fidelityAdvanceHint" disabled hidden>Manually Stop</button>
+      </li>
+    </template>
     <ol id="fidelityPlan"></ol>
     <small id="fidelityVae"></small>
     <div class="tableWrap">
       <table><thead><tr><th>Test</th><th>Size</th><th>Photos</th><th>Start</th><th>Stop reason</th><th>43% cycle / s</th><th>90% cycle / s</th><th>Cycles run</th><th>Train s</th><th>Wall s</th><th>ms/cycle</th><th>Total cycles / s</th><th>Best per photo</th><th>New seed min CQI</th><th>Min steps ≥90%</th><th>GPU use</th></tr></thead>
+      <tbody id="fidelityActiveRow" hidden>
+        <tr><td colspan="16">
+          <button id="fidelityRowStop" class="btn danger sm" type="button" aria-describedby="fidelityAdvanceHint" disabled>Manually Stop</button>
+          <strong id="fidelityActiveText"></strong>
+        </td></tr>
+      </tbody>
       <tbody id="fidelityRows"></tbody></table>
     </div>
     <small>Milestones show the first observed cycle and training seconds. Wall time includes checks. Totals include previous training for a continued model. Reproducing a training photo measures memorization.</small>
@@ -1986,6 +2002,11 @@ async function refreshDiagnostics(runId=""){
 }
 let fidelityCatalogKey=null,fidelityResultsKey=null,endingStage="";
 const fidelityProtocol=2;
+function runningFidelity(run,view=diagData){
+  // Older status summaries omit the preset even when a live plan is available.
+  return !!(run?.running&&(run.preset==="fidelity"||run.fidelity_stage||
+    (view?.run_id===run.run_id&&view?.telemetry?.fidelity)));
+}
 function activeFidelityStage(run){
   if("fidelity_stage" in run)return run.fidelity_stage;
   // An already-running v2 server only exposes the stage in its detailed report.
@@ -1994,36 +2015,49 @@ function activeFidelityStage(run){
   if(f?.protocol!==fidelityProtocol||!live?.best||live.stop||f.rows.some(r=>r.id===live.id))return null;
   return {...live,last:live.id===f.cases.at(-1)?.id};
 }
-function renderStageControls(view){
-  const run=s.diagnostics||{},active=run.running&&run.preset==="fidelity";
+function renderStageControls(view,cardStop){
+  const run=s.diagnostics||{},active=runningFidelity(run,view);
   const detail=view.running&&view.run_id===run.run_id?view.telemetry?.fidelity:null;
+  const live=detail?.live;
+  const showCurrent=!!(active&&cardStop&&live?.id);
+  const legacy=!!detail&&detail.protocol!==fidelityProtocol;
   const stage=activeFidelityStage(run);
-  const sameStage=!!stage&&stage.id===detail?.live?.id;
+  const sameStage=!!stage&&stage.id===live?.id;
   const key=run.run_id+"/"+stage?.id;
-  const ending=!!stage&&(stage.ending||endingStage===key||stage.saving);
+  const ending=!!stage&&(stage.ending||endingStage===key||stage.saving||(sameStage&&live.saving));
   const cancel=$("diagStopBtn");
   cancel.textContent=active?"Cancel entire test":"Stop Test";
   cancel.classList.toggle("ghost",!!active);
   cancel.classList.toggle("danger",!active);
-  const text=ending?"Finishing stage…":stage?.last?"Force stop & finish":"Force stop & start next";
-  for(const btn of [$("fidelityEndStage"),$("fidelityAdvanceBtn")]){
-    btn.hidden=!active;
-    btn.disabled=!active||!stage||!connected||ending||run.phase==="cancelling"||
-      (btn.id==="fidelityAdvanceBtn"&&!sameStage);
-    btn.dataset.runId=run.run_id||"";
-    btn.dataset.stageId=stage?.id||"";
-    btn.textContent=text;
-    btn.title=stage?"Test "+stage.arm+" · "+stage.count+" photo(s) · "+stage.height+"p":"Waiting for a stage to start";
-  }
-  $("fidelityAdvancePanel").hidden=!active||!detail;
+  const hint=$("fidelityAdvanceHint");
+  hint.hidden=!active||!detail;
   const next=sameStage&&detail.cases[detail.cases.findIndex(c=>c.id===stage.id)+1];
-  $("fidelityAdvanceHint").textContent=!stage?"Waiting for the next stage…":
-    !sameStage?"Updating the stage plan…":ending?"Saving the best available result…":
-    next?"Keep the best result and start Test "+next.arm+" · "+next.count+" photo(s) · "+next.height+"p.":
-      "Keep the best result and finish the report.";
+  hint.textContent=legacy?"This older Kaggle worker can only cancel the entire test. When the run ends, download Full Bundle, restart the updated lab and reload this page to enable Manually Stop and the five-check rule.":
+    !connected?"Waiting for the dashboard to reconnect…":run.phase==="cancelling"?"Cancelling the entire test…":
+    !stage?"Waiting for a stage to become available…":!sameStage?"Updating the stage plan…":
+    ending?"Saving the best available result…":
+    next?"Manually Stop saves the best score and starts Test "+next.arm+" · "+next.count+(next.count===1?" photo":" photos")+" · "+next.height+"p.":
+      "Manually Stop saves the best score and finishes the report.";
+  $("fidelityActiveRow").hidden=!showCurrent;
+  if(showCurrent){
+    $("fidelityActiveText").textContent=(sameStage&&ending?"Finishing":"Running")+" · Test "+live.arm+
+      " · "+live.count+(live.count===1?" photo":" photos")+" · "+live.height+"p"+(live.cycles==null?"":" · "+fmt(live.cycles)+" cycles")+
+      (live.best?" · Best "+format(live.best.minimum,2)+"%":"");
+  }
+  const toolbar=$("fidelityEndStage");
+  for(const btn of [toolbar,$("fidelityRowStop"),cardStop]){
+    if(!btn)continue;
+    btn.hidden=btn===toolbar?!active:!showCurrent;
+    btn.disabled=btn.hidden||legacy||!stage||!connected||ending||run.phase==="cancelling"||
+      (!!detail&&!sameStage);
+    btn.dataset.runId=run.run_id||"";
+    btn.dataset.stageId=(btn===toolbar?stage:live)?.id||"";
+    const label=btn===toolbar?(stage?.last?"Force stop & finish":"Force stop & start next"):"Manually Stop";
+    btn.textContent=ending&&(btn===toolbar||sameStage)?"Finishing stage…":label;
+    btn.title=detail?hint.textContent:stage?"Test "+stage.arm+" · "+stage.count+" photo(s) · "+stage.height+"p":"Waiting for a stage to start";
+  }
 }
 function renderFidelity(view,activeRun){
-  renderStageControls(view);
   if(diagPreset==="fidelity"){
     const src=$("fidelitySource"),eligible=datasets.filter(d=>d.state==="ready"&&d.images>=2);
     const key=JSON.stringify(eligible.map(d=>[d.id,d.images,d.version]));
@@ -2047,7 +2081,7 @@ function renderFidelity(view,activeRun){
   }
   const f=view.telemetry?.fidelity;
   $("fidelityResult").hidden=!f;
-  if(!f)return;
+  if(!f){renderStageControls(view);return}
   const live=f.live||f.partial;
   const stopLabel={target:"90% reached",plateau:"5 checks without improvement",limit:"Time limit",manual:"Completed manually"};
   const current=f.cases.findIndex(spec=>spec.id===live?.id);
@@ -2060,24 +2094,39 @@ function renderFidelity(view,activeRun){
   const latest=live?.last?" · last scores "+live.last.cqi.map(n=>format(n,2)+"%").join(" / "):"";
   $("fidelityStatus").textContent=(view.running?view.current_check||"Starting…":
     f.interrupted||(f.rows.length===f.cases.length?"Completed all stages.":"Partial report. See the checks and log."))+latest;
-  if(view.running&&f.protocol!==fidelityProtocol){
-    $("fidelityStatus").textContent+=" · Older Kaggle worker. Save a partial report and restart the updated lab for the five-check rule.";
-  }
   $("fidelityHistory").replaceChildren(...(f.recent_checks||[]).filter(c=>!view.running||c.id===live?.id).map(c=>
     node("span","Cycle "+fmt(c.cycles)+" · "+format(c.score,2)+"% · "+c.stale+"/"+f.patience)));
-  $("fidelityPlan").replaceChildren(...f.cases.map((spec,index)=>{
-    const li=node("li"),row=f.rows.find(r=>r.id===spec.id);
-    const title=(index+1)+". Test "+spec.arm+" · "+spec.count+(spec.count===1?" photo":" photos")+" · "+spec.height+"p";
+  // Keep the same buttons during polling so an update cannot swallow a click or move focus.
+  const plan=$("fidelityPlan"),planKey=JSON.stringify([view.run_id,f.cases.map(c=>c.id)]);
+  if(plan.dataset.key!==planKey){
+    plan.replaceChildren(...f.cases.map((spec,index)=>{
+      const li=$("fidelityStageTemplate").content.firstElementChild.cloneNode(true);
+      li.querySelector("strong").textContent=(index+1)+". Test "+spec.arm+" · "+spec.count+(spec.count===1?" photo":" photos")+" · "+spec.height+"p";
+      li.querySelector("button").onclick=forceStopStage;
+      return li;
+    }));
+    plan.dataset.key=planKey;
+  }
+  let cardStop=null;
+  f.cases.forEach((spec,index)=>{
+    const li=plan.children[index],row=f.rows.find(r=>r.id===spec.id),button=li.querySelector("button");
+    const isCurrent=view.running&&!row&&index===current&&spec.id===f.live?.id;
+    if(isCurrent){
+      li.setAttribute("aria-current","step");
+      cardStop=button;
+    }else{
+      li.removeAttribute("aria-current");
+      button.hidden=button.disabled=true;
+    }
     let status=view.running?"Queued":"Not run";
     if(row)status=(row.manual_end?"Completed manually":stopLabel[row.stop])+" · best "+format(row.best.minimum,2)+"%";
     else if(index===current){
-      li.setAttribute("aria-current","step");
       status=!view.running?"Interrupted":live.stop?stopLabel[live.stop]+" · saving":live.best?
-        "Best "+format(live.best.minimum,2)+"% · "+(live.stale_checks??0)+"/"+(f.patience||5)+" without improvement":live.phase;
+        "Best "+format(live.best.minimum,2)+"%"+(live.stale_checks==null?"":" · "+live.stale_checks+"/"+(f.patience||5)+" without improvement"):live.phase;
     }else if(view.running&&index===current+1)status="Next";
-    li.append(node("strong",title),node("small",status));
-    return li;
-  }));
+    li.querySelector("small").textContent=status;
+  });
+  renderStageControls(view,cardStop);
   const cacheKey=JSON.stringify([view.run_id,f.rows.length,!!f.inputs]);
   if(cacheKey===fidelityResultsKey)return;
   fidelityResultsKey=cacheKey;
@@ -2426,8 +2475,10 @@ async function forceStopStage(event){
   const btn=event.currentTarget;
   if(btn.disabled||btn.hidden)return;
   const {runId,stageId}=btn.dataset;
-  if(!stageId||runId!==s.diagnostics?.run_id||stageId!==activeFidelityStage(s.diagnostics)?.id)return;
-  const last=activeFidelityStage(s.diagnostics).last;
+  if(!stageId||!s.diagnostics?.running||runId!==s.diagnostics.run_id)return;
+  const stage=activeFidelityStage(s.diagnostics);
+  if(stageId!==stage?.id||stage.ending||stage.saving||endingStage===runId+"/"+stageId)return;
+  const last=stage.last;
   endingStage=runId+"/"+stageId;
   renderDiagnostics();
   $("diagMsg").textContent="Ending this stage and keeping its best measured result…";
@@ -2443,9 +2494,9 @@ async function forceStopStage(event){
   }
 }
 $("fidelityEndStage").onclick=forceStopStage;
-$("fidelityAdvanceBtn").onclick=forceStopStage;
+$("fidelityRowStop").onclick=forceStopStage;
 $("diagStopBtn").onclick=async()=>{
-  if(s.diagnostics?.preset==="fidelity"&&!window.confirm("Cancel the entire test, including all remaining stages? To continue with the next stage, use Force stop instead."))return;
+  if(runningFidelity(s.diagnostics)&&!window.confirm("Cancel the entire test, including all remaining stages? This will end the run and save a partial report."))return;
   $("diagMsg").textContent="Stopping test…";
   try{await api("/api/diagnostics/stop",{});await poll()}
   catch(e){$("diagMsg").textContent=e.message}

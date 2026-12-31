@@ -62,6 +62,35 @@ def test_authenticated_lifecycle(tmp_path,monkeypatch):
         phase="reject invalid";
         $("newds").value="/invalid-local-fixture";await $("add").onclick();
         if(!$("error").textContent)throw Error("missing error");
+        phase="manual stop on the live fidelity card and table row";
+        const original=s.diagnostics;
+        const first={id:"m1_1x360",arm:1,count:1,height:360};
+        const second={...first,id:"m1_1x480",height:480};
+        const run={running:true,run_id:"live-fixture"};
+        const trial={cases:[first,second],rows:[],comparisons:[],live:{...first,best:{minimum:89.45,cqi:[89.45]}}};
+        const view={...run,telemetry:{fidelity:trial}};
+        s.diagnostics=run;
+        $("sysTest").classList.add("on");
+        renderFidelity(view,true);
+        const card=document.querySelector("#fidelityPlan [aria-current=step] button");
+        const buttons=[card,$("fidelityRowStop")];
+        if(buttons.some(b=>!b?.getClientRects().length||!b.disabled||b.textContent!=="Manually Stop"))
+          throw Error("older worker must show disabled stage controls");
+        run.preset="fidelity";run.fidelity_stage=first;trial.protocol=fidelityProtocol;
+        renderFidelity(view,true);
+        if(buttons.some(b=>!b.getClientRects().length||b.disabled||b.dataset.stageId!==first.id||b.onclick!==forceStopStage))
+          throw Error("missing or disconnected manual stop");
+        run.fidelity_stage=second;
+        renderFidelity(view,true);
+        if(buttons.some(b=>!b.disabled))throw Error("stale stage still actionable");
+        trial.rows.push({...first,manual_end:true,best:trial.live.best,milestones:{},sweep:[]});
+        trial.live={...second,phase:"Loading and warming up"};
+        renderFidelity(view,true);
+        const next=document.querySelector("#fidelityPlan [aria-current=step] button");
+        if(!card.hidden||next.disabled||next.dataset.stageId!==second.id||$("fidelityRowStop").disabled||$("fidelityRowStop").dataset.stageId!==second.id)
+          throw Error("manual stop did not follow the next stage");
+        s.diagnostics=original;
+        $("sysTest").classList.remove("on");
         await api("/fixture",{ok:true});
       }catch(e){await api("/fixture",{phase,error:e.message,stage:s.prep?.stage,detail:s.error,logs:$("logs").textContent.slice(-500)})}
     })();
