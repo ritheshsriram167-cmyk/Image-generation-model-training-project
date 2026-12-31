@@ -491,7 +491,8 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.post("/api/mega/connect")
     async def mega_connect(request: Request):
-        if ctrl._kaggle:
+        from src.control.secrets_scanner import STARTUP_ONLY
+        if ctrl._kaggle and not STARTUP_ONLY:
             try:
                 ctrl.request_secret_refresh()
             except RuntimeError as exc:

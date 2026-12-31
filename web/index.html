@@ -472,7 +472,7 @@ tr:last-child td{border-bottom:none}
         <span class="badge" id="megaBadge">Checking secrets…</span>
       </div>
       <p id="megaSummaryText" style="font-size:13px;color:var(--dim);margin-bottom:8px">
-        The lab checks <code>MEGA_EMAIL</code> and <code>" MEGA_PASSWORD"</code> (one leading space). It also accepts <code>MEGA_PASSWORD</code> without the space.
+        The lab uses <code>MEGA_EMAIL</code> and <code>MEGA_PASSWORD</code> from Kaggle Secrets.
       </p>
       <div class="card" style="padding:12px;margin-bottom:10px;background:#f4f9ff;box-shadow:none">
         <small style="margin-bottom:2px">Live MEGA Account Storage</small>
@@ -750,7 +750,7 @@ async function _fetchJsonOnce(path,body,timeoutMs){
     const ct=(r.headers.get("content-type")||"").toLowerCase();
     const x=ct.includes("application/json")?await r.json().catch(()=>null):null;
     if(!r.ok||x==null){
-      const msg=x?.error||x?.detail||([502,503,504,520,521,522,524].includes(r.status)?"Tunnel gateway error ("+r.status+")":"Request failed ("+r.status+")");
+      const msg=x?.error||x?.detail||([502,503,504,520,521,522,524].includes(r.status)?"Connection gateway error ("+r.status+")":"Request failed ("+r.status+")");
       const err=new Error(msg);err.status=r.status;throw err;
     }
     if(path.startsWith("/api/status")||path.startsWith("/api/ping"))lastLatencyMs=Math.round(performance.now()-t0);
@@ -831,7 +831,7 @@ function renderSecretChips(containerId,secretsObj,keys){
       missing:optional?"optional":"not attached",denied:"access denied",invalid:"empty or invalid",
       rate_limited:"rate limited",timeout:"timed out",no_session:"no session",
       offline:"offline",service_error:"lookup failed",unavailable:"unavailable"
-    })[state]||(s.kaggle?"checking":"not set");
+    })[state]||(diag.startup_only?"not requested":s.kaggle?"checking":"not set");
     if(info.found&&info.matched_name&&info.matched_name!==k)text+=" via "+JSON.stringify(info.matched_name);
     return node("span",(info.found?"✓ ":"")+k+" · "+text,"secretChip"+(info.found&&!cached?" ok":""));
   });
@@ -883,14 +883,15 @@ function renderProjectsAndMega(busy){
   renderSecretChips("megaSecretChips",mg.secrets,["MEGA_EMAIL","MEGA_PASSWORD","MEGA","MEGA_FOLDER"]);
   const refreshBusy=diag.scanning||requestedSecretCheck!==null;
   $("secretPollStatus").hidden=!s.kaggle;
-  $("secretPollStatus").textContent=[
+  $("secretPollStatus").textContent=diag.startup_only?
+    "Checked once at launch · Reconnect uses cached credentials. Rerun the launcher to read changed secrets.":[
     refreshBusy?"Checking Kaggle Secrets…":diag.last_poll?"Last checked "+new Date(diag.last_poll*1000).toLocaleTimeString():"Waiting for the first check…",
     diag.cached_names?.length?"Using saved credentials during a lookup failure":"",
     diag.retry_in?"Kaggle rate limit · retry in "+diag.retry_in+" s":"Automatic checks every 30 seconds"
   ].filter(Boolean).join(" · ");
-  $("megaReconnectBtn").disabled=$("megaReconnectTop").disabled=s.kaggle?
+  $("megaReconnectBtn").disabled=$("megaReconnectTop").disabled=s.kaggle&&!diag.startup_only?
     pending||!connected||refreshBusy||diag.retry_in>0||s.resuming||s.recovery_failed:busy;
-  $("megaReconnectBtn").textContent=s.kaggle?(refreshBusy?"Checking…":"Refresh Kaggle Secrets"):"Reconnect";
+  $("megaReconnectBtn").textContent=diag.startup_only?"Reconnect using cache":s.kaggle?(refreshBusy?"Checking…":"Refresh Kaggle Secrets"):"Reconnect";
   $("megaScanBtn").disabled=busy||!mg.connected;
   for(const b of [$("megaSyncBtn"),$("megaSyncTop"),$("megaRestoreBtn"),$("megaRestoreTop")]){
     b.disabled=busy||!mg.connected||!active;
@@ -1376,7 +1377,7 @@ $("createProj").onclick=async()=>{
 };
 async function triggerMegaReconnect(){
   const previous=s.mega?.secret_diag?.last_poll||0;
-  $("megaMsg").textContent="Scanning Kaggle Secrets and connecting to MEGA…";
+  $("megaMsg").textContent=s.mega?.secret_diag?.startup_only?"Connecting using cached credentials…":"Scanning Kaggle Secrets and connecting to MEGA…";
   const res=await action("mega/connect",{});
   if(res?.refresh_pending){
     requestedSecretCheck={previous,until:Date.now()+30000};

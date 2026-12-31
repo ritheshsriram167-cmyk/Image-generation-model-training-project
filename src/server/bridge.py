@@ -4,9 +4,11 @@ Architecture:
 - Runs strictly on http://127.0.0.1:<port> on the user's own PC (never exposed publicly).
 - Connects outbound ONLY to the user's authenticated Kaggle Jupyter Server URL
   (Run -> Kaggle Jupyter Server -> Copy 'VS Code Compatible URL').
+- Serializes all connect/reconnect/disconnect lifecycle transitions under an asyncio.Lock
+  with per-generation cancellation tokens so stale supervisors can never clobber new state.
 - Maintains a persistent, auto-reconnecting WebSocket to a lightweight helper kernel
-  (zero GPU VRAM, <25 MB RAM) that forwards requests to 127.0.0.1:8000 inside the
-  same Kaggle container using /kaggle/temp/lab_bridge.json.
+  (zero GPU VRAM, <25 MB RAM) with periodic heartbeats, kernel error detection,
+  automatic re-bootstrap, chunk integrity verification, and dynamic lab_bridge.json reload.
 - Never logs, prints, or persists the Kaggle JWT or lab access token in plaintext.
 """
 from __future__ import annotations
@@ -14,12 +16,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import os
 import re
 import secrets
 import threading
 import time
-from pathlib import Path
+from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -32,20 +33,40 @@ from src.config import ROOT
 
 _ALLOWED_KAGGLE_SUFFIXES = (".jupyter-proxy.kaggle.net", ".kaggle.net", ".kaggle.com")
 _LOCAL_TEST_HOSTS = {"127.0.0.1", "localhost", "::1"}
-_MAX_CHUNK_BYTES = 1_500_000  # stay safely under WebSocket frame limits
 
-# Installed once inside our dedicated idle helper kernel on Kaggle.
-# Uses stdlib only + a bounded ThreadPoolExecutor so concurrent /api/status and /api/generate never block each other.
+# Installed inside our dedicated idle helper kernel on Kaggle.
+# Uses stdlib only, bypasses any container HTTP proxy for loopback, reloads lab_bridge.json
+# on 401/connection errors, verifies live /api/ping when multiple candidates exist,
+# and guards every stdout emit with a lock so concurrent RPCs never interleave lines.
 _REMOTE_BOOTSTRAP = r'''
 import base64, concurrent.futures, glob, json, os, sys, threading, urllib.error, urllib.request
 from pathlib import Path
 
 if not globals().get("__lab_bridge_ready"):
     __lab_bridge_lock = threading.Lock()
+    __lab_bridge_cfg_lock = threading.Lock()
     __lab_bridge_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="lab-rpc")
-    __lab_bridge_cfg = {"port": 8000, "token": ""}
+    __lab_bridge_cfg = {"port": 8000, "token": "", "ts": 0.0}
+    __lab_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def __lab_load_cfg():
+    def __lab_emit(prefix, rid, text):
+        with __lab_bridge_lock:
+            sys.stdout.write(f"{prefix}:{rid}:{text}\n")
+            sys.stdout.flush()
+
+    def __lab_ping_local(port, token, timeout_s=2.0):
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{int(port)}/api/ping",
+                headers={"Cookie": f"lab_v2_token={token}"},
+                method="GET",
+            )
+            with __lab_opener.open(req, timeout=timeout_s) as resp:
+                return 200 <= resp.status < 400
+        except Exception:
+            return False
+
+    def __lab_load_cfg(probe_live=False):
         cands = []
         env_p = os.getenv("LAB_BRIDGE_FILE", "").strip()
         if env_p:
@@ -55,33 +76,45 @@ if not globals().get("__lab_bridge_ready"):
             "/kaggle/temp/image-lab-v2/lab_bridge.json",
         ])
         cands.extend(sorted(glob.glob("/kaggle/temp/*/lab_bridge.json")))
-        best = None
-        best_ts = -1.0
+        parsed = []
+        seen = set()
         for p in cands:
+            if p in seen:
+                continue
+            seen.add(p)
             try:
                 fp = Path(p)
                 if fp.is_file():
                     doc = json.loads(fp.read_text(encoding="utf-8"))
-                    ts = float(doc.get("ts") or fp.stat().st_mtime)
-                    if doc.get("token") and ts >= best_ts:
-                        best = doc
-                        best_ts = ts
+                    tok = str(doc.get("token") or "")
+                    if tok:
+                        port = int(doc.get("port") or 8000)
+                        ts = float(doc.get("ts") or fp.stat().st_mtime)
+                        parsed.append((ts, port, tok))
             except Exception:
                 continue
-        if best is not None:
-            __lab_bridge_cfg["port"] = int(best.get("port") or 8000)
-            __lab_bridge_cfg["token"] = str(best["token"])
-        return bool(__lab_bridge_cfg.get("token"))
-
-    def __lab_emit(prefix, rid, text):
-        with __lab_bridge_lock:
-            sys.stdout.write(f"{prefix}:{rid}:{text}\n")
-            sys.stdout.flush()
+        parsed.sort(key=lambda x: x[0], reverse=True)
+        chosen = None
+        if probe_live and parsed:
+            for item in parsed:
+                if __lab_ping_local(item[1], item[2], timeout_s=1.5):
+                    chosen = item
+                    break
+        if chosen is None and parsed:
+            chosen = parsed[0]
+        if chosen is not None:
+            with __lab_bridge_cfg_lock:
+                __lab_bridge_cfg["ts"] = chosen[0]
+                __lab_bridge_cfg["port"] = chosen[1]
+                __lab_bridge_cfg["token"] = chosen[2]
+            return True
+        return False
 
     def __lab_do_http(rid, method, path, b64_body, ctype, timeout_s):
         def _once():
-            port = int(__lab_bridge_cfg.get("port") or 8000)
-            tok = str(__lab_bridge_cfg.get("token") or "")
+            with __lab_bridge_cfg_lock:
+                port = int(__lab_bridge_cfg.get("port") or 8000)
+                tok = str(__lab_bridge_cfg.get("token") or "")
             url = f"http://127.0.0.1:{port}{path}"
             headers = {"Cookie": f"lab_v2_token={tok}"}
             data = None
@@ -90,32 +123,42 @@ if not globals().get("__lab_bridge_ready"):
                 headers["Content-Type"] = ctype or "application/json"
             req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
             try:
-                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                with __lab_opener.open(req, timeout=timeout_s) as resp:
                     return resp.status, dict(resp.headers), resp.read()
             except urllib.error.HTTPError as err:
                 return err.code, dict(err.headers or {}), err.read()
 
         try:
-            if not __lab_bridge_cfg.get("token"):
-                __lab_load_cfg()
-            if not __lab_bridge_cfg.get("token"):
-                payload = json.dumps({"s": 503, "ct": "application/json", "b": base64.b64encode(
+            with __lab_bridge_cfg_lock:
+                has_tok = bool(__lab_bridge_cfg.get("token"))
+            if not has_tok:
+                __lab_load_cfg(probe_live=True)
+                with __lab_bridge_cfg_lock:
+                    has_tok = bool(__lab_bridge_cfg.get("token"))
+            if not has_tok:
+                payload = json.dumps({"s": 503, "ct": "application/json", "cd": "", "b": base64.b64encode(
                     json.dumps({"error": "Lab server not running yet inside Kaggle. Run START_KAGGLE.py first.", "detail": "Lab server not running yet inside Kaggle. Run START_KAGGLE.py first."}).encode()
-                ).decode()})
+                ).decode("ascii")})
                 __lab_emit("LAB_RPC", rid, payload)
                 return
-            status, hdrs, raw = _once()
-            if status == 401 and __lab_load_cfg():
+            try:
+                status, hdrs, raw = _once()
+            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+                if __lab_load_cfg(probe_live=True):
+                    status, hdrs, raw = _once()
+                else:
+                    raise
+            if status == 401 and __lab_load_cfg(probe_live=True):
                 status, hdrs, raw = _once()
             low = {k.lower(): v for k, v in hdrs.items()}
             ct = low.get("content-type", "application/json")
             cd = low.get("content-disposition", "")
-            if len(raw) <= 1048576:
+            if len(raw) <= 786432:
                 meta = {"s": int(status), "ct": ct, "cd": cd, "b": base64.b64encode(raw).decode("ascii")}
                 __lab_emit("LAB_RPC", rid, json.dumps(meta))
             else:
                 b64 = base64.b64encode(raw).decode("ascii")
-                chunk_sz = 1048576
+                chunk_sz = 524288
                 total = (len(b64) + chunk_sz - 1) // chunk_sz
                 for idx in range(total):
                     part = b64[idx * chunk_sz : (idx + 1) * chunk_sz]
@@ -129,10 +172,22 @@ if not globals().get("__lab_bridge_ready"):
     def __lab_dispatch(rid, method, path, b64_body="", ctype="application/json", timeout_s=35.0):
         __lab_bridge_pool.submit(__lab_do_http, rid, method, path, b64_body, ctype, float(timeout_s))
 
+    def __lab_heartbeat():
+        ok = __lab_load_cfg(probe_live=True)
+        with __lab_bridge_cfg_lock:
+            port = int(__lab_bridge_cfg.get("port") or 8000)
+            tok = str(__lab_bridge_cfg.get("token") or "")
+        alive = 1 if (ok and __lab_ping_local(port, tok, timeout_s=1.5)) else 0
+        __lab_emit("LAB_HB", str(port), f"{int(ok)}:{alive}")
+
     __lab_bridge_ready = True
 
-__lab_ok = __lab_load_cfg()
-print(f"LAB_BOOT_OK:{int(__lab_ok)}:{__lab_bridge_cfg.get('port', 8000)}", flush=True)
+__lab_ok = __lab_load_cfg(probe_live=True)
+with __lab_bridge_cfg_lock:
+    __lab_port = int(__lab_bridge_cfg.get("port") or 8000)
+    __lab_tok = str(__lab_bridge_cfg.get("token") or "")
+__lab_alive = 1 if (__lab_ok and __lab_ping_local(__lab_port, __lab_tok, timeout_s=1.5)) else 0
+__lab_emit("LAB_BOOT_OK", str(int(__lab_ok)), f"{__lab_port}:{__lab_alive}")
 '''
 
 
@@ -145,6 +200,13 @@ def _scrub(text: str, extra: tuple[str, ...] = ()) -> str:
     s = re.sub(r"([?&]token=)[^&\s]+", r"\1[REDACTED]", s)
     s = re.sub(r"(?i)(token|authorization|bearer)([:= ]+)[^\s,;\"']+", r"\1\2[REDACTED]", s)
     return " ".join(s.split())[:240]
+
+
+def _normalize_jupyter_path(path: str) -> str:
+    """Strip UI subpaths (/lab, /tree, /notebooks/...) so REST/WS endpoints always hit the Jupyter root."""
+    p = path.rstrip("/")
+    p = re.sub(r"/(?:lab|tree|notebooks|edit|terminals|consoles)(?:/.*)?$", "", p, flags=re.I)
+    return p.rstrip("/")
 
 
 def parse_jupyter_url(raw_url: str) -> tuple[str, str, str, str]:
@@ -164,7 +226,7 @@ def parse_jupyter_url(raw_url: str) -> tuple[str, str, str, str]:
         raise ValueError("Only official Kaggle Jupyter Server URLs (*.kaggle.net / *.kaggle.com) are allowed.")
     if is_kaggle_host and parsed.scheme != "https":
         raise ValueError("Kaggle Jupyter Server URLs must use HTTPS.")
-    path = parsed.path.rstrip("/")
+    path = _normalize_jupyter_path(parsed.path)
     qs = parse_qs(parsed.query)
     token = (qs.get("token") or [""])[0].strip()
     netloc = parsed.netloc
@@ -176,12 +238,21 @@ def parse_jupyter_url(raw_url: str) -> tuple[str, str, str, str]:
     return http_base, ws_base, token, label
 
 
+def _ws_http_status(exc: BaseException) -> int | None:
+    resp = getattr(exc, "response", None)
+    code = getattr(resp, "status_code", None)
+    if isinstance(code, int):
+        return code
+    code = getattr(exc, "status_code", None)
+    return code if isinstance(code, int) else None
+
+
 class BridgeDisconnectedError(RuntimeError):
     """Retryable disconnect error raised when the WebSocket drops mid-flight."""
 
 
 class KaggleJupyterBridge:
-    """Persistent, auto-reconnecting multiplexed client over Kaggle's official Jupyter WebSocket."""
+    """Persistent, serialized, auto-reconnecting multiplexed client over Kaggle's Jupyter WebSocket."""
 
     def __init__(self, *, allow_insecure_local: bool = True):
         self._allow_insecure_local = allow_insecure_local
@@ -199,15 +270,22 @@ class KaggleJupyterBridge:
         self._remote_ready = False
         self._remote_port = 8000
         self._auto_reconnect = True
+        self._gen = 0
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
         self._ws = None
         self._supervisor_task: asyncio.Task | None = None
         self._pending: dict[str, asyncio.Future] = {}
+        self._pending_msg_ids: dict[str, str] = {}  # jupyter msg_id -> rid
         self._chunks: dict[str, dict[int, str]] = {}
         self._boot_event: asyncio.Event | None = None
+        self._boot_msg_id: str | None = None
         self._boot_ok = False
+        self._last_hb_at = 0.0
+        self._hb_event: asyncio.Event | None = None
+        self._hb_interval_s = 25.0
         self._lock = threading.Lock()
+        self._op_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
 
     def status(self) -> dict[str, Any]:
@@ -227,8 +305,10 @@ class KaggleJupyterBridge:
                 "last_error": self._last_error,
             }
 
-    def _set_state(self, state: str, error: str | None = None) -> None:
+    def _set_state(self, state: str, error: str | None = None, *, gen: int | None = None) -> None:
         with self._lock:
+            if gen is not None and gen != self._gen:
+                return
             self._state = state
             self._last_error = _scrub(error, extra=(self._token,)) if error else None
             if state != "connected":
@@ -243,53 +323,15 @@ class KaggleJupyterBridge:
         sep = "&" if "?" in url else "?"
         return f"{url}{sep}token={self._token}"
 
-    async def configure_and_start(self, raw_url: str) -> dict[str, Any]:
-        http_base, ws_base, token, label = parse_jupyter_url(raw_url)
-        await self.disconnect()
-        with self._lock:
-            self._http_base = http_base
-            self._ws_base = ws_base
-            self._token = token
-            self._display_url = label
-            self._kernel_id = None
-            self._reconnect_count = 0
-            self._remote_ready = False
-            self._last_error = None
-            self._state = "connecting"
-        self._stop_event = asyncio.Event()
-        self._wake_event = asyncio.Event()
-        self._supervisor_task = asyncio.create_task(self._supervisor_loop())
-        # Give initial handshake a short window so POST /api/bridge/connect reports immediate result if reachable.
-        for _ in range(40):
-            st = self.status()
-            if st["state"] in ("connected", "auth_error", "stopped"):
-                break
-            await asyncio.sleep(0.2)
-        return self.status()
-
-    async def trigger_reconnect(self) -> dict[str, Any]:
-        if not self._http_base:
-            raise ValueError("No Kaggle Jupyter Server URL configured yet.")
-        self._wake_event.set()
-        ws = self._ws
-        if ws is not None:
-            try:
-                await ws.close()
-            except Exception:
-                pass
-        if self._supervisor_task is None or self._supervisor_task.done():
-            self._stop_event = asyncio.Event()
-            self._supervisor_task = asyncio.create_task(self._supervisor_loop())
-        return self.status()
-
-    async def disconnect(self) -> None:
+    async def _stop_supervisor_locked(self) -> None:
+        self._gen += 1
         self._stop_event.set()
         self._wake_event.set()
         ws = self._ws
         self._ws = None
         if ws is not None:
             try:
-                await ws.close()
+                await asyncio.wait_for(ws.close(), timeout=3.0)
             except Exception:
                 pass
         task = self._supervisor_task
@@ -297,25 +339,85 @@ class KaggleJupyterBridge:
         if task is not None and not task.done():
             task.cancel()
             try:
-                await task
-            except (asyncio.CancelledError, Exception):
+                await asyncio.wait_for(task, timeout=4.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                 pass
         self._fail_all_pending(BridgeDisconnectedError("Bridge disconnected."))
-        # Best-effort shutdown of ONLY our lightweight helper kernel (never touches user's launcher kernel!).
-        if self._http_base and self._kernel_id:
-            try:
-                async with httpx.AsyncClient(timeout=6.0) as client:
-                    await client.delete(
-                        f"{self._http_base}/api/kernels/{self._kernel_id}",
-                        headers=self._auth_headers(),
-                    )
-            except Exception:
-                pass
-        with self._lock:
-            self._kernel_id = None
-            self._remote_ready = False
-            self._state = "disconnected"
-            self._connected_at = None
+
+    def _start_supervisor_locked(self) -> int:
+        gen = self._gen
+        stop_ev = asyncio.Event()
+        wake_ev = asyncio.Event()
+        self._stop_event = stop_ev
+        self._wake_event = wake_ev
+        self._supervisor_task = asyncio.create_task(self._supervisor_loop(gen, stop_ev, wake_ev))
+        return gen
+
+    async def _wait_handshake(self, timeout_s: float = 12.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            st = self.status()
+            if st["state"] in ("connected", "auth_error", "disconnected"):
+                return
+            await asyncio.sleep(0.15)
+
+    async def configure_and_start(self, raw_url: str) -> dict[str, Any]:
+        http_base, ws_base, token, label = parse_jupyter_url(raw_url)
+        async with self._op_lock:
+            old_base, old_kid, old_hdrs = self._http_base, self._kernel_id, self._auth_headers()
+            await self._stop_supervisor_locked()
+            if old_base and old_kid and old_base != http_base:
+                await self._delete_kernel_best_effort(old_base, old_kid, old_hdrs)
+            with self._lock:
+                reuse_kid = old_kid if old_base == http_base else None
+                self._http_base = http_base
+                self._ws_base = ws_base
+                self._token = token
+                self._display_url = label
+                self._kernel_id = reuse_kid
+                self._reconnect_count = 0
+                self._remote_ready = False
+                self._last_error = None
+                self._state = "connecting"
+            self._start_supervisor_locked()
+        await self._wait_handshake(timeout_s=12.0)
+        return self.status()
+
+    async def trigger_reconnect(self) -> dict[str, Any]:
+        async with self._op_lock:
+            if not self._http_base:
+                raise ValueError("No Kaggle Jupyter Server URL configured yet.")
+            await self._stop_supervisor_locked()
+            with self._lock:
+                self._reconnect_count += 1
+                self._last_error = None
+                self._state = "reconnecting"
+                self._remote_ready = False
+            self._start_supervisor_locked()
+        await self._wait_handshake(timeout_s=8.0)
+        return self.status()
+
+    async def disconnect(self) -> None:
+        async with self._op_lock:
+            base, kid, hdrs = self._http_base, self._kernel_id, self._auth_headers()
+            await self._stop_supervisor_locked()
+            with self._lock:
+                self._kernel_id = None
+                self._remote_ready = False
+                self._state = "disconnected"
+                self._connected_at = None
+                self._last_error = None
+        # Cleanup helper kernel OUTSIDE _op_lock so slow/dead Kaggle sessions never freeze local state.
+        if base and kid:
+            asyncio.create_task(self._delete_kernel_best_effort(base, kid, hdrs))
+
+    @staticmethod
+    async def _delete_kernel_best_effort(http_base: str, kernel_id: str, headers: dict[str, str]) -> None:
+        try:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                await client.delete(f"{http_base}/api/kernels/{kernel_id}", headers=headers)
+        except Exception:
+            pass
 
     def _fail_all_pending(self, exc: BaseException) -> None:
         for rid, fut in list(self._pending.items()):
@@ -323,8 +425,9 @@ class KaggleJupyterBridge:
             self._chunks.pop(rid, None)
             if not fut.done():
                 fut.set_exception(exc)
+        self._pending_msg_ids.clear()
 
-    async def _ensure_kernel(self, client: httpx.AsyncClient) -> str:
+    async def _ensure_kernel(self, client: httpx.AsyncClient, gen: int) -> str:
         if self._kernel_id:
             r = await client.get(
                 f"{self._http_base}/api/kernels/{self._kernel_id}",
@@ -334,7 +437,9 @@ class KaggleJupyterBridge:
                 return self._kernel_id
             if r.status_code in (401, 403):
                 raise PermissionError("Kaggle Jupyter Server rejected the URL token (session expired).")
-            self._kernel_id = None
+            with self._lock:
+                if gen == self._gen:
+                    self._kernel_id = None
         r = await client.post(
             f"{self._http_base}/api/kernels",
             headers=self._auth_headers(),
@@ -342,14 +447,16 @@ class KaggleJupyterBridge:
         )
         if r.status_code in (401, 403):
             raise PermissionError("Kaggle Jupyter Server rejected the URL token (session expired).")
+        if r.status_code == 404:
+            raise PermissionError("Kaggle Jupyter Server URL was not found or has stopped (copy a fresh URL from Kaggle).")
         r.raise_for_status()
         kid = str(r.json()["id"])
         with self._lock:
-            self._kernel_id = kid
+            if gen == self._gen:
+                self._kernel_id = kid
         return kid
 
-    async def _send_execute(self, code: str) -> str:
-        ws = self._ws
+    async def _send_execute(self, ws, code: str) -> str:
         if ws is None:
             raise BridgeDisconnectedError("Bridge WebSocket is not connected.")
         msg_id = secrets.token_hex(12)
@@ -379,17 +486,34 @@ class KaggleJupyterBridge:
             await ws.send(json.dumps(envelope))
         return msg_id
 
-    def _handle_stream_line(self, line: str) -> None:
-        if line.startswith("LAB_BOOT_OK:"):
+    def _handle_stream_line(self, line: str, gen: int) -> None:
+        if gen != self._gen:
+            return
+        if line.startswith("LAB_BOOT_OK:") or line.startswith("LAB_HB:"):
             parts = line.split(":")
-            ok = len(parts) > 1 and parts[1] == "1"
-            port = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 8000
-            with self._lock:
-                self._remote_ready = ok
-                self._remote_port = port
-            self._boot_ok = True
-            if self._boot_event is not None:
-                self._boot_event.set()
+            if line.startswith("LAB_BOOT_OK:"):
+                ok = len(parts) > 1 and parts[1] == "1"
+                port = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 8000
+                alive = parts[3] == "1" if len(parts) > 3 else ok
+                with self._lock:
+                    if gen == self._gen:
+                        self._remote_ready = bool(ok and alive)
+                        self._remote_port = port
+                        self._last_hb_at = time.monotonic()
+                self._boot_ok = True
+                if self._boot_event is not None:
+                    self._boot_event.set()
+            else:
+                port = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 8000
+                ok = len(parts) > 2 and parts[2] == "1"
+                alive = len(parts) > 3 and parts[3] == "1"
+                with self._lock:
+                    if gen == self._gen:
+                        self._remote_ready = bool(ok and alive)
+                        self._remote_port = port
+                        self._last_hb_at = time.monotonic()
+                if self._hb_event is not None:
+                    self._hb_event.set()
             return
         if line.startswith("LAB_CHUNK:"):
             rest = line[len("LAB_CHUNK:") :]
@@ -411,91 +535,195 @@ class KaggleJupyterBridge:
                 if "chunks" in meta:
                     n = int(meta["chunks"])
                     parts_map = self._chunks.pop(rid, {})
-                    b64 = "".join(parts_map.get(i, "") for i in range(n))
+                    if len(parts_map) != n or any(i not in parts_map for i in range(n)):
+                        raise BridgeDisconnectedError(f"Incomplete chunked transfer ({len(parts_map)}/{n}).")
+                    b64 = "".join(parts_map[i] for i in range(n))
                     raw = base64.b64decode(b64)
                 else:
                     raw = base64.b64decode(meta.get("b", ""))
-                fut.set_result((int(meta["s"]), str(meta.get("ct", "application/json")), str(meta.get("cd", "")), raw))
+                code = int(meta["s"])
+                with self._lock:
+                    if gen == self._gen:
+                        if 200 <= code < 500:
+                            self._remote_ready = True
+                        elif code in (502, 503):
+                            self._remote_ready = False
+                fut.set_result((code, str(meta.get("ct", "application/json")), str(meta.get("cd", "")), raw))
             except Exception as exc:
                 fut.set_exception(BridgeDisconnectedError(f"Malformed RPC reply: {exc}"))
 
-    async def _reader_loop(self, ws) -> None:
+    async def _rebootstrap_if_needed(self, ws, gen: int) -> None:
+        if ws is None or gen != self._gen:
+            return
+        try:
+            self._boot_msg_id = await self._send_execute(ws, _REMOTE_BOOTSTRAP)
+        except Exception:
+            pass
+
+    async def _reader_loop(self, ws, gen: int) -> None:
         buf = ""
         async for raw_msg in ws:
+            if gen != self._gen:
+                return
             try:
                 msg = json.loads(raw_msg)
             except Exception:
                 continue
             mtype = msg.get("msg_type") or (msg.get("header") or {}).get("msg_type")
+            content = msg.get("content") or {}
             if mtype == "stream":
-                chunk = str((msg.get("content") or {}).get("text") or "")
+                # Ignore stderr so warnings never corrupt line-framed LAB_CHUNK / LAB_RPC payloads.
+                if content.get("name", "stdout") != "stdout":
+                    continue
+                chunk = str(content.get("text") or "")
                 buf += chunk
                 while "\n" in buf:
                     line, buf = buf.split("\n", 1)
                     if line:
-                        self._handle_stream_line(line)
-        if buf:
-            self._handle_stream_line(buf)
+                        self._handle_stream_line(line, gen)
+            elif mtype == "error":
+                parent_id = (msg.get("parent_header") or {}).get("msg_id", "")
+                ename = str(content.get("ename", "Error"))
+                evalue = _scrub(str(content.get("evalue", "")), extra=(self._token,))
+                rid = self._pending_msg_ids.pop(parent_id, None)
+                if rid:
+                    fut = self._pending.pop(rid, None)
+                    self._chunks.pop(rid, None)
+                    if fut is not None and not fut.done():
+                        fut.set_exception(BridgeDisconnectedError(f"Remote kernel {ename}: {evalue}"))
+                if "__lab_dispatch" in evalue or "__lab_heartbeat" in evalue or parent_id == self._boot_msg_id:
+                    asyncio.create_task(self._rebootstrap_if_needed(ws, gen))
+        if buf and gen == self._gen:
+            self._handle_stream_line(buf, gen)
 
-    async def _supervisor_loop(self) -> None:
+    async def _heartbeat_loop(self, ws, gen: int, stop_ev: asyncio.Event) -> None:
+        while not stop_ev.is_set() and gen == self._gen:
+            interval = 4.0 if not self._remote_ready else self._hb_interval_s
+            try:
+                await asyncio.wait_for(stop_ev.wait(), timeout=interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+            if stop_ev.is_set() or gen != self._gen:
+                return
+            hb_ev = asyncio.Event()
+            self._hb_event = hb_ev
+            try:
+                await self._send_execute(ws, "__lab_heartbeat()")
+                await asyncio.wait_for(hb_ev.wait(), timeout=10.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if gen == self._gen and not stop_ev.is_set():
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+                    raise BridgeDisconnectedError(f"Heartbeat timeout: {type(exc).__name__}") from exc
+                return
+
+    async def _supervisor_loop(self, gen: int, stop_ev: asyncio.Event, wake_ev: asyncio.Event) -> None:
         import websockets
 
         backoff = 1.0
-        while not self._stop_event.is_set():
+        while not stop_ev.is_set() and gen == self._gen:
             started = time.monotonic()
             reader_task: asyncio.Task | None = None
+            hb_task: asyncio.Task | None = None
             try:
-                self._set_state("connecting" if self._reconnect_count == 0 else "reconnecting", self._last_error)
+                self._set_state(
+                    "connecting" if self._reconnect_count == 0 else "reconnecting",
+                    self._last_error,
+                    gen=gen,
+                )
                 async with httpx.AsyncClient(timeout=20.0) as client:
-                    kid = await self._ensure_kernel(client)
+                    kid = await self._ensure_kernel(client, gen)
+                if stop_ev.is_set() or gen != self._gen:
+                    return
                 ws_url = self._add_token_qs(f"{self._ws_base}/api/kernels/{kid}/channels?session_id={self._session_id}")
                 async with websockets.connect(
                     ws_url,
                     additional_headers=self._auth_headers() or None,
-                    open_timeout=25,
+                    open_timeout=20,
+                    close_timeout=5,
                     ping_interval=20,
                     ping_timeout=20,
                     max_size=64 * 1024 * 1024,
                 ) as ws:
+                    if stop_ev.is_set() or gen != self._gen:
+                        return
                     self._ws = ws
                     self._boot_event = asyncio.Event()
                     self._boot_ok = False
-                    reader_task = asyncio.create_task(self._reader_loop(ws))
-                    await self._send_execute(_REMOTE_BOOTSTRAP)
+                    reader_task = asyncio.create_task(self._reader_loop(ws, gen))
+                    self._boot_msg_id = await self._send_execute(ws, _REMOTE_BOOTSTRAP)
                     await asyncio.wait_for(self._boot_event.wait(), timeout=20.0)
+                    if stop_ev.is_set() or gen != self._gen:
+                        return
                     with self._lock:
-                        self._state = "connected"
-                        self._connected_at = time.monotonic()
-                        self._last_error = None
-                    await reader_task
+                        if gen == self._gen:
+                            self._state = "connected"
+                            self._connected_at = time.monotonic()
+                            self._last_error = None
+                    hb_task = asyncio.create_task(self._heartbeat_loop(ws, gen, stop_ev))
+                    done, pending = await asyncio.wait(
+                        {reader_task, hb_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for t in pending:
+                        t.cancel()
+                        try:
+                            await t
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    for t in done:
+                        exc = t.exception()
+                        if exc is not None:
+                            raise exc
                     raise BridgeDisconnectedError("Kaggle Jupyter WebSocket closed.")
             except PermissionError as exc:
-                self._set_state("auth_error", str(exc))
-                self._fail_all_pending(exc)
+                self._set_state("auth_error", str(exc), gen=gen)
+                if gen == self._gen:
+                    self._fail_all_pending(exc)
                 return
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                code = _ws_http_status(exc)
+                if code in (401, 403):
+                    err = PermissionError("Kaggle Jupyter Server rejected the URL token (copy a fresh URL from Kaggle).")
+                    self._set_state("auth_error", str(err), gen=gen)
+                    if gen == self._gen:
+                        self._fail_all_pending(err)
+                    return
+                if code in (404, 410):
+                    with self._lock:
+                        if gen == self._gen:
+                            self._kernel_id = None
+                if gen != self._gen or stop_ev.is_set():
+                    return
                 self._ws = None
                 self._fail_all_pending(BridgeDisconnectedError(_scrub(str(exc), extra=(self._token,))))
-                if reader_task is not None and not reader_task.done():
-                    reader_task.cancel()
-                    try:
-                        await reader_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
-                if self._stop_event.is_set():
-                    return
+                for t in (hb_task, reader_task):
+                    if t is not None and not t.done():
+                        t.cancel()
+                        try:
+                            await t
+                        except (asyncio.CancelledError, Exception):
+                            pass
                 if (time.monotonic() - started) >= 10.0:
                     backoff = 1.0
                 with self._lock:
+                    if gen != self._gen:
+                        return
                     self._reconnect_count += 1
                     self._state = "reconnecting"
+                    self._remote_ready = False
                     self._connected_at = None
                     self._last_error = f"{type(exc).__name__}: {_scrub(str(exc), extra=(self._token,))} (retrying in {int(backoff)}s)"
-                self._wake_event.clear()
+                wake_ev.clear()
                 try:
-                    await asyncio.wait_for(self._wake_event.wait(), timeout=backoff)
+                    await asyncio.wait_for(wake_ev.wait(), timeout=backoff)
                 except asyncio.TimeoutError:
                     pass
                 backoff = min(15.0, backoff * 2.0)
@@ -514,13 +742,14 @@ class KaggleJupyterBridge:
         last_exc: BaseException | None = None
         for attempt in range(attempts):
             if self._state != "connected" or self._ws is None:
-                # Wait briefly for auto-reconnect on transient blip.
                 for _ in range(25):
                     if self._state == "connected" and self._ws is not None:
                         break
                     if self._state in ("auth_error", "disconnected"):
                         break
                     await asyncio.sleep(0.2)
+            if self._state == "auth_error":
+                raise PermissionError(self._last_error or "Kaggle Jupyter session expired. Paste a fresh URL at /bridge.")
             if self._state != "connected" or self._ws is None:
                 raise BridgeDisconnectedError(self._last_error or "Not connected to Kaggle Jupyter Server.")
             rid = secrets.token_hex(8)
@@ -530,20 +759,31 @@ class KaggleJupyterBridge:
             b64_body = base64.b64encode(body).decode("ascii") if body else ""
             code = f"__lab_dispatch({rid!r}, {method.upper()!r}, {path!r}, {b64_body!r}, {content_type!r}, {float(timeout_s)})"
             t0 = time.monotonic()
+            msg_id = ""
             try:
-                await self._send_execute(code)
+                msg_id = await self._send_execute(self._ws, code)
+                self._pending_msg_ids[msg_id] = rid
                 res = await asyncio.wait_for(fut, timeout=timeout_s + 5.0)
                 with self._lock:
                     self._latency_ms = int((time.monotonic() - t0) * 1000)
                 return res
+            except PermissionError:
+                raise
             except (BridgeDisconnectedError, asyncio.TimeoutError, Exception) as exc:
                 self._pending.pop(rid, None)
                 self._chunks.pop(rid, None)
+                if msg_id:
+                    self._pending_msg_ids.pop(msg_id, None)
                 last_exc = exc
+                if self._state in ("auth_error", "disconnected"):
+                    raise
                 if attempt + 1 < attempts:
                     await asyncio.sleep(0.6)
                     continue
                 raise
+            finally:
+                if msg_id:
+                    self._pending_msg_ids.pop(msg_id, None)
         assert last_exc is not None
         raise last_exc
 
@@ -599,36 +839,63 @@ button:disabled{opacity:.45;cursor:not-allowed}
 </div>
 <script>
 const $=id=>document.getElementById(id);
+let busy=false;
+async function postJson(url,body={}){
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(d.detail||d.error||'Request failed ('+r.status+')');
+  return d;
+}
+function applyStatus(s){
+  const cls=s.connected?'ok':(s.state==='auth_error'?'bad':(s.configured&&s.state!=='disconnected'?'warn':''));
+  $('stPill').className='pill '+cls;
+  $('stPill').textContent='● '+(s.connected?'Connected'+(s.latency_ms!=null?' · '+s.latency_ms+' ms':''):s.state.replace('_',' '));
+  $('connBtn').disabled=busy;
+  $('reconnBtn').disabled=busy||!s.configured;
+  $('discBtn').disabled=busy||(!s.configured||s.state==='disconnected');
+  $('openDash').style.display=s.connected?'inline-flex':'none';
+  $('metaBox').textContent='State: '+s.state+' | Auto-reconnect: '+(s.auto_reconnect?'ON':'OFF')+' | Reconnects: '+s.reconnect_count+(s.kernel_id?' | Kernel: '+s.kernel_id:'')+(s.remote_ready?' | Lab backend: READY':' | Lab backend: waiting for START_KAGGLE.py')+(s.url_label?' | '+s.url_label:'');
+  if(s.last_error&&!s.connected)$('err').textContent=s.last_error;
+  else if(s.connected)$('err').textContent='';
+}
 async function refresh(){
+  const ac=new AbortController();const t=setTimeout(()=>ac.abort(),6000);
   try{
-    const r=await fetch('/api/bridge/status',{cache:'no-store'});
-    const s=await r.json();
-    const cls=s.connected?'ok':(s.state==='auth_error'?'bad':(s.configured?'warn':''));
-    $('stPill').className='pill '+cls;
-    $('stPill').textContent='● '+(s.connected?'Connected'+(s.latency_ms!=null?' · '+s.latency_ms+' ms':''):s.state.replace('_',' '));
-    $('reconnBtn').disabled=!s.configured;
-    $('discBtn').disabled=!s.configured;
-    $('openDash').style.display=s.connected?'inline-flex':'none';
-    $('metaBox').textContent='State: '+s.state+' | Auto-reconnect: '+(s.auto_reconnect?'ON':'OFF')+' | Reconnects: '+s.reconnect_count+(s.kernel_id?' | Kernel: '+s.kernel_id:'')+(s.remote_ready?' | Lab backend: READY':' | Lab backend: waiting for START_KAGGLE.py')+(s.url_label?' | '+s.url_label:'');
-    if(s.last_error&&!s.connected)$('err').textContent=s.last_error;
-    else if(s.connected)$('err').textContent='';
-  }catch(e){}
+    const r=await fetch('/api/bridge/status',{cache:'no-store',signal:ac.signal});
+    if(!r.ok)throw new Error('Local bridge status error ('+r.status+')');
+    applyStatus(await r.json());
+  }catch(e){
+    $('stPill').className='pill bad';
+    $('stPill').textContent='● local server unreachable';
+    $('err').textContent='Local bridge server on 127.0.0.1 is not responding.';
+  }finally{clearTimeout(t)}
 }
 $('connBtn').onclick=async()=>{
-  $('err').textContent='';$('connBtn').disabled=true;
+  const url=$('jUrl').value.trim();
+  if(!url){$('err').textContent='Paste your Kaggle Jupyter Server URL first.';return}
+  $('err').textContent='';busy=true;$('connBtn').disabled=true;$('reconnBtn').disabled=true;
   try{
-    const r=await fetch('/api/bridge/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('jUrl').value.trim()})});
-    const d=await r.json();
-    if(!r.ok)throw new Error(d.detail||d.error||'Connection failed');
-    $('jUrl').value='';
-    await refresh();
-    if(d.connected&&d.remote_ready)location.href='/';
+    const d=await postJson('/api/bridge/connect',{url});
+    applyStatus(d);
+    if(d.connected){$('jUrl').value='';if(d.remote_ready)location.href='/'}
+    else if(d.last_error){$('err').textContent=d.last_error}
   }catch(e){$('err').textContent=e.message}
-  finally{$('connBtn').disabled=false}
+  finally{busy=false;await refresh()}
 };
-$('reconnBtn').onclick=async()=>{await fetch('/api/bridge/reconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});await refresh()};
-$('discBtn').onclick=async()=>{await fetch('/api/bridge/disconnect',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});await refresh()};
-refresh();setInterval(refresh,2500);
+$('reconnBtn').onclick=async()=>{
+  $('err').textContent='';busy=true;$('reconnBtn').disabled=true;
+  try{const d=await postJson('/api/bridge/reconnect',{});applyStatus(d)}
+  catch(e){$('err').textContent=e.message}
+  finally{busy=false;await refresh()}
+};
+$('discBtn').onclick=async()=>{
+  $('err').textContent='';busy=true;$('discBtn').disabled=true;
+  try{const d=await postJson('/api/bridge/disconnect',{});applyStatus(d)}
+  catch(e){$('err').textContent=e.message}
+  finally{busy=false;await refresh()}
+};
+$('jUrl').onkeydown=e=>{if(e.key==='Enter')$('connBtn').click()};
+refresh();setInterval(refresh,2000);
 </script>
 </body>
 </html>"""
@@ -651,8 +918,6 @@ def _check_local_origin(request: Request) -> None:
 def create_bridge_app(bridge: KaggleJupyterBridge | None = None, *, initial_url: str | None = None) -> FastAPI:
     br = bridge or KaggleJupyterBridge()
 
-    from contextlib import asynccontextmanager
-
     @asynccontextmanager
     async def lifespan(_app):
         if initial_url:
@@ -674,7 +939,8 @@ def create_bridge_app(bridge: KaggleJupyterBridge | None = None, *, initial_url:
 
     @app.get("/")
     async def home():
-        if not br.status()["configured"]:
+        st = br.status()
+        if not st["configured"] or st["state"] in ("disconnected", "auth_error"):
             return RedirectResponse("/bridge", status_code=303)
         return FileResponse(ROOT / "web/index.html", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
@@ -707,9 +973,10 @@ def create_bridge_app(bridge: KaggleJupyterBridge | None = None, *, initial_url:
     @app.api_route("/api/{path:path}", methods=["GET", "POST"])
     async def proxy_api(path: str, request: Request):
         _check_local_origin(request)
-        if not br.status()["configured"]:
+        st = br.status()
+        if not st["configured"] or st["state"] == "disconnected":
             return JSONResponse(
-                {"error": "Open http://127.0.0.1/bridge and paste your Kaggle Jupyter Server URL.", "detail": "Not connected to Kaggle Jupyter Server."},
+                {"error": "Disconnected. Open http://127.0.0.1:8080/bridge to reconnect.", "detail": "Not connected to Kaggle Jupyter Server."},
                 status_code=503,
             )
         target = f"/api/{path}"
@@ -717,7 +984,8 @@ def create_bridge_app(bridge: KaggleJupyterBridge | None = None, *, initial_url:
             target += f"?{request.url.query}"
         body = await request.body() if request.method == "POST" else b""
         ctype = request.headers.get("content-type", "application/json")
-        timeout_s = 120.0 if ("generate" in path or "download" in path) else 35.0
+        slow = any(k in path for k in ("generate", "download", "confirm", "mega", "gdrive", "eval", "results"))
+        timeout_s = 120.0 if slow else (15.0 if path == "ping" else 35.0)
         try:
             status_code, resp_ct, resp_cd, raw = await br.request(
                 request.method, target, body=body, content_type=ctype, timeout_s=timeout_s,

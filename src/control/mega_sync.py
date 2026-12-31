@@ -1377,6 +1377,7 @@ class MegaSync:
                 "storage": dict(self._storage) if connected else {},
                 "no_raw_data_policy": True,
                 "keep_versions": self._keep_versions,
+                "pending_uploads": len(self._pending_paths),
                 "permanent_folders": list(PERMANENT_SUBFOLDERS),
                 "secrets": info["sources"],
                 "secret_diag": diag,

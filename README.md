@@ -47,9 +47,11 @@ Local inputs must be inside `data.input_root` or the scratch data directory. You
 
 ## Automatic MEGA Cloud Storage (Kaggle Secrets)
 
-The configured notebook labels are `" MEGA_PASSWORD"`, `"KAGGLE_KEY"`, `"KAGGLE_USERNAME"` and `"MEGA_EMAIL"`. The quotes show the label boundaries. The password label begins with one space, which the reader preserves when calling Kaggle. The lab also accepts `MEGA_PASSWORD` without the space as a fallback. Both spellings supply the same MEGA login field. The folder labels `MEGA` and `MEGA_FOLDER` are optional. You can use `KAGGLE_API_TOKEN` for an access token. Keep values in Kaggle Secrets.
+The four notebook labels are `KAGGLE_KEY`, `KAGGLE_USERNAME`, `MEGA_EMAIL` and `MEGA_PASSWORD`, with no leading or trailing spaces. Keep the values in Kaggle Secrets. The launcher also recognizes a modern access token saved under `KAGGLE_KEY`.
 
-The lab checks for changes at startup and about every 30 seconds during the session, including while training. Rate limiting increases the wait to two minutes. **Refresh Kaggle Secrets** requests a fresh scan including alternate spellings. Per-label results distinguish missing or disabled secrets, access denial, a service timeout and an earlier value retained through a temporary failure. A successful lookup is separate from **MEGA Connected** and **Kaggle API verified**.
+The notebook checks the four exact labels once per launch. A ✓ in the startup log means Kaggle returned a value. Environment fallbacks are marked separately. **MEGA Connected** and **Kaggle API verified** are separate login results. GitHub updates, status reports and **Reconnect using cache** reuse the startup credentials. Optional integrations must be supplied through the environment. To pick up changes, rerun the launcher after saving active work. If Kaggle rate-limits a check, the launcher stops requesting labels. Wait for the limit to clear before rerunning.
+
+The launcher checks GitHub’s `main` branch every 10 seconds. It fetches changed commits and waits for an idle lab before restarting the backend. It prints a full summary every five minutes and a checkpoint and MEGA summary every ten minutes. Running the backend directly without the launcher keeps its separate live-refresh mode.
 
 If the service cannot be reached, check the notebook connection and whether Kaggle attached the secrets to the running session. If the session lacks Secrets access after enabling the labels, restart it after saving any work. Once connected, the lab displays storage usage and can discover saved projects and restore verified checkpoints.
 

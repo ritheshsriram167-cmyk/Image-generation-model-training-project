@@ -17,7 +17,7 @@ TRAIN_STEPS = None          # Optional int (overrides cycles with exact optimize
 CYCLES = None               # Optional int or "max" (overrides default cycles: 1000)
 SESSION_MAX_HOURS = 3.0     # Kaggle 3h shutdown guard (flushes checkpoint + specs + calibration before cutoff)
 USE_TUNNEL = False          # False = ZERO Cloudflare! Connect via official Kaggle Jupyter Server + START_LOCAL.bat
-POLL = 60                   # GitHub check interval (seconds)
+POLL = 10                   # GitHub main branch only. Secrets are read once per launch.
 STATUS_PRINT_SECONDS = 300  # Print full status summary every 5 minutes (300 s)
 
 REPO = "https://github.com/ritheshsriram167-cmyk/Image-generation-model-training-project.git"
@@ -32,7 +32,6 @@ import re
 import sys
 import time
 import signal
-import socket
 import tempfile
 import threading
 import subprocess as sp
@@ -61,54 +60,102 @@ def _scrub(text: str, token: str = "") -> str:
     return " ".join(s.split())[:240]
 
 
-def _notebook_secret_reader(channel, process):
-    """Serve the lab's four account labels over a private inherited socket only."""
-    allowed = {"MEGA_EMAIL", "MEGA_MAIL", "MEGA_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY"}
-    with channel:
-        channel.settimeout(2)
-        while process.poll() is None:
-            try:
-                packet = channel.recv(256)
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-            tag, label = packet[:16], packet[16:].decode("utf8", "replace")
-            if len(tag) != 16:
-                return
-            response = {"state": "unavailable"}
-            if label.strip().upper().replace(" ", "_") in allowed:
-                try:
-                    from kaggle_secrets import UserSecretsClient
-                    value = UserSecretsClient().get_secret(label)
-                    if isinstance(value, str) and value.strip():
-                        response = {"state": "found", "value": value}
-                    else:
-                        response = {"state": "invalid"}
-                except Exception as exc:
-                    code = getattr(exc.__cause__ or exc, "code", None)
-                    msg = str(exc).lower()
-                    if code in (401, 403) or type(exc).__name__ == "CredentialError":
-                        response["state"] = "denied"
-                    elif code == 429:
-                        response["state"] = "rate_limited"
-                    elif code in (400, 422):
-                        response["state"] = "invalid"
-                    elif isinstance(code, int) and code >= 500:
-                        response["state"] = "service_error"
-                    elif code == 404 or type(exc).__name__ == "NotFoundError" or any(
-                        phrase in msg for phrase in ("no user secrets exist", "no user secret exists",
-                                                    "secret not found", "does not exist", "not attached")
-                    ):
-                        response["state"] = "missing"
-                    elif isinstance(exc, TimeoutError) or "timeout" in msg:
-                        response["state"] = "timeout"
-                    elif isinstance(exc, OSError):
-                        response["state"] = "offline"
-            try:
-                channel.send(tag + json.dumps(response).encode())
-            except OSError:
-                return
+# Exact attached labels, in the same order as Kaggle's generated code snippet.
+SECRET_LABELS = ("KAGGLE_KEY", "KAGGLE_USERNAME", "MEGA_EMAIL", "MEGA_PASSWORD")
+
+
+def _lookup_error(exc):
+    # Never print exception bodies from the secret service.
+    # The SDK may wrap an HTTP error inside a generic ConnectionError.
+    codes, messages = set(), []
+    cause = exc
+    for _ in range(5):
+        if cause is None:
+            break
+        response = getattr(cause, "response", None)
+        codes.update(str(getattr(obj, field, "")) for obj, field in (
+            (cause, "code"), (cause, "status_code"), (response, "status_code"),
+        ))
+        messages.append(str(cause).lower())
+        cause = cause.__cause__ or cause.__context__
+    msg = " ".join(messages)
+    if "429" in codes or re.search(r"\b429\b|rate[ _-]?limit|too many requests|resource.exhausted", msg):
+        return "rate_limited"
+    if codes & {"401", "403"} or type(exc).__name__ == "CredentialError":
+        return "denied"
+    if "404" in codes or isinstance(exc, KeyError) or type(exc).__name__ == "NotFoundError" or any(
+        word in msg for word in ("no user secrets exist", "no user secret exists", "not attached", "secret not found")
+    ):
+        return "missing"
+    if isinstance(exc, TimeoutError) or "timeout" in msg or "timed out" in msg:
+        return "timeout"
+    return "unavailable"
+
+
+def _read_once(client, key):
+    # One outstanding request at most. Stop the pass if the SDK hangs.
+    result = ("", "unavailable")
+    def read():
+        nonlocal result
+        try:
+            raw = client.get_secret(key)
+            if isinstance(raw, str) and raw.strip() and "\x00" not in raw:
+                result = (raw if key == "MEGA_PASSWORD" else raw.strip(), "found")
+            else:
+                result = ("", "invalid")
+        except Exception as exc:
+            result = ("", _lookup_error(exc))
+    worker = threading.Thread(target=read, daemon=True)
+    worker.start()
+    worker.join(timeout=15)
+    return ("", "timeout") if worker.is_alive() else result
+
+
+def _startup_secrets():
+    """One pass per launch. Retain only an in-memory copy for the lab and its restarts."""
+    values, states = {}, {}
+    blocked = ""
+    try:
+        from kaggle_secrets import UserSecretsClient
+        client = UserSecretsClient()
+    except Exception as exc:
+        blocked = _lookup_error(exc)
+
+    print("[SECRETS] One startup check · no periodic lookups", flush=True)
+    for key in SECRET_LABELS:
+        state = blocked
+        if not blocked:
+            value, state = _read_once(client, key)
+            if state == "found":
+                values[key] = value
+            elif state in ("rate_limited", "timeout"):
+                blocked = state
+        if key not in values:
+            fallback = os.getenv(key, "")
+            if fallback.strip():
+                values[key] = fallback if key == "MEGA_PASSWORD" else fallback.strip()
+                state = "env"
+        states[key] = state
+        result = {
+            "found": "✓ enabled and readable", "env": "? using environment value · Kaggle lookup unconfirmed",
+            "missing": "✗ label not attached", "invalid": "✗ empty or invalid",
+            "denied": "? access denied", "timeout": "? check stopped by timeout",
+            "rate_limited": "? check stopped by rate limit", "unavailable": "? service unavailable",
+        }[state]
+        print(f"[SECRETS] {key}  {result}", flush=True)
+    if all(state == "found" for state in states.values()):
+        print("[SECRETS] ✓ All four labels are readable. Account login is checked separately.", flush=True)
+    if blocked == "rate_limited":
+        print("[SECRETS] No automatic retries. Wait for Kaggle's limit to clear before rerunning.", flush=True)
+    elif blocked == "timeout":
+        print("[SECRETS] Kaggle did not respond in time. Remaining checks skipped. No automatic retries.", flush=True)
+    elif len(values) < len(SECRET_LABELS):
+        print("[SECRETS] Check the labels and notebook access above, then rerun the cell to check again.", flush=True)
+    if values.get("KAGGLE_KEY", "").startswith("KGAT_"):
+        values["KAGGLE_API_TOKEN"] = values.pop("KAGGLE_KEY")
+    # Only status and timestamp go into this marker. It also disables backend polling.
+    values["LAB_SECRET_SNAPSHOT"] = json.dumps({"checked": time.time(), "labels": states})
+    return values
 
 
 def show(text: str, url: str = "", done: int = 0, total: int = 0, note: str = "", extra: str = "") -> None:
@@ -143,10 +190,7 @@ def show(text: str, url: str = "", done: int = 0, total: int = 0, note: str = ""
         <div style="margin-top:8px;font-size:12px;color:#44638c;">{escape(note)}</div>
     </div>
     """)
-    if panel is None:
-        clear_output(wait=True)
-        display(card)
-    else:
+    if panel is not None:
         panel.update(card)
 
 
@@ -205,12 +249,6 @@ def print_full_status(
     mg = status.get("mega") or {}
     st_q = mg.get("storage") or {}
     kg = status.get("kaggle_guard") or {}
-    labels = (kg.get("secret_diag") or {}).get("labels") or {}
-    if labels:
-        print("[SECRETS] " + " · ".join(
-            f"{key} {labels.get(key, 'pending')}"
-            for key in ("MEGA_EMAIL", "MEGA_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY")
-        ), flush=True)
     sess = status.get("session") or {}
     cpu_iso = status.get("cpu_isolation") or {}
     gpu = status.get("gpu")
@@ -273,8 +311,26 @@ def print_full_status(
         flush=True,
     )
     if status.get("error"):
-        print(f"Error: {status['error']}", flush=True)
+        print(f"Error: {_scrub(status['error'])}", flush=True)
     print("=" * 72, flush=True)
+
+
+def _idle_for_update(status, datasets):
+    if not isinstance(status, dict) or status.get("busy") is not False or any(status.get(flag) for flag in (
+        "job", "running", "resuming", "startup_busy", "recovery_failed", "input_check",
+        "eval_running",
+    )):
+        return False
+    if status.get("stage") in ("listing", "processing", "verifying", "training", "exporting", "stopping"):
+        return False
+    if any(d.get("state") == "scanning" for d in datasets):
+        return False
+    mega = status.get("mega") or {}
+    if mega.get("sync_busy") or mega.get("connecting") or (status.get("kaggle_guard") or {}).get("verifying"):
+        return False
+    if (status.get("queue") or {}).get("pending"):
+        return False
+    return not any((job or {}).get("pending") for job in (status.get("backups") or {}).values())
 
 
 def _find_bridge_token(pid: int) -> str:
@@ -314,6 +370,8 @@ def launch_lab() -> None:
             raise ValueError("Invalid DATASET_PATH. Copy your dataset folder path from Kaggle.")
 
     flags = [val for name in paths for val in ("--dataset", name)]
+    show("Checking the four Kaggle Secrets once…")
+    credentials = _startup_secrets()
     root = Path("/kaggle/temp")
     root.mkdir(exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="lab-", dir=root))
@@ -324,6 +382,22 @@ def launch_lab() -> None:
         PYTHONDONTWRITEBYTECODE="1",
         PIP_NO_CACHE_DIR="1",
     )
+    # Neither Git nor pip needs the notebook's authorization or the account secrets.
+    # Older checkouts cannot poll the Secrets service without its session token.
+    for key in ("KAGGLE_USER_SECRETS_TOKEN", "KAGGLE_IAP_TOKEN", "LAB_NOTEBOOK_SECRET_FD",
+                "LAB_NOTEBOOK_SECRET_PROTOCOL", "LAB_SECRET_SNAPSHOT"):
+        env.pop(key, None)
+    lab_env = dict(env)
+    if "KAGGLE_API_TOKEN" in credentials:
+        lab_env.pop("KAGGLE_KEY", None)
+    elif "KAGGLE_KEY" in credentials:
+        lab_env.pop("KAGGLE_API_TOKEN", None)
+        lab_env.pop("KAGGLE_TOKEN", None)
+    lab_env.update(credentials)
+    for key in (*SECRET_LABELS, "KAGGLE_API_TOKEN", "KAGGLE_TOKEN",
+                "MEGA", "MEGA_CREDENTIALS", "HF_TOKEN", "NTFY_TOPIC", "DISCORD_WEBHOOK_URL",
+                "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "WEBHOOK_URL", "LAB_WEBHOOK_URL"):
+        env.pop(key, None)
     git_lock = threading.Lock()
     started_at = time.monotonic()
 
@@ -374,7 +448,7 @@ def launch_lab() -> None:
     show("Connecting to GitHub…", done=0, total=0)
     git("clone", "-q", "--depth=1", "-b", "main", REPO, ".")
     current = git("rev-parse", "HEAD")
-    print(f"[SETUP] Cloned {REPO} @ {current[:8]} into {folder}", flush=True)
+    print(f"[SETUP] main @ {current[:8]} · GitHub every {POLL}s · status every {STATUS_PRINT_SECONDS // 60} min", flush=True)
     has_bridge = (folder / "src" / "server" / "bridge.py").is_file()
     print(f"[SETUP] Mode: {'Cloudflare Tunnel' if USE_TUNNEL else 'Kaggle Jupyter Server Bridge (ZERO Cloudflare)'} | engine={'v2-stable' if has_bridge else 'LEGACY — push latest repo!'}", flush=True)
     version = [current, ""]
@@ -385,26 +459,33 @@ def launch_lab() -> None:
         stop.set()
         raise KeyboardInterrupt()
 
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, _on_sigterm)
+    old_handler = signal.signal(signal.SIGTERM, _on_sigterm) if hasattr(signal, "SIGTERM") else None
 
     def watch() -> None:
         delay = POLL
         while not stop.wait(delay):
             t0 = time.monotonic()
             try:
-                git("fetch", "-q", "--no-tags", "origin", "main")
-                version[:] = [git("rev-parse", "FETCH_HEAD"), ""]
+                head = git("ls-remote", "--exit-code", "origin", "refs/heads/main").split()
+                if len(head) != 2 or head[1] != "refs/heads/main":
+                    raise RuntimeError("Cannot read main")
+                commit = head[0]
+                if commit != version[0]:
+                    git("fetch", "-q", "--depth=1", "--no-tags", "origin", "refs/heads/main")
+                    commit = git("rev-parse", "--verify", "FETCH_HEAD^{commit}")
+                    print(f"[UPDATE] Found main @ {commit[:8]}. Waiting for an idle lab.", flush=True)
+                version[:] = [commit, ""]
             except (RuntimeError, sp.SubprocessError, OSError):
                 version[1] = "GitHub unreachable · retrying"
-            delay = max(1, POLL - (time.monotonic() - t0))
+            elapsed = time.monotonic() - t0
+            delay = POLL - elapsed if elapsed < POLL else POLL
 
     threading.Thread(target=watch, daemon=True).start()
     local = requests.Session()
     local.trust_env = False
     installed = previous = failed = None
-    next_status_print = 0.0
-    next_dataset_poll = 0.0
+    next_status_print = started_at + STATUS_PRINT_SECONDS
+    next_checkpoint_report = started_at + 600
     last_status: dict = {}
     last_datasets: list[dict] = []
     state: dict = {}
@@ -414,6 +495,8 @@ def launch_lab() -> None:
             process = None
             state = {}
             live = False
+            last_datasets = []
+            next_dataset_poll = 0.0
             try:
                 show("Installing dependencies…", done=0, total=0)
                 requirements = (folder / "requirements.txt").read_bytes()
@@ -429,8 +512,10 @@ def launch_lab() -> None:
                     installed = requirements
 
                 cfg_file, port = build_runtime_config(folder)
-                if not (folder / "src/control/secret_reader.py").is_file():
-                    print("[SECRETS] This checkout has the old reader. Update the project's main branch to enable notebook lookups.", flush=True)
+                scanner = folder / "src/control/secrets_scanner.py"
+                if not scanner.is_file() or "LAB_SECRET_SNAPSHOT" not in scanner.read_text(encoding="utf-8"):
+                    print("[SECRETS] Older backend detected. Credentials are supplied from the startup cache. "
+                          "Update main for the cached-only dashboard.", flush=True)
                 base = f"http://127.0.0.1:{port}/api/"
                 show("Starting backend on CPU 0 (zero Cloudflare)…", done=0, total=0)
 
@@ -439,15 +524,9 @@ def launch_lab() -> None:
                     serve_cmd.append("--tunnel")
                 serve_cmd.extend(["--config", str(cfg_file), *flags])
 
-                notebook, backend = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
-                with backend:
-                    fd = backend.fileno()
-                    process = sp.Popen(
-                        serve_cmd, cwd=folder, env=dict(env, LAB_NOTEBOOK_SECRET_FD=str(fd),
-                                                       LAB_NOTEBOOK_SECRET_PROTOCOL="2"),
-                        pass_fds=(fd,), stdout=sp.PIPE, stderr=sp.STDOUT, start_new_session=True,
-                    )
-                threading.Thread(target=_notebook_secret_reader, args=(notebook, process), daemon=True).start()
+                process = sp.Popen(
+                    serve_cmd, cwd=folder, env=lab_env, stdout=sp.PIPE, stderr=sp.STDOUT, start_new_session=True,
+                )
                 reader_t = threading.Thread(target=read_server, args=(process.stdout, state), daemon=True)
                 reader_t.start()
 
@@ -467,7 +546,7 @@ def launch_lab() -> None:
                         if found_tok:
                             token = state["token"] = found_tok
                             url = state["url"] = "bridge://kaggle-jupyter"
-                    if not url:
+                    if not url or not token:
                         if now > deadline:
                             tail = "\n".join(state.get("tail", []))
                             raise RuntimeError(f"Timed out waiting for backend startup. Last output:\n{tail}")
@@ -479,7 +558,6 @@ def launch_lab() -> None:
 
                     if not announced:
                         announced = True
-                        next_status_print = 0.0
                         if not USE_TUNNEL:
                             print("=" * 72, flush=True)
                             print(f"[READY] Backend live on 127.0.0.1:{port} inside Kaggle (ZERO Cloudflare!)", flush=True)
@@ -501,18 +579,27 @@ def launch_lab() -> None:
                         new_v, _warn_v = version
                         pending_upd = new_v not in (current, failed)
                         was_scanning = any(item.get("state") == "scanning" for item in last_datasets)
+                        fresh_datasets = False
                         # Keep the notebook's progress current during a scan and stay idle otherwise.
-                        if (not last_datasets) or pending_upd or (was_scanning and now >= next_dataset_poll) or now >= next_status_print:
+                        if (pending_upd and not status.get("busy")) or not live or now >= next_status_print or (
+                            (not last_datasets or was_scanning) and now >= next_dataset_poll
+                        ):
                             try:
-                                last_datasets = api("datasets", timeout_s=15.0)
+                                rows = api("datasets", timeout_s=15.0)
+                                if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                                    raise ValueError("Invalid dataset status")
+                                last_datasets = rows
+                                fresh_datasets = True
                             except (requests.RequestException, ValueError):
                                 pass
-                            next_dataset_poll = now + 3.0
+                            next_dataset_poll = now + 10.0
                         datasets = last_datasets
                         cursor = status.get("cursor", 0)
                         seen = status.get("seen", "")
                         last_status = status
                     except (requests.RequestException, ValueError) as exc:
+                        if not live and time.monotonic() > deadline:
+                            raise RuntimeError("Backend started but did not return a valid status.") from exc
                         ping_state = "down"
                         try:
                             if api("ping", timeout_s=5.0).get("ok"):
@@ -527,27 +614,43 @@ def launch_lab() -> None:
                         )
                         if now >= next_status_print:
                             print(f"[STATUS {time.strftime('%H:%M:%S')}] API unreachable ({ping_state}): {_scrub(exc, token)}", flush=True)
-                            next_status_print = now + STATUS_PRINT_SECONDS
+                            next_status_print = started_at + (int((now - started_at) // STATUS_PRINT_SECONDS) + 1) * STATUS_PRINT_SECONDS
                         time.sleep(3)
                         continue
 
+                    first_status = not live
                     live = True
+                    now = time.monotonic()
                     new, warning = version
                     update = new not in (current, failed)
                     scanning = any(item.get("state") == "scanning" for item in datasets)
-                    active_stage = status.get("stage") in ("listing", "processing", "verifying", "training")
-                    if update and not (status.get("job") or status.get("busy") or active_stage or scanning):
+                    if update and new == new_v and fresh_datasets and _idle_for_update(status, datasets):
+                        # A job may have started while the dataset request was in flight.
+                        try:
+                            latest = api("status", timeout_s=5.0)
+                        except (requests.RequestException, ValueError):
+                            time.sleep(3)
+                            continue
+                        if not _idle_for_update(latest, datasets) or new != version[0]:
+                            time.sleep(3)
+                            continue
                         show("Applying GitHub update…", url if USE_TUNNEL else "", done=0, total=0)
                         print("[UPDATE] Idle detected; applying GitHub update…", flush=True)
                         break
 
-                    if now >= next_status_print:
+                    if now >= next_status_print or first_status:
                         print_full_status(
                             status, datasets,
-                            url if USE_TUNNEL else endpoint_label,
+                            "private tunnel" if USE_TUNNEL else endpoint_label,
                             current, started_at, warning,
                         )
-                        next_status_print = now + STATUS_PRINT_SECONDS
+                        next_status_print = started_at + (int((now - started_at) // STATUS_PRINT_SECONDS) + 1) * STATUS_PRINT_SECONDS
+                    if now >= next_checkpoint_report:
+                        mega = status.get("mega") or {}
+                        print(f"[10 MIN] Checkpoint {status.get('checkpoint') or 'pending'} · "
+                              f"Latest MEGA version {mega.get('latest_version') or 'none'} · "
+                              f"Step {status.get('step', 0):,}", flush=True)
+                        next_checkpoint_report = started_at + (int((now - started_at) // 600) + 1) * 600
 
                     chosen = [item for item in datasets if not paths or item.get("id") in paths]
                     image_count = sum(int(item.get("images", 0)) for item in chosen)
@@ -563,6 +666,8 @@ def launch_lab() -> None:
                         label = f"Training · loss={status.get('loss') if status.get('loss') is not None else '–'}"
                     elif status.get("job"):
                         label, done, total = "Generating image", 1, 1
+                    elif not paths and not datasets:
+                        label, done, total = "Ready · add a dataset in the UI", 1, 1
                     elif len(chosen) < len(paths) or any(item.get("state") == "failed" for item in chosen):
                         label, done, total = "Dataset unavailable · check Datasets tab", 0, 1
                     elif scanning:
@@ -623,13 +728,17 @@ def launch_lab() -> None:
                                 process.wait(timeout=10)
                             except (OSError, sp.TimeoutExpired):
                                 pass
+            if process and process.poll() is None:
+                raise RuntimeError("Backend is still active. Repository files were left untouched.")
             git("checkout", "-q", "--detach", new)
             previous, current = (None if failed == current else current), new
     finally:
-        if last_status:
-            print_full_status(last_status, last_datasets, state.get("url", "") if USE_TUNNEL else "local-bridge", current, started_at, "exiting")
         stop.set()
         local.close()
+        if old_handler is not None:
+            signal.signal(signal.SIGTERM, old_handler)
+        if last_status:
+            print_full_status(last_status, last_datasets, "tunnel" if USE_TUNNEL else "local-bridge", current, started_at, "exiting")
 
 
 try:

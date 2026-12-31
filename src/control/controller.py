@@ -429,8 +429,8 @@ class Controller:
     def _network_bootstrap_worker(self) -> None:
         if self._closing or self.c.get("offline_benchmark"):
             return
-        if self._kaggle:
-            from src.control.secrets_scanner import refresh_live_secrets
+        from src.control.secrets_scanner import STARTUP_ONLY, refresh_live_secrets
+        if self._kaggle and not STARTUP_ONLY:
             try:
                 refresh_live_secrets(stop=self._watchdog_stop)
             except Exception:
@@ -2827,6 +2827,7 @@ class Controller:
             for version in proj_versions:
                 version["available"] = local.get(version.get("filename"), -1) == version.get("size_bytes")
         mega_pub = self.mega.public_status()
+        mega_pub["sync_busy"] = self._mega_sync_lock.locked() or mega_pub.get("pending_uploads", 0) > 0
         mega_pub["version_count"] = len(proj_versions)
         mega_pub["latest_version"] = proj_versions[0]["label"] if proj_versions else None
         mega_pub["latest_step"] = proj_versions[0]["step"] if proj_versions else 0
@@ -2846,6 +2847,7 @@ class Controller:
             "job": active_kind or ("generate" if self._generating else None),
             "input_check": self._inventory_status,
             "busy": self.is_busy(),
+            "startup_busy": bool(self._bootstrap_thread and self._bootstrap_thread.is_alive()),
             "resuming": False,
             "stage": st.get("stage", "not_started"),
             "training_phase": train_progress.get("phase","starting" if active_kind=="train" else None),

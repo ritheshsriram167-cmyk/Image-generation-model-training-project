@@ -25,9 +25,8 @@ MEGA_EMAIL_NAMES = (
     "MEGA_USERNAME",
 )
 MEGA_PASSWORD_NAMES = (
-    # The notebook's attached label starts with one ASCII space. Pass it verbatim.
-    " MEGA_PASSWORD",
     "MEGA_PASSWORD",
+    " MEGA_PASSWORD",
     "MEGA_PASS",
     "Mega_Password",
     "Mega_password",
@@ -105,9 +104,36 @@ _scanning = False
 _client_error = ""
 _relay = False
 
+# The notebook launcher already checked these labels. Keep the same results through
+# server updates. The marker contains status only, never the credential values.
+STARTUP_ONLY = "LAB_SECRET_SNAPSHOT" in os.environ
+if STARTUP_ONLY:
+    try:
+        _startup = json.loads(os.environ["LAB_SECRET_SNAPSHOT"])
+        _checked = float(_startup["checked"])
+        for _key in CORE:
+            _state = _startup["labels"].get(_key, "unavailable")
+            if _state not in ("found", "env", "missing", "invalid", "denied", "rate_limited", "timeout", "unavailable"):
+                _state = "unavailable"
+            if _state == "found":
+                _value = clean(_key, os.getenv(_key))
+                if _key == "KAGGLE_KEY" and not _value:
+                    _value = clean(_key, os.getenv("KAGGLE_API_TOKEN"))
+                if _value:
+                    _live[_key] = (_value, "notebook", _key)
+                    _relay = True
+                else:
+                    _state = "unavailable"
+            _results[_key] = _state
+    except (ValueError, TypeError, KeyError, AttributeError):
+        _results.update(dict.fromkeys(CORE, "unavailable"))
+    _value = None
+
 
 def _get_kaggle_client():
     global _KAGGLE_CLIENT_CACHE, _client_error
+    if STARTUP_ONLY:
+        return None
     with _STATE:
         if _KAGGLE_CLIENT_CACHE is not None:
             return _KAGGLE_CLIENT_CACHE
@@ -158,6 +184,8 @@ def _export(key, value):
 
 def reset_secret_cache():
     global _KAGGLE_CLIENT_CACHE, _checked, _completed, _client_error, _relay, _retry_after
+    if STARTUP_ONLY:
+        return
     with _SCAN, _STATE:
         for key in tuple(_exported):
             _export(key, "")
@@ -225,6 +253,8 @@ def _sdk_credentials(rows):
 def refresh_live_secrets(*, full=False, force=True, stop=None):
     """Publish one consistent snapshot. Status readers never wait for network I/O."""
     global _KAGGLE_CLIENT_CACHE, _checked, _completed, _scanning, _relay, _retry_after
+    if STARTUP_ONLY:
+        return set()
     requested = time.monotonic()
     with _SCAN:
         with _STATE:
@@ -284,7 +314,11 @@ def secret_diagnostics():
         failed = [k for k in CORE if states.get(k) in TEMPORARY | {"denied", "invalid"}]
         kinds = {states[k] for k in failed}
         client_error = _client_error if not _relay else ""
-        if "rate_limited" in kinds:
+        if STARTUP_ONLY and "rate_limited" in kinds:
+            hint = "Kaggle rate limit reached. Wait for it to clear before rerunning the launcher."
+        elif STARTUP_ONLY and kinds:
+            hint = "Check notebook access and rerun the launcher when ready. Automatic secret checks are off."
+        elif "rate_limited" in kinds:
             hint = "Kaggle is limiting requests. The lab will retry automatically."
         elif "denied" in kinds:
             hint = "Kaggle denied access. Check that the labels are attached to this notebook session."
@@ -301,6 +335,7 @@ def secret_diagnostics():
             "has_secrets_token_env": bool(os.getenv("KAGGLE_USER_SECRETS_TOKEN")),
             "client_ready": _KAGGLE_CLIENT_CACHE is not None or _relay,
             "last_poll": _checked,
+            "startup_only": STARTUP_ONLY,
             "retry_in": max(0, int(_retry_after - time.monotonic() + 0.999)),
             "scanning": _scanning,
             "notebook_reader": _relay,

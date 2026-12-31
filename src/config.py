@@ -98,6 +98,11 @@ def pin_worker_thread() -> bool:
 def worker_env(base_env: dict[str, str] | None = None, *, world: int = 1) -> dict[str, str]:
     """Build subprocess environment declaring the core split and clamping BLAS/OMP threads."""
     env = dict(os.environ if base_env is None else base_env)
+    if "LAB_SECRET_SNAPSHOT" in env:
+        # Account access belongs to the controller. GPU workers only need model access.
+        for key in ("MEGA_EMAIL", " MEGA_PASSWORD", "MEGA_PASSWORD", "MEGA", "MEGA_CREDENTIALS",
+                    "KAGGLE_API_TOKEN", "KAGGLE_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY"):
+            env.pop(key, None)
     plan = core_plan()
     n_workers = worker_cpu_count()
     threads = str(max(1, n_workers // max(1, int(world))))
