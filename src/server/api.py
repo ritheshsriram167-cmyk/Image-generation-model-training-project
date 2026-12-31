@@ -85,10 +85,15 @@ class EvalRunBody(BaseModel):
     kid_images: int | None = Field(default=None, ge=0, le=500)
 
 
+class EndFidelityStageBody(BaseModel):
+    run_id: str = Field(min_length=1, max_length=64)
+    stage_id: str = Field(min_length=1, max_length=32)
+
+
 class DiagnosticsStartBody(BaseModel):
     preset: Literal["all", "gpu_pipeline", "research", "generation", "quick", "prototypes", "fidelity"] = "all"
     fidelity_minutes: Literal[0, 5, 10, 20, 60] = 60
-    fidelity_every: Literal[1, 10, 25, 50, 100] = 25
+    fidelity_every: Literal[1, 10, 20, 25, 50, 100, 200] = 100
     fidelity_160: bool = True
     fidelity_continue: bool = True
     trial_source: str | None = Field(default=None, max_length=1024)
@@ -208,7 +213,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     async def guard_recovery(request: Request, call_next):
         exempt_paths = (
             "/api/prepare/stop", "/api/train/stop",
-            "/api/diagnostics/stop",
+            "/api/diagnostics/stop", "/api/diagnostics/end-stage",
             "/api/mega/manual-connect", "/api/mega/manual-clear",
             "/api/secrets/manual", "/api/secrets/manual/delete", "/api/secrets/manual/clear",
         )
@@ -777,6 +782,13 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     @app.post("/api/diagnostics/stop")
     async def diagnostics_stop():
         return await asyncio.to_thread(ctrl.stop_diagnostics)
+
+    @app.post("/api/diagnostics/end-stage")
+    async def diagnostics_end_stage(body: EndFidelityStageBody):
+        try:
+            return await asyncio.to_thread(ctrl.end_fidelity_stage, body.run_id, body.stage_id)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, scrub(str(exc))) from exc
 
     @app.post("/api/diagnostics/resume")
     async def diagnostics_resume():

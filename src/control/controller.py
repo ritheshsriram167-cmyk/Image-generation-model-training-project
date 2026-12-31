@@ -2476,6 +2476,7 @@ class Controller:
                 "total": int(ds.get("total") or 0),
                 "current_check": ds.get("current_check"),
                 "run_id": ds.get("run_id"),
+                "preset": ds.get("preset"),
                 "started_at": ds.get("started_at"),
                 "finished_at": ds.get("finished_at"),
                 "paused_job": copy.deepcopy(ds.get("paused_job")),
@@ -2565,7 +2566,8 @@ class Controller:
             }
         with self._lock:
             ds = copy.deepcopy(self._diag_state)
-        from src.train.system_test import PRESETS
+        from src.train.system_test import FIDELITY_PROTOCOL, PRESETS
+        ds["fidelity_protocol"] = FIDELITY_PROTOCOL
         rid = ds.get("run_id")
         if rid and not ds.get("running"):
             target = (self._diag_dir / rid)
@@ -2728,6 +2730,23 @@ class Controller:
             )
             self._diag_thread.start()
             return {"ok": True, "status": self._diag_state["phase"], "run_id": run_id, "paused_job": paused_job}
+
+    def end_fidelity_stage(self, run_id: str, stage_id: str) -> dict[str, Any]:
+        """A delayed or duplicate request cannot end the next stage or another run."""
+        with self._lock:
+            ds = self._diag_state
+            fidelity = (ds.get("telemetry") or {}).get("fidelity") or {}
+            live = fidelity.get("live") or {}
+            if (not ds.get("running") or self._diag_stop.is_set() or ds.get("run_id") != run_id
+                    or ds.get("preset") != "fidelity" or live.get("id") != stage_id
+                    or live.get("stop") or not live.get("best")
+                    or any(row["id"] == stage_id for row in fidelity.get("rows", []))):
+                raise RuntimeError("That stage is no longer training. Check the current stage before trying again.")
+            for runner in list(self._diag_runner_ref):
+                if runner.run_id == run_id and runner.options.preset == "fidelity":
+                    runner.fidelity_advance = stage_id
+                    return {"ok": True, "run_id": run_id, "stage_id": stage_id}
+        raise RuntimeError("The fidelity worker has already finished.")
 
     def stop_diagnostics(self) -> dict[str, Any]:
         self._diag_stop.set()

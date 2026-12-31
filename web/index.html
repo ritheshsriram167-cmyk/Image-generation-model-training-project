@@ -111,6 +111,12 @@ input,textarea,select{width:100%;background:var(--field);color:var(--text);borde
 #fidelityOptions .controls{align-items:end}
 #fidelityOptions select,#fidelityOptions input[type=number]{width:100%}
 #fidelityStatus{margin:10px 0;font-weight:600}
+#fidelityPlan{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;padding:0;list-style:none}
+#fidelityPlan li{border:1px solid var(--line);background:#f7fbff;border-radius:10px;padding:10px;font-size:13px}
+#fidelityPlan li[aria-current=step]{border-color:var(--blue);background:#e4f2ff}
+#fidelityPlan small{display:block;margin-top:4px}
+#fidelityHistory{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+#fidelityHistory span{background:#edf5ff;padding:6px 9px;border-radius:6px;font-size:12px;font-variant-numeric:tabular-nums}
 #fidelityDecisions{padding-left:20px}
 .diagOpts label.checkRow{margin:0;font-weight:600;color:var(--text);font-size:13px}
 .diagBar{height:8px;background:#cfe4f9;border-radius:99px;overflow:hidden;margin:10px 0 6px}
@@ -715,6 +721,7 @@ tr:last-child td{border-bottom:none}
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button class="btn" id="diagStartBtn" type="button">Run Full Test</button>
+      <button class="btn ghost" id="fidelityEndStage" type="button" disabled hidden>End stage &amp; continue</button>
       <button class="btn danger" id="diagStopBtn" type="button" disabled>Stop Test</button>
       <a class="btn ghost sm" id="diagDlZip" hidden download>Download Full Bundle (.zip)</a>
       <a class="btn ghost sm" id="diagDlTxt" hidden download>Summary (.txt)</a>
@@ -774,7 +781,7 @@ tr:last-child td{border-bottom:none}
       <div class="controls">
         <label style="flex:2;min-width:180px">Scanned dataset<select id="fidelitySource"></select></label>
         <label>Seed<input id="fidelitySeed" type="number" value="42" min="0" max="2147483647" step="1" required></label>
-        <label>Check every<select id="fidelityEvery"><option value="1">Cycle (slow)</option><option value="10">10 cycles</option><option value="25" selected>25 cycles</option><option value="50">50 cycles</option><option value="100">100 cycles</option></select></label>
+        <label>Check every<select id="fidelityEvery"><option value="1">Cycle (slow)</option><option value="10">10 cycles</option><option value="20">20 cycles</option><option value="25">25 cycles</option><option value="50">50 cycles</option><option value="100" selected>100 cycles</option><option value="200">200 cycles</option></select></label>
         <label>Time limit per stage<select id="fidelityMinutes"><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="20">20 minutes</option><option value="60" selected>1 hour</option><option value="0">No time limit</option></select></label>
       </div>
       <label class="checkRow"><input id="fidelityContinue" type="checkbox" checked> Start two-image training from the best one-image weights at the same resolution</label>
@@ -815,6 +822,9 @@ tr:last-child td{border-bottom:none}
   <div class="card compact" id="fidelityResult" hidden>
     <div class="sectionTitle"><h3>Time to 90% pixel CQI</h3><small id="fidelityMeta"></small></div>
     <p id="fidelityStatus" role="status"></p>
+    <div id="fidelityHistory" aria-label="Recent scores by cycle"></div>
+    <h4>Stage plan</h4>
+    <ol id="fidelityPlan"></ol>
     <small id="fidelityVae"></small>
     <div class="tableWrap">
       <table><thead><tr><th>Test</th><th>Size</th><th>Photos</th><th>Start</th><th>Stop reason</th><th>43% cycle / s</th><th>90% cycle / s</th><th>Cycles run</th><th>Train s</th><th>Wall s</th><th>ms/cycle</th><th>Total cycles / s</th><th>Best per photo</th><th>New seed min CQI</th><th>Min steps ≥90%</th><th>GPU use</th></tr></thead>
@@ -1970,7 +1980,8 @@ async function refreshDiagnostics(runId=""){
     if($("sysTest").classList.contains("on"))$("diagMsg").textContent=e.message;
   }finally{diagBusy=false}
 }
-let fidelityCatalogKey=null,fidelityResultsKey=null;
+let fidelityCatalogKey=null,fidelityResultsKey=null,endingStage="";
+const fidelityProtocol=2;
 function renderFidelity(view,activeRun){
   if(diagPreset==="fidelity"){
     const src=$("fidelitySource"),eligible=datasets.filter(d=>d.state==="ready"&&d.images>=2);
@@ -1994,13 +2005,47 @@ function renderFidelity(view,activeRun){
     $("fidelityRun").textContent=$("diagStartBtn").textContent;
   }
   const f=view.telemetry?.fidelity;
+  const end=$("fidelityEndStage");
+  end.hidden=!(f&&activeRun&&view.running&&view.run_id===s.diagnostics?.run_id&&f.protocol===fidelityProtocol);
+  $("diagStopBtn").textContent=activeRun&&s.diagnostics?.preset==="fidelity"?"Stop entire test":"Stop Test";
   $("fidelityResult").hidden=!f;
   if(!f)return;
   const live=f.live||f.partial;
-  $("fidelityMeta").textContent=f.gpu+" · seed "+f.seed+" · "+f.rows.length+" / "+f.cases.length+" stages";
+  const stopLabel={target:"90% reached",plateau:"5 checks without improvement",limit:"Time limit",manual:"Ended manually"};
+  const current=f.cases.findIndex(spec=>spec.id===live?.id);
+  const activeKey=view.run_id+"/"+live?.id;
+  if(endingStage&&f.rows.some(row=>view.run_id+"/"+row.id===endingStage)){
+    endingStage="";
+    $("diagMsg").textContent="Stage complete. Its best measured score is in the results below.";
+  }
+  end.disabled=end.hidden||!connected||current<0||!live?.best||!!live.stop||endingStage===activeKey||
+    view.phase==="cancelling"||f.rows.some(r=>r.id===live.id);
+  end.dataset.runId=view.run_id;
+  end.dataset.stageId=live?.id||"";
+  end.textContent=endingStage===activeKey?"Ending stage…":current===f.cases.length-1?"End final stage":"End stage & continue";
+  $("fidelityMeta").textContent=(f.protocol?"Fidelity v"+f.protocol+" · ":"")+f.gpu+" · seed "+f.seed+" · "+
+    f.rows.length+" / "+f.cases.length+" stages · check every "+f.every+" cycles";
   const latest=live?.last?" · last scores "+live.last.cqi.map(n=>format(n,2)+"%").join(" / "):"";
   $("fidelityStatus").textContent=(view.running?view.current_check||"Starting…":
     f.interrupted||(f.rows.length===f.cases.length?"Completed all stages.":"Partial report. See the checks and log."))+latest;
+  if(view.running&&f.protocol!==fidelityProtocol){
+    $("fidelityStatus").textContent+=" · Older Kaggle worker. Save a partial report and restart the updated lab for the five-check rule.";
+  }
+  $("fidelityHistory").replaceChildren(...(f.recent_checks||[]).filter(c=>!view.running||c.id===live?.id).map(c=>
+    node("span","Cycle "+fmt(c.cycles)+" · "+format(c.score,2)+"% · "+c.stale+"/"+f.patience)));
+  $("fidelityPlan").replaceChildren(...f.cases.map((spec,index)=>{
+    const li=node("li"),row=f.rows.find(r=>r.id===spec.id);
+    const title=(index+1)+". Test "+spec.arm+" · "+spec.count+(spec.count===1?" photo":" photos")+" · "+spec.height+"p";
+    let status=view.running?"Queued":"Not run";
+    if(row)status=stopLabel[row.stop]+" · best "+format(row.best.minimum,2)+"%";
+    else if(index===current){
+      li.setAttribute("aria-current","step");
+      status=!view.running?"Interrupted":live.stop?stopLabel[live.stop]+" · saving":live.best?
+        "Best "+format(live.best.minimum,2)+"% · "+(live.stale_checks??0)+"/"+(f.patience||5)+" without improvement":live.phase;
+    }else if(view.running&&index===current+1)status="Next";
+    li.append(node("strong",title),node("small",status));
+    return li;
+  }));
   const cacheKey=JSON.stringify([view.run_id,f.rows.length,!!f.inputs]);
   if(cacheKey===fidelityResultsKey)return;
   fidelityResultsKey=cacheKey;
@@ -2008,12 +2053,11 @@ function renderFidelity(view,activeRun){
     h+"p VAE round trip "+m.vae_cqi.join("% / ")+"% · "+m.upscaled.filter(Boolean).length+"/2 upscaled").join("   |   ");
   const makeRow=values=>{const tr=node("tr");for(const v of values)tr.append(node("td",String(v)));return tr};
   const point=x=>x?fmt(x.cycles)+" / "+format(x.train_s,2):"Unreached";
-  const stopLabel={target:"90% reached",plateau:"5 checks without improvement",limit:"Time limit"};
   $("fidelityRows").replaceChildren(...f.rows.map(r=>makeRow([r.arm,r.height+"p",r.count,r.parent_best?"Continued":"Fresh",
     stopLabel[r.stop]||"–",
     point(r.milestones["43"]),point(r.milestones["90"]),fmt(r.cycles),format(r.train_s,2),format(r.wall_s,2),
     format(r.mean_cycle_ms,2),fmt(r.total_cycles)+" / "+format(r.total_train_s,2),
-    r.best.cqi.map(n=>format(n,2)+"%").join(" / "),format(r.alternate_seed.minimum,2)+"%",r.min_steps??"–",r.gpu_pct==null?"–":r.gpu_pct+"%"])));
+    r.best.cqi.map(n=>format(n,2)+"%").join(" / "),r.alternate_seed?format(r.alternate_seed.minimum,2)+"%":"Skipped",r.min_steps??"–",r.gpu_pct==null?"–":r.gpu_pct+"%"])));
   const who=n=>n?"Test "+n:"tie or unavailable";
   $("fidelityDecisions").replaceChildren(...f.comparisons.map(p=>node("li",p.count+" photo(s) · "+p.height+
     "p · highest minimum score "+who(p.top_cqi)+" · "+(p.reached.length?
@@ -2331,6 +2375,12 @@ $("diagStartBtn").onclick=async()=>{
       fidelity_160:$("fidelity160").checked,fidelity_continue:$("fidelityContinue").checked});
   }
   try{
+    if(body.preset==="fidelity"){
+      const server=await api("/api/diagnostics");
+      if(server.fidelity_protocol!==fidelityProtocol){
+        throw new Error("Version mismatch. Update the project on Kaggle and the local dashboard, restart the lab and reload the page before running the fidelity test.");
+      }
+    }
     const res=await api("/api/diagnostics/start",body);
     $("diagMsg").textContent=res.paused_job
       ?"Pausing active '"+res.paused_job.kind+"' task safely, then running '"+diagPreset+"' ("+res.run_id+")…"
@@ -2339,6 +2389,19 @@ $("diagStartBtn").onclick=async()=>{
     await poll();
     await refreshDiagnostics("");
   }catch(e){$("diagMsg").textContent=e.message}
+};
+$("fidelityEndStage").onclick=async()=>{
+  const btn=$("fidelityEndStage");
+  if(btn.disabled||btn.hidden)return;
+  const {runId,stageId}=btn.dataset;
+  endingStage=runId+"/"+stageId;
+  btn.disabled=true;
+  $("diagMsg").textContent="Ending this stage and keeping its best measured result…";
+  try{
+    await api("/api/diagnostics/end-stage",{run_id:runId,stage_id:stageId});
+    if(endingStage===runId+"/"+stageId)$("diagMsg").textContent="Stage end requested. The remaining stages will continue automatically.";
+    await refreshDiagnostics("");
+  }catch(e){endingStage="";$("diagMsg").textContent=e.message;renderDiagnostics()}
 };
 $("diagStopBtn").onclick=async()=>{
   $("diagMsg").textContent="Stopping test…";

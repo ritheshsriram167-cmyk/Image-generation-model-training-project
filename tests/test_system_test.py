@@ -200,6 +200,38 @@ def test_fidelity_advances_after_five_stalled_checks():
     assert check_progress(89.5, 89.0, 2, timed_out=True) == (0, "limit")
 
 
+def test_fidelity_supervisor_counts_each_completed_check_once(tmp_path):
+    from types import SimpleNamespace
+    from src.train.fidelity_trial import _CheckpointLog, _cases
+
+    cases = _cases(False)
+    logger = _CheckpointLog(cases)
+    events = []
+    runner = SimpleNamespace(log=events.append)
+    report = {}
+    trace = tmp_path / "fidelity_trace.jsonl"
+    marker = tmp_path / f"advance_{cases[0]['id']}.json"
+
+    def record(i, cycle, score):
+        return json.dumps(dict(**cases[i], cycles=cycle, minimum=score))
+
+    # A stale worker has emitted scores but has not requested a stage change.
+    with trace.open("w", encoding="utf8") as stream:
+        for cycle in range(3500,4000,100):
+            stream.write(record(0, cycle, 89.41)+"\n")
+        stream.write(record(0,4000,89.411))
+    logger.collect(runner,tmp_path,report)
+    logger.collect(runner,tmp_path,report)
+    assert not marker.exists() and len(events)==5
+    assert report["recent_checks"][-1]["stale"]==4
+    with trace.open("a", encoding="utf8") as stream:
+        stream.write("\n"+record(1,0,0.1)+"\n")
+    logger.collect(runner,tmp_path,report)
+    assert json.loads(marker.read_text())=={"reason":"plateau","stale_checks":5}
+    assert len(report["recent_checks"])==1 and report["recent_checks"][0]["stale"]==0
+    assert not (tmp_path / f"advance_{cases[1]['id']}.json").exists()
+
+
 def test_fidelity_comparison_requires_a_joint_hit_and_counts_prior_work():
     from src.train.fidelity_trial import _cases, _compare
 
@@ -223,6 +255,8 @@ def test_all_presets_research_generation_showdowns_and_charts(tmp_path: Path):
 
     assert set(PRESETS) == {"all", "gpu_pipeline", "research", "generation", "quick", "prototypes", "fidelity"}
     assert options_from_preset("fidelity").fidelity_minutes == 60
+    assert options_from_preset("fidelity").fidelity_every == 100
+    assert options_from_preset("fidelity", {"fidelity_every": 200}).fidelity_every == 200
     single = options_from_preset("fidelity", {"fidelity_minutes": 0, "fidelity_every": 1, "include_ddp": True})
     assert single.fidelity_minutes == 0 and single.fidelity_every == 1
     assert single.fidelity_continue and not single.include_ddp and not single.include_compile
@@ -272,6 +306,11 @@ def test_diagnostics_chart_endpoint_and_presets_in_api(tmp_path: Path):
         assert home.status_code == 200
         for p in ("all", "gpu_pipeline", "research", "generation", "quick", "prototypes", "fidelity"):
             assert f'data-preset="{p}"' in home.text
+        assert 'id="fidelityEndStage"' in home.text
+        assert client.get("/api/diagnostics").json()["fidelity_protocol"] == 2
+        stale_request = {"run_id":"old","stage_id":"m1_1x360"}
+        assert client.post("/api/diagnostics/end-stage", json=stale_request).status_code == 409
+        assert client.post("/api/diagnostics/start", json={"preset":"fidelity","fidelity_every":200}).status_code == 409
         assert client.post("/api/diagnostics/start", json={"preset": "fidelity"}).status_code == 409
         assert client.post("/api/diagnostics/start", json={"preset": "fidelity", "fidelity_minutes": 60}).status_code == 409
         assert client.post("/api/diagnostics/start", json={"preset": "fidelity", "fidelity_minutes": 61}).status_code == 422

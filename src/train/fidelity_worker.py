@@ -18,6 +18,7 @@ from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, build_capti
 from src.metrics import compute_cqi
 from src.train.fidelity_trial import check_progress
 from src.train.prototype_worker import DEVICE, Trial, _read_image
+from src.train.system_test import FIDELITY_PROTOCOL
 
 
 def _prepare(cfg, work, status):
@@ -169,6 +170,7 @@ def _hash_weights(net):
 def _train(stage, spec, work, status, parent_best):
     cfg = stage.cfg
     interval, cap = cfg["every"], cfg["limit_s"]
+    advance = work / f"advance_{spec['id']}.json"
     start = time.monotonic()
     next_ping = start
     prev_step = None
@@ -195,6 +197,10 @@ def _train(stage, spec, work, status, parent_best):
                 sample["minimum"], best["minimum"] if best is not None else None, stale_checks,
                 timed_out=bool(cap and time.monotonic()-start >= cap),
             )
+            command = read_json(advance)
+            if command and stop is None:
+                stop = command["reason"]
+                stale_checks = command.get("stale_checks", stale_checks)
             entry = dict(**timepoint, **sample, coarse_cycles=stage.coarse_steps,
                          stale_checks=stale_checks, stop=stop)
             trace.write(json.dumps(dict(**spec, **entry), allow_nan=False)+"\n")
@@ -223,6 +229,8 @@ def _train(stage, spec, work, status, parent_best):
             torch.cuda.synchronize()
             t0, elapsed0 = time.monotonic(), stage.elapsed
             while stage.step < until:
+                if advance.is_file():
+                    break
                 stage._update(stage.elapsed)
                 torch.cuda.synchronize()
                 now = time.monotonic()
@@ -236,6 +244,15 @@ def _train(stage, spec, work, status, parent_best):
                     break
             if stage.last_loss is not None and not math.isfinite(float(stage.last_loss)):
                 raise FloatingPointError("The training loss is not finite")
+            command = read_json(advance)
+            if command:
+                # Preserve the last measured score at its real cycle, even mid-interval.
+                stop = command["reason"]
+                stale_checks = command.get("stale_checks", stale_checks)
+                timepoint = dict(cycles=stage.step, train_s=round(stage.elapsed,4),
+                                 wall_s=round(time.monotonic()-start,4), scoring_s=round(scoring_s,4),
+                                 previous_check=prev_step)
+                break
     row = dict(**spec, **timepoint, initial_hash=stage.initial_hash, milestones=milestones,
                first_per_image=first_per_image, best=best, skipped=stage.skipped,
                coarse_cycles=stage.coarse_steps, last=entry, parent_best=parent_best,
@@ -246,7 +263,7 @@ def _train(stage, spec, work, status, parent_best):
     # at a different sampling cost to an earlier four-step checkpoint.
     stage.ema.load_state_dict(best_state)
     row["sweep"] = []
-    for steps in (1,2,4,8,16):
+    for steps in ((4,) if stop == "manual" else (1,2,4,8,16)):
         status(f"Checking best weights at {steps} sampling steps", **spec, cycles=stage.step,
                train_s=stage.elapsed, best=best, milestones=milestones, stop=stop, stale_checks=stale_checks)
         if steps == 4:
@@ -256,11 +273,13 @@ def _train(stage, spec, work, status, parent_best):
         row["sweep"].append(rec)
     row["min_steps"] = min((r["steps"] for r in row["sweep"] if r["minimum"] >= 90), default=None)
     # A held-back draw is never used to choose weights, milestones or generation cost.
-    other = torch.Generator(device=DEVICE).manual_seed(stage.seed+1702)
-    noise = torch.randn(stage.fixed_noise[:1].shape, device=DEVICE, generator=other)
-    stage.fixed_noise = noise.expand_as(stage.fixed_noise).contiguous()
-    row["alternate_seed"], _ = stage.score()
-    row["alternate_seed"]["seed"] = stage.seed+1702
+    row["alternate_seed"] = None
+    if stop != "manual":
+        other = torch.Generator(device=DEVICE).manual_seed(stage.seed+1702)
+        noise = torch.randn(stage.fixed_noise[:1].shape, device=DEVICE, generator=other)
+        stage.fixed_noise = noise.expand_as(stage.fixed_noise).contiguous()
+        row["alternate_seed"], _ = stage.score()
+        row["alternate_seed"]["seed"] = stage.seed+1702
     for i, image in enumerate(best_images, 1):
         image.save(work / f"fidelity_{spec['id']}_{i}.png")
     row["stage_s"] = round(time.monotonic()-start,3)
@@ -273,6 +292,8 @@ def _train(stage, spec, work, status, parent_best):
 def main():
     work = Path(sys.argv[1])
     cfg = read_json(work/"trial.json")
+    if cfg.get("protocol") != FIDELITY_PROTOCOL:
+        raise RuntimeError("The server and fidelity worker versions differ. Restart the updated Kaggle lab.")
     pin_worker_thread()
     torch.set_num_threads(max(1, min(4, int(os.getenv("OMP_NUM_THREADS","1")))))
     if torch.cuda.device_count() != 1:
@@ -287,7 +308,7 @@ def main():
             raise SystemExit("Fidelity supervisor exited.")
         if cfg["session_stop"] is not None and time.monotonic() >= cfg["session_stop"]:
             raise SystemExit("Session reserve reached.")
-        write_json(work/"status_0.json", dict(phase=phase, **fields))
+        write_json(work/"status_0.json", dict(protocol=FIDELITY_PROTOCOL, phase=phase, **fields))
 
     cache = _prepare(cfg, work, status)
     parents = {}

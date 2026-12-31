@@ -24,9 +24,17 @@ The project keeps fixed SC-HFR, WSD, AM2-PC, guidance 4 and rescale 0.5. Default
 
 1. Use the updated server and dashboard in Kaggle. One CUDA GPU is sufficient. On a two-GPU notebook, this preset runs on GPU 0 alone.
 2. In **Datasets**, scan a source with at least two distinct photos. Prefer images at least 854 × 480. In **Test → Time to 90% fidelity**, choose this source and a seed.
-3. Choose the measurement interval. The default is 25 cycles. Select **Cycle** to locate the first observed crossing at single-cycle resolution. Generating and scoring after each cycle can consume most of the run.
+3. Choose the measurement interval. The default is **100 cycles**. With 200 cycles selected, five checks cover 1,000 cycles. Select **Cycle** to measure after each update. Generating and scoring after every cycle can consume most of the run.
 4. Select **Run 90% Fidelity Test**. Each stage stops training when all photos reach 90%, five consecutive checks fail to improve the best score, or the stage reaches its time limit. The default limit is **one hour per stage**, including routine scoring. The worker evaluates the best checkpoint and advances to the next stage automatically. Setup, warm-up, the last check and the sampling sweep can add time. **No time limit** leaves the five-check rule and session guard active.
 5. Download **Full Bundle** before closing Kaggle. Stopping early preserves completed records and the available checkpoint trace. The report contains prompts and generated images that may closely reproduce private photos. Review before sharing. Source files and experimental model weights are excluded.
+
+## Checking progress and ending a stage
+
+Look for **Fidelity v2** in the startup log. The dashboard checks that it is connected to a compatible Kaggle server, and the server checks the worker version before accepting progress. The launcher applies repository updates while idle. An experiment started with earlier code keeps using that code. Save its partial report before restarting the updated lab and reloading the dashboard.
+
+The stage plan shows the current and next stages. Each completed measurement has a log entry with the cycle, measured score, best score and count of checks without improvement. The supervisor counts completed measurements independently from the saved trace. Refreshes and recurring status messages cannot increment the counter.
+
+Use **End stage & continue** after the first measurement to keep this stage's best four-step result, skip its extra sampling and alternate-seed checks, and proceed to the next stage. **Stop entire test** cancels the remaining plan and makes the partial report available.
 
 ## Training plan
 
@@ -45,7 +53,7 @@ With continued training selected, the new two-photo model starts from the best s
 ## Reading results
 
 - Each successful optimizer update consumes one example of every photo. A two-photo cycle trains on two examples. Skipped FP16 updates add time and do not count toward cycles.
-- Cycle zero establishes the baseline. The counter resets for each stage and whenever the lowest photo score beats its previous best at two decimal places. Equal scores and declines count toward the five-check limit. At the default 25-cycle interval, a best score of 89.00% at cycle 1,000 followed by five checks at or below 89.00% ends training at cycle 1,125. The report records a plateau, preserves the best checkpoint for evaluation and leaves the 90% milestone unreached.
+- Cycle zero establishes the baseline. The counter resets for each stage and whenever the lowest photo score beats its previous best at two decimal places. Equal scores and declines count toward the five-check limit. At the default 100-cycle interval, a best score of 89.41% at cycle 3,500 followed by five checks at or below 89.41% ends training at cycle 4,000. The report records a plateau, preserves the best checkpoint for evaluation and leaves the 90% milestone unreached.
 - The four-step generator starts from fixed random noise. Both prompts use identical noise. The lab's pixel Composite Quality Index (CQI) scores full-size output against the corresponding RGB target, combining structure, color, edges, phase and sharpness. A score of 90 is a threshold on this index. It measures reproduction of familiar photos. Use the ten-image experiment to examine unfamiliar prompts separately.
 - Each milestone uses unrounded scores and requires **every photo** to clear the threshold in the same check. The first recorded 43% and 90% observations have a preceding cycle in the trace. A miss stays unmeasured. A check at cycle zero measures initial performance.
 - The best checkpoint maximizes the smaller score. The final sweep measures 1, 2, 4, 8 and 16 generation steps there. A separate four-step measurement changes the noise seed to expose fragile matches. These extra checks cannot change the four-step training milestones.

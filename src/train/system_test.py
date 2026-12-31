@@ -365,6 +365,8 @@ def _kill_proc_quiet(proc: subprocess.Popen | None) -> None:
 
 
 FIDELITY_MINUTES = (0, 5, 10, 20, 60)
+FIDELITY_INTERVALS = (1, 10, 20, 25, 50, 100, 200)
+FIDELITY_PROTOCOL = 2
 
 
 @dataclass
@@ -382,7 +384,7 @@ class DiagOptions:
     trial_seed: int = 42
     swap_gpus: bool = False
     fidelity_minutes: int = 60
-    fidelity_every: int = 25
+    fidelity_every: int = 100
     fidelity_160: bool = True
     fidelity_continue: bool = True
 
@@ -395,9 +397,9 @@ def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) ->
     raw = dict(overrides or {})
     if p == "fidelity":
         minutes = raw.get("fidelity_minutes", DiagOptions.fidelity_minutes)
-        every, seed = raw.get("fidelity_every", 25), raw.get("trial_seed", 42)
+        every, seed = raw.get("fidelity_every", DiagOptions.fidelity_every), raw.get("trial_seed", 42)
         if (type(minutes) is not int or minutes not in FIDELITY_MINUTES or type(every) is not int
-                or every not in (1, 10, 25, 50, 100) or type(seed) is not int or not 0 <= seed <= 2147483647):
+                or every not in FIDELITY_INTERVALS or type(seed) is not int or not 0 <= seed <= 2147483647):
             raise ValueError("Invalid fidelity budget, evaluation interval or seed.")
         return DiagOptions(preset=p, **base, trial_seed=seed, fidelity_minutes=minutes, fidelity_every=every,
                            fidelity_160=bool(raw.get("fidelity_160", True)),
@@ -444,6 +446,7 @@ class _DiagRunner:
         self.run_id = run_id
         self.options = options
         self.cancel = cancel_event or threading.Event()
+        self.fidelity_advance: str | None = None
         self.progress_cb = progress_cb
         self.context = context or {}
         self.secrets = _collect_secret_values()
@@ -1525,7 +1528,7 @@ def main() -> None:
     parser.add_argument("--swap-gpus", action="store_true")
     parser.add_argument("--fidelity-minutes", type=int, choices=FIDELITY_MINUTES, default=DiagOptions.fidelity_minutes,
                         help="Minutes per stage. Zero removes the time limit. Five checks without improvement still end a stage.")
-    parser.add_argument("--fidelity-every", type=int, choices=(1,10,25,50,100), default=25)
+    parser.add_argument("--fidelity-every", type=int, choices=FIDELITY_INTERVALS, default=DiagOptions.fidelity_every)
     parser.add_argument("--fidelity-160", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--fidelity-continue", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--out", default="")

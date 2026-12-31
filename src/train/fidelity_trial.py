@@ -11,10 +11,11 @@ from PIL import Image, ImageDraw
 
 from src.config import read_json, session_budget, write_json
 from src.train.prototype_trial import _inputs, _launch, _monitor
-from src.train.system_test import _kill_proc_quiet, scrub_diag
+from src.train.system_test import FIDELITY_PROTOCOL, _kill_proc_quiet, scrub_diag
 
 PATIENCE = 5
-STOP_LABELS = {"target": "90% reached", "plateau": "No improvement", "limit": "Time limit"}
+STOP_LABELS = {"target": "90% reached", "plateau": "No improvement", "limit": "Time limit",
+               "manual": "Stage ended manually"}
 
 
 def check_progress(score: float, previous_best: float | None, stale: int, *, timed_out: bool):
@@ -149,9 +150,54 @@ def _plot_progress(runner, trace):
     runner.charts_saved.insert(0,name)
 
 
+class _CheckpointLog:
+    """Tail completed measurements once, independently of the worker's transient status."""
+
+    def __init__(self, cases):
+        self.offset = 0
+        self.specs = {s["id"]:s for s in cases}
+        self.records = {}
+
+    def collect(self, runner, work, report):
+        path = work / "fidelity_trace.jsonl"
+        if not path.is_file():
+            return
+        with path.open("rb") as stream:
+            stream.seek(self.offset)
+            while True:
+                line = stream.readline()
+                if not line.endswith(b"\n"):
+                    return  # Retry a partially flushed line on the next poll.
+                self.offset = stream.tell()
+                entry = json.loads(line)
+                key, cycle = entry["id"], entry["cycles"]
+                spec = self.specs[key]
+                last, record, stale = self.records.get(key, (-1, -1., 0))
+                if cycle <= last:
+                    continue
+                score = entry["minimum"]
+                # Do not rely on status polling or the worker's count for the fallback.
+                stale = 0 if score >= 90 or round(score,2) > round(record,2) else stale+1
+                record = max(record, score)
+                self.records[key] = cycle, record, stale
+                recent = report.setdefault("recent_checks", [])
+                if recent and recent[-1]["id"] != key:
+                    recent.clear()
+                recent.append(dict(id=key, cycles=cycle, score=score, best=record, stale=stale))
+                del recent[:-(PATIENCE+1)]
+                runner.log(f"{_describe(spec)} · cycle {cycle} · measured {score:.2f}% · "
+                           f"best {record:.2f}% · checks without improvement {stale}/{PATIENCE}")
+                if stale >= PATIENCE and not entry.get("stop"):
+                    marker = work / f"advance_{key}.json"
+                    if not marker.exists():
+                        write_json(marker, {"reason":"plateau", "stale_checks":stale})
+                        runner.log(f"{_describe(spec)} · five checks without improvement. Ending this stage.")
+
+
 def _supervise(runner, work, cfg, report, device):
     stop = session_budget(runner.cfg)["stop"]
     cases = cfg["cases"]
+    checkpoints = _CheckpointLog(cases)
     usage = {s["id"]: [] for s in cases}
     proc = _launch(work, 0, device, module="src.train.fidelity_worker")
     previous = None
@@ -159,6 +205,7 @@ def _supervise(runner, work, cfg, report, device):
     sample_at = log_at = 0.
 
     def collect():
+        checkpoints.collect(runner, work, report)
         if "inputs" not in report:
             meta = read_json(work/"inputs.json")
             if meta:
@@ -183,6 +230,14 @@ def _supervise(runner, work, cfg, report, device):
                 break
             code = proc.poll()
             state = read_json(work/"status_0.json", {})
+            if state and state.get("protocol") != FIDELITY_PROTOCOL:
+                raise RuntimeError("The fidelity worker is out of date. Restart the lab on Kaggle with the updated repository.")
+            if (state.get("id") and state["id"] == runner.fidelity_advance
+                    and state["id"] in checkpoints.specs and not state.get("stop")):
+                marker = work / f"advance_{state['id']}.json"
+                if not marker.exists():
+                    write_json(marker, {"reason":"manual"})
+                    runner.log(f"{_describe(state)} · end requested. Keeping the best measured checkpoint.")
             collect()
             if code is not None:
                 if code:
@@ -193,6 +248,8 @@ def _supervise(runner, work, cfg, report, device):
                     raise RuntimeError("Missing fidelity results after worker exit.")
                 return
             if state != previous:
+                if previous and previous.get("id") != state.get("id") and state.get("id"):
+                    runner.log(f"Starting {_describe(state)} · progress counter reset")
                 previous, last_change = state, now
                 report["live"] = state
                 title = _describe(state)+" · " if "arm" in state else ""
@@ -216,7 +273,7 @@ def _supervise(runner, work, cfg, report, device):
                         usage[state["id"]].append(reading[0])
                 runner._emit_progress()
                 sample_at = now + 1.5
-            if now >= log_at:
+            if now >= log_at and "cycles" not in state:
                 runner.log(runner.current_check)
                 log_at = now + 20
             runner.cancel.wait(.4)
@@ -260,18 +317,22 @@ def run_fidelity(runner):
     cfg = {k:dict(runner.cfg[k]) for k in ("data","model","caption","text","vae")}
     cfg["data"].pop("sources",None)
     cfg["model"].update(rope_2d=True, repa=False)
-    cfg.update(seed=opts.trial_seed, sizes=sizes, cases=cases, every=opts.fidelity_every,
+    cfg.update(seed=opts.trial_seed, sizes=sizes, cases=cases, every=opts.fidelity_every, protocol=FIDELITY_PROTOCOL,
                supervisor_pid=os.getpid(), session_stop=session_budget(runner.cfg)["stop"],
                limit_s=opts.fidelity_minutes*60, schedule_seconds=300,
                coarse={"360":[384,216], "480":[512,288], "160":[168,96]},
                schedule=dict(lr_schedule="wsd",total_steps=100000,warmup_steps=25,lr=.0001,final_lr=.000001))
     cfg["continue"] = opts.fidelity_continue
     report = {k:cfg[k] for k in ("seed","sizes","coarse","continue","every","limit_s","schedule_seconds","schedule","cases","model")}
-    report.update(rows=[], comparisons=[], target=90, patience=PATIENCE, metric="pixel CQI", sampler="am2_pc", steps=4,
+    report.update(rows=[], comparisons=[], target=90, patience=PATIENCE, protocol=FIDELITY_PROTOCOL,
+                  metric="pixel CQI", sampler="am2_pc", steps=4,
                   noise_seed=cfg["seed"]+1701, optimizer="fused AdamW", coarse_seconds=48,
                   guidance=4., rescale_cfg=.5, gpu=torch.cuda.get_device_name(0),
                   source_version=runner.context["trial_source"]["version"])
     runner.telemetry["fidelity"] = report
+    runner.log(f"Fidelity v{FIDELITY_PROTOCOL} · 90% target · check every {cfg['every']} cycles · "
+               f"automatically advance after {PATIENCE} checks without improvement.")
+    runner._emit_progress()
     with tempfile.TemporaryDirectory(dir=runner.out_dir, prefix="fidelity-") as tmp:
         work = Path(tmp)
         write_json(work/"trial.json",cfg)
@@ -303,7 +364,9 @@ def fidelity_summary(report):
         scores = ", ".join(f"{x:.2f}" for x in r["best"]["cqi"])
         lines.append(f"| {r['arm']} | {r['count']} | {r['height']}p | {STOP_LABELS[r['stop']]} | {point(hit.get('43'))} | {point(hit.get('90'))} | "
                      f"{r['cycles']} | {r['train_s']:.2f} | {r['wall_s']:.2f} | {r['mean_cycle_ms'] or '-'} | "
-                     f"{r['total_cycles']} / {r['total_train_s']:.2f} | {scores} | {r['alternate_seed']['minimum']:.2f} | {r['min_steps'] or '-'} |")
+                     f"{r['total_cycles']} / {r['total_train_s']:.2f} | {scores} | "
+                     + (f"{r['alternate_seed']['minimum']:.2f}" if r.get("alternate_seed") else "skipped")
+                     + f" | {r['min_steps'] or '-'} |")
     lines += ["", "### Matched comparisons", ""]
     def label(arm):
         return f"Test {arm}" if arm else "tie or no result"
