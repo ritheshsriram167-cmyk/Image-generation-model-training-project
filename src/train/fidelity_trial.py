@@ -13,6 +13,22 @@ from src.config import read_json, session_budget, write_json
 from src.train.prototype_trial import _inputs, _launch, _monitor
 from src.train.system_test import _kill_proc_quiet, scrub_diag
 
+PATIENCE = 5
+STOP_LABELS = {"target": "90% reached", "plateau": "No improvement", "limit": "Time limit"}
+
+
+def check_progress(score: float, previous_best: float | None, stale: int, *, timed_out: bool):
+    """Compare the displayed minimum CQI with the stage record. Only raw CQI can pass."""
+    if score >= 90:
+        return 0, "target"
+    if previous_best is None or round(score, 2) > round(previous_best, 2):
+        stale = 0
+    else:
+        stale += 1
+    if stale >= PATIENCE:
+        return stale, "plateau"
+    return stale, "limit" if timed_out else None
+
 
 def _cases(include_160):
     stages = [(1, 360), (1, 480), (2, 360), (2, 480)]
@@ -69,8 +85,10 @@ def _accept(runner, work, report, row, usage):
     detail = (f"{row['cycles']} cycles, {row['train_s']:.2f}s training, {row['wall_s']:.2f}s with checks. "
               f"Best minimum pixel CQI {row['best']['minimum']:.2f}% at cycle {row['best']['cycles']}.")
     hit = row["stop"] == "target"
-    runner.add_check("fidelity", _describe(row), "PASS" if hit else "WARN",
-                     ("90% reached. " if hit else "Limit reached before 90%. ") + detail)
+    reason = STOP_LABELS[row["stop"]]
+    if row["stop"] == "plateau":
+        reason += f" for {row['stale_checks']} consecutive checks"
+    runner.add_check("fidelity", _describe(row), "PASS" if hit else "WARN", f"{reason}. {detail}")
     if row["arm"] == 2:
         _grid(runner, report, row)
 
@@ -184,6 +202,10 @@ def _supervise(runner, work, cfg, report, device):
                     detail += f" · {state['cycles']} cycles · {state['train_s']:.1f}s training"
                 if state.get("best"):
                     detail += f" · best minimum {state['best']['minimum']:.2f}%"
+                if state.get("stop"):
+                    detail += " · " + STOP_LABELS[state["stop"]]
+                elif "stale_checks" in state:
+                    detail += f" · checks without improvement {state['stale_checks']}/{PATIENCE}"
                 runner.current_check = title + detail
             if now-last_change > (180 if "cycles" in state else 900):
                 raise TimeoutError("No progress from the fidelity worker. See the last phase in the log.")
@@ -245,7 +267,7 @@ def run_fidelity(runner):
                schedule=dict(lr_schedule="wsd",total_steps=100000,warmup_steps=25,lr=.0001,final_lr=.000001))
     cfg["continue"] = opts.fidelity_continue
     report = {k:cfg[k] for k in ("seed","sizes","coarse","continue","every","limit_s","schedule_seconds","schedule","cases","model")}
-    report.update(rows=[], comparisons=[], target=90, metric="pixel CQI", sampler="am2_pc", steps=4,
+    report.update(rows=[], comparisons=[], target=90, patience=PATIENCE, metric="pixel CQI", sampler="am2_pc", steps=4,
                   noise_seed=cfg["seed"]+1701, optimizer="fused AdamW", coarse_seconds=48,
                   guidance=4., rescale_cfg=.5, gpu=torch.cuda.get_device_name(0),
                   source_version=runner.context["trial_source"]["version"])
@@ -262,22 +284,24 @@ def fidelity_summary(report):
     lines = [
         "## Time to 90% pixel CQI", "",
         f"{report['gpu']} · one GPU · seed {report['seed']} · checks every {report['every']} cycles · "
-        + (f"{limit}s wall limit per stage." if limit else "Until target or session stop."),
+        + (f"{limit//60} min wall limit per stage." if limit else "No per-stage time limit."),
+        f"Training advances after {PATIENCE} consecutive checks without a new best minimum CQI at two decimal places. "
+        "The 90% target uses unrounded scores.",
         "Test 1 uses fixed SC-HFR. Test 2 uses L3 and switches to target resolution after 48 training seconds.",
         "Each cycle is one successful update with every image. Four-step AM2-PC uses identical noise for both prompts. "
         "The lowest individual score must reach 90 at the same check. This measures reproduction of seen photos.",
         "The two-image stage starts from the best earlier EMA at the same resolution when available."
         if report["continue"] else "All stages start fresh.",
         "Times exclude shared setup and warm-up. Stage wall time includes the checks. Total training cost includes any parent stage.",
-        "", "| Test | Images | Size | First 43% cycle / train s | First 90% cycle / train s | Cycles run | Train s | Wall s | ms/cycle | Total cycles / train s | Best per photo | New seed min CQI | Fewest sampler steps at 90% |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "", "| Test | Images | Size | Stop reason | First 43% cycle / train s | First 90% cycle / train s | Cycles run | Train s | Wall s | ms/cycle | Total cycles / train s | Best per photo | New seed min CQI | Fewest sampler steps at 90% |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     def point(p):
         return f"{p['cycles']} / {p['train_s']:.2f}" if p else "unreached"
     for r in report["rows"]:
         hit = r["milestones"]
         scores = ", ".join(f"{x:.2f}" for x in r["best"]["cqi"])
-        lines.append(f"| {r['arm']} | {r['count']} | {r['height']}p | {point(hit.get('43'))} | {point(hit.get('90'))} | "
+        lines.append(f"| {r['arm']} | {r['count']} | {r['height']}p | {STOP_LABELS[r['stop']]} | {point(hit.get('43'))} | {point(hit.get('90'))} | "
                      f"{r['cycles']} | {r['train_s']:.2f} | {r['wall_s']:.2f} | {r['mean_cycle_ms'] or '-'} | "
                      f"{r['total_cycles']} / {r['total_train_s']:.2f} | {scores} | {r['alternate_seed']['minimum']:.2f} | {r['min_steps'] or '-'} |")
     lines += ["", "### Matched comparisons", ""]

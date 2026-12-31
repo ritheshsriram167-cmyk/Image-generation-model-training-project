@@ -186,6 +186,20 @@ def test_diagnostics_api_pauses_active_job_downloads_bundle_and_guards_traversal
         assert client.get("/api/status").json()["diagnostics"]["paused_job"] is None
 
 
+def test_fidelity_advances_after_five_stalled_checks():
+    from src.train.fidelity_trial import check_progress
+
+    stale, reason = check_progress(89.0, None, 0, timed_out=False)
+    assert (stale, reason) == (0, None)
+    for n, score in enumerate([89.0, 88.8, 88.9, 89.004, 89.0], 1):
+        stale, reason = check_progress(score, 89.0, stale, timed_out=False)
+        assert (stale, reason) == (n, "plateau" if n == 5 else None)
+    assert check_progress(89.01, 89.0, 4, timed_out=False) == (0, None)
+    assert check_progress(89.999, 89.0, 4, timed_out=False) == (0, None)
+    assert check_progress(90.0, 89.999, 4, timed_out=True) == (0, "target")
+    assert check_progress(89.5, 89.0, 2, timed_out=True) == (0, "limit")
+
+
 def test_fidelity_comparison_requires_a_joint_hit_and_counts_prior_work():
     from src.train.fidelity_trial import _cases, _compare
 
@@ -208,6 +222,7 @@ def test_all_presets_research_generation_showdowns_and_charts(tmp_path: Path):
     from src.train.system_test import PRESETS, options_from_preset
 
     assert set(PRESETS) == {"all", "gpu_pipeline", "research", "generation", "quick", "prototypes", "fidelity"}
+    assert options_from_preset("fidelity").fidelity_minutes == 60
     single = options_from_preset("fidelity", {"fidelity_minutes": 0, "fidelity_every": 1, "include_ddp": True})
     assert single.fidelity_minutes == 0 and single.fidelity_every == 1
     assert single.fidelity_continue and not single.include_ddp and not single.include_compile
@@ -258,6 +273,8 @@ def test_diagnostics_chart_endpoint_and_presets_in_api(tmp_path: Path):
         for p in ("all", "gpu_pipeline", "research", "generation", "quick", "prototypes", "fidelity"):
             assert f'data-preset="{p}"' in home.text
         assert client.post("/api/diagnostics/start", json={"preset": "fidelity"}).status_code == 409
+        assert client.post("/api/diagnostics/start", json={"preset": "fidelity", "fidelity_minutes": 60}).status_code == 409
+        assert client.post("/api/diagnostics/start", json={"preset": "fidelity", "fidelity_minutes": 61}).status_code == 422
         assert client.post("/api/diagnostics/start", json={"preset": "fidelity", "fidelity_every": 0}).status_code == 422
         assert client.post("/api/diagnostics/start", json={"preset": "prototypes"}).status_code == 409
         assert client.post("/api/diagnostics/start", json={"preset": "prototypes", "trial_minutes": 4}).status_code == 422

@@ -87,7 +87,7 @@ class EvalRunBody(BaseModel):
 
 class DiagnosticsStartBody(BaseModel):
     preset: Literal["all", "gpu_pipeline", "research", "generation", "quick", "prototypes", "fidelity"] = "all"
-    fidelity_minutes: Literal[0, 5, 10, 20] = 0
+    fidelity_minutes: Literal[0, 5, 10, 20, 60] = 60
     fidelity_every: Literal[1, 10, 25, 50, 100] = 25
     fidelity_160: bool = True
     fidelity_continue: bool = True

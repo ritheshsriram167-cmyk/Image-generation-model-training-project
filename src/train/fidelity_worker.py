@@ -16,6 +16,7 @@ from PIL import Image
 from src.config import pin_worker_thread, read_json, write_json
 from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, build_caption_tiers
 from src.metrics import compute_cqi
+from src.train.fidelity_trial import check_progress
 from src.train.prototype_worker import DEVICE, Trial, _read_image
 
 
@@ -171,6 +172,7 @@ def _train(stage, spec, work, status, parent_best):
     start = time.monotonic()
     next_ping = start
     prev_step = None
+    stale_checks = 0
     best = best_state = best_images = None
     milestones = {}
     scoring_s = 0.
@@ -182,14 +184,19 @@ def _train(stage, spec, work, status, parent_best):
         while True:
             if stage.step:
                 status("Generating and scoring", **spec, cycles=stage.step, train_s=stage.elapsed,
-                       best=best, milestones=milestones)
+                       best=best, milestones=milestones, stale_checks=stale_checks)
             scoring_start = time.monotonic()
             sample, images = stage.score()
             scoring_s += time.monotonic()-scoring_start
             timepoint = dict(cycles=stage.step, train_s=round(stage.elapsed,4),
                              wall_s=round(time.monotonic()-start,4), scoring_s=round(scoring_s,4),
                              previous_check=prev_step)
-            entry = dict(**timepoint, **sample, coarse_cycles=stage.coarse_steps)
+            stale_checks, stop = check_progress(
+                sample["minimum"], best["minimum"] if best is not None else None, stale_checks,
+                timed_out=bool(cap and time.monotonic()-start >= cap),
+            )
+            entry = dict(**timepoint, **sample, coarse_cycles=stage.coarse_steps,
+                         stale_checks=stale_checks, stop=stop)
             trace.write(json.dumps(dict(**spec, **entry), allow_nan=False)+"\n")
             trace.flush()
             for threshold in (43,90):
@@ -207,8 +214,9 @@ def _train(stage, spec, work, status, parent_best):
                     for k,v in stage.ema.state_dict().items():
                         best_state[k].copy_(v)
             status("Checked", **spec, cycles=stage.step, train_s=stage.elapsed, last=entry,
-                   best=best, milestones=milestones, first_per_image=first_per_image)
-            if "90" in milestones or (cap and time.monotonic()-start >= cap):
+                   best=best, milestones=milestones, first_per_image=first_per_image,
+                   stale_checks=stale_checks, stop=stop)
+            if stop is not None:
                 break
             prev_step = stage.step
             until = stage.step + interval
@@ -221,7 +229,8 @@ def _train(stage, spec, work, status, parent_best):
                 stage.elapsed = elapsed0 + now-t0
                 if now >= next_ping:
                     status("Training", **spec, cycles=stage.step, train_s=stage.elapsed, last=entry,
-                           best=best, milestones=milestones, first_per_image=first_per_image)
+                           best=best, milestones=milestones, first_per_image=first_per_image,
+                           stale_checks=stale_checks)
                     next_ping = now+2
                 if cap and now-start >= cap:
                     break
@@ -230,7 +239,7 @@ def _train(stage, spec, work, status, parent_best):
     row = dict(**spec, **timepoint, initial_hash=stage.initial_hash, milestones=milestones,
                first_per_image=first_per_image, best=best, skipped=stage.skipped,
                coarse_cycles=stage.coarse_steps, last=entry, parent_best=parent_best,
-               stop="target" if "90" in milestones else "limit",
+               stop=stop, stale_checks=stale_checks,
                mean_cycle_ms=round(1000*stage.elapsed/stage.step,3) if stage.step else None,
                peak_gib=round(torch.cuda.max_memory_allocated()/2**30,3))
     # The extra sweep is outside time-to-target. Never backdate an achievement
@@ -239,7 +248,7 @@ def _train(stage, spec, work, status, parent_best):
     row["sweep"] = []
     for steps in (1,2,4,8,16):
         status(f"Checking best weights at {steps} sampling steps", **spec, cycles=stage.step,
-               train_s=stage.elapsed, best=best, milestones=milestones)
+               train_s=stage.elapsed, best=best, milestones=milestones, stop=stop, stale_checks=stale_checks)
         if steps == 4:
             rec = {k:best[k] for k in ("steps","cqi","minimum","ms_image")}
         else:

@@ -770,12 +770,12 @@ tr:last-child td{border-bottom:none}
         <div class="trialLane"><strong>Test 1 · Fixed SC-HFR</strong><small>Train at the target resolution from cycle one.</small></div>
         <div class="trialLane"><strong>Test 2 · Progressive L3</strong><small>Train at a smaller size for 48 seconds, then at the target size.</small></div>
       </div>
-      <p>Both methods use GPU 0 in sequence. Each cycle trains once on every selected photo. At each check, every generated photo must score at least 90% pixel CQI against its source.</p>
+      <p>Both methods use GPU 0 in sequence. Each cycle trains once on every selected photo. A stage ends when every photo reaches 90% pixel CQI, after <strong>5 consecutive checks without improvement</strong>, or at the time limit. The next stage starts automatically.</p>
       <div class="controls">
         <label style="flex:2;min-width:180px">Scanned dataset<select id="fidelitySource"></select></label>
         <label>Seed<input id="fidelitySeed" type="number" value="42" min="0" max="2147483647" step="1" required></label>
         <label>Check every<select id="fidelityEvery"><option value="1">Cycle (slow)</option><option value="10">10 cycles</option><option value="25" selected>25 cycles</option><option value="50">50 cycles</option><option value="100">100 cycles</option></select></label>
-        <label>Stop each stage at 90% or<select id="fidelityMinutes"><option value="0" selected>Manual or session stop</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="20">20 minutes</option></select></label>
+        <label>Time limit per stage<select id="fidelityMinutes"><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="20">20 minutes</option><option value="60" selected>1 hour</option><option value="0">No time limit</option></select></label>
       </div>
       <label class="checkRow"><input id="fidelityContinue" type="checkbox" checked> Start two-image training from the best one-image weights at the same resolution</label>
       <label class="checkRow"><input id="fidelity160" type="checkbox" checked> Include two images at 160p from fresh weights</label>
@@ -817,10 +817,10 @@ tr:last-child td{border-bottom:none}
     <p id="fidelityStatus" role="status"></p>
     <small id="fidelityVae"></small>
     <div class="tableWrap">
-      <table><thead><tr><th>Test</th><th>Size</th><th>Photos</th><th>Start</th><th>43% cycle / s</th><th>90% cycle / s</th><th>Cycles run</th><th>Train s</th><th>Wall s</th><th>ms/cycle</th><th>Total cycles / s</th><th>Best per photo</th><th>New seed min CQI</th><th>Min steps ≥90%</th><th>GPU use</th></tr></thead>
+      <table><thead><tr><th>Test</th><th>Size</th><th>Photos</th><th>Start</th><th>Stop reason</th><th>43% cycle / s</th><th>90% cycle / s</th><th>Cycles run</th><th>Train s</th><th>Wall s</th><th>ms/cycle</th><th>Total cycles / s</th><th>Best per photo</th><th>New seed min CQI</th><th>Min steps ≥90%</th><th>GPU use</th></tr></thead>
       <tbody id="fidelityRows"></tbody></table>
     </div>
-    <small>Milestones show the first observed cycle and training seconds. Wall time includes checks. Totals include previous training for a continued model. Unreached stages stop at the limit. Reproducing a training photo measures memorization.</small>
+    <small>Milestones show the first observed cycle and training seconds. Wall time includes checks. Totals include previous training for a continued model. Reproducing a training photo measures memorization.</small>
     <ul id="fidelityDecisions"></ul>
     <details><summary>Sampling steps at the best four-step checkpoint</summary>
       <div class="tableWrap"><table><thead><tr><th>Test</th><th>Size</th><th>Photos</th><th>Steps</th><th>Minimum CQI</th><th>ms/image</th></tr></thead><tbody id="fidelitySweep"></tbody></table></div>
@@ -1986,8 +1986,9 @@ function renderFidelity(view,activeRun){
     const minutes=Number($("fidelityMinutes").value),stages=$("fidelity160").checked?10:8;
     const error=!src.value?"Scan a dataset with at least two photos first.":
       !$("fidelitySeed").validity.valid?"Choose an integer seed between 0 and 2147483647.":"";
-    $("fidelityHint").textContent=error||(minutes?stages+" stages · up to "+(minutes*stages)+" min plus setup, final checks and step sweeps.":
-      "A stage can use all remaining session time if 90% is unreachable. Stop saves a partial report.");
+    const patienceCycles=5*Number($("fidelityEvery").value);
+    $("fidelityHint").textContent=error||(stages+" stages · "+(minutes?minutes+" min each":"no time limit per stage")+
+      " · Advance after "+patienceCycles+" cycles without a new best. The lowest photo score is compared to two decimal places.");
     $("diagStartBtn").disabled||=!!error;
     $("fidelityRun").disabled=$("diagStartBtn").disabled;
     $("fidelityRun").textContent=$("diagStartBtn").textContent;
@@ -2007,7 +2008,9 @@ function renderFidelity(view,activeRun){
     h+"p VAE round trip "+m.vae_cqi.join("% / ")+"% · "+m.upscaled.filter(Boolean).length+"/2 upscaled").join("   |   ");
   const makeRow=values=>{const tr=node("tr");for(const v of values)tr.append(node("td",String(v)));return tr};
   const point=x=>x?fmt(x.cycles)+" / "+format(x.train_s,2):"Unreached";
+  const stopLabel={target:"90% reached",plateau:"5 checks without improvement",limit:"Time limit"};
   $("fidelityRows").replaceChildren(...f.rows.map(r=>makeRow([r.arm,r.height+"p",r.count,r.parent_best?"Continued":"Fresh",
+    stopLabel[r.stop]||"–",
     point(r.milestones["43"]),point(r.milestones["90"]),fmt(r.cycles),format(r.train_s,2),format(r.wall_s,2),
     format(r.mean_cycle_ms,2),fmt(r.total_cycles)+" / "+format(r.total_train_s,2),
     r.best.cqi.map(n=>format(n,2)+"%").join(" / "),format(r.alternate_seed.minimum,2)+"%",r.min_steps??"–",r.gpu_pct==null?"–":r.gpu_pct+"%"])));

@@ -364,6 +364,9 @@ def _kill_proc_quiet(proc: subprocess.Popen | None) -> None:
             pass
 
 
+FIDELITY_MINUTES = (0, 5, 10, 20, 60)
+
+
 @dataclass
 class DiagOptions:
     preset: str = "all"
@@ -378,7 +381,7 @@ class DiagOptions:
     trial_minutes: int = 5
     trial_seed: int = 42
     swap_gpus: bool = False
-    fidelity_minutes: int = 0
+    fidelity_minutes: int = 60
     fidelity_every: int = 25
     fidelity_160: bool = True
     fidelity_continue: bool = True
@@ -391,8 +394,9 @@ def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) ->
     base = {k: v for k, v in PRESETS[p].items() if k not in ("label", "desc")}
     raw = dict(overrides or {})
     if p == "fidelity":
-        minutes, every, seed = raw.get("fidelity_minutes", 0), raw.get("fidelity_every", 25), raw.get("trial_seed", 42)
-        if (type(minutes) is not int or minutes not in (0, 5, 10, 20) or type(every) is not int
+        minutes = raw.get("fidelity_minutes", DiagOptions.fidelity_minutes)
+        every, seed = raw.get("fidelity_every", 25), raw.get("trial_seed", 42)
+        if (type(minutes) is not int or minutes not in FIDELITY_MINUTES or type(every) is not int
                 or every not in (1, 10, 25, 50, 100) or type(seed) is not int or not 0 <= seed <= 2147483647):
             raise ValueError("Invalid fidelity budget, evaluation interval or seed.")
         return DiagOptions(preset=p, **base, trial_seed=seed, fidelity_minutes=minutes, fidelity_every=every,
@@ -1519,8 +1523,8 @@ def main() -> None:
     parser.add_argument("--trial-minutes", type=int, choices=(5,10), default=5)
     parser.add_argument("--trial-seed", type=int, default=42)
     parser.add_argument("--swap-gpus", action="store_true")
-    parser.add_argument("--fidelity-minutes", type=int, choices=(0,5,10,20), default=0,
-                        help="Wall time per stage, zero waits for the target or session stop")
+    parser.add_argument("--fidelity-minutes", type=int, choices=FIDELITY_MINUTES, default=DiagOptions.fidelity_minutes,
+                        help="Minutes per stage. Zero removes the time limit. Five checks without improvement still end a stage.")
     parser.add_argument("--fidelity-every", type=int, choices=(1,10,25,50,100), default=25)
     parser.add_argument("--fidelity-160", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--fidelity-continue", action=argparse.BooleanOptionalAction, default=True)
