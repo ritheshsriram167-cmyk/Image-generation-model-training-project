@@ -1,6 +1,7 @@
 """Complete Kaggle 2x T4 GPU, Pipeline, Research Methods & Generation Benchmark Suite.
 
 Presets (selectable from the UI "Test" tab or CLI `--preset`):
+  - prototypes   : Matched 360p training comparison on two GPUs using a scanned source
   - all          : Full Kaggle T4 x2 Suite (resources + 2-GPU NCCL/DDP + pipeline + research + generation + charts)
   - gpu_pipeline : 2x T4 GPU, NCCL/DDP (no_sync vs sync), /dev/shm, DataLoader sweep, paths & connection
   - research     : Head-to-head showdown of all research losses, architectures, optimizers, offload, EMA-K, schedules
@@ -49,6 +50,13 @@ from src.config import (
 )
 
 PRESETS: dict[str, dict[str, Any]] = {
+    "prototypes": {
+        "label": "360p training comparison",
+        "desc": "Two independent T4 runs, ten images, equal training time and paired prompt samples.",
+        "mode": "full", "include_ddp": False, "include_gpu_bench": False,
+        "include_pipeline": False, "include_compile": False,
+        "include_research": False, "include_generation": False,
+    },
     "all": {
         "label": "All-in-One Kaggle T4×2 Suite",
         "desc": "Runs everything: hardware, 2-GPU NCCL/DDP, data pipeline, all research losses/architectures/optimizers, image generation samplers/decoders, comparison charts & downloadable ZIP.",
@@ -359,6 +367,9 @@ class DiagOptions:
     include_research: bool = True
     include_generation: bool = True
     auto_resume: bool = False
+    trial_minutes: int = 5
+    trial_seed: int = 42
+    swap_gpus: bool = False
 
 
 def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) -> DiagOptions:
@@ -367,6 +378,12 @@ def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) ->
         raise ValueError(f"Unknown preset '{preset}'. Choose one of: {list(PRESETS)}.")
     base = {k: v for k, v in PRESETS[p].items() if k not in ("label", "desc")}
     raw = dict(overrides or {})
+    if p == "prototypes":
+        minutes, seed = raw.get("trial_minutes", 5), raw.get("trial_seed", 42)
+        if minutes not in (5, 10) or type(seed) is not int or not 0 <= seed <= 2147483647:
+            raise ValueError("Choose 5 or 10 minutes and a nonnegative 31-bit seed.")
+        return DiagOptions(preset=p, **base, trial_minutes=minutes, trial_seed=seed,
+                           swap_gpus=bool(raw.get("swap_gpus")), auto_resume=bool(raw.get("auto_resume")))
     for k in ("mode", "include_ddp", "include_gpu_bench", "include_pipeline", "include_compile", "include_research", "include_generation", "auto_resume"):
         if k in raw and raw[k] is not None:
             base[k] = raw[k]
@@ -413,6 +430,7 @@ class _DiagRunner:
         self.telemetry: dict[str, Any] = {}
         self.rankings: dict[str, Any] = {}
         self.charts_saved: list[str] = []
+        self.extra_files: list[str] = []
         self.active_proc: subprocess.Popen | None = None
         self.total_steps = 15
         self.done_steps = 0
@@ -436,6 +454,8 @@ class _DiagRunner:
             "checks": list(self.checks),
             "logs": tail,
             "rankings": copy.deepcopy(self.rankings),
+            "prototypes": copy.deepcopy(self.telemetry.get("prototypes")),
+            "charts": list(self.charts_saved),
         })
 
     def log(self, msg: str) -> None:
@@ -1298,6 +1318,9 @@ finally:
             f"- **CPUs:** {os.cpu_count()} | Core plan: `{env.get('core_plan', {}).get('label', '?')}` | RAM: `{env.get('ram', {})}`",
             "",
         ]
+        if tel.get("prototypes"):
+            from src.train.prototype_trial import comparison_summary
+            lines.extend(comparison_summary(tel["prototypes"]))
         if rk:
             lines += ["## Winner Summary (Measured)", ""]
             if rk.get("loss"):
@@ -1363,10 +1386,12 @@ finally:
     def run(self) -> dict[str, Any]:
         from src.train.research_bench import generate_comparison_charts
         self.log(f"Starting diagnostic suite run_id={self.run_id} preset={self.options.preset} mode={self.options.mode}")
+        resources = ("resources", "Runtime & Versions", self._check_env_and_resources)
+        devices = ("gpus", "CUDA GPUs & Compute Bench", self._check_gpus_and_bench)
         steps = [
-            ("resources", "Runtime & Versions", self._check_env_and_resources),
+            resources,
             ("resources", "/dev/shm & Disk I/O", self._check_shm_and_disk_io),
-            ("gpus", "CUDA GPUs & Compute Bench", self._check_gpus_and_bench),
+            devices,
             ("model", "Model Precision & SC-HFR Oracle", self._check_model_correctness),
             ("model", "torch.compile Smoke", self._check_torch_compile),
             ("ddp", "2-GPU NCCL / DDP Test", self._check_ddp_nccl),
@@ -1377,12 +1402,18 @@ finally:
             ("integrations", "MEGA & Kaggle Secrets Status", self._check_integrations),
             ("logs", "Server Log Tail & Error Scan", self._collect_server_logs),
         ]
-        self.total_steps = len(steps)
+        if self.options.preset == "prototypes":
+            from src.train.prototype_trial import run_comparison
+            steps = [resources, devices, ("prototypes", "360p training comparison", lambda: run_comparison(self))]
+            self.total_steps = 3 + self.options.trial_minutes * 60
+        else:
+            self.total_steps = len(steps)
         self.done_steps = 0
         for cat, name, fn in steps:
             self._step(cat, name, fn)
 
-        self.charts_saved = generate_comparison_charts(self.telemetry, self.out_dir)
+        if self.options.preset != "prototypes":
+            self.charts_saved = generate_comparison_charts(self.telemetry, self.out_dir)
         counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0}
         for ch in self.checks:
             counts[ch["status"]] = counts.get(ch["status"], 0) + 1
@@ -1409,7 +1440,7 @@ finally:
         bundle_files = [
             "report.json", "summary.md", "test_runner.log", "server_logs_tail.log",
             "gpu_nvidia_smi.txt", "env_versions.json", "config_snapshot.json",
-            *self.charts_saved, "gen_comparison_grid.png",
+            *self.charts_saved, "gen_comparison_grid.png", *self.extra_files,
         ]
         seen_arc = set()
         with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -1452,15 +1483,31 @@ def run_system_diagnostics(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Image Training Lab 2x T4 GPU, Pipeline, Research & Generation Diagnostic Suite")
     parser.add_argument("--preset", choices=list(PRESETS), default="all")
+    parser.add_argument("--trial-source", help="Dataset ID in the saved lab catalog")
+    parser.add_argument("--trial-minutes", type=int, choices=(5,10), default=5)
+    parser.add_argument("--trial-seed", type=int, default=42)
+    parser.add_argument("--swap-gpus", action="store_true")
     parser.add_argument("--out", default="")
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--mode", choices=("quick", "full"), default=None)
     args = parser.parse_args()
     cfg = load_config(tiny=args.tiny)
     rid = time.strftime("diag-%Y%m%d-%H%M%S")
-    out = Path(args.out) if args.out else (resolve_scratch(cfg) / "diagnostics" / rid)
-    opts = options_from_preset(args.preset, {"mode": args.mode} if args.mode else None)
-    rep = run_system_diagnostics(cfg, out, run_id=rid, options=opts)
+    out = Path(args.out).resolve() if args.out else (resolve_scratch(cfg) / "diagnostics" / rid)
+    opts = options_from_preset(args.preset, vars(args))
+    context = {}
+    if opts.preset == "prototypes":
+        from src.config import setup_runtime
+        from src.data.catalog import Catalog
+        if args.tiny or not args.trial_source:
+            parser.error("Use a real dataset with --trial-source for the two-GPU comparison.")
+        setup_runtime(cfg)
+        catalog = Catalog(cfg)
+        try:
+            context["trial_source"] = catalog.selected([args.trial_source])[0]
+        finally:
+            catalog.close()
+    rep = run_system_diagnostics(cfg, out, run_id=rid, options=opts, context=context)
     print((out / "summary.md").read_text(encoding="utf-8"))
     print(f"Bundle written: {out / 'bundle.zip'} ({rep['bundle_size']} bytes)")
 

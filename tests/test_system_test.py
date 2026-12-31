@@ -189,7 +189,11 @@ def test_diagnostics_api_pauses_active_job_downloads_bundle_and_guards_traversal
 def test_all_presets_research_generation_showdowns_and_charts(tmp_path: Path):
     from src.train.system_test import PRESETS, options_from_preset
 
-    assert set(PRESETS) == {"all", "gpu_pipeline", "research", "generation", "quick"}
+    assert set(PRESETS) == {"all", "gpu_pipeline", "research", "generation", "quick", "prototypes"}
+    trial = options_from_preset("prototypes", {"trial_minutes": 10, "trial_seed": 81,
+                                                "swap_gpus": True, "include_compile": True})
+    assert (trial.trial_minutes, trial.trial_seed, trial.swap_gpus) == (10, 81, True)
+    assert not trial.include_compile and not trial.include_ddp and not trial.include_gpu_bench
     cfg = load_config(tiny=True)
     cfg["storage"]["scratch_dir"] = str(tmp_path / "scratch")
     Path(cfg["storage"]["scratch_dir"]).mkdir(parents=True)
@@ -230,8 +234,10 @@ def test_diagnostics_chart_endpoint_and_presets_in_api(tmp_path: Path):
         client.cookies.set(COOKIE_NAME, token)
         home = client.get("/")
         assert home.status_code == 200
-        for p in ("all", "gpu_pipeline", "research", "generation", "quick"):
+        for p in ("all", "gpu_pipeline", "research", "generation", "quick", "prototypes"):
             assert f'data-preset="{p}"' in home.text
+        assert client.post("/api/diagnostics/start", json={"preset": "prototypes"}).status_code == 409
+        assert client.post("/api/diagnostics/start", json={"preset": "prototypes", "trial_minutes": 4}).status_code == 422
         res = client.post("/api/diagnostics/start", json={"preset": "generation", "mode": "quick"})
         assert res.status_code == 200
         deadline = time.monotonic() + 30.0

@@ -86,7 +86,11 @@ class EvalRunBody(BaseModel):
 
 
 class DiagnosticsStartBody(BaseModel):
-    preset: Literal["all", "gpu_pipeline", "research", "generation", "quick"] = "all"
+    preset: Literal["all", "gpu_pipeline", "research", "generation", "quick", "prototypes"] = "all"
+    trial_source: str | None = Field(default=None, max_length=1024)
+    trial_minutes: Literal[5, 10] = 5
+    trial_seed: int = Field(default=42, ge=0, le=2147483647, strict=True)
+    swap_gpus: bool = False
     mode: Literal["quick", "full"] | None = None
     include_ddp: bool | None = None
     include_gpu_bench: bool | None = None

@@ -97,6 +97,16 @@ input,textarea,select{width:100%;background:var(--field);color:var(--text);borde
 #diagLogs,#diagSmi,#diagHighlights{max-height:290px;overflow:auto;font:12px/1.65 ui-monospace,Consolas,monospace;color:var(--text);white-space:pre-wrap;background:var(--field);border:1px solid var(--line);border-radius:8px;padding:12px;word-break:break-word}
 #diagLogs{height:290px}
 .diagOpts{display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-top:8px}
+#sysTest [hidden]{display:none!important}
+#trialOptions{padding:14px;border:1px solid var(--line);border-radius:12px;margin:12px 0;background:#eef7ff}
+#trialOptions .row{align-items:end}
+#trialOptions label{min-width:min(160px,100%)}
+#trialOptions select,#trialOptions input[type=number]{width:100%}
+.trialLane{padding:12px;border-radius:10px;background:white;border-left:3px solid var(--blue)}
+.trialLane:last-child{border-left-color:var(--ok)}
+.trialLane strong,.trialLane small{display:block}
+#trialStatus{font-weight:600;color:var(--blue-deep);margin:10px 0}
+#trialResult td,#trialResult th{white-space:nowrap}
 .diagOpts label.checkRow{margin:0;font-weight:600;color:var(--text);font-size:13px}
 .diagBar{height:8px;background:#cfe4f9;border-radius:99px;overflow:hidden;margin:10px 0 6px}
 .diagBar i{display:block;height:100%;width:0;background:var(--shine)}
@@ -742,13 +752,31 @@ tr:last-child td{border-bottom:none}
       </div>
     </div>
     <div class="presetGrid" id="diagPresetGrid">
+      <button type="button" class="presetBtn" data-preset="prototypes"><strong>360p training comparison</strong><small>Test 1 vs Test 2 · ten images · one T4 each · compare at 2, 5 and optionally 10 minutes</small></button>
       <button type="button" class="presetBtn on" data-preset="all"><strong>All-in-One Kaggle T4×2</strong><small>Hardware + 2-GPU NCCL + pipeline + all research methods + samplers + charts + ZIP</small></button>
       <button type="button" class="presetBtn" data-preset="gpu_pipeline"><strong>2× T4 GPU &amp; Pipeline</strong><small>P2P, TFLOPS, NCCL no_sync overlap, /dev/shm, DataLoader worker sweep &amp; paths</small></button>
       <button type="button" class="presetBtn" data-preset="research"><strong>Research Methods Showdown</strong><small>L0/L1/E1/L3/L6/SC-HFR, T4-DiT-v2 vs Classic vs E5, AdamW/Muon/NAdam/CPU offload</small></button>
       <button type="button" class="presetBtn" data-preset="generation"><strong>Image Gen Speed &amp; Quality</strong><small>Euler/Heun/AB2/AM2-PC vs RK4, CFG/Rescale/Interval, SD-VAE vs TAESD, K4 flip</small></button>
       <button type="button" class="presetBtn" data-preset="quick"><strong>Quick Health Check</strong><small>Fast ~15–30s sanity pass for versions, paths, oracle, IPC &amp; log errors</small></button>
     </div>
-    <div class="diagOpts">
+    <div id="trialOptions" hidden>
+      <div class="row">
+        <div class="trialLane"><strong>Test 1 · Fixed SC-HFR</strong><small>Current training loss at 640 × 360 throughout</small></div>
+        <div class="trialLane"><strong>Test 2 · Progressive L3</strong><small>384 × 216 for 48 seconds, then 640 × 360</small></div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <label style="flex:2">Scanned dataset<select id="trialSource"></select></label>
+        <label>Training time per GPU<select id="trialMinutes"><option value="5">2 and 5 min</option><option value="10">2, 5 and 10 min</option></select></label>
+        <label>Seed<input type="number" id="trialSeed" min="0" max="2147483647" step="1" value="42" required></label>
+      </div>
+      <div class="controls">
+        <label class="checkRow"><input type="checkbox" id="trialSwap"> Swap GPUs for a repeat run</label>
+        <button class="btn" type="button" id="trialRun">Run both prototypes</button>
+      </div>
+      <small id="trialHint"></small>
+      <small>Two fresh models share ten random crops. Up to four more images are held out. Setup, warm-up and scoring add time. The report includes prompts and generated images. Active project weights stay separate.</small>
+    </div>
+    <div class="diagOpts" id="diagSuiteOptions">
       <label class="checkRow"><input id="diagOptDdp" type="checkbox" checked> 2-GPU NCCL / DDP</label>
       <label class="checkRow"><input id="diagOptGpuBench" type="checkbox" checked> GPU matmul bench</label>
       <label class="checkRow"><input id="diagOptPipeline" type="checkbox" checked> Pipeline &amp; IPC sweep</label>
@@ -759,6 +787,18 @@ tr:last-child td{border-bottom:none}
     </div>
     <p id="diagMsg" role="status"></p>
     <p style="font-size:12px;color:var(--dim);margin-top:6px">Accessible anytime — even during training or preparation. All logs, reports, comparison charts, env snapshots, and <code>nvidia-smi</code> output are strictly scrubbed of secrets and packaged into one downloadable ZIP bundle.</p>
+  </div>
+
+  <div class="card compact" id="trialResult" hidden>
+    <div class="sectionTitle"><h3>360p comparison · 4, 8 and 16 sampling steps</h3><small id="trialMeta"></small></div>
+    <div id="trialStatus" role="status"></div>
+    <div class="tableWrap">
+      <table><thead><tr><th>Time</th><th>Method</th><th>Updates</th><th>Train img/s</th><th>Peak GiB</th><th>GPU use</th><th>Avg CPU cores</th><th>Est. Wh</th><th>Held-out MSE</th><th>Steps</th><th>ms/image</th><th>Seen logit</th><th>New logit</th><th>New margin</th></tr></thead>
+      <tbody id="trialRows"></tbody></table>
+    </div>
+    <small>Higher SigLIP logits suggest closer prompt matches. New margin compares the intended prompt against alternatives. Lower held-out error is better. Inspect the paired images below for artifacts and repeated content.</small>
+    <details><summary>Prompts in grid order</summary><ol id="trialPrompts"></ol></details>
+    <div id="trialWeights" class="controls"></div>
   </div>
 
   <div class="card compact" id="diagWinnersCard" hidden>
@@ -1893,18 +1933,77 @@ async function refreshDiagnostics(runId=""){
     if($("sysTest").classList.contains("on"))$("diagMsg").textContent=e.message;
   }finally{diagBusy=false}
 }
+let trialCatalogKey=null,trialRowsKey=null;
+function renderTrial(view,activeRun,ready){
+  if(diagPreset==="prototypes"){
+    const eligible=datasets.filter(d=>d.state==="ready"&&d.images>=10);
+    const key=JSON.stringify(eligible.map(d=>[d.id,d.images,d.version]));
+    const src=$("trialSource");
+    if(key!==trialCatalogKey){
+      trialCatalogKey=key;
+      const old=src.value;
+      src.replaceChildren(...eligible.map(d=>new Option(d.id+" · "+fmt(d.images)+" images",d.id)));
+      if(eligible.length)src.value=eligible.find(d=>d.id===old)?.id||eligible.find(d=>selected.has(d.id))?.id||eligible[0].id;
+      else src.add(new Option("No eligible scanned dataset",""));
+    }
+    for(const id of ["trialSource","trialSeed","trialMinutes","trialSwap"])$(id).disabled=activeRun;
+    const swap=$("trialSwap").checked;
+    const error=!src.value?"Scan a dataset with at least ten images in Datasets first.":
+      !$("trialSeed").validity.valid?"Choose an integer seed between 0 and 2147483647.":"";
+    $("trialHint").textContent=error||("Test 1 on GPU "+(swap?1:0)+" · Test 2 on GPU "+(swap?0:1)+" · Both train at the same time.");
+    $("diagStartBtn").disabled||=!!error;
+    $("trialRun").disabled=$("diagStartBtn").disabled;
+    $("trialRun").textContent=$("diagStartBtn").textContent;
+  }
+  const trial=view.telemetry?.prototypes;
+  $("trialResult").hidden=!trial;
+  if(!trial)return;
+  $("trialMeta").textContent="Seed "+trial.seed+" · Test 1 on GPU "+trial.gpu_by_arm["1"]+" · Test 2 on GPU "+trial.gpu_by_arm["2"];
+  const pairs=trial.pairs||[],last=pairs.at(-1);
+  const verdict=last?.comparisons.map(c=>c.sample_steps+" steps · "+(c.novel_leader?
+    "Test "+c.novel_leader+" leads on new prompts by "+format(Math.abs(c.delta_logit),3):
+    c.delta_logit===0?"Tied":"Unranked")).join("  /  ");
+  const alt=last?.faster_match;
+  const match=alt?"Test "+alt.arm+" at "+alt.steps+" steps matched both new-prompt scores of Test 1 at 16 steps with "+alt.speedup+"× throughput.":
+    "No faster match established against Test 1 at 16 steps.";
+  $("trialStatus").textContent=(view.running?view.current_check+"  ·  ":"")+(last?
+    last.target_s/60+" min · "+verdict+" · "+match:view.running?"Waiting for the first matched pair.":"No complete pair. See the checks and log below.");
+  const key=JSON.stringify([view.run_id,pairs.length,ready,trial.weights,trial.inputs?.prompts?.length]);
+  if(trialRowsKey===key)return;
+  trialRowsKey=key;
+  $("trialPrompts").replaceChildren(...(trial.inputs?.prompts||[]).map((p,i)=>node("li",(i<10?"Seen "+(i+1):"New "+(i-9))+" · "+p)));
+  const rows=[];
+  for(const pair of pairs)for(const arm of pair.arms)for(const sample of arm.samples){
+    const tr=node("tr");
+    for(const val of [format(arm.train_s,1)+"s","Test "+arm.arm,fmt(arm.steps),format(arm.images_s,1),
+      format(arm.train_peak_gib,2),arm.gpu_pct==null?"–":arm.gpu_pct+"%",format(arm.avg_cpu_cores,2),format(arm.estimated_gpu_wh,2),
+      format(arm.validation_mse),sample.sample_steps,format(sample.ms_image,1),
+      format(sample.seen?.logit,3),format(sample.novel?.logit,3),format(sample.novel?.margin,3)])tr.append(node("td",val));
+    rows.push(tr);
+  }
+  $("trialRows").replaceChildren(...rows);
+  $("trialWeights").replaceChildren();
+  if(ready&&trial.weights?.length===2)for(const arm of [1,2]){
+    const a=node("a","Download Test "+arm+" weights","btn ghost sm");
+    a.href="/api/diagnostics/download?format=prototype_"+arm+"&run_id="+encodeURIComponent(view.run_id);
+    a.download="";$("trialWeights").append(a);
+  }
+}
 function renderDiagnostics(){
   const live=s.diagnostics||{};
   const activeRun=!!live.running;
-  const view=(diagSelectedRun&&diagData&&diagData.run_id===diagSelectedRun)?diagData:(activeRun?{...diagData,...live,checks:diagData?.run_id===live.run_id?diagData.checks:(live.checks||[]),logs:diagData?.run_id===live.run_id?diagData.logs:[]}:(diagData||live));
+  const current=diagData&&diagData.run_id===live.run_id?diagData:null;
+  const view=(diagSelectedRun&&diagData&&diagData.run_id===diagSelectedRun)?diagData:
+    (activeRun?{...current,...live,checks:current?.checks||live.checks||[],logs:current?.logs||[]}:(diagData||live));
   const phase=view.phase||"idle";
-  const badgeCls=phase==="running"||phase==="pausing"||phase==="starting"||phase==="cancelling"?"blue":
+  const badgeCls=view.running||phase==="running"||phase==="pausing"||phase==="starting"||phase==="cancelling"?"blue":
     phase==="failed"?"bad":phase==="cancelled"?"warn":view.counts?.FAIL>0?"bad":view.counts?.WARN>0?"warn":phase==="done"?"ok":"";
   $("diagStateBadge").className="badge "+badgeCls;
   $("diagStateBadge").textContent=phase==="pausing"?"Pausing active task…":
     phase==="cancelling"?"Stopping test…":
-    phase==="running"?"Running "+fmt(view.done||0)+" / "+fmt(view.total||11):
-    phase==="done"?"Complete":phase==="cancelled"?"Stopped":phase==="failed"?"Failed":"Idle";
+    phase==="prototypes"?"Comparing prototypes":
+    view.running||phase==="running"?"Running "+fmt(view.done||0)+" / "+fmt(view.total||11):
+    phase==="done"?(view.counts?.FAIL>0?"Checks failed":"Complete"):phase==="cancelled"?"Stopped":phase==="failed"?"Failed":"Idle";
   $("diagGpuBadge").textContent=connected?(s.gpu?.length?s.gpu.length+" GPU":"CPU only"):"Connecting…";
   const c=view.counts;
   for(const [id,k] of [["diagPassBadge","PASS"],["diagWarnBadge","WARN"],["diagFailBadge","FAIL"],["diagSkipBadge","SKIP"]]){
@@ -1928,11 +2027,12 @@ function renderDiagnostics(){
     $("diagResumeBtn").textContent="Resume "+(pj.kind==="prepare"?"Preparation":"Training");
   }
   $("diagStartBtn").disabled=!connected||activeRun||pending||!!s.resuming;
-  const presetShort={all:"Full Suite",gpu_pipeline:"GPU & Pipeline",research:"Research",generation:"Gen Test",quick:"Quick Check"}[diagPreset]||"Test";
+  const presetShort={prototypes:"360p Comparison",all:"Full Suite",gpu_pipeline:"GPU & Pipeline",research:"Research",generation:"Gen Test",quick:"Quick Check"}[diagPreset]||"Test";
   $("diagStartBtn").textContent=activeRun?"Test Running…":hasOtherJob?"Pause '"+s.job+"' & Run "+presetShort:"Run "+presetShort;
   $("diagStopBtn").disabled=!activeRun||!connected;
   const rid=view.run_id||"";
   const ready=!!view.bundle_ready&&!!rid&&!(activeRun&&rid===live.run_id);
+  renderTrial(view,activeRun,ready);
   const q=rid?"?run_id="+encodeURIComponent(rid):"";
   for(const [id,fmtName,label] of [
     ["diagDlZip","zip","Download Full Bundle (.zip)"+(view.bundle_size?" · "+bytes(view.bundle_size):"")],
@@ -1951,6 +2051,7 @@ function renderDiagnostics(){
   $("diagProgBar").style.width=(phase==="done"?100:Math.max(0,Math.min(100,100*done/tot)))+"%";
   $("diagPhaseText").textContent=activeRun?(view.current_check||"Running diagnostics…"):
     view.error?("Error: "+view.error):
+    phase==="done"&&view.counts?.FAIL>0?"Checks failed for "+rid+". See the log below or download the report for details.":
     phase==="done"?"Completed "+rid+(view.duration_s!=null?" in "+view.duration_s.toFixed(1)+"s":"")+" — click Download Full Bundle (.zip) to share all logs and results.":
     phase==="cancelled"?"Test stopped ("+rid+"). Partial report & logs are downloadable.":
     "Ready to run diagnostics across both T4 GPUs, CPU, RAM, /dev/shm, paths, and data pipeline.";
@@ -2078,6 +2179,7 @@ function renderDiagnostics(){
   }
 }
 const DIAG_PRESETS={
+  prototypes:{mode:"full",ddp:false,gpu:false,pipe:false,comp:false,res:false,gen:false},
   all:{mode:"full",ddp:true,gpu:true,pipe:true,comp:false,res:true,gen:true},
   gpu_pipeline:{mode:"full",ddp:true,gpu:true,pipe:true,comp:false,res:false,gen:false},
   research:{mode:"full",ddp:false,gpu:true,pipe:false,comp:false,res:true,gen:false},
@@ -2087,6 +2189,9 @@ const DIAG_PRESETS={
 function selectDiagPreset(p){
   const cfg=DIAG_PRESETS[p];if(!cfg)return;
   diagPreset=p;
+  $("trialOptions").hidden=p!=="prototypes";
+  $("diagMode").disabled=p==="prototypes";
+  for(const label of $("diagSuiteOptions").querySelectorAll("label"))label.hidden=p==="prototypes"&&!label.contains($("diagOptAutoResume"));
   $("diagMode").value=cfg.mode;
   $("diagOptDdp").checked=cfg.ddp;
   $("diagOptGpuBench").checked=cfg.gpu;
@@ -2099,6 +2204,8 @@ function selectDiagPreset(p){
 }
 document.querySelectorAll("#diagPresetGrid .presetBtn").forEach(b=>b.onclick=()=>selectDiagPreset(b.dataset.preset));
 $("diagMode").onchange=()=>renderDiagnostics();
+$("trialRun").onclick=()=>$("diagStartBtn").click();
+for(const id of ["trialSource","trialMinutes","trialSeed","trialSwap"])$(id).oninput=()=>renderDiagnostics();
 $("diagRunSelect").onchange=()=>{
   diagSelectedRun=$("diagRunSelect").value;
   void refreshDiagnostics(diagSelectedRun);
@@ -2117,6 +2224,10 @@ $("diagStartBtn").onclick=async()=>{
     include_generation:$("diagOptGen").checked,
     auto_resume:$("diagOptAutoResume").checked,
   };
+  if(diagPreset==="prototypes"){
+    Object.assign(body,{trial_source:$("trialSource").value,trial_minutes:Number($("trialMinutes").value),
+      trial_seed:Number($("trialSeed").value),swap_gpus:$("trialSwap").checked});
+  }
   try{
     const res=await api("/api/diagnostics/start",body);
     $("diagMsg").textContent=res.paused_job

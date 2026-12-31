@@ -1,5 +1,7 @@
 # Image Training Lab v2
 
+For a ten-image pilot on two T4s, open **Test → 360p training comparison**. The [comparison guide](docs/PROTOTYPE_360P.md) explains the two training methods, prompt evaluation, timing, and downloads. This preset uses its own temporary models and has no effect on the default training recipe.
+
 See the [training research review](docs/RESEARCH_CHANGES.md) for the corrected L3 and L6 formulas, schedule changes, checkpoint compatibility and [schedule forecast script](research_schedule.py). The new loss revisions require a separate training run when an existing checkpoint uses an earlier recipe.
 
 The lab trains a text-conditioned diffusion transformer from scratch. The default is 256 × 256. Each project uses a fixed square size of 128, 192, 256, 320, 360, 384, 480 or 512 pixels per side. The pipeline uses frozen Florence-2 captions, T5-small embeddings, SD-VAE latents, SigLIP prompt scores and Inception KID. Use the dashboard or the same controller in headless mode. The tiny CPU profile uses stand-ins.

@@ -714,13 +714,15 @@ class Controller:
                 th.join(timeout=10)
                 if th.is_alive():
                     raise RuntimeError("Shutdown incomplete. Worker still owns the run.")
+        if diag_th and diag_th is not th and diag_th.is_alive():
+            diag_th.join(timeout=30)
+            if diag_th.is_alive():
+                raise RuntimeError("Shutdown incomplete. Diagnostics still owns the scratch directory.")
         if (self._active_kind or self._generating or self._confirming
                 or (self._coord_thread is not None and self._coord_thread.is_alive())
                 or any(p is not None and p.poll() is None for p in
                        (self._active_proc,self._stage_proc,*self._prep_procs))):
             raise RuntimeError("Shutdown incomplete. The active operation still owns the scratch directory.")
-        if diag_th and diag_th is not th and diag_th.is_alive():
-            diag_th.join(timeout=15)
         if self._watchdog_thread:
             self._watchdog_thread.join(timeout=5)
         if self._secret_thread:
@@ -2608,8 +2610,8 @@ class Controller:
     def diagnostics_download_path(self, fmt: str = "zip", run_id: str | None = None) -> tuple[Path, str, str]:
         import re
         fmt = (fmt or "zip").lower()
-        if fmt not in ("zip", "txt", "json"):
-            raise ValueError("Unsupported format; use zip, txt, or json.")
+        if fmt not in ("zip", "txt", "json", "prototype_1", "prototype_2"):
+            raise ValueError("Unsupported diagnostic download format.")
         if run_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id):
             raise ValueError("Invalid diagnostic run ID.")
         with self._lock:
@@ -2619,6 +2621,11 @@ class Controller:
         target = (self._diag_dir / rid).resolve()
         if not target.is_relative_to(self._diag_dir.resolve()) or not target.is_dir():
             raise FileNotFoundError("Diagnostic run not found.")
+        if fmt in ("prototype_1", "prototype_2"):
+            fp = target / (fmt + ".safetensors")
+            if fp.is_symlink() or not fp.is_file():
+                raise FileNotFoundError("Prototype weights unavailable.")
+            return fp, f"{rid}-{fp.name}", "application/octet-stream"
         if fmt == "zip":
             fp = target / "bundle.zip"
             return fp, f"lab-diagnostics-{rid}.zip", "application/zip"
@@ -2633,9 +2640,19 @@ class Controller:
         raw = dict(options or {})
         preset = str(raw.get("preset") or "all")
         opts = options_from_preset(preset, raw)
+        trial_source = None
+        if opts.preset == "prototypes":
+            if not raw.get("trial_source"):
+                raise ValueError("Select a scanned dataset for the 360p comparison.")
+            trial_source = self.catalog.selected([raw["trial_source"]])[0]
+            if trial_source.get("images", 0) < 10:
+                raise ValueError("Choose a dataset with at least ten images.")
+            import torch
+            if torch.cuda.device_count() < 2 or self.c.get("tiny"):
+                raise ValueError("Select GPU T4 x2 for this real-image comparison.")
         with self._lock:
             self._claim()
-            if self._active_kind == "diagnostics" or self._diag_waiting:
+            if self._active_kind == "diagnostics" or self._diag_waiting or self._diag_thread is not None:
                 raise RuntimeError("System test is already running.")
             prev_kind = self._active_kind
             prev_thread = self._active_thread
@@ -2701,7 +2718,7 @@ class Controller:
             )
             self._diag_thread = threading.Thread(
                 target=self._run_diagnostics_job,
-                args=(run_id, opts, prev_kind, prev_thread, paused_job),
+                args=(run_id, opts, prev_kind, prev_thread, paused_job, trial_source),
                 name="system-test",
                 daemon=True,
             )
@@ -2756,6 +2773,7 @@ class Controller:
         prev_kind: str | None,
         prev_thread: threading.Thread | None,
         paused_job: dict[str, Any] | None,
+        trial_source: dict[str, Any] | None = None,
     ) -> None:
         from src.train.system_test import run_system_diagnostics
         auto_resume_now = False
@@ -2825,6 +2843,7 @@ class Controller:
             }
             ds_ids = list((paused_job or {}).get("datasets") or self.state.get().get("datasets") or [])
             ctx = {
+                "trial_source": trial_source,
                 "paused_job": paused_job,
                 "dataset_ids": ds_ids,
                 "integrations": {
@@ -2861,7 +2880,10 @@ class Controller:
                         checks=prog["checks"],
                         logs=prog["logs"],
                         rankings=prog.get("rankings") or {},
+                        charts=prog.get("charts") or [],
                     )
+                    if prog.get("prototypes"):
+                        self._diag_state["telemetry"] = {"prototypes": prog["prototypes"]}
 
             out_dir = self._diag_dir / run_id
             rep = run_system_diagnostics(
