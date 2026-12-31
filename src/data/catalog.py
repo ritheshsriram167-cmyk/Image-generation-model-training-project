@@ -49,18 +49,31 @@ def discover_inputs(root: Path) -> list[str]:
     return result
 
 
+def source_id_of(entry) -> str:
+    return str(entry["id"] if isinstance(entry, dict) else entry).strip()
+
+
 def validate_source(name: str, allowed_roots: list[Path]) -> Path | None:
-    """Return None for HF repo IDs (owner/dataset), or resolved Path under allowed roots."""
+    """Return None for HF repo IDs (owner/dataset), or resolved Path under allowed roots.
+    Checks local filesystem inside allowed_roots first even when name matches foo/bar."""
+    if isinstance(name, dict):
+        name = source_id_of(name)
     cleaned = name.strip()
     if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
         cleaned = cleaned[1:-1].strip()
     name = cleaned
     if not name or "\x00" in name:
         raise ValueError("Enter a valid folder path, ZIP path, or Hugging Face dataset ID.")
+    resolved_roots = [r.resolve() for r in allowed_roots]
+    if not Path(name).is_absolute():
+        for root in resolved_roots:
+            cand = (root / name).resolve()
+            if cand.is_relative_to(root) and (cand.is_dir() or (cand.is_file() and cand.suffix.lower() == ".zip")):
+                return cand
     if re.fullmatch(r"[\w-]+/[\w.-]+", name) and ".." not in name:
         return None
     path = Path(name).resolve()
-    if not any(path.is_relative_to(r.resolve()) for r in allowed_roots):
+    if not any(path.is_relative_to(r) for r in resolved_roots):
         roots_text = ", ".join(str(r) for r in allowed_roots)
         raise ValueError(f"Path must live under {roots_text}, or be a Hugging Face owner/dataset ID.")
     if not (path.is_dir() or (path.is_file() and path.suffix.lower() == ".zip")):
@@ -72,13 +85,24 @@ def allowed_roots(c: dict) -> list[Path]:
     return [resolve_input_root(c), resolve_scratch(c) / "data"]
 
 
-def hf_dataset(name: str, d: dict):
+def hf_dataset(name: str, d: dict, source_cfg: dict | None = None):
     from datasets import Image as HFImage, load_dataset
-    ds = load_dataset(name, split=d["hf_split"], revision=d.get("hf_revision"))
-    col = d["hf_column"]
+    from src.data.labels import detect_hf_caption_column
+    ov = source_cfg if isinstance(source_cfg, dict) else {}
+    split = ov.get("split") or ov.get("hf_split") or d["hf_split"]
+    revision = ov.get("revision") if "revision" in ov else d.get("hf_revision")
+    ds = load_dataset(name, split=split, revision=revision)
+    col = ov.get("image_column") or ov.get("hf_column") or d["hf_column"]
     if col not in ds.column_names:
         raise ValueError(f"{name} needs data.hf_column set to an image column: {ds.column_names}")
-    return ds.select_columns([col]).cast_column(col, HFImage(decode=False)), getattr(ds.info, "license", None) or "unknown"
+    cap_col = detect_hf_caption_column(
+        list(ds.column_names),
+        preferred=ov.get("caption_column") or ov.get("hf_caption_column") or d.get("hf_caption_column"),
+        label_pref=ov.get("label_column") or ov.get("hf_label_column") or d.get("hf_label_column"),
+    )
+    keep_cols = [col] + ([cap_col] if (cap_col and cap_col != col) else [])
+    ds = ds.select_columns(keep_cols).cast_column(col, HFImage(decode=False))
+    return ds, getattr(ds.info, "license", None) or "unknown", cap_col
 
 
 def _list_directory(folder: str):
@@ -334,7 +358,7 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
                 stream = inventory_local(path, workers=n_workers, skipped=skipped, executor=pool,
                                          subtrees=c.get("_scan_subtrees") if reuse else None)
             else:
-                ds, src_license = hf_dataset(name, c["data"])
+                ds, src_license, _cap_col = hf_dataset(name, c["data"])
                 col = c["data"]["hf_column"]
 
                 def _hf_iter():
@@ -517,6 +541,7 @@ class Catalog:
             self.pending.clear()
             if self._readers:
                 self._readers.shutdown(wait=False, cancel_futures=True)
+        _unchanged_digest.cache_clear()
 
     def _next_source(self):
         for idx, name in enumerate(self.pending):
@@ -564,10 +589,18 @@ class Catalog:
                            _scan_subtrees={n: p for n, p in cached.items() if p.is_file()})
                 row = scan_source(cfg, name, _progress)
                 row["elapsed_s"] = round(time.monotonic() - started, 2)
+            except InterruptedError:
+                with self.lock:
+                    self._active.discard(name)
+                    if self._closed:
+                        self.rows.pop(name, None)
+                    else:
+                        self.rows[name] = dict(id=name, state="stopped", images=0, bytes=0, license="unknown")
+                continue
             except Exception as exc:
                 row = dict(id=name, state="failed", error=str(exc), images=0, bytes=0, license="unknown")
             with self.lock:
-                self._active.remove(name)
+                self._active.discard(name)
                 self.rows[name] = row
                 if not self._closed:
                     self._save_index()
@@ -614,7 +647,15 @@ def sampled_rows(c: dict, plan: dict, *, sizes_only: bool = False, with_hash: bo
     n, k = plan["total"], plan["count"]
     complement = k > n // 2
     if picked is None:
-        picked = _sample_indices(n, k, plan["seed"])
+        if plan.get("balance") == "balanced" or plan.get("per_source_cap") or plan.get("min_per_source"):
+            abs_picked = _balanced_indices(
+                plan["sources"], k, plan["seed"],
+                min_per=int(plan.get("min_per_source") or 0),
+                cap_per=plan.get("per_source_cap"),
+            )
+            picked = sorted(set(range(n)) - set(abs_picked)) if complement else abs_picked
+        else:
+            picked = _sample_indices(n, k, plan["seed"])
     start = offset = 0
     for row in plan["sources"]:
         db_file = _catalog_path(c, row["version"])
@@ -644,7 +685,53 @@ def sampled_rows(c: dict, plan: dict, *, sizes_only: bool = False, with_hash: bo
         offset += length
 
 
-def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | None = None, fresh_random: bool = False) -> dict:
+def _balanced_indices(rows: list[dict], total_count: int, seed: int, *, min_per: int = 0, cap_per: int | None = None) -> list[int]:
+    """Allocate quota evenly across sources (respecting availability, min_per_source, per_source_cap)."""
+    rng = random.Random(seed)
+    sizes = [int(r["images"]) for r in rows]
+    caps = [min(s, int(cap_per)) if cap_per is not None and int(cap_per) > 0 else s for s in sizes]
+    target = min(total_count, sum(caps))
+    alloc = [min(caps[i], max(0, int(min_per))) for i in range(len(rows))]
+    used = sum(alloc)
+    if used > target:
+        # Scale down proportionally while keeping >= 1 when target allows.
+        order = sorted(range(len(rows)), key=lambda i: alloc[i], reverse=True)
+        idx_ptr = 0
+        while used > target:
+            i = order[idx_ptr % len(order)]
+            if alloc[i] > 0:
+                alloc[i] -= 1
+                used -= 1
+            idx_ptr += 1
+    while used < target:
+        room = [i for i in range(len(rows)) if alloc[i] < caps[i]]
+        if not room:
+            break
+        share = max(1, (target - used) // len(room))
+        progressed = False
+        for i in room:
+            take = min(share, caps[i] - alloc[i], target - used)
+            if take > 0:
+                alloc[i] += take
+                used += take
+                progressed = True
+        if not progressed:
+            break
+    picked: list[int] = []
+    offset = 0
+    for i, s in enumerate(sizes):
+        k = alloc[i]
+        if k > 0:
+            chosen = rng.sample(range(s), k)
+            chosen.sort()
+            picked.extend(offset + x for x in chosen)
+        offset += s
+    picked.sort()
+    return picked
+
+
+def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | None = None, fresh_random: bool = False,
+              balance: str | None = None, per_source_cap: int | None = None, min_per_source: int | None = None) -> dict:
     rows = sorted(rows, key=lambda r: r["id"])
     abs_paths = [Path(r["id"]).resolve() for r in rows if Path(r["id"]).is_absolute()]
     if any(a.is_relative_to(b) for i, a in enumerate(abs_paths) for j, b in enumerate(abs_paths) if i != j):
@@ -666,25 +753,39 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | N
         chosen_seed = secrets.randbelow(2**31 - 1) + 1
     else:
         chosen_seed = int(c["data"]["sample_seed"])
-    picked = _sample_indices(total, count, chosen_seed)
-    if count <= total // 2:
-        preview, last_idx = picked[:12], picked[-1]
+    bal_mode = str(balance or c["data"].get("subset_balance", "uniform_union")).lower()
+    cap_val = c["data"].get("per_source_cap") if per_source_cap is None else per_source_cap
+    min_val = int(c["data"].get("min_per_source", 0) if min_per_source is None else min_per_source)
+    use_balanced = (bal_mode == "balanced" and len(rows) > 1) or (cap_val is not None and int(cap_val) > 0) or min_val > 0
+    if use_balanced:
+        abs_picked = _balanced_indices(rows, count, chosen_seed, min_per=min_val, cap_per=cap_val)
+        count = len(abs_picked)
+        if count > total // 2:
+            exc_set = set(range(total)) - set(abs_picked)
+            picked = sorted(exc_set)
+        else:
+            picked = abs_picked
+        preview, last_idx = abs_picked[:12], abs_picked[-1]
     else:
-        preview = []
-        pos = 0
-        for idx in range(total):
-            if pos < len(picked) and picked[pos] == idx:
-                pos += 1
-                continue
-            preview.append(idx)
-            if len(preview) == min(12, count):
-                break
-        last_idx = total - 1
-        for excluded in reversed(picked):
-            if excluded != last_idx:
-                break
-            last_idx -= 1
-    spread = dict(min_index=preview[0], max_index=last_idx, preview_indices=preview, random=count < total)
+        picked = _sample_indices(total, count, chosen_seed)
+        if count <= total // 2:
+            preview, last_idx = picked[:12], picked[-1]
+        else:
+            preview = []
+            pos = 0
+            for idx in range(total):
+                if pos < len(picked) and picked[pos] == idx:
+                    pos += 1
+                    continue
+                preview.append(idx)
+                if len(preview) == min(12, count):
+                    break
+            last_idx = total - 1
+            for excluded in reversed(picked):
+                if excluded != last_idx:
+                    break
+                last_idx -= 1
+    spread = dict(min_index=preview[0], max_index=last_idx, preview_indices=preview, random=count < total, balance=bal_mode)
     plan = dict(
         sources=[{k: r[k] for k in ("id", "images", "bytes", "version", "license")} for r in rows],
         mode=mode,
@@ -694,6 +795,12 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | N
         seed=chosen_seed,
         spread=spread,
     )
+    if use_balanced:
+        plan["balance"] = bal_mode
+        if cap_val is not None:
+            plan["per_source_cap"] = int(cap_val)
+        if min_val > 0:
+            plan["min_per_source"] = int(min_val)
     plan["id"] = digest(plan, 20)
     sampled = sum(sampled_rows(c, plan, sizes_only=True, picked=picked)) if count != total else 0
     plan["bytes"] = sum(r["bytes"] for r in rows) - sampled if count > total // 2 else sampled

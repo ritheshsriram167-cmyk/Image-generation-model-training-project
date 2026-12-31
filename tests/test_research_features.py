@@ -1464,7 +1464,7 @@ def test_sc_hfr_latent_disables_autocast_for_loss_math_and_lerp(monkeypatch):
         saw_net_autocast.clear()
         with torch.autocast("cpu", dtype=torch.bfloat16):
             loss, parts = flow_mod.flow_losses(
-                net, z, h, m, loss_type="sc_hfr_latent", min_snr_gamma=5.0, time_shift=2.0,
+                net, z, h, m, t=torch.tensor([0.2, 0.5]), loss_type="sc_hfr_latent", min_snr_gamma=5.0, time_shift=2.0,
                 schfr_cal=cal, curriculum_alpha=alpha, progress=0.0, self_correct=True,
                 direction_weight=0.1,
             )

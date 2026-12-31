@@ -154,6 +154,7 @@ class Controller:
         self.kaggle_guard = KaggleGuard(self.scratch, use_kaggle_secrets=False)
         self._mega_pool = ThreadPoolExecutor(1, thread_name_prefix="mega-sync")
         self._mega_sync_lock = threading.Lock()
+        self._mega_queued = 0
         self._handoff_done = False
         self._last_beacon_at = 0.0
         self._presets: list[str] = list(c["data"].get("sources", []))
@@ -171,6 +172,12 @@ class Controller:
         self.resumed_on_startup = False
         self._prep_started_at: float | None = None
         self._prep_rate_hist: dict[str, tuple[float, int]] = {}
+        self._diag_dir = self.scratch / "diagnostics"
+        self._diag_stop = threading.Event()
+        self._diag_waiting = False
+        self._diag_runner_ref: list[Any] = []
+        self._diag_thread: threading.Thread | None = None
+        self._diag_state: dict[str, Any] = self._load_latest_diag_state()
 
     def _size_config(self, size):
         if size is None:
@@ -269,7 +276,7 @@ class Controller:
             )
             active = self.projects.get_active()
             if active:
-                self.projects.update_project(active["id"], **{k: opts[k] for k in ("loss_type", "lr_schedule", "ema_update_every", "cycles") if k in opts})
+                self.projects.update_project(active["id"], **opts)
             self.log(
                 f"Settings updated (lr={self.c['train']['lr']}, schedule={self.c['train']['lr_schedule']}, "
                 f"loss={self.c['train']['loss_type']}, mega_keep={self.c['storage']['mega_keep_versions']})."
@@ -684,9 +691,18 @@ class Controller:
             self._closing = True
             self._watchdog_stop.set()
             self._secret_wake.set()
+            self._diag_stop.set()
+            for r in list(self._diag_runner_ref):
+                proc = getattr(r, "active_proc", None)
+                if proc is not None:
+                    try:
+                        _terminate_proc(proc, grace_s=2)
+                    except Exception:
+                        pass
             if self._active_kind:
                 self.stop()
             th = self._active_thread
+            diag_th = self._diag_thread
         grace = self.c["server"].get("shutdown_grace",90)
         if self.budget["end"] is not None:
             grace = min(grace,max(0.,self.budget["end"]-time.monotonic()))
@@ -703,6 +719,8 @@ class Controller:
                 or any(p is not None and p.poll() is None for p in
                        (self._active_proc,self._stage_proc,*self._prep_procs))):
             raise RuntimeError("Shutdown incomplete. The active operation still owns the scratch directory.")
+        if diag_th and diag_th is not th and diag_th.is_alive():
+            diag_th.join(timeout=15)
         if self._watchdog_thread:
             self._watchdog_thread.join(timeout=5)
         if self._secret_thread:
@@ -742,27 +760,31 @@ class Controller:
                 kind = self._active_kind
                 proc = self._active_proc
                 preps = list(self._prep_procs)
-            if kind is None or kind == "export":
-                self._last_stall_hb = None
-                continue
-            st = self.state.get()
             if self.expired():
                 self.stop()
                 if not self._handoff_done and not self.c.get("offline_benchmark"):
-                    try:
-                        self._perform_session_handoff(reason="3h session cutoff reached", wait_for_job=True)
-                    except Exception:
-                        pass
+                    threading.Thread(
+                        target=self._perform_session_handoff,
+                        kwargs={"reason": "3h session cutoff reached", "wait_for_job": True},
+                        name="session-handoff",
+                        daemon=True,
+                    ).start()
                 continue
+            if kind in (None, "export", "eval", "diagnostics"):
+                self._last_stall_hb = None
+                continue
+            st = self.state.get()
             if not self.c.get("offline_benchmark") and time.monotonic() - self._last_beacon_at >= 600.0:
                 self._last_beacon_at = time.monotonic()
-                try:
-                    if self.mega.is_connected():
-                        self.mega.refresh_storage()
-                    if self._kaggle:
-                        self._emit_kaggle_beacon("heartbeat", notify_remote=False)
-                except Exception:
-                    pass
+                def _bg_beacon():
+                    try:
+                        if self.mega.is_connected():
+                            self.mega.refresh_storage()
+                        if self._kaggle:
+                            self._emit_kaggle_beacon("heartbeat", notify_remote=False)
+                    except Exception:
+                        pass
+                threading.Thread(target=_bg_beacon, name="watchdog-beacon", daemon=True).start()
             active_dir = self._train_dir(st) if kind == "train" else self._data_dir(st)
             heartbeat = st.get("last_heartbeat") or st["updated_at"]
             stamps = []
@@ -782,8 +804,9 @@ class Controller:
                         continue
                     if rec.get("ts") and (not self._attempt or rec["ts"] >= self._job_started):
                         stamp = rec.get("progress_ts",rec["ts"])
-                        if rec.get("stage") == "initializing" or rec.get("stage","").startswith("loading_"):
-                            stamp += self.c["server"].get("startup_timeout",900) - timeout_s
+                        hb_stage = str(rec.get("stage") or rec.get("phase") or "")
+                        if hb_stage in ("initializing", "checking_data", "batch_probe", "restoring") or hb_stage.startswith("loading_"):
+                            stamp += self.c["server"].get("startup_timeout", 900) - timeout_s
                         stamps.append(stamp)
                         active_ids.add(hf.stem)
                 if kind == "prepare" and not (active_dir/"coordinator.json").exists():
@@ -1068,7 +1091,9 @@ class Controller:
             rec = self.projects.import_remote_project(rp, set_active=False)
             if active is None and idx_i == 0:
                 with self._lock:
-                    if not self._closing and not self.is_busy() and self.projects.get_active() is None:
+                    st_now = self.state.get()
+                    if (not self._closing and not self.is_busy() and self.projects.get_active() is None
+                            and self.plan is None and not st_now.get("data_run_id")):
                         cfg = self._size_config(int(rec["image_size"]))
                         rec = self.projects.select_project(rec["id"])
                         self._activate_project(rec, cfg)
@@ -1378,7 +1403,7 @@ class Controller:
 
     def is_busy(self) -> bool:
         with self._lock:
-            return self._active_kind is not None or self._generating or self._confirming
+            return self._active_kind is not None or self._generating or self._confirming or self._diag_waiting
 
     def _backup_data_tree(self, backup: BackupManager, data_dir: Path) -> None:
         items: list[tuple[Path, str]] = []
@@ -1990,11 +2015,18 @@ class Controller:
                 if project_id:
                     stats_now = read_json(train / "stats.json", {}) or {}
                     self.mega.add_pending_path(ckpt_p)
-                    def _sync_and_clear(pid=project_id, tdir=train, cp=ckpt_p, sv=int(step_val), stn=stats_now):
+                    with self._lock:
+                        self._mega_queued += 1
+                    pending_marker = train / "mega_pending.json"
+                    write_json(pending_marker, {"paths": [str(ckpt_p)]})
+                    def _sync_and_clear(pid=project_id, tdir=train, cp=ckpt_p, sv=int(step_val), stn=stats_now, pm=pending_marker):
                         try:
                             return self._sync_checkpoint_version(pid, tdir, cp, sv, stn)
                         finally:
                             self.mega.remove_pending_path(cp)
+                            pm.unlink(missing_ok=True)
+                            with self._lock:
+                                self._mega_queued = max(0, self._mega_queued - 1)
                     self._mega_pool.submit(_sync_and_clear)
             res = train_loop(self.c,data,train,force=force,session_deadline=self.budget["stop"],
                              backup_cb=_on_ckpt,
@@ -2230,12 +2262,16 @@ class Controller:
             vae = TinyVAE(eval_cfg, dev) if eval_cfg.get("tiny") else RealVAE(eval_cfg, dev)
             ev = Evaluator(eval_cfg, text_enc, vae, dev, scaling_factor=float(manifest.get("scaling_factor", vae.config.scaling_factor)))
             val_loss = ev.validation_loss(net, store, manifest)
+            if self._stop_event.is_set():
+                raise InterruptedError("Evaluation paused for system test.")
             kid_val = None
             if run_kid and int(eval_cfg["score"].get("kid_images", 0)) >= 2:
                 try:
                     kid_val = ev.kid_score(net, data_dir, manifest)
                 except Exception as exc:
                     self.log(f"Post-training KID skipped: {type(exc).__name__}")
+            if self._stop_event.is_set():
+                raise InterruptedError("Evaluation paused for system test.")
             results_doc = ev.quality_results(
                 net, store, data_dir, manifest,
                 step=step, cycle=cycle, val_loss=val_loss, kid_val=kid_val,
@@ -2384,6 +2420,10 @@ class Controller:
 
     def stop(self,kind=None,attempt=None):
         with self._lock:
+            if self._active_kind == "diagnostics" or (self._diag_waiting and kind in (None, "diagnostics")):
+                if kind in (None, "diagnostics"):
+                    self.stop_diagnostics()
+                return
             if self._active_kind in (None,"export") or (kind and kind!=self._active_kind) or (attempt and attempt!=self._attempt):
                 return
             if self._stop_event.is_set():
@@ -2396,6 +2436,505 @@ class Controller:
                 for name in ("user_stop","stop"):
                     (folder/name).touch()
             self.log("Stop requested. Waiting for a safe boundary.")
+
+    def _load_latest_diag_state(self) -> dict[str, Any]:
+        latest = read_json(self._diag_dir / "latest.json", None) if self._diag_dir.is_dir() else None
+        if isinstance(latest, dict) and latest.get("run_id"):
+            latest = dict(latest)
+            latest["running"] = False
+            if latest.get("phase") not in ("done", "cancelled", "failed"):
+                latest["phase"] = "done"
+            return latest
+        return {
+            "running": False,
+            "phase": "idle",
+            "done": 0,
+            "total": 0,
+            "current_check": None,
+            "run_id": None,
+            "started_at": None,
+            "finished_at": None,
+            "paused_job": None,
+            "counts": None,
+            "checks": [],
+            "logs": [],
+            "bundle_ready": False,
+            "bundle_name": None,
+            "bundle_size": 0,
+            "error": None,
+        }
+
+    def _diag_summary(self) -> dict[str, Any]:
+        with self._lock:
+            ds = self._diag_state
+            return {
+                "running": bool(ds.get("running")),
+                "phase": ds.get("phase") or "idle",
+                "done": int(ds.get("done") or 0),
+                "total": int(ds.get("total") or 0),
+                "current_check": ds.get("current_check"),
+                "run_id": ds.get("run_id"),
+                "started_at": ds.get("started_at"),
+                "finished_at": ds.get("finished_at"),
+                "paused_job": copy.deepcopy(ds.get("paused_job")),
+                "counts": copy.deepcopy(ds.get("counts")),
+                "checks_count": len(ds.get("checks") or []),
+                "bundle_ready": bool(ds.get("bundle_ready")),
+                "bundle_name": ds.get("bundle_name"),
+                "bundle_size": int(ds.get("bundle_size") or 0),
+                "error": ds.get("error"),
+            }
+
+    def _list_diag_runs(self) -> list[dict[str, Any]]:
+        if not self._diag_dir.is_dir():
+            return []
+        runs = []
+        for d in sorted(self._diag_dir.iterdir(), key=lambda p: p.name, reverse=True):
+            if not d.is_dir() or not d.name.startswith("diag-"):
+                continue
+            rep = read_json(d / "report.json", None)
+            bp = d / "bundle.zip"
+            if isinstance(rep, dict):
+                runs.append({
+                    "run_id": d.name,
+                    "started_at": rep.get("started_at"),
+                    "finished_at": rep.get("finished_at"),
+                    "duration_s": rep.get("duration_s"),
+                    "counts": rep.get("counts"),
+                    "cancelled": bool(rep.get("cancelled")),
+                    "bundle_ready": bp.is_file(),
+                    "bundle_size": bp.stat().st_size if bp.is_file() else 0,
+                    "bundle_name": rep.get("bundle_name") or f"lab-diagnostics-{d.name}.zip",
+                })
+        return runs[:5]
+
+    def _prune_old_diag_runs(self, keep: int = 5) -> None:
+        if not self._diag_dir.is_dir():
+            return
+        dirs = sorted(
+            [p for p in self._diag_dir.iterdir() if p.is_dir() and p.name.startswith("diag-")],
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        for old in dirs[keep:]:
+            shutil.rmtree(old, ignore_errors=True)
+
+    def get_diagnostics(self, run_id: str | None = None) -> dict[str, Any]:
+        import re
+        if run_id:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id):
+                raise ValueError("Invalid diagnostic run ID.")
+            target = (self._diag_dir / run_id).resolve()
+            if not target.is_relative_to(self._diag_dir.resolve()) or not target.is_dir():
+                raise FileNotFoundError("Diagnostic run not found.")
+            rep = read_json(target / "report.json", {}) or {}
+            log_fp = target / "test_runner.log"
+            logs = log_fp.read_text(encoding="utf-8", errors="replace").splitlines()[-250:] if log_fp.is_file() else []
+            smi_fp = target / "gpu_nvidia_smi.txt"
+            smi = smi_fp.read_text(encoding="utf-8", errors="replace")[:8000] if smi_fp.is_file() else ""
+            sum_fp = target / "summary.md"
+            summary_md = sum_fp.read_text(encoding="utf-8", errors="replace") if sum_fp.is_file() else ""
+            bp = target / "bundle.zip"
+            return {
+                "running": False,
+                "phase": "cancelled" if rep.get("cancelled") else "done",
+                "done": len(rep.get("checks") or []),
+                "total": len(rep.get("checks") or []),
+                "current_check": "complete",
+                "run_id": run_id,
+                "preset": (rep.get("options") or {}).get("preset"),
+                "started_at": rep.get("started_at"),
+                "finished_at": rep.get("finished_at"),
+                "duration_s": rep.get("duration_s"),
+                "paused_job": rep.get("paused_job"),
+                "counts": rep.get("counts"),
+                "rankings": rep.get("rankings") or {},
+                "charts": rep.get("charts") or [],
+                "checks": rep.get("checks") or [],
+                "telemetry": rep.get("telemetry") or {},
+                "logs": logs,
+                "nvidia_smi": smi,
+                "summary_md": summary_md,
+                "bundle_ready": bp.is_file(),
+                "bundle_name": rep.get("bundle_name") or f"lab-diagnostics-{run_id}.zip",
+                "bundle_size": bp.stat().st_size if bp.is_file() else 0,
+                "error": None,
+                "runs": self._list_diag_runs(),
+            }
+        with self._lock:
+            ds = copy.deepcopy(self._diag_state)
+        from src.train.system_test import PRESETS
+        rid = ds.get("run_id")
+        if rid and not ds.get("running"):
+            target = (self._diag_dir / rid)
+            rep = read_json(target / "report.json", None)
+            if isinstance(rep, dict):
+                ds["telemetry"] = rep.get("telemetry") or {}
+                ds["rankings"] = rep.get("rankings") or ds.get("rankings") or {}
+                ds["charts"] = rep.get("charts") or []
+                ds["preset"] = (rep.get("options") or {}).get("preset")
+                ds["duration_s"] = rep.get("duration_s")
+                ds["checks"] = rep.get("checks") or ds.get("checks") or []
+                ds["counts"] = rep.get("counts") or ds.get("counts")
+                log_fp = target / "test_runner.log"
+                if log_fp.is_file():
+                    ds["logs"] = log_fp.read_text(encoding="utf-8", errors="replace").splitlines()[-250:]
+                smi_fp = target / "gpu_nvidia_smi.txt"
+                ds["nvidia_smi"] = smi_fp.read_text(encoding="utf-8", errors="replace")[:8000] if smi_fp.is_file() else ""
+                sum_fp = target / "summary.md"
+                ds["summary_md"] = sum_fp.read_text(encoding="utf-8", errors="replace") if sum_fp.is_file() else ""
+                bp = target / "bundle.zip"
+                ds["bundle_ready"] = bp.is_file()
+                ds["bundle_size"] = bp.stat().st_size if bp.is_file() else 0
+        ds["runs"] = self._list_diag_runs()
+        ds["presets"] = {k: {"label": v["label"], "desc": v["desc"], **{f: v[f] for f in ("mode", "include_ddp", "include_gpu_bench", "include_pipeline", "include_compile", "include_research", "include_generation")}} for k, v in PRESETS.items()}
+        return ds
+
+    def diagnostics_chart_path(self, filename: str, run_id: str | None = None) -> Path:
+        import re
+        if not re.fullmatch(r"[a-z0-9_]+\.png", filename or ""):
+            raise ValueError("Invalid chart filename.")
+        if run_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id):
+            raise ValueError("Invalid diagnostic run ID.")
+        with self._lock:
+            rid = run_id or self._diag_state.get("run_id")
+        if not rid:
+            raise FileNotFoundError("No diagnostic report yet.")
+        target = (self._diag_dir / rid / filename).resolve()
+        if not target.is_relative_to(self._diag_dir.resolve()) or not target.is_file():
+            raise FileNotFoundError("Chart not found.")
+        return target
+
+    def diagnostics_download_path(self, fmt: str = "zip", run_id: str | None = None) -> tuple[Path, str, str]:
+        import re
+        fmt = (fmt or "zip").lower()
+        if fmt not in ("zip", "txt", "json"):
+            raise ValueError("Unsupported format; use zip, txt, or json.")
+        if run_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id):
+            raise ValueError("Invalid diagnostic run ID.")
+        with self._lock:
+            rid = run_id or self._diag_state.get("run_id")
+        if not rid:
+            raise FileNotFoundError("No completed diagnostic report available yet.")
+        target = (self._diag_dir / rid).resolve()
+        if not target.is_relative_to(self._diag_dir.resolve()) or not target.is_dir():
+            raise FileNotFoundError("Diagnostic run not found.")
+        if fmt == "zip":
+            fp = target / "bundle.zip"
+            return fp, f"lab-diagnostics-{rid}.zip", "application/zip"
+        if fmt == "txt":
+            fp = target / "summary.md"
+            return fp, f"lab-diagnostics-{rid}-summary.txt", "text/plain; charset=utf-8"
+        fp = target / "report.json"
+        return fp, f"lab-diagnostics-{rid}.json", "application/json"
+
+    def start_diagnostics(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
+        from src.train.system_test import options_from_preset
+        raw = dict(options or {})
+        preset = str(raw.get("preset") or "all")
+        opts = options_from_preset(preset, raw)
+        with self._lock:
+            self._claim()
+            if self._active_kind == "diagnostics" or self._diag_waiting:
+                raise RuntimeError("System test is already running.")
+            prev_kind = self._active_kind
+            prev_thread = self._active_thread
+            st = self.state.get()
+            paused_job = None
+            if prev_kind in ("train", "prepare", "eval", "export") or self._generating:
+                ds_ids = list(st.get("datasets") or [])
+                if not ds_ids and self.plan and isinstance(self.plan.get("sources"), list):
+                    ds_ids = [s.get("id") for s in self.plan["sources"] if isinstance(s, dict) and s.get("id")]
+                train_dir = self._train_dir(st)
+                stats_doc = read_json(train_dir / "stats.json", {}) if train_dir else {}
+                paused_job = {
+                    "kind": prev_kind or "generate",
+                    "datasets": ds_ids,
+                    "selection": (self.plan or {}).get("id"),
+                    "image_size": st.get("image_size") or self.c["data"]["image_size"],
+                    "project_id": st.get("project_id"),
+                    "train_when_ready": bool(st.get("train_when_ready")),
+                    "step": int((stats_doc or {}).get("step") or 0),
+                    "paused_at": time.time(),
+                    "resumable": prev_kind in ("train", "prepare") and bool(ds_ids),
+                }
+            # Cancel any queued/in-flight generation requests immediately.
+            with self._prompt_lock:
+                for _tok, (_ts, ev) in list(self._pending_requests.items()):
+                    ev.set()
+            if prev_kind in ("train", "prepare", "eval"):
+                self._stop_event.set()
+                self._stop_at = time.monotonic()
+                if prev_kind in ("train", "prepare"):
+                    self.state.update(stop_requested=True, train_when_ready=False)
+                    folder = self._data_dir(st) if prev_kind == "prepare" else self._train_dir(st)
+                    if folder and folder.is_dir():
+                        for name in ("user_stop", "stop"):
+                            (folder / name).touch()
+            run_id = time.strftime("diag-%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
+            self._diag_stop.clear()
+            self._diag_waiting = True
+            self._diag_state = {
+                "running": True,
+                "phase": "pausing" if paused_job else "starting",
+                "done": 0,
+                "total": 12,
+                "current_check": (f"Pausing active {paused_job['kind']} task safely…" if paused_job else "Initializing diagnostics…"),
+                "run_id": run_id,
+                "preset": opts.preset,
+                "started_at": time.time(),
+                "finished_at": None,
+                "paused_job": paused_job,
+                "counts": None,
+                "rankings": {},
+                "charts": [],
+                "checks": [],
+                "logs": [f"{time.strftime('%H:%M:%S')}  Test requested (preset={opts.preset}, mode={opts.mode})" + (f" — pausing active '{paused_job['kind']}' task first." if paused_job else ".")],
+                "bundle_ready": False,
+                "bundle_name": None,
+                "bundle_size": 0,
+                "error": None,
+            }
+            self.log(
+                f"System test queued ({run_id}, mode={opts.mode})"
+                + (f"; pausing active '{paused_job['kind']}' task safely first." if paused_job else ".")
+            )
+            self._diag_thread = threading.Thread(
+                target=self._run_diagnostics_job,
+                args=(run_id, opts, prev_kind, prev_thread, paused_job),
+                name="system-test",
+                daemon=True,
+            )
+            self._diag_thread.start()
+            return {"ok": True, "status": self._diag_state["phase"], "run_id": run_id, "paused_job": paused_job}
+
+    def stop_diagnostics(self) -> dict[str, Any]:
+        self._diag_stop.set()
+        for r in list(self._diag_runner_ref):
+            proc = getattr(r, "active_proc", None)
+            if proc is not None:
+                try:
+                    _terminate_proc(proc, grace_s=3)
+                except Exception:
+                    pass
+        with self._lock:
+            if self._diag_state.get("running"):
+                self._diag_state["current_check"] = "Cancelling…"
+                self._diag_state["phase"] = "cancelling"
+        self.log("System test cancellation requested.")
+        return {"ok": True}
+
+    def dismiss_diag_paused(self) -> dict[str, Any]:
+        with self._lock:
+            self._diag_state["paused_job"] = None
+            latest = read_json(self._diag_dir / "latest.json", None)
+            if isinstance(latest, dict):
+                latest["paused_job"] = None
+                write_json(self._diag_dir / "latest.json", latest)
+        return {"ok": True}
+
+    def resume_after_diagnostics(self) -> dict[str, Any]:
+        with self._lock:
+            if self._diag_state.get("running") or self._diag_waiting:
+                raise RuntimeError("Wait for the system test to finish before resuming.")
+            pj = copy.deepcopy(self._diag_state.get("paused_job"))
+        if not pj or not pj.get("resumable"):
+            raise RuntimeError("No paused training or preparation job to resume.")
+        kind = pj["kind"]
+        ds_ids = list(pj.get("datasets") or [])
+        selection = pj.get("selection")
+        img_size = pj.get("image_size")
+        self.dismiss_diag_paused()
+        if kind == "prepare":
+            return self.start_prepare(ds_ids, train_when_ready=bool(pj.get("train_when_ready")), selection=selection, image_size=img_size)
+        return self.start_train(ds_ids, selection=selection, image_size=img_size)
+
+    def _run_diagnostics_job(
+        self,
+        run_id: str,
+        opts,
+        prev_kind: str | None,
+        prev_thread: threading.Thread | None,
+        paused_job: dict[str, Any] | None,
+    ) -> None:
+        from src.train.system_test import run_system_diagnostics
+        auto_resume_now = False
+        try:
+            # 1. Wait cleanly for any paused task to release the GPUs.
+            if prev_thread is not None and prev_thread.is_alive():
+                grace = 90.0 if prev_kind in ("train", "export") else 60.0
+                prev_thread.join(timeout=grace)
+                if prev_thread.is_alive():
+                    with self._lock:
+                        procs = [self._active_proc, self._stage_proc, *self._prep_procs]
+                    for p in procs:
+                        if p is not None and p.poll() is None:
+                            try:
+                                _terminate_proc(p, grace_s=5)
+                            except Exception:
+                                pass
+                    prev_thread.join(timeout=15.0)
+                    if prev_thread.is_alive():
+                        raise RuntimeError(f"Previous '{prev_kind}' task did not stop within grace timeout; refusing to touch busy GPUs.")
+
+            # Wait briefly for any in-flight generate/confirm call to finish.
+            wait_end = time.monotonic() + 30.0
+            while time.monotonic() < wait_end:
+                with self._lock:
+                    if not self._generating and not self._confirming and self._active_kind is None:
+                        break
+                if self._diag_stop.is_set() or self._closing:
+                    break
+                time.sleep(0.2)
+
+            with self._lock:
+                if self._diag_stop.is_set() or self._closing:
+                    self._diag_waiting = False
+                    self._diag_state.update(
+                        running=False, phase="cancelled", current_check="cancelled",
+                        finished_at=time.time(),
+                    )
+                    return
+                if self._active_kind is not None:
+                    raise RuntimeError(f"Cannot start test while '{self._active_kind}' still owns the GPUs.")
+                self._stop_event.clear()
+                self._diag_waiting = False
+                self._active_kind = "diagnostics"
+                self._diag_state["phase"] = "running"
+                self._diag_state["current_check"] = "Starting diagnostic checks…"
+
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+            # Snapshot integration statuses (booleans/masked only — ZERO secret values!).
+            mg = self.mega.public_status()
+            kg = self.kaggle_guard.public_status()
+            sd = kg.get("secret_diag") or {}
+            with self.catalog.lock:
+                rows = list(self.catalog.rows.values())
+            cat_summary = {
+                "total": len(rows),
+                "ready": sum(1 for r in rows if r.get("state") == "ready"),
+                "scanning": sum(1 for r in rows if r.get("state") == "scanning"),
+                "failed": sum(1 for r in rows if r.get("state") == "failed"),
+            }
+            ds_ids = list((paused_job or {}).get("datasets") or self.state.get().get("datasets") or [])
+            ctx = {
+                "paused_job": paused_job,
+                "dataset_ids": ds_ids,
+                "integrations": {
+                    "mega": {
+                        "connected": bool(mg.get("connected")),
+                        "configured": bool(mg.get("configured")),
+                        "manual_active": bool(mg.get("manual_active")),
+                        "keep_versions": mg.get("keep_versions"),
+                        "free_label": (mg.get("storage") or {}).get("free_label"),
+                        "total_label": (mg.get("storage") or {}).get("total_label"),
+                        "pending_uploads": mg.get("pending_uploads"),
+                        "last_error": mg.get("error"),
+                    },
+                    "kaggle_guard": {
+                        "api_configured": bool(kg.get("api_configured")),
+                        "api_verified": bool(kg.get("api_verified")),
+                        "auto_resume_enabled": bool(kg.get("auto_resume_enabled")),
+                        "rate_limit_retry_in": sd.get("retry_in") or 0,
+                        "secret_labels": sd.get("labels") or {},
+                        "startup_only": bool(sd.get("startup_only")),
+                        "session_remaining_s": self.monitor.snapshot().get("session_remaining_s"),
+                    },
+                    "catalog": cat_summary,
+                },
+            }
+
+            def _on_progress(prog: dict[str, Any]) -> None:
+                with self._lock:
+                    self._diag_state.update(
+                        phase=prog["phase"],
+                        current_check=prog["current_check"],
+                        done=prog["done"],
+                        total=prog["total"],
+                        checks=prog["checks"],
+                        logs=prog["logs"],
+                        rankings=prog.get("rankings") or {},
+                    )
+
+            out_dir = self._diag_dir / run_id
+            rep = run_system_diagnostics(
+                copy.deepcopy(self.c),
+                out_dir,
+                run_id=run_id,
+                options=opts,
+                cancel_event=self._diag_stop,
+                progress_cb=_on_progress,
+                context=ctx,
+                runner_ref=self._diag_runner_ref,
+            )
+            self._prune_old_diag_runs(keep=5)
+            final_phase = "cancelled" if rep.get("cancelled") else "done"
+            with self._lock:
+                self._diag_state.update(
+                    running=False,
+                    phase=final_phase,
+                    current_check="complete",
+                    done=len(rep.get("checks") or []),
+                    total=len(rep.get("checks") or []),
+                    finished_at=rep.get("finished_at"),
+                    counts=rep.get("counts"),
+                    rankings=rep.get("rankings") or {},
+                    charts=rep.get("charts") or [],
+                    checks=rep.get("checks") or [],
+                    bundle_ready=bool(rep.get("bundle_size")),
+                    bundle_name=rep.get("bundle_name"),
+                    bundle_size=int(rep.get("bundle_size") or 0),
+                    error=None,
+                )
+                latest_doc = {
+                    k: self._diag_state.get(k)
+                    for k in (
+                        "run_id", "phase", "started_at", "finished_at", "paused_job",
+                        "counts", "bundle_ready", "bundle_name", "bundle_size", "error",
+                    )
+                }
+            write_json(self._diag_dir / "latest.json", latest_doc)
+            c = rep.get("counts") or {}
+            self.log(
+                f"System test complete ({run_id}): {c.get('PASS', 0)} PASS, {c.get('WARN', 0)} WARN, "
+                f"{c.get('FAIL', 0)} FAIL, {c.get('SKIP', 0)} SKIP. Downloadable bundle ready."
+            )
+            auto_resume_now = (
+                bool(opts.auto_resume)
+                and not rep.get("cancelled")
+                and not self._closing
+                and bool(paused_job and paused_job.get("resumable"))
+            )
+        except Exception as exc:
+            err = scrub(str(exc))
+            with self._lock:
+                self._diag_state.update(
+                    running=False,
+                    phase="failed",
+                    current_check="failed",
+                    finished_at=time.time(),
+                    error=err,
+                )
+            self.log(f"System test failed: {err}")
+        finally:
+            with self._lock:
+                self._diag_waiting = False
+                if self._active_kind == "diagnostics":
+                    self._active_kind = None
+                self._diag_thread = None
+        if auto_resume_now:
+            try:
+                self.log(f"Auto-resuming previous '{paused_job['kind']}' job after system test…")
+                self.resume_after_diagnostics()
+            except Exception as exc:
+                self.log(f"Auto-resume after test failed: {scrub(str(exc))}")
 
     def cancel_generation(self, token):
         with self._prompt_lock:
@@ -2830,7 +3369,9 @@ class Controller:
             for version in proj_versions:
                 version["available"] = local.get(version.get("filename"), -1) == version.get("size_bytes")
         mega_pub = self.mega.public_status()
-        mega_pub["sync_busy"] = self._mega_sync_lock.locked() or mega_pub.get("pending_uploads", 0) > 0
+        with self._lock:
+            mega_queued = self._mega_queued
+        mega_pub["sync_busy"] = self._mega_sync_lock.locked() or mega_queued > 0 or mega_pub.get("pending_uploads", 0) > 0
         mega_pub["version_count"] = len(proj_versions)
         mega_pub["latest_version"] = proj_versions[0]["label"] if proj_versions else None
         mega_pub["latest_step"] = proj_versions[0]["step"] if proj_versions else 0
@@ -2942,6 +3483,7 @@ class Controller:
             "seed": self.c["data"]["sample_seed"],
             "tiny": bool(self.c.get("tiny")),
             "cpu_isolation": core_plan(),
+            "diagnostics": self._diag_summary(),
             "session": {
                 "elapsed_s": hw["session_elapsed_s"],
                 "remaining_s": hw["session_remaining_s"],

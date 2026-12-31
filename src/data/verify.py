@@ -21,7 +21,7 @@ class _Dedup:
         rgb = bytes.fromhex(thumb_hex) if thumb_hex else b""
         buckets = [tbl.setdefault((bits >> (i * 16)) & 0xFFFF, []) for i, tbl in enumerate(self.bands)]
         for bucket in buckets:
-            for other, other_rgb in bucket:
+            for other, other_rgb in bucket[-256:]:
                 if (bits ^ other).bit_count() <= self.threshold:
                     if not rgb or not other_rgb:
                         return True
@@ -30,6 +30,8 @@ class _Dedup:
         rec = (bits, rgb)
         for bucket in buckets:
             bucket.append(rec)
+            if len(bucket) > 512:
+                del bucket[:-256]
         return False
 
 
@@ -82,7 +84,9 @@ def _verify(c, run_dir, force, progress):
     captioned = encoded = 0
     has_dino_flag = False
 
-    for marker_file in done_markers:
+    for unit_idx, marker_file in enumerate(done_markers, 1):
+        if progress and unit_idx % 4 == 0:
+            progress(unit_idx)
         marker = read_json(marker_file, {})
         meta_file = shards_dir / marker["meta"]
         meta_rows = read_json(meta_file, [])

@@ -14,7 +14,7 @@ import torch
 import yaml
 from PIL import Image
 
-from src.config import ROOT, load_config, resolve_scratch, setup_runtime
+from src.config import ROOT, load_config, resolve_scratch, setup_runtime, worker_env
 from src.control.monitor import HardwareMonitor
 from src.data.coordinator import coordinate
 from src.data.verify import verify_run
@@ -108,8 +108,8 @@ def _profile_summary(c: dict, data_dir: Path, train_dir: Path, dev: torch.device
 
 def run_benchmark(tiny=False, images=None, steps=None, dataset=None, *, compile_model=False,
                   use_profiler=False, unit_size=None, batch=None, overlap=False, preview_steps=None,
-                  validation_batch=1, scratch=None, cache_features=False, group_shard_reads=False,
-                  length_buckets=False, lr_schedule="hold_cosine"):
+                  validation_batch=1, scratch=None, cache_features=False, group_shard_reads=True,
+                  length_buckets=False, lr_schedule="wsd", loss_type=None, compare_losses=False):
     from collections import Counter
     from src.control.controller import Controller, _terminate_proc
     from src.data.catalog import scan_source,make_plan
@@ -129,8 +129,10 @@ def run_benchmark(tiny=False, images=None, steps=None, dataset=None, *, compile_
     c["train"].update(cycles=None, total_steps=steps, compile=compile_model, eval_every=10**9, score_every=10**9,
                       kid_every=0, checkpoint_every=steps)
     c["score"].update(validation_batch=validation_batch,cache_features=cache_features)
-    c["train"].update(group_shard_reads=group_shard_reads,lr_schedule=lr_schedule)
-    c["text"]["length_buckets"]=length_buckets
+    c["train"].update(group_shard_reads=group_shard_reads, lr_schedule=lr_schedule)
+    if loss_type:
+        c["train"]["loss_type"] = str(loss_type)
+    c["text"]["length_buckets"] = length_buckets
     if batch is not None:
         c["train"]["batch_per_gpu"]=batch
     if preview_steps is not None:
@@ -191,9 +193,9 @@ def run_benchmark(tiny=False, images=None, steps=None, dataset=None, *, compile_
                 procs=[]
                 try:
                     for rank in range(gpus):
-                        cmd=[sys.executable,"-u",str(ROOT/"run.py"),"_prep_worker","--config",str(cfg),
-                             "--data-dir",str(data),"--gpu",str(rank)]
-                        procs.append(subprocess.Popen(cmd,cwd=ROOT,start_new_session=os.name=="posix"))
+                        cmd = [sys.executable, "-u", str(ROOT / "run.py"), "_prep_worker", "--config", str(cfg),
+                               "--data-dir", str(data), "--gpu", str(rank)]
+                        procs.append(subprocess.Popen(cmd, cwd=ROOT, env=worker_env(world=gpus), start_new_session=os.name == "posix"))
                     for p in procs:
                         if p.wait(timeout=3600):
                             raise RuntimeError("Prep worker failed")
@@ -209,9 +211,9 @@ def run_benchmark(tiny=False, images=None, steps=None, dataset=None, *, compile_
             poller.start()
             start=time.perf_counter()
             if gpus>=2:
-                cmd=[sys.executable,"-u","-m","torch.distributed.run","--standalone","--nproc-per-node",str(gpus),
-                     str(ROOT/"run.py"),"_train_worker","--config",str(cfg),"--data-dir",str(data),"--train-dir",str(train)]
-                p=subprocess.Popen(cmd,cwd=ROOT,start_new_session=os.name=="posix")
+                cmd = [sys.executable, "-u", "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", str(gpus),
+                       str(ROOT / "run.py"), "_train_worker", "--config", str(cfg), "--data-dir", str(data), "--train-dir", str(train)]
+                p = subprocess.Popen(cmd, cwd=ROOT, env=worker_env(world=gpus), start_new_session=os.name == "posix")
                 try:
                     if p.wait(timeout=7200):
                         raise RuntimeError("Training failed")
@@ -249,23 +251,45 @@ def run_benchmark(tiny=False, images=None, steps=None, dataset=None, *, compile_
                       save_eval_pct=100*(phase["save"]+phase["evaluation"])/report["train_s"])
     if use_profiler:
         report["profiler_top_ops"]=_profile_summary(c,data,train,dev)
+    if compare_losses and not overlap:
+        cmp = {}
+        cmp_steps = min(steps, 4 if tiny else 10)
+        for lt_name in ("sc_hfr_latent", "l3_dual_space"):
+            lt_cfg = json.loads(json.dumps(c))
+            lt_cfg["train"].update(cycles=None, total_steps=cmp_steps, loss_type=lt_name, eval_every=10**9, score_every=10**9, kid_every=0, checkpoint_every=cmp_steps)
+            lt_dir = bench / f"cmp-{lt_name}"
+            lt_dir.mkdir(exist_ok=True)
+            t_lt0 = time.perf_counter()
+            train_loop(lt_cfg, data, lt_dir, device=dev)
+            dt_lt = max(time.perf_counter() - t_lt0, 1e-6)
+            lt_exit = read_json(lt_dir / "exit_status.json", {})
+            durs = lt_exit.get("step_seconds") or []
+            steady_lt = durs[1:] or durs
+            cmp[lt_name] = {
+                "steps": cmp_steps,
+                "total_s": round(dt_lt, 4),
+                "step_p50_ms": round(float(np.percentile(steady_lt, 50) * 1000), 2) if steady_lt else None,
+            }
+        report["loss_comparison"] = cmp
     write_json(bench/"report.json",report)
     print(json.dumps(report,indent=2),flush=True)
     return report
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__)
-    for name in ("tiny","overlap","cache-features","group-shard-reads","length-buckets"):
-        p.add_argument("--"+name,action="store_true")
-    for name in ("steps","images","unit-size","batch","preview-steps"):
-        p.add_argument("--"+name,type=int)
-    p.add_argument("--validation-batch",type=int,default=1)
-    p.add_argument("--lr-schedule",choices=["hold_cosine","cosine"],default="hold_cosine")
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ("tiny", "overlap", "cache-features", "length-buckets", "compare-losses"):
+        p.add_argument("--" + name, action="store_true")
+    p.add_argument("--group-shard-reads", action=argparse.BooleanOptionalAction, default=True)
+    for name in ("steps", "images", "unit-size", "batch", "preview-steps"):
+        p.add_argument("--" + name, type=int)
+    p.add_argument("--validation-batch", type=int, default=1)
+    p.add_argument("--lr-schedule", choices=["wsd", "hold_cosine", "cosine"], default="wsd")
+    p.add_argument("--loss-type", choices=["mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"], default=None)
     p.add_argument("--dataset")
     p.add_argument("--scratch")
-    p.add_argument("--compile",dest="compile_model",action="store_true")
-    p.add_argument("--profile",dest="use_profiler",action="store_true")
+    p.add_argument("--compile", dest="compile_model", action="store_true")
+    p.add_argument("--profile", dest="use_profiler", action="store_true")
     run_benchmark(**vars(p.parse_args()))
 
 

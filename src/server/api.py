@@ -85,6 +85,18 @@ class EvalRunBody(BaseModel):
     kid_images: int | None = Field(default=None, ge=0, le=500)
 
 
+class DiagnosticsStartBody(BaseModel):
+    preset: Literal["all", "gpu_pipeline", "research", "generation", "quick"] = "all"
+    mode: Literal["quick", "full"] | None = None
+    include_ddp: bool | None = None
+    include_gpu_bench: bool | None = None
+    include_pipeline: bool | None = None
+    include_compile: bool | None = None
+    include_research: bool | None = None
+    include_generation: bool | None = None
+    auto_resume: bool = False
+
+
 class PrepareStartBody(TrainingOptions):
     datasets: list[str] = Field(min_length=1, max_length=100)
     image_size: int | None = Field(default=None, gt=0, strict=True)
@@ -159,6 +171,11 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
                 task = asyncio.create_task(resume())
             else:
                 await asyncio.to_thread(ctrl.start_network_bootstrap)
+            # Kick off one-time initial catalog discovery at startup so GET /api/datasets stays side-effect free.
+            try:
+                await asyncio.to_thread(lambda: ctrl.catalog.schedule(ctrl.dataset_names(discover_fn=_discover)))
+            except Exception:
+                pass
             yield
         finally:
             if task is not None:
@@ -171,7 +188,18 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.middleware("http")
     async def guard_recovery(request: Request, call_next):
-        if (starting or startup_error) and request.method == "POST":
+        exempt_paths = (
+            "/api/prepare/stop", "/api/train/stop",
+            "/api/diagnostics/stop",
+            "/api/mega/manual-connect", "/api/mega/manual-clear",
+            "/api/secrets/manual", "/api/secrets/manual/delete", "/api/secrets/manual/clear",
+        )
+        allow_on_error = ("/api/diagnostics/start",)
+        if (
+            request.method == "POST"
+            and request.url.path not in exempt_paths
+            and (starting or (startup_error and request.url.path not in allow_on_error))
+        ):
             msg = startup_error or "Checking saved work. Please wait for recovery to finish."
             return JSONResponse({"error": msg, "detail": msg}, status_code=503)
         resp = await call_next(request)
@@ -276,7 +304,14 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.get("/api/datasets")
     async def datasets():
-        return await asyncio.to_thread(lambda: ctrl.catalog.schedule(ctrl.dataset_names(discover_fn=_discover)))
+        def _read_only_catalog():
+            names = ctrl.dataset_names(discover_fn=_discover)
+            with ctrl.catalog.lock:
+                return [
+                    dict(ctrl.catalog.rows[n], info=("Local/Mounted" if os.path.isabs(n) else "Hugging Face"))
+                    for n in names if n in ctrl.catalog.rows
+                ]
+        return await asyncio.to_thread(_read_only_catalog)
 
     @app.post("/api/datasets/refresh")
     async def refresh_datasets():
@@ -377,7 +412,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     @app.post("/api/settings")
     async def save_settings(body: SettingsBody):
         try:
-            train_dict = body.train.model_dump(exclude_none=True) if body.train else None
+            train_dict = body.train.model_dump(exclude_unset=True) if body.train else None
             return await asyncio.to_thread(
                 ctrl.update_settings,
                 train=train_dict,
@@ -701,6 +736,67 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             if bk is not None:
                 retried += await asyncio.to_thread(bk.retry_pending)
         return {"retried": retried}
+
+    @app.get("/api/diagnostics")
+    async def diagnostics_get(run_id: str | None = None):
+        try:
+            return await asyncio.to_thread(ctrl.get_diagnostics, run_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/diagnostics/start")
+    async def diagnostics_start(body: DiagnosticsStartBody):
+        try:
+            return await asyncio.to_thread(ctrl.start_diagnostics, body.model_dump())
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, scrub(str(exc))) from exc
+
+    @app.post("/api/diagnostics/stop")
+    async def diagnostics_stop():
+        return await asyncio.to_thread(ctrl.stop_diagnostics)
+
+    @app.post("/api/diagnostics/resume")
+    async def diagnostics_resume():
+        try:
+            return await asyncio.to_thread(ctrl.resume_after_diagnostics)
+        except (ValueError, RuntimeError, InterruptedError) as exc:
+            raise HTTPException(409, scrub(str(exc))) from exc
+
+    @app.post("/api/diagnostics/dismiss")
+    async def diagnostics_dismiss():
+        return await asyncio.to_thread(ctrl.dismiss_diag_paused)
+
+    @app.get("/api/diagnostics/download")
+    async def diagnostics_download(format: str = "zip", run_id: str | None = None):
+        try:
+            fp, filename, media = await asyncio.to_thread(ctrl.diagnostics_download_path, format, run_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        if not fp.is_file():
+            raise HTTPException(404, "Diagnostic file is not ready yet.")
+        return FileResponse(
+            fp,
+            media_type=media,
+            filename=filename,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/api/diagnostics/chart/{filename}")
+    async def diagnostics_chart(filename: str, run_id: str | None = None):
+        try:
+            fp = await asyncio.to_thread(ctrl.diagnostics_chart_path, filename, run_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Chart not found.") from exc
+        return FileResponse(fp, media_type="image/png", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     app.state.controller = ctrl
     return app

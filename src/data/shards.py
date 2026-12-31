@@ -123,6 +123,9 @@ def save_shard(
         except BaseException:
             tmp_tensor.unlink(missing_ok=True)
             raise
+    else:
+        # Remove any stale shard file if a retry produced zero kept rows for this unit.
+        shard_path.unlink(missing_ok=True)
     write_json(meta_path, meta_rows)
     return shard_path, meta_path
 
@@ -150,7 +153,7 @@ def load_empty_embedding(run_dir: Path) -> torch.Tensor:
 class ShardStore:
     """Memory-mapped read-only accessor across verified shards with true LRU handle/offset caches."""
 
-    def __init__(self, run_dir: Path, manifest: dict, *, max_open: int = 256):
+    def __init__(self, run_dir: Path, manifest: dict, *, max_open: int | None = None, num_workers: int = 1):
         self.run_dir = run_dir
         self.manifest = manifest
         self.shard_files = {name: run_dir / "shards" / name for name in manifest["shards"]}
@@ -159,7 +162,20 @@ class ShardStore:
         self._views = {}
         self._keys_cache: OrderedDict[str, frozenset[str]] = OrderedDict()
         self._offset_cache: OrderedDict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
-        self._max_open = max(1, max_open)
+        if max_open is None:
+            fd_limit = 256
+            try:
+                import resource
+                soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                if soft > 64:
+                    fd_limit = max(16, min(256, (soft - 64) // max(1, int(num_workers) * 2)))
+            except Exception:
+                pass
+            max_open = fd_limit
+        self._max_open = max(1, int(max_open))
+
+    def __del__(self):
+        self.close()
 
     def _open(self, shard_name: str):
         handle = self._handles.get(shard_name)

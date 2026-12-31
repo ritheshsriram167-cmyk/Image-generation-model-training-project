@@ -6,7 +6,12 @@ data:
   max_aspect_ratio: 2.0
   work_unit_images: 1000
   prefetch_batches: 6       # decoded batches queued ahead per GPU worker
-  scan_workers: auto        # auto uses 4x CPU cores (min 8, max 32) to hide FUSE I/O latency
+  scan_workers: auto        # auto uses 12x CPU cores (min 16, max 64) to hide FUSE I/O latency
+  use_folder_labels: true   # ImageFolder subdir names serve as fallback short labels when uncaptioned
+  preserve_embedded_text: false  # opt-in: read PNG/EXIF/XMP caption text before clearing metadata
+  subset_balance: uniform_union  # uniform_union | balanced (preserves small datasets in multi-source runs)
+  per_source_cap: null      # optional max images drawn from any single source
+  min_per_source: 0         # optional minimum images per source when available
   val_fraction: 0.02        # chosen by frozen split_seed hash; at least 100 images when dataset allows
   split_seed: 42            # K3 fix: frozen validation split independent of train.seed
   flips: false              # K4 fix: disabled by default (-7.08 dB penalty if latents mirrored after VAE)
@@ -14,6 +19,9 @@ data:
   random_each_time: true    # generate a fresh random subset seed every confirm (never picks first 10%)
   hf_split: train
   hf_column: image
+  hf_caption_column: null
+  hf_label_column: null
+  hf_revision: null
   max_file_mb: 64
   max_pixels: 40000000
   min_sharpness: 0.0        # variance of Laplacian filter; 0 reports sharpness without dropping
@@ -21,6 +29,7 @@ data:
   min_free_gb: 2.0
   revision: 1
 caption:
+  mode: auto                # auto (use external captions/labels, skip Florence-2 when present) | florence | external_only | hybrid
   model: florence-community/Florence-2-base
   task: "<MORE_DETAILED_CAPTION>"
   three_tier: true          # generate short (subject), medium (scene), and long (full) labels per image

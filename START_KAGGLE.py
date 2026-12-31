@@ -202,6 +202,8 @@ def build_runtime_config(folder: Path) -> tuple[Path, int]:
     if IMAGE_SIZE is not None:
         sz = int(IMAGE_SIZE)
         cfg["data"]["image_size"] = sz
+        if sz < int(cfg["data"].get("min_short_side", 256)):
+            cfg["data"]["min_short_side"] = sz
         cfg["model"]["latent"] = sz // 8
     if PROFILE == "lean":
         cfg["train"].update(optimizer_cpu=True, ema_cpu=True, grad_checkpointing=True)
@@ -711,7 +713,7 @@ def launch_lab() -> None:
                 if process and process.poll() is None:
                     try:
                         os.killpg(os.getpgid(process.pid), signal.SIGINT)
-                        process.wait(timeout=45)
+                        process.wait(timeout=120)
                     except (OSError, sp.TimeoutExpired):
                         try:
                             os.killpg(os.getpgid(process.pid), signal.SIGTERM)

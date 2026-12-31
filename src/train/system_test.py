@@ -1,0 +1,1450 @@
+"""Complete Kaggle 2x T4 GPU, Pipeline, Research Methods & Generation Benchmark Suite.
+
+Presets (selectable from the UI "Test" tab or CLI `--preset`):
+  - all          : Full Kaggle T4 x2 Suite (resources + 2-GPU NCCL/DDP + pipeline + research + generation + charts)
+  - gpu_pipeline : 2x T4 GPU, NCCL/DDP (no_sync vs sync), /dev/shm, DataLoader sweep, paths & connection
+  - research     : Head-to-head showdown of all research losses, architectures, optimizers, offload, EMA-K, schedules
+  - generation   : Image generation speed & quality (Euler/Heun/AB2/AM2-PC vs RK4, CFG/Rescale/Interval, SD-VAE vs TAESD, K4)
+  - quick        : Fast health check (~15-30s)
+
+Outputs packaged inside `out_dir/bundle.zip`:
+  report.json, summary.md, test_runner.log, server_logs_tail.log, gpu_nvidia_smi.txt,
+  env_versions.json, config_snapshot.json, plus chart_*.png and gen_comparison_grid.png.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import gc
+import importlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import zipfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+from src.config import (
+    ROOT,
+    core_plan,
+    is_kaggle,
+    load_config,
+    read_json,
+    resolve_output_dir,
+    resolve_scratch,
+    worker_cpu_count,
+    worker_env,
+    write_json,
+)
+
+PRESETS: dict[str, dict[str, Any]] = {
+    "all": {
+        "label": "All-in-One Kaggle T4×2 Suite",
+        "desc": "Runs everything: hardware, 2-GPU NCCL/DDP, data pipeline, all research losses/architectures/optimizers, image generation samplers/decoders, comparison charts & downloadable ZIP.",
+        "mode": "full",
+        "include_ddp": True,
+        "include_gpu_bench": True,
+        "include_pipeline": True,
+        "include_compile": True,
+        "include_research": True,
+        "include_generation": True,
+    },
+    "gpu_pipeline": {
+        "label": "2× T4 GPU & Pipeline Connection",
+        "desc": "Hardware, P2P, FP16/FP32 TFLOPS, /dev/shm, disk I/O, 2-GPU NCCL/DDP (no_sync overlap + bandwidth), DataLoader num_workers sweep, dataset/ShardStore read & connection check.",
+        "mode": "full",
+        "include_ddp": True,
+        "include_gpu_bench": True,
+        "include_pipeline": True,
+        "include_compile": True,
+        "include_research": False,
+        "include_generation": False,
+    },
+    "research": {
+        "label": "Research Methods Showdown",
+        "desc": "Controlled head-to-head ablations: L0/L1/E1/L3/L6/SC-HFR losses, Classic DiT vs T4-DiT-v2 vs no-pad77 vs E5 vs Dual-Stream vs B/2, AdamW/Muon/NAdam/CPUAdamW, Grad-Ckpt, EMA-K.",
+        "mode": "full",
+        "include_ddp": False,
+        "include_gpu_bench": True,
+        "include_pipeline": False,
+        "include_compile": False,
+        "include_research": True,
+        "include_generation": False,
+    },
+    "generation": {
+        "label": "Image Generation Speed & Quality",
+        "desc": "Benchmarks Euler, Heun, AB2 & AM2-PC across step counts vs RK4 reference (PSNR + L-CQI + ms/img), CFG/Rescale-CFG/Interval/K1 bypass, SD-VAE vs TAESD decode, and K4 flip delta.",
+        "mode": "full",
+        "include_ddp": False,
+        "include_gpu_bench": False,
+        "include_pipeline": False,
+        "include_compile": False,
+        "include_research": False,
+        "include_generation": True,
+    },
+    "quick": {
+        "label": "Quick Health Check",
+        "desc": "Fast sanity check: versions, RAM, /dev/shm, disk, nvidia-smi, Muon split, SC-HFR oracle, calibration snapshot, paths, DataLoader IPC, MEGA/secrets status & log scan.",
+        "mode": "quick",
+        "include_ddp": False,
+        "include_gpu_bench": False,
+        "include_pipeline": True,
+        "include_compile": False,
+        "include_research": False,
+        "include_generation": False,
+    },
+}
+
+_SAFE_ENV_KEYS = (
+    "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+    "PYTORCH_CUDA_ALLOC_CONF", "CUDA_VISIBLE_DEVICES", "NCCL_DEBUG", "NCCL_P2P_DISABLE",
+    "NCCL_IB_DISABLE", "TORCH_NCCL_ASYNC_ERROR_HANDLING", "TORCH_NCCL_BLOCKING_WAIT",
+    "TORCH_DISTRIBUTED_DEBUG", "TOKENIZERS_PARALLELISM", "HF_HUB_OFFLINE",
+    "TMPDIR", "LAB_ISOLATE_CTRL_CORE", "LAB_V2_GPU_COUNT",
+    "KAGGLE_KERNEL_RUN_TYPE", "KAGGLE_CONTAINER_NAME",
+)
+_SECRET_ENV_RE = re.compile(r"(TOKEN|KEY|SECRET|PASSWORD|PASS|CRED|EMAIL|WEBHOOK|AUTH|COOKIE|JWT|PRIVATE)", re.I)
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_URL_RE = re.compile(r"https?://\S+")
+_ERROR_LINE_RE = re.compile(
+    r"(traceback|runtimeerror|outofmemoryerror|cuda out of memory|nccl|timeout|killed|"
+    r"bus error|sigsegv|sigterm|sigkill|error:|exception:|assert|failed|nan|inf\b)",
+    re.I,
+)
+
+
+def _collect_secret_values() -> tuple[str, ...]:
+    vals: list[str] = []
+    try:
+        from src.control.secrets_scanner import manual_secret_values
+        vals.extend(manual_secret_values())
+    except Exception:
+        pass
+    for k, v in os.environ.items():
+        if v and len(v) >= 4 and _SECRET_ENV_RE.search(k):
+            vals.append(v)
+    return tuple(dict.fromkeys(vals))
+
+
+def scrub_diag(text: str, extra: tuple[str, ...] = (), *, max_len: int = 4096) -> str:
+    """Scrub secrets, emails, tokens, passwords & URLs while keeping full tracebacks intact."""
+    s = str(text or "")
+    vals = extra if extra else _collect_secret_values()
+    if extra:
+        try:
+            from src.control.secrets_scanner import manual_secret_values
+            vals = (*manual_secret_values(), *extra)
+        except Exception:
+            pass
+    for val in vals:
+        if val and len(val) >= 4:
+            s = s.replace(val, "[REDACTED]")
+    s = re.sub(r"hf_[A-Za-z0-9_-]{8,}", "[REDACTED]", s)
+    s = re.sub(r"KGAT_[A-Za-z0-9_-]+", "[REDACTED]", s)
+    s = re.sub(r"/k/[^/\s]+/[^/\s]+/", "/k/[ID]/[TOKEN]/", s)
+    s = re.sub(r"([?&]token=)[^&\s]+", r"\1[REDACTED]", s)
+    s = re.sub(
+        r"(?i)(bearer|token|api[_-]?key|password|authorization|secret)([:= ]+)[^\s,;\"']+",
+        r"\1\2[REDACTED]",
+        s,
+    )
+    s = _EMAIL_RE.sub("[EMAIL]", s)
+    s = _URL_RE.sub("[URL]", s)
+    if len(s) > max_len:
+        s = s[: max_len - 20] + " ...[truncated]"
+    return s
+
+
+def _sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for section in ("data", "model", "caption", "text", "dino", "train", "sample", "score", "server", "session"):
+        if isinstance(cfg.get(section), dict):
+            out[section] = copy.deepcopy(cfg[section])
+    st = cfg.get("storage") or {}
+    if isinstance(st, dict):
+        out["storage"] = {
+            k: st.get(k)
+            for k in ("backup", "mega_keep_versions", "mega_archive_logs", "mega_archive_graphs")
+            if k in st
+        }
+    out["tiny"] = bool(cfg.get("tiny"))
+    out["project_id"] = cfg.get("project_id")
+    return out
+
+
+def _pkg_version(mod_name: str) -> str:
+    try:
+        mod = importlib.import_module(mod_name)
+        return str(getattr(mod, "__version__", "installed"))
+    except Exception as exc:
+        return f"unavailable ({type(exc).__name__})"
+
+
+def _read_ram_info() -> dict[str, Any]:
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        sw = psutil.swap_memory()
+        return {
+            "total_gib": round(vm.total / 2**30, 2),
+            "available_gib": round(vm.available / 2**30, 2),
+            "used_pct": round(float(vm.percent), 1),
+            "swap_total_gib": round(sw.total / 2**30, 2),
+            "swap_used_gib": round(sw.used / 2**30, 2),
+        }
+    except Exception:
+        pass
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        parsed: dict[str, int] = {}
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    parsed[parts[0].rstrip(":")] = int(parts[1]) * 1024
+            if "MemTotal" in parsed:
+                total = parsed["MemTotal"]
+                avail = parsed.get("MemAvailable", parsed.get("MemFree", 0))
+                return {
+                    "total_gib": round(total / 2**30, 2),
+                    "available_gib": round(avail / 2**30, 2),
+                    "used_pct": round(100.0 * (total - avail) / max(1, total), 1),
+                }
+        except OSError:
+            pass
+    return {}
+
+
+def _disk_info(path: Path) -> dict[str, Any]:
+    res: dict[str, Any] = {"path": str(path), "exists": path.exists()}
+    probe = path if path.exists() else path.parent
+    try:
+        u = shutil.disk_usage(probe)
+        res.update(
+            total_gib=round(u.total / 2**30, 2),
+            used_gib=round(u.used / 2**30, 2),
+            free_gib=round(u.free / 2**30, 2),
+            free_pct=round(100.0 * u.free / max(1, u.total), 1),
+        )
+    except OSError as exc:
+        res["error"] = type(exc).__name__
+    return res
+
+
+def _disk_rw_bench(directory: Path, size_mib: int) -> dict[str, Any]:
+    res: dict[str, Any] = {"path": str(directory), "size_mib": size_mib, "writable": False}
+    if not directory.is_dir():
+        res["error"] = "directory does not exist"
+        return res
+    tmp_path = directory / f".diag_io_{os.getpid()}_{time.time_ns()}.bin"
+    payload = os.urandom(1024 * 1024)
+    try:
+        t0 = time.perf_counter()
+        with tmp_path.open("wb") as fh:
+            for _ in range(size_mib):
+                fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        t_write = max(1e-6, time.perf_counter() - t0)
+        t1 = time.perf_counter()
+        total = 0
+        with tmp_path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+        t_read = max(1e-6, time.perf_counter() - t1)
+        res.update(
+            writable=True,
+            write_mb_s=round(size_mib / t_write, 1),
+            read_mb_s=round((total / (1024 * 1024)) / t_read, 1),
+            write_s=round(t_write, 3),
+            read_s=round(t_read, 3),
+        )
+    except OSError as exc:
+        res["error"] = scrub_diag(f"{type(exc).__name__}: {exc}")
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return res
+
+
+def _run_nvidia_smi(secrets: tuple[str, ...]) -> tuple[str, list[dict[str, Any]]]:
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return "nvidia-smi not found on PATH (CPU-only host or driver missing).\n", []
+    try:
+        r = subprocess.run([exe], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
+        full_txt = scrub_diag(r.stdout or "", secrets, max_len=24000)
+    except Exception as exc:
+        full_txt = f"nvidia-smi failed: {type(exc).__name__}: {scrub_diag(str(exc), secrets)}\n"
+    rows: list[dict[str, Any]] = []
+    try:
+        q = subprocess.run(
+            [
+                exe,
+                "--query-gpu=index,name,driver_version,memory.total,memory.used,memory.free,"
+                "utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit,"
+                "pcie.link.gen.current,pcie.link.width.current",
+                "--format=csv,noheader,nounits",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+        )
+        if q.returncode == 0:
+            for line in (q.stdout or "").splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 13:
+                    rows.append({
+                        "index": parts[0], "name": parts[1], "driver": parts[2],
+                        "mem_total_mib": parts[3], "mem_used_mib": parts[4], "mem_free_mib": parts[5],
+                        "gpu_util_pct": parts[6], "mem_util_pct": parts[7], "temp_c": parts[8],
+                        "power_draw_w": parts[9], "power_limit_w": parts[10],
+                        "pcie_gen": parts[11], "pcie_width": parts[12],
+                    })
+    except Exception:
+        pass
+    return full_txt, rows
+
+
+def _kill_proc_quiet(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            import signal
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name == "posix":
+                import signal
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+@dataclass
+class DiagOptions:
+    preset: str = "all"
+    mode: str = "full"                # "quick" | "full"
+    include_ddp: bool = True
+    include_gpu_bench: bool = True
+    include_pipeline: bool = True
+    include_compile: bool = True
+    include_research: bool = True
+    include_generation: bool = True
+    auto_resume: bool = False
+
+
+def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) -> DiagOptions:
+    p = str(preset or "all").lower()
+    if p not in PRESETS:
+        raise ValueError(f"Unknown preset '{preset}'. Choose one of: {list(PRESETS)}.")
+    base = {k: v for k, v in PRESETS[p].items() if k not in ("label", "desc")}
+    raw = dict(overrides or {})
+    for k in ("mode", "include_ddp", "include_gpu_bench", "include_pipeline", "include_compile", "include_research", "include_generation", "auto_resume"):
+        if k in raw and raw[k] is not None:
+            base[k] = raw[k]
+    if base["mode"] not in ("quick", "full"):
+        raise ValueError("mode must be 'quick' or 'full'.")
+    return DiagOptions(
+        preset=p,
+        mode=str(base["mode"]),
+        include_ddp=bool(base["include_ddp"]),
+        include_gpu_bench=bool(base["include_gpu_bench"]),
+        include_pipeline=bool(base["include_pipeline"]),
+        include_compile=bool(base["include_compile"]),
+        include_research=bool(base["include_research"]),
+        include_generation=bool(base["include_generation"]),
+        auto_resume=bool(base.get("auto_resume", False)),
+    )
+
+
+class _DiagRunner:
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        out_dir: Path,
+        *,
+        run_id: str,
+        options: DiagOptions,
+        cancel_event: threading.Event | None = None,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
+        context: dict[str, Any] | None = None,
+    ):
+        self.cfg = copy.deepcopy(cfg)
+        self.out_dir = out_dir
+        self.run_id = run_id
+        self.options = options
+        self.cancel = cancel_event or threading.Event()
+        self.progress_cb = progress_cb
+        self.context = context or {}
+        self.secrets = _collect_secret_values()
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = self.out_dir / "test_runner.log"
+        self.logs: list[str] = []
+        self._log_lock = threading.Lock()
+        self.checks: list[dict[str, Any]] = []
+        self.telemetry: dict[str, Any] = {}
+        self.rankings: dict[str, Any] = {}
+        self.charts_saved: list[str] = []
+        self.active_proc: subprocess.Popen | None = None
+        self.total_steps = 15
+        self.done_steps = 0
+        self.current_check = "initializing"
+        self.phase = "initializing"
+        self.started_at = time.time()
+        self._resolved_data_dir: Path | None = None
+        self._resolved_train_dir: Path | None = None
+        self._resolved_local_datasets: list[str] = []
+
+    def _emit_progress(self) -> None:
+        if not self.progress_cb:
+            return
+        with self._log_lock:
+            tail = list(self.logs[-160:])
+        self.progress_cb({
+            "phase": self.phase,
+            "current_check": self.current_check,
+            "done": self.done_steps,
+            "total": self.total_steps,
+            "checks": list(self.checks),
+            "logs": tail,
+            "rankings": copy.deepcopy(self.rankings),
+        })
+
+    def log(self, msg: str) -> None:
+        safe = scrub_diag(msg, self.secrets)
+        line = f"{time.strftime('%H:%M:%S')}  {safe}"
+        with self._log_lock:
+            self.logs.append(line)
+            if len(self.logs) > 6000:
+                self.logs = self.logs[-6000:]
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+
+    def add_check(
+        self, category: str, name: str, status: str, detail: str,
+        *, elapsed_s: float | None = None, data: dict[str, Any] | None = None,
+    ) -> None:
+        entry = {
+            "category": category,
+            "name": name,
+            "status": status,
+            "detail": scrub_diag(detail, self.secrets, max_len=1200),
+            "elapsed_s": round(elapsed_s, 3) if elapsed_s is not None else None,
+        }
+        if data:
+            entry["data"] = data
+        self.checks.append(entry)
+        self.log(
+            f"[{status}] {category} / {name}: {entry['detail']}"
+            + (f" ({entry['elapsed_s']:.2f}s)" if entry["elapsed_s"] is not None else "")
+        )
+
+    def _step(self, phase: str, name: str, fn: Callable[[], None]) -> None:
+        if self.cancel.is_set():
+            self.add_check(phase, name, "SKIP", "Cancelled by user.")
+            self.done_steps += 1
+            self._emit_progress()
+            return
+        self.phase = phase
+        self.current_check = name
+        self._emit_progress()
+        t0 = time.perf_counter()
+        try:
+            fn()
+        except Exception as exc:
+            dt = time.perf_counter() - t0
+            self.log(f"[EXCEPTION] {phase} / {name}:\n{traceback.format_exc()}")
+            self.add_check(phase, name, "FAIL", f"{type(exc).__name__}: {exc}", elapsed_s=dt)
+        finally:
+            self.done_steps += 1
+            self._emit_progress()
+
+    # ------------------------------------------------------------------
+    # Resources & GPU
+    # ------------------------------------------------------------------
+    def _check_env_and_resources(self) -> None:
+        import torch
+        t0 = time.perf_counter()
+        env_safe = {k: os.environ.get(k) for k in _SAFE_ENV_KEYS if k in os.environ}
+        versions: dict[str, Any] = {
+            "python": sys.version.split()[0],
+            "executable": sys.executable,
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "is_kaggle": is_kaggle(),
+            "torch": torch.__version__,
+            "cuda_compiled": torch.version.cuda,
+            "cudnn": torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else None,
+            "cuda_available": bool(torch.cuda.is_available()),
+            "cuda_device_count": int(torch.cuda.device_count()) if torch.cuda.is_available() else 0,
+            "nccl_available": bool(torch.distributed.is_nccl_available()),
+            "gloo_available": bool(torch.distributed.is_gloo_available()),
+            "muon_available": bool(hasattr(torch.optim, "Muon")),
+            "packages": {
+                p: _pkg_version(p)
+                for p in (
+                    "numpy", "PIL", "safetensors", "transformers", "diffusers",
+                    "accelerate", "timm", "einops", "scipy", "matplotlib", "httpx", "fastapi", "uvicorn", "yaml", "psutil",
+                )
+            },
+            "env_allowlist": env_safe,
+            "core_plan": core_plan(),
+            "worker_cpu_count": worker_cpu_count(),
+            "ram": _read_ram_info(),
+        }
+        try:
+            if hasattr(torch.cuda, "nccl"):
+                versions["nccl_version"] = str(torch.cuda.nccl.version())
+        except Exception:
+            pass
+        if hasattr(os, "sched_getaffinity"):
+            try:
+                versions["cpu_affinity"] = sorted(os.sched_getaffinity(0))
+            except OSError:
+                pass
+        if os.name == "posix":
+            try:
+                import resource
+                soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                versions["rlimit_nofile"] = {"soft": soft, "hard": hard}
+            except Exception:
+                pass
+        write_json(self.out_dir / "env_versions.json", versions)
+        write_json(self.out_dir / "config_snapshot.json", _sanitize_config(self.cfg))
+        self.telemetry["env"] = versions
+        ram = versions["ram"]
+        ram_txt = f"{ram.get('available_gib', '?')}/{ram.get('total_gib', '?')} GiB RAM free" if ram else "RAM n/a"
+        self.add_check(
+            "resources", "Runtime & Versions", "PASS",
+            f"Python {versions['python']}, PyTorch {versions['torch']}, CUDA {versions['cuda_compiled'] or 'none'}, "
+            f"GPUs={versions['cuda_device_count']}, NCCL={versions['nccl_available']}, Muon={versions['muon_available']}, "
+            f"CPUs={os.cpu_count()} ({versions['core_plan'].get('label', 'shared')}), {ram_txt}",
+            elapsed_s=time.perf_counter() - t0, data={"env": versions},
+        )
+
+    def _check_shm_and_disk_io(self) -> None:
+        t0 = time.perf_counter()
+        shm_path = Path("/dev/shm")
+        if os.name == "posix" and shm_path.is_dir():
+            shm_info = _disk_info(shm_path)
+            shm_free_mib = round(float(shm_info.get("free_gib", 0.0)) * 1024.0, 1)
+            io_probe = _disk_rw_bench(shm_path, 4) if shm_free_mib >= 32 else {"writable": False, "error": "too small"}
+            shm_info["io_probe"] = io_probe
+            self.telemetry["shm"] = shm_info
+            self.add_check(
+                "resources", "/dev/shm Shared Memory",
+                "PASS" if (shm_free_mib >= 256 and io_probe.get("writable")) else ("WARN" if io_probe.get("writable") else "FAIL"),
+                f"{shm_free_mib} MiB free / {shm_info.get('total_gib', '?')} GiB total"
+                + (f", 4 MiB w={io_probe.get('write_mb_s')} r={io_probe.get('read_mb_s')} MB/s" if io_probe.get("writable") else f", err={io_probe.get('error')}"),
+                data=shm_info,
+            )
+        else:
+            self.add_check("resources", "/dev/shm Shared Memory", "SKIP", "Non-POSIX host (Windows); Linux /dev/shm IPC is not yet verified.")
+
+        scratch = resolve_scratch(self.cfg)
+        out_dir = resolve_output_dir(self.cfg)
+        size_mib = 8 if (self.options.mode == "quick" or self.cfg.get("tiny")) else 32
+        disks, seen = [], set()
+        for label, p in (("scratch", scratch), ("output", out_dir), ("kaggle_temp", Path("/kaggle/temp")), ("kaggle_working", Path("/kaggle/working"))):
+            if label.startswith("kaggle_") and not p.exists():
+                continue
+            rp = str(p.resolve()) if p.exists() else str(p)
+            if rp in seen:
+                continue
+            seen.add(rp)
+            d = _disk_info(p)
+            d["label"] = label
+            if p.is_dir():
+                d["io_bench"] = _disk_rw_bench(p, size_mib if float(d.get("free_gib", 0.0)) > 0.5 else 2)
+            disks.append(d)
+        self.telemetry["disks"] = disks
+        parts, status = [], "PASS"
+        for d in disks:
+            io = d.get("io_bench") or {}
+            io_txt = f" w={io.get('write_mb_s')} r={io.get('read_mb_s')} MB/s" if io.get("writable") else ""
+            parts.append(f"{d['label']}: {d.get('free_gib', '?')} GiB free{io_txt}")
+            if isinstance(d.get("free_gib"), (int, float)) and d["free_gib"] < 2.0:
+                status = "WARN"
+            if d.get("io_bench") and not io.get("writable"):
+                status = "FAIL"
+        self.add_check("resources", "Disk Space & I/O Speed", status, " | ".join(parts), elapsed_s=time.perf_counter() - t0, data={"disks": disks})
+
+    def _check_gpus_and_bench(self) -> None:
+        import torch
+        t0 = time.perf_counter()
+        smi_txt, smi_rows = _run_nvidia_smi(self.secrets)
+        (self.out_dir / "gpu_nvidia_smi.txt").write_text(smi_txt, encoding="utf-8")
+        self.telemetry["nvidia_smi_rows"] = smi_rows
+        if not torch.cuda.is_available():
+            self.telemetry["gpus"] = []
+            self.add_check("gpus", "CUDA GPUs & nvidia-smi", "SKIP", "CUDA not available (CPU-only). Kaggle T4 x2 metrics are not yet verified.", elapsed_s=time.perf_counter() - t0)
+            return
+
+        count = int(torch.cuda.device_count())
+        gpu_infos, p2p = [], []
+        for i in range(count):
+            props = torch.cuda.get_device_properties(i)
+            free_b, total_b = torch.cuda.mem_get_info(i)
+            g = {
+                "index": i, "name": props.name, "compute_capability": f"{props.major}.{props.minor}",
+                "sm_count": int(props.multi_processor_count),
+                "total_gib": round(total_b / 2**30, 2), "free_gib": round(free_b / 2**30, 2),
+                "used_gib": round((total_b - free_b) / 2**30, 2),
+                "bf16_supported": bool(torch.cuda.is_bf16_supported()) if i == 0 else bool(props.major >= 8),
+            }
+            if self.options.include_gpu_bench and not self.cancel.is_set():
+                try:
+                    dev = torch.device("cuda", i)
+                    torch.cuda.set_device(i)
+                    n = 2048 if self.options.mode == "quick" else 4096
+                    reps = 5 if self.options.mode == "quick" else 12
+                    a16 = torch.randn((n, n), device=dev, dtype=torch.float16)
+                    b16 = torch.randn((n, n), device=dev, dtype=torch.float16)
+                    for _ in range(3):
+                        _ = a16 @ b16
+                    torch.cuda.synchronize(i)
+                    e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                    e0.record()
+                    for _ in range(reps):
+                        _ = a16 @ b16
+                    e1.record()
+                    torch.cuda.synchronize(i)
+                    g["fp16_tflops"] = round((2.0 * n**3 / (max(1e-6, e0.elapsed_time(e1) / reps) / 1e3)) / 1e12, 2)
+                    del a16, b16
+                    n32 = 2048
+                    a32 = torch.randn((n32, n32), device=dev, dtype=torch.float32)
+                    b32 = torch.randn((n32, n32), device=dev, dtype=torch.float32)
+                    for _ in range(2):
+                        _ = a32 @ b32
+                    torch.cuda.synchronize(i)
+                    e0.record()
+                    for _ in range(reps):
+                        _ = a32 @ b32
+                    e1.record()
+                    torch.cuda.synchronize(i)
+                    g["fp32_tflops"] = round((2.0 * n32**3 / (max(1e-6, e0.elapsed_time(e1) / reps) / 1e3)) / 1e12, 2)
+                    del a32, b32
+                    sz = 16 * 1024 * 1024
+                    src_t = torch.empty(sz, device=dev, dtype=torch.float32)
+                    dst_t = torch.empty(sz, device=dev, dtype=torch.float32)
+                    dst_t.copy_(src_t)
+                    torch.cuda.synchronize(i)
+                    e0.record()
+                    for _ in range(10):
+                        dst_t.copy_(src_t)
+                    e1.record()
+                    torch.cuda.synchronize(i)
+                    g["vram_copy_gb_s"] = round(((2 * sz * 4) / (max(1e-6, e0.elapsed_time(e1) / 10.0) / 1e3)) / 1e9, 1)
+                    del src_t, dst_t
+                    torch.cuda.empty_cache()
+                except Exception as exc:
+                    g["bench_error"] = f"{type(exc).__name__}: {exc}"
+            gpu_infos.append(g)
+        for i in range(count):
+            for j in range(count):
+                if i != j:
+                    try:
+                        can = bool(torch.cuda.can_device_access_peer(i, j))
+                    except Exception:
+                        can = False
+                    p2p.append({"src": i, "dst": j, "p2p": can})
+        self.telemetry["gpus"] = gpu_infos
+        self.telemetry["gpu_p2p"] = p2p
+        desc = [
+            f"GPU{g['index']}: {g['name']} cc={g['compute_capability']} {g['free_gib']}/{g['total_gib']} GiB free"
+            + (f", FP16={g['fp16_tflops']} TF, FP32={g['fp32_tflops']} TF, BW={g.get('vram_copy_gb_s')} GB/s" if "fp16_tflops" in g else "")
+            for g in gpu_infos
+        ]
+        if p2p:
+            desc.append("P2P=" + ",".join(f"{r['src']}->{r['dst']}:{int(r['p2p'])}" for r in p2p))
+        self.add_check("gpus", f"CUDA GPUs ({count}) & Compute Bench", "PASS" if count >= 2 else "WARN", " | ".join(desc), elapsed_s=time.perf_counter() - t0, data={"gpus": gpu_infos, "p2p": p2p, "nvidia_smi": smi_rows})
+
+    # ------------------------------------------------------------------
+    # Correctness checks
+    # ------------------------------------------------------------------
+    def _check_model_correctness(self) -> None:
+        import torch
+        from src.model.dit import build_dit, count_parameters
+        from src.model.flow import L6Balance, SCHFRCalibration, _gaussian_blur_2d, flow_losses
+        from src.train.optim import _split_muon_params
+
+        t0 = time.perf_counter()
+        use_cuda = torch.cuda.is_available() and not self.cfg.get("tiny")
+        dev = torch.device("cuda", 0) if use_cuda else torch.device("cpu")
+        m = copy.deepcopy(self.cfg["model"] if use_cuda else load_config(tiny=True)["model"])
+        net = build_dit(m, repa=bool(m.get("repa") or float(self.cfg["train"].get("repa_weight", 0.0)) > 0.0)).to(dev)
+        n_params = count_parameters(net)
+        muon_p, adam_p = _split_muon_params(net)
+        muon_ids = {id(p) for p in muon_p}
+        bad_muon = [n for n, p in net.named_parameters() if id(p) in muon_ids and any(tok in n.lower() for tok in ("adaln", "modulate", "final_mod", "norm", "embed", "reg_tokens", "table"))]
+        self.add_check("model", "Muon / AdamW Parameter Split", "PASS" if not bad_muon else "FAIL", f"DiT params={n_params:,} | muon={len(muon_p)}, adamw={len(adam_p)}" + ("" if not bad_muon else f" | BAD: {bad_muon[:5]}"))
+
+        if use_cuda:
+            dtypes_seen: dict[str, str] = {}
+            norm_mod = getattr(net.blocks[0], "norm", None) or getattr(net.blocks[0], "norm1", None)
+            hk = norm_mod.register_forward_hook(lambda _m, inp, _o: dtypes_seen.setdefault("blk0", str(inp[0].dtype)) if inp else None) if norm_mod is not None else None
+            z = torch.randn((2, 4, m["latent"], m["latent"]), device=dev)
+            tv = torch.tensor([0.2, 0.5], device=dev)
+            ht = torch.randn((2, 16, m["text_dim"]), device=dev)
+            mk = torch.ones((2, 16), device=dev, dtype=torch.bool)
+            try:
+                with torch.autocast("cuda", dtype=torch.float16):
+                    out = net(z, tv, ht, mk)
+                    if isinstance(out, tuple):
+                        out = out[0]
+                dt = dtypes_seen.get("blk0", str(out.dtype))
+                self.add_check("model", "DiT Autocast FP16 Precision Check", "PASS" if "float16" in dt else "WARN", f"blk0.norm input={dt}, output={out.dtype}")
+            finally:
+                if hk is not None:
+                    hk.remove()
+            del z, tv, ht, mk, out
+        else:
+            self.add_check("model", "DiT Autocast FP16 Precision Check", "SKIP", "CUDA unavailable; skipped on CPU.")
+
+        _cur_tgt = [None]
+        class _Oracle(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.bias = torch.nn.Parameter(torch.zeros(1))
+            def forward(self, x, t, h, mask=None, **_kw):
+                return (x - _cur_tgt[0]) / t.view(-1, 1, 1, 1).clamp_min(1e-4) + self.bias * 0.0
+
+        oracle = _Oracle().to(dev)
+        max_loss = max_grad = 0.0
+        for alpha in (0.0, 0.5, 1.0):
+            z0 = torch.randn((2, 4, 8, 8), device=dev)
+            noise = torch.randn_like(z0)
+            tv = torch.tensor([0.2, 0.5], device=dev)
+            _cur_tgt[0] = z0 if alpha >= 0.995 else torch.lerp(_gaussian_blur_2d(z0, 1.0 * (1.0 - alpha)), z0, alpha)
+            oracle.zero_grad(set_to_none=True)
+            lo, _ = flow_losses(oracle, z0, torch.zeros((2, 4, 8), device=dev), torch.ones((2, 4), device=dev, dtype=torch.bool), loss_type="sc_hfr_latent", t=tv, noise=noise, curriculum_alpha=alpha, self_correct=False)
+            lo.backward()
+            max_loss = max(max_loss, float(lo.detach().item()))
+            if oracle.bias.grad is not None:
+                max_grad = max(max_grad, float(oracle.bias.grad.abs().max().item()))
+        self.add_check("model", "SC-HFR Oracle Zero-Loss Sanity", "PASS" if (max_loss < 1e-4 and max_grad < 1e-3) else "FAIL", f"alpha in {{0,0.5,1}}: max_loss={max_loss:.2e}, max_grad={max_grad:.2e}")
+
+        cal = SCHFRCalibration(device=dev)
+        snap = cal.snapshot_tensor()
+        SCHFRCalibration(device=dev).restore(snap)
+        l6 = L6Balance(device=dev)
+        l6_ok = hasattr(l6, "commit") and hasattr(l6, "discard_pending")
+        self.add_check("model", "Calibration Snapshot/Restore", "PASS" if (snap.numel() == 20 and l6_ok) else "FAIL", f"SCHFRCalibration snapshot elems={snap.numel()}, L6Balance defer={l6_ok}", elapsed_s=time.perf_counter() - t0)
+        del net, oracle
+        if use_cuda:
+            torch.cuda.empty_cache()
+
+    def _check_torch_compile(self) -> None:
+        import torch
+        if not self.options.include_compile or self.options.mode == "quick":
+            self.add_check("model", "torch.compile(dynamic=True) Smoke", "SKIP", "Disabled in preset/options.")
+            return
+        if not torch.cuda.is_available() or self.cfg.get("tiny"):
+            self.add_check("model", "torch.compile(dynamic=True) Smoke", "SKIP", "CUDA unavailable.")
+            return
+        t0 = time.perf_counter()
+        m = self.cfg["model"]
+        seq_len = int(self.cfg["text"]["max_tokens"])
+        script = (
+            "import json, time, torch\n"
+            "from src.model.dit import build_dit\nfrom src.model.flow import flow_losses\n"
+            f"m = {m!r}\ndev = torch.device('cuda', 0)\nnet = build_dit(m, repa=False).to(dev)\n"
+            "cnet = torch.compile(net, dynamic=True)\n"
+            f"z = torch.randn((8, 4, m['latent'], m['latent']), device=dev)\n"
+            f"h = torch.randn((8, {seq_len}, m['text_dim']), device=dev, dtype=torch.float16)\n"
+            f"mask = torch.ones((8, {seq_len}), device=dev, dtype=torch.bool)\n"
+            "tv = torch.empty((8,), device=dev).uniform_(0.15, 0.60)\n"
+            "t0 = time.perf_counter()\n"
+            "with torch.autocast('cuda', dtype=torch.float16):\n"
+            "  l1, _ = flow_losses(cnet, z, h, mask, loss_type='sc_hfr_latent', t=tv, curriculum_alpha=0.5, self_correct=False)\n"
+            "l1.backward(); torch.cuda.synchronize(); s1 = time.perf_counter() - t0\n"
+            "net.zero_grad(set_to_none=True); t1 = time.perf_counter()\n"
+            "with torch.autocast('cuda', dtype=torch.float16):\n"
+            "  l2, _ = flow_losses(cnet, z, h, mask, loss_type='sc_hfr_latent', t=tv, curriculum_alpha=0.5, self_correct=False)\n"
+            "l2.backward(); torch.cuda.synchronize(); s2 = (time.perf_counter() - t1) * 1000.0\n"
+            "print('COMPILE_JSON:' + json.dumps({'ok': bool(torch.isfinite(l2).item()), 'compile_s': round(s1, 2), 'step_ms': round(s2, 2)}), flush=True)\n"
+        )
+        ok, lines = self._run_subprocess([sys.executable, "-u", "-c", script], timeout_s=150, label="compile-smoke")
+        parsed = next((json.loads(l.split("COMPILE_JSON:", 1)[1]) for l in reversed(lines) if "COMPILE_JSON:" in l), None)
+        if ok and parsed and parsed.get("ok"):
+            self.add_check("model", "torch.compile(dynamic=True) Smoke", "PASS", f"compile+1st={parsed['compile_s']}s, 2nd={parsed['step_ms']}ms", elapsed_s=time.perf_counter() - t0, data=parsed)
+        else:
+            self.add_check("model", "torch.compile(dynamic=True) Smoke", "WARN", "Compile probe failed; eager mode remains safe. See test_runner.log.", elapsed_s=time.perf_counter() - t0)
+
+    # ------------------------------------------------------------------
+    # Subprocess helper & 2-GPU NCCL / DDP (bandwidth + no_sync overlap!)
+    # ------------------------------------------------------------------
+    def _run_subprocess(self, cmd: list[str], *, timeout_s: float, label: str) -> tuple[bool, list[str]]:
+        env = worker_env()
+        env["NCCL_DEBUG"] = "WARN"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        kw: dict[str, Any] = {"cwd": str(ROOT), "env": env, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "errors": "replace"}
+        if os.name == "posix":
+            kw["start_new_session"] = True
+        self.log(f"--- Launching subprocess [{label}] (timeout {int(timeout_s)}s) ---")
+        proc = subprocess.Popen(cmd, **kw)
+        self.active_proc = proc
+        lines: list[str] = []
+        deadline = time.monotonic() + timeout_s
+        timed_out = False
+        def _watch():
+            nonlocal timed_out
+            while proc.poll() is None:
+                if self.cancel.is_set() or time.monotonic() >= deadline:
+                    timed_out = time.monotonic() >= deadline and not self.cancel.is_set()
+                    _kill_proc_quiet(proc)
+                    break
+                time.sleep(0.3)
+        wt = threading.Thread(target=_watch, daemon=True)
+        wt.start()
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                txt = raw.rstrip("\r\n")
+                if txt:
+                    lines.append(txt)
+                    self.log(f"[{label}] {txt}")
+            rc = proc.wait(timeout=10)
+        finally:
+            self.active_proc = None
+            wt.join(timeout=5)
+        if timed_out:
+            self.log(f"[{label}] TIMED OUT after {timeout_s}s")
+            return False, lines
+        if self.cancel.is_set():
+            self.log(f"[{label}] CANCELLED by user")
+            return False, lines
+        self.log(f"--- Subprocess [{label}] exited rc={rc} ---")
+        return rc == 0, lines
+
+    def _check_ddp_nccl(self) -> None:
+        import torch
+        if not self.options.include_ddp:
+            self.add_check("ddp", "2-GPU NCCL / DDP Training Test", "SKIP", "Disabled in preset/options.")
+            return
+        if not torch.cuda.is_available() or torch.cuda.device_count() < 2 or self.cfg.get("tiny"):
+            n_g = int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+            self.add_check("ddp", "2-GPU NCCL / DDP Training Test", "SKIP", f"Detected {n_g} CUDA GPU(s); 2-GPU NCCL/DDP test requires 2 GPUs (not yet verified on Kaggle T4 x2).")
+            return
+
+        t0 = time.perf_counter()
+        m = self.cfg["model"]
+        seq_len = int(self.cfg["text"]["max_tokens"])
+        loss_type = str(self.cfg["train"].get("loss_type", "sc_hfr_latent"))
+        bs = 16 if self.options.mode == "quick" else 32
+        script = f"""
+import json, os, time, torch, torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from src.model.dit import build_dit
+from src.model.flow import SCHFRCalibration, flow_losses
+
+r = int(os.environ['LOCAL_RANK'])
+world = int(os.environ['WORLD_SIZE'])
+torch.cuda.set_device(r)
+dev = torch.device('cuda', r)
+dist.init_process_group('nccl')
+try:
+    bw = {{}}
+    for mb in (1, 16, 64):
+        n_el = (mb * 1024 * 1024) // 4
+        buf = torch.ones(n_el, device=dev, dtype=torch.float32) * (r + 1.0)
+        dist.all_reduce(buf); torch.cuda.synchronize(r)
+        ta = time.perf_counter()
+        for _ in range(5):
+            dist.all_reduce(buf)
+        torch.cuda.synchronize(r)
+        ms = (time.perf_counter() - ta) * 1000.0 / 5.0
+        bw[f'ar_{{mb}}m_ms'] = round(ms, 2)
+        bw[f'ar_{{mb}}m_gbs'] = round((mb / 1024.0) / max(1e-6, ms / 1e3), 2)
+        del buf
+
+    bcast = torch.ones((32 * 1024 * 1024) // 4, device=dev, dtype=torch.float32)
+    dist.broadcast(bcast, src=0); torch.cuda.synchronize(r)
+    tb = time.perf_counter()
+    for _ in range(3):
+        dist.broadcast(bcast, src=0)
+    torch.cuda.synchronize(r)
+    bw['bcast_32m_ms'] = round((time.perf_counter() - tb) * 1000.0 / 3.0, 2)
+    del bcast
+
+    chk = torch.tensor([r + 1.0], device=dev)
+    dist.all_reduce(chk)
+    assert abs(chk.item() - sum(range(1, world + 1))) < 1e-4
+
+    m = {m!r}
+    net = build_dit(m, repa=False).to(dev)
+    wrapped = DDP(net, device_ids=[r], output_device=r, broadcast_buffers=False)
+    opt = torch.optim.AdamW(wrapped.parameters(), lr=1e-4, fused=True)
+    scaler = torch.amp.GradScaler('cuda', enabled=True)
+    cal = SCHFRCalibration(device=dev)
+    bs, seq, lt = {bs}, {seq_len}, {loss_type!r}
+
+    def _run_accum(use_no_sync):
+        ms_out = []
+        torch.cuda.reset_peak_memory_stats(r)
+        for _s in range(2):
+            opt.zero_grad(set_to_none=True)
+            torch.cuda.synchronize(r)
+            ts = time.perf_counter()
+            for micro in range(2):
+                ctx = wrapped.no_sync() if (use_no_sync and micro == 0) else torch.enable_grad()
+                with ctx:
+                    z = torch.randn((bs, 4, m['latent'], m['latent']), device=dev)
+                    h = torch.randn((bs, seq, m['text_dim']), device=dev, dtype=torch.float16)
+                    mask = torch.ones((bs, seq), device=dev, dtype=torch.bool)
+                    tv = torch.empty((bs,), device=dev).uniform_(0.15, 0.60)
+                    with torch.autocast('cuda', dtype=torch.float16):
+                        loss, _ = flow_losses(wrapped, z, h, mask, loss_type=lt, t=tv,
+                            schfr_cal=cal if lt == 'sc_hfr_latent' else None, curriculum_alpha=0.5,
+                            self_correct=(lt == 'sc_hfr_latent' and micro == 1), defer_reduce=True,
+                            defer_self_correct=(lt == 'sc_hfr_latent' and micro == 1))
+                    scaler.scale(loss / 2.0).backward()
+            cal.commit(sync=True)
+            scaler.unscale_(opt)
+            gn = torch.nn.utils.clip_grad_norm_(wrapped.parameters(), 1.0)
+            scaler.step(opt); scaler.update(); torch.cuda.synchronize(r)
+            ms_out.append(round((time.perf_counter() - ts) * 1000.0, 2))
+            assert torch.isfinite(loss).item() and torch.isfinite(gn).item()
+        return ms_out[-1], round(torch.cuda.max_memory_allocated(r) / 2**30, 2)
+
+    ms_always, _ = _run_accum(False)
+    ms_nosync, peak_gib = _run_accum(True)
+    p_sum = next(net.parameters()).detach().float().sum()
+    p_all = [torch.zeros_like(p_sum) for _ in range(world)]
+    dist.all_gather(p_all, p_sum)
+    diff = max(abs((x - p_all[0]).item()) for x in p_all)
+    eff = bs * 2 * world
+    print('DDP_JSON:' + json.dumps({{
+        'rank': r, 'world': world, 'effective_batch': eff,
+        'step_ms_sync': ms_always, 'step_ms_nosync': ms_nosync,
+        'nosync_speedup_x': round(ms_always / max(ms_nosync, 1e-6), 3),
+        'eff_img_per_s': round(eff / max(1e-6, ms_nosync / 1e3), 1),
+        'peak_gib': peak_gib, 'param_sync_diff': diff, **bw,
+    }}), flush=True)
+finally:
+    dist.destroy_process_group()
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+            tf.write(script)
+            sp = Path(tf.name)
+        try:
+            ok, lines = self._run_subprocess(
+                [sys.executable, "-u", "-m", "torch.distributed.run", "--standalone", "--nproc-per-node", "2", str(sp)],
+                timeout_s=210, label="ddp-nccl-2gpu",
+            )
+        finally:
+            sp.unlink(missing_ok=True)
+        rank_docs = []
+        for l in lines:
+            if "DDP_JSON:" in l:
+                try:
+                    rank_docs.append(json.loads(l.split("DDP_JSON:", 1)[1]))
+                except Exception:
+                    pass
+        self.telemetry["ddp_nccl"] = rank_docs
+        if ok and len(rank_docs) == 2:
+            r0 = next((d for d in rank_docs if d.get("rank") == 0), rank_docs[0])
+            diff = max(d.get("param_sync_diff", 1.0) for d in rank_docs)
+            self.add_check(
+                "ddp", "2-GPU NCCL / DDP Training & Overlap Test", "PASS" if diff < 1e-4 else "FAIL",
+                f"eff_bs={r0['effective_batch']}, nosync={r0['step_ms_nosync']}ms vs sync={r0['step_ms_sync']}ms "
+                f"({r0['nosync_speedup_x']}x), {r0['eff_img_per_s']} img/s, peak={r0['peak_gib']} GiB, "
+                f"AR 64M={r0['ar_64m_ms']}ms ({r0['ar_64m_gbs']} GB/s), bcast32M={r0['bcast_32m_ms']}ms, diff={diff:.2e}",
+                elapsed_s=time.perf_counter() - t0, data={"ranks": rank_docs},
+            )
+        else:
+            self.add_check("ddp", "2-GPU NCCL / DDP Training & Overlap Test", "FAIL", "2-rank NCCL/DDP failed or timed out. See test_runner.log.", elapsed_s=time.perf_counter() - t0, data={"ranks": rank_docs})
+
+    # ------------------------------------------------------------------
+    # Paths, Pipeline, Research, Generation, Integrations, Logs
+    # ------------------------------------------------------------------
+    def _check_paths(self) -> None:
+        t0 = time.perf_counter()
+        scratch = resolve_scratch(self.cfg)
+        state = read_json(scratch / "state.json", {}) or {}
+        plan = read_json(scratch / "confirmed.json", {}) or {}
+        data_run_id = state.get("data_run_id")
+        train_run_id = state.get("train_run_id")
+        data_dir = (scratch / "runs" / data_run_id) if data_run_id else None
+        if data_dir and not data_dir.is_dir():
+            alt = scratch / "data" / data_run_id
+            if alt.is_dir():
+                data_dir = alt
+        train_dir = None
+        if state.get("project_id"):
+            pd = scratch / "projects" / state["project_id"] / "model"
+            if pd.is_dir():
+                train_dir = pd
+        if train_dir is None and train_run_id:
+            for cand in (scratch / "runs" / train_run_id, scratch / "train" / train_run_id):
+                if cand.is_dir():
+                    train_dir = cand
+                    break
+
+        paths_info: dict[str, Any] = {
+            "root_exists": ROOT.is_dir(),
+            "config_exists": (ROOT / "configs/default.yaml").is_file(),
+            "web_exists": (ROOT / "web/index.html").is_file(),
+            "kaggle_input_exists": Path("/kaggle/input").is_dir(),
+            "kaggle_working_exists": Path("/kaggle/working").is_dir(),
+            "kaggle_temp_exists": Path("/kaggle/temp").is_dir(),
+            "project_id": state.get("project_id"),
+            "data_run_id": data_run_id,
+            "train_run_id": train_run_id,
+            "datasets": [],
+        }
+        if data_dir and data_dir.is_dir():
+            shards = list((data_dir / "shards").glob("*.safetensors")) if (data_dir / "shards").is_dir() else []
+            paths_info["data_dir"] = {
+                "has_manifest": (data_dir / "manifest.json").is_file(),
+                "shard_count": len(shards),
+                "shard_gib": round(sum(p.stat().st_size for p in shards) / 2**30, 3) if shards else 0.0,
+                "val_images": len(list((data_dir / "val_images").glob("*.png"))) if (data_dir / "val_images").is_dir() else 0,
+            }
+        if train_dir and train_dir.is_dir():
+            cdir = train_dir / "checkpoints"
+            paths_info["train_dir"] = {
+                "checkpoints": [{"name": p.name, "size_mib": round(p.stat().st_size / 2**20, 1)} for p in sorted(cdir.glob("*.pt"))] if cdir.is_dir() else [],
+                "has_calibration_state": (train_dir / "calibration_state.json").is_file(),
+                "has_mega_pending": (train_dir / "mega_pending.json").is_file(),
+            }
+        ds_ids = [d for d in dict.fromkeys([
+            *(src.get("id", "") for src in (plan.get("sources") or []) if isinstance(src, dict)),
+            *(state.get("datasets") or []),
+            *(self.context.get("dataset_ids") or []),
+        ]) if d]
+        for ds_id in ds_ids[:20]:
+            p = Path(ds_id)
+            if p.is_absolute():
+                ex = p.exists()
+                rd = os.access(p, os.R_OK) if ex else False
+                paths_info["datasets"].append({"id": ds_id, "type": "zip" if p.is_file() else "dir", "exists": ex, "readable": rd})
+            else:
+                paths_info["datasets"].append({"id": ds_id, "type": "hf_or_relative", "exists": None})
+
+        self.telemetry["paths"] = paths_info
+        self._resolved_data_dir = data_dir if (data_dir and data_dir.is_dir()) else None
+        self._resolved_train_dir = train_dir if (train_dir and train_dir.is_dir()) else None
+        self._resolved_local_datasets = [d["id"] for d in paths_info["datasets"] if d.get("exists") and d.get("readable")]
+        missing_core = [k for k in ("root_exists", "config_exists", "web_exists") if not paths_info[k]]
+        missing_ds = [d for d in paths_info["datasets"] if d.get("exists") is False]
+        st = "FAIL" if missing_core else ("WARN" if missing_ds else "PASS")
+        self.add_check("paths", "Project, Scratch & Dataset Paths", st, f"core={'OK' if not missing_core else missing_core}, datasets={len(ds_ids)} ({len(missing_ds)} missing), data={'OK' if self._resolved_data_dir else 'none'}, train={'OK' if self._resolved_train_dir else 'none'}", elapsed_s=time.perf_counter() - t0, data=paths_info)
+
+    def _check_data_pipeline(self) -> None:
+        if not self.options.include_pipeline:
+            self.add_check("pipeline", "Data Pipeline, Shards & Worker Sweep", "SKIP", "Disabled in preset/options.")
+            return
+        t0 = time.perf_counter()
+        results: dict[str, Any] = {}
+        status, notes = "PASS", []
+        if self._resolved_local_datasets:
+            from PIL import Image
+            from src.data.labels import index_folder_captions, lookup_caption
+            sp = Path(self._resolved_local_datasets[0])
+            if sp.is_dir():
+                try:
+                    ts = time.perf_counter()
+                    meta = index_folder_captions(sp)
+                    exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+                    found: list[Path] = []
+                    for rdir, _ds, fs in os.walk(sp):
+                        for fn in fs:
+                            if Path(fn).suffix.lower() in exts:
+                                found.append(Path(rdir) / fn)
+                                if len(found) >= 16:
+                                    break
+                        if len(found) >= 16:
+                            break
+                    sz = int(self.cfg["data"]["image_size"])
+                    dec = lab = cor = 0
+                    td = time.perf_counter()
+                    for fp in found:
+                        try:
+                            with Image.open(fp) as im:
+                                _ = np.asarray(im.convert("RGB").resize((sz, sz)), dtype=np.uint8)
+                            dec += 1
+                            if lookup_caption(root=sp, image_path=str(fp), member=None, meta_map=meta, member_name=None):
+                                lab += 1
+                        except Exception:
+                            cor += 1
+                    ips = round(dec / max(1e-6, time.perf_counter() - td), 1)
+                    results["dataset_sample"] = {"sampled": len(found), "decoded": dec, "corrupt": cor, "pre_labeled": lab, "meta_entries": len(meta), "decode_img_per_s": ips, "index_s": round(time.perf_counter() - ts, 3)}
+                    notes.append(f"sample={dec}/{len(found)} ({ips} img/s, {lab} pre-labeled, {cor} corrupt)")
+                    if cor > 0:
+                        status = "WARN"
+                except Exception as exc:
+                    results["dataset_sample"] = {"error": f"{type(exc).__name__}: {exc}"}
+                    status = "WARN"
+        if self._resolved_data_dir and (self._resolved_data_dir / "manifest.json").is_file():
+            from src.data.shards import ShardStore
+            store = None
+            try:
+                man = read_json(self._resolved_data_dir / "manifest.json", {}) or {}
+                items = list(man.get("train_items") or [])[:32]
+                if items:
+                    store = ShardStore(self._resolved_data_dir, man)
+                    tr = time.perf_counter()
+                    fin = True
+                    for it in items:
+                        row = store.get_item(it["shard"], it["row"], use_short=False, flipped=False)
+                        if not bool(row["mean"].isfinite().all()):
+                            fin = False
+                    rps = round(len(items) / max(1e-6, time.perf_counter() - tr), 1)
+                    results["shard_read"] = {"items_tested": len(items), "finite": fin, "rows_per_s": rps}
+                    notes.append(f"shards={len(items)} ({rps} rows/s, finite={fin})")
+                    if not fin:
+                        status = "FAIL"
+            except Exception as exc:
+                results["shard_read"] = {"error": f"{type(exc).__name__}: {exc}"}
+                status = "WARN"
+            finally:
+                if store is not None:
+                    store.close()
+        # DataLoader num_workers IPC sweep (0, 2, 4 on POSIX; 0 on Windows).
+        try:
+            import torch
+            from torch.utils.data import DataLoader, TensorDataset
+            workers = [0] if os.name == "nt" else sorted({0, 2, min(4, max(1, (os.cpu_count() or 2)))})
+            ds = TensorDataset(torch.randn(128, 4, 32, 32))
+            sweep = []
+            for nw in workers:
+                dl = DataLoader(ds, batch_size=16, num_workers=nw, persistent_workers=False)
+                td = time.perf_counter()
+                got = sum(int(b[0].size(0)) for b in dl)
+                dt = max(1e-6, time.perf_counter() - td)
+                sweep.append({"num_workers": nw, "samples": got, "elapsed_s": round(dt, 3), "samples_per_s": round(got / dt, 1)})
+            results["dataloader_sweep"] = sweep
+            notes.append("DL=" + ",".join(f"w{r['num_workers']}:{r['samples_per_s']}/s" for r in sweep))
+        except Exception as exc:
+            results["dataloader_sweep"] = {"error": f"{type(exc).__name__}: {exc}"}
+            status = "FAIL"
+        self.telemetry["pipeline"] = results
+        self.add_check("pipeline", "Data Pipeline, Shards & Worker Sweep", status, " | ".join(notes) or "OK", elapsed_s=time.perf_counter() - t0, data=results)
+
+    def _check_research_showdowns(self) -> None:
+        if not self.options.include_research:
+            self.add_check("research", "Research Loss Showdown", "SKIP", "Disabled in preset/options.")
+            self.add_check("research", "Architecture Showdown (T4-DiT-v2)", "SKIP", "Disabled in preset/options.")
+            self.add_check("research", "Optimizer, Offload & EMA-K Showdown", "SKIP", "Disabled in preset/options.")
+            return
+        import torch
+        from src.train.research_bench import run_arch_showdown, run_loss_showdown, run_opt_and_memory_showdown
+        dev = torch.device("cuda", 0) if (torch.cuda.is_available() and not self.cfg.get("tiny")) else torch.device("cpu")
+
+        # 1. Losses
+        t0 = time.perf_counter()
+        self.current_check = "Loss Showdown (L0/L1/E1/L3/L6/SC-HFR)"
+        self._emit_progress()
+        lr = run_loss_showdown(self.cfg, self._resolved_data_dir, dev, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
+        self.telemetry["loss_showdown"] = lr
+        self.rankings["loss"] = {"best_quality": lr["best_quality"], "best_speed": lr["best_speed"], "data_source": lr["data_source"]}
+        l_ok = sum(1 for r in lr["rows"] if r.get("status") == "PASS")
+        self.add_check("research", "Research Loss Showdown", "PASS" if l_ok else "FAIL", f"{l_ok}/{len(lr['rows'])} ran ({lr['data_source']}) | Best quality: {lr['best_quality']} | Fastest: {lr['best_speed']}", elapsed_s=time.perf_counter() - t0, data=lr)
+
+        if self.cancel.is_set():
+            return
+        # 2. Architectures
+        t1 = time.perf_counter()
+        self.current_check = "Architecture Showdown (T4-DiT-v2 vs Classic vs E5)"
+        self._emit_progress()
+        ar = run_arch_showdown(self.cfg, self._resolved_data_dir, dev, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
+        self.telemetry["arch_showdown"] = ar
+        self.rankings["architecture"] = {"best_speed": ar["best_speed"], "smallest_params": ar["smallest_params"]}
+        a_ok = sum(1 for r in ar["rows"] if r.get("status") == "PASS")
+        self.add_check("research", "Architecture Showdown (T4-DiT-v2)", "PASS" if a_ok else "FAIL", f"{a_ok}/{len(ar['rows'])} ran | Fastest: {ar['best_speed']} | Smallest: {ar['smallest_params']}", elapsed_s=time.perf_counter() - t1, data=ar)
+
+        if self.cancel.is_set():
+            return
+        # 3. Optimizers / Offload / EMA-K
+        t2 = time.perf_counter()
+        self.current_check = "Optimizer, Offload, GradCkpt & EMA-K Showdown"
+        self._emit_progress()
+        opr = run_opt_and_memory_showdown(self.cfg, self._resolved_data_dir, dev, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
+        self.telemetry["opt_showdown"] = opr
+        self.rankings["optimizer"] = {"best_speed": opr["best_speed"], "cpu_offload_vs_gpu_pct": opr["cpu_offload_vs_gpu_pct"]}
+        o_ok = sum(1 for r in opr["rows"] if r.get("status") == "PASS")
+        off_txt = f" | CPU offload delta: {opr['cpu_offload_vs_gpu_pct']}%" if opr["cpu_offload_vs_gpu_pct"] is not None else ""
+        self.add_check("research", "Optimizer, Offload & EMA-K Showdown", "PASS" if o_ok else "FAIL", f"{o_ok}/{len(opr['rows'])} ran | Fastest: {opr['best_speed']}{off_txt}", elapsed_s=time.perf_counter() - t2, data=opr)
+
+    def _check_generation_showdown(self) -> None:
+        if not self.options.include_generation:
+            self.add_check("generation", "Image Generation Speed & Quality Showdown", "SKIP", "Disabled in preset/options.")
+            return
+        import torch
+        from src.train.research_bench import run_generation_showdown
+        dev = torch.device("cuda", 0) if (torch.cuda.is_available() and not self.cfg.get("tiny")) else torch.device("cpu")
+        t0 = time.perf_counter()
+        gr = run_generation_showdown(self.cfg, self._resolved_data_dir, self._resolved_train_dir, self.out_dir, dev, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
+        self.telemetry["generation_showdown"] = gr
+        self.rankings["generation"] = {
+            "best_quality": gr["best_quality_sampler"],
+            "best_fastest": gr["best_fastest_sampler"],
+            "best_balanced": gr["best_balanced_sampler"],
+            "checkpoint_used": gr["checkpoint_used"],
+            "decoder_audit": gr["decoder_audit"].get("status"),
+        }
+        da = gr["decoder_audit"]
+        da_txt = f" | TAESD {da['taesd_speedup_x']}x ({da['taesd_vs_sd_psnr_db']} dB)" if "taesd_speedup_x" in da else ""
+        k4_txt = f" | K4 flip={da['k4_latent_flip_loss_db']} dB" if "k4_latent_flip_loss_db" in da else ""
+        self.add_check(
+            "generation", "Image Generation Speed & Quality Showdown", "PASS",
+            f"Best quality: {gr['best_quality_sampler']} | Fastest: {gr['best_fastest_sampler']} | Balanced: {gr['best_balanced_sampler']} ({gr['checkpoint_used']}){da_txt}{k4_txt}",
+            elapsed_s=time.perf_counter() - t0, data=gr,
+        )
+
+    def _check_integrations(self) -> None:
+        t0 = time.perf_counter()
+        info = dict(self.context.get("integrations") or {})
+        self.telemetry["integrations"] = info
+        mg = info.get("mega") or {}
+        kg = info.get("kaggle_guard") or {}
+        cat = info.get("catalog") or {}
+        parts = [
+            f"MEGA={'CONNECTED' if mg.get('connected') else 'disconnected'}" + (f" ({mg.get('free_label')} free)" if mg.get("free_label") else ""),
+            f"KaggleAPI={'VERIFIED' if kg.get('api_verified') else ('configured' if kg.get('api_configured') else 'missing')}",
+            f"Catalog ready={cat.get('ready', 0)} scanning={cat.get('scanning', 0)} failed={cat.get('failed', 0)}",
+        ]
+        if kg.get("rate_limit_retry_in"):
+            parts.append(f"rate_limit={kg['rate_limit_retry_in']}s")
+        st = "WARN" if (kg.get("rate_limit_retry_in") or cat.get("failed", 0) > 0) else "PASS"
+        self.add_check("integrations", "MEGA, Kaggle Secrets & Catalog Status", st, " | ".join(parts), elapsed_s=time.perf_counter() - t0, data=info)
+
+    def _collect_server_logs(self) -> None:
+        t0 = time.perf_counter()
+        scratch = resolve_scratch(self.cfg)
+        lab_log = scratch / "lab.log"
+        dst = self.out_dir / "server_logs_tail.log"
+        highlights: list[str] = []
+        if lab_log.is_file():
+            try:
+                sz = lab_log.stat().st_size
+                with lab_log.open("rb") as fh:
+                    fh.seek(max(0, sz - 200 * 1024))
+                    raw = fh.read().decode("utf-8", errors="replace")
+                lines = [scrub_diag(l, self.secrets) for l in raw.splitlines()[-500:]]
+                dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                highlights = [l[:320] for l in lines if _ERROR_LINE_RE.search(l)][-40:]
+            except OSError as exc:
+                dst.write_text(f"Could not read lab.log: {type(exc).__name__}\n", encoding="utf-8")
+        else:
+            dst.write_text("lab.log not present yet.\n", encoding="utf-8")
+        self.telemetry["error_highlights"] = highlights
+        self.add_check("logs", "Server Log Tail & Error Scan", "WARN" if highlights else "PASS", f"Captured scrubbed tail of lab.log ({len(highlights)} highlight line(s)).", elapsed_s=time.perf_counter() - t0, data={"highlight_count": len(highlights), "sample_highlights": highlights[-10:]})
+
+    # ------------------------------------------------------------------
+    # Summary Markdown & ZIP bundle
+    # ------------------------------------------------------------------
+    def _build_summary_md(self, report: dict[str, Any]) -> str:
+        c = report["counts"]
+        tel = report.get("telemetry") or {}
+        env = tel.get("env") or {}
+        gpus = tel.get("gpus") or []
+        rk = report.get("rankings") or {}
+        lines = [
+            f"# Image Training Lab — System & Research Diagnostic Report (`{report['run_id']}`)",
+            "",
+            f"- **Preset:** `{report['options']['preset']}` | **Mode:** `{report['options']['mode']}` | **Duration:** {report['duration_s']:.2f}s | **Cancelled:** {report['cancelled']}",
+            f"- **Summary:** **{c['PASS']} PASS** · **{c['WARN']} WARN** · **{c['FAIL']} FAIL** · **{c['SKIP']} SKIP**",
+            f"- **Platform:** `{env.get('platform', '?')}` | Python `{env.get('python', '?')}` | PyTorch `{env.get('torch', '?')}` | CUDA `{env.get('cuda_compiled') or 'none'}` | Muon=`{env.get('muon_available')}` | Kaggle=`{env.get('is_kaggle')}`",
+            f"- **CPUs:** {os.cpu_count()} | Core plan: `{env.get('core_plan', {}).get('label', '?')}` | RAM: `{env.get('ram', {})}`",
+            "",
+        ]
+        if rk:
+            lines += ["## Winner Summary (Measured)", ""]
+            if rk.get("loss"):
+                lines.append(f"- **Best Loss (Quality):** `{rk['loss'].get('best_quality')}` | **Fastest Loss:** `{rk['loss'].get('best_speed')}` (data=`{rk['loss'].get('data_source')}`)")
+            if rk.get("architecture"):
+                lines.append(f"- **Fastest Architecture:** `{rk['architecture'].get('best_speed')}` | **Smallest:** `{rk['architecture'].get('smallest_params')}`")
+            if rk.get("optimizer"):
+                lines.append(f"- **Fastest Optimizer:** `{rk['optimizer'].get('best_speed')}` | **CPU Offload vs GPU:** `{rk['optimizer'].get('cpu_offload_vs_gpu_pct')}%`")
+            if rk.get("generation"):
+                lines.append(f"- **Best Quality Sampler:** `{rk['generation'].get('best_quality')}` | **Fastest:** `{rk['generation'].get('best_fastest')}` | **Balanced:** `{rk['generation'].get('best_balanced')}` (ckpt=`{rk['generation'].get('checkpoint_used')}`)")
+            lines.append("")
+        if gpus:
+            lines += ["## GPUs", ""]
+            for g in gpus:
+                lines.append(f"- **GPU {g['index']}:** {g['name']} (cc `{g['compute_capability']}`, `{g['free_gib']}/{g['total_gib']} GiB` free, FP16=`{g.get('fp16_tflops', 'n/a')}` TF, FP32=`{g.get('fp32_tflops', 'n/a')}` TF, BW=`{g.get('vram_copy_gb_s', 'n/a')}` GB/s)")
+            lines.append("")
+        ls = tel.get("loss_showdown")
+        if ls and ls.get("rows"):
+            lines += ["## Research Loss Showdown", "", "| Method | img/s | step ms | VRAM GiB | gmax | val drop % | L-CQI end |", "|---|---:|---:|---:|---:|---:|---:|"]
+            for r in ls["rows"]:
+                if r.get("status") == "PASS":
+                    lines.append(f"| `{r['name']}` | {r['img_per_s']} | {r['step_ms']} | {r['peak_gib']} | {r['grad_norm_max']} | {r['val_drop_pct']}% | {r['lcqi_end']}% |")
+                else:
+                    lines.append(f"| `{r['name']}` | ERR | - | - | - | - | {r.get('error', '')} |")
+            lines.append("")
+        ar = tel.get("arch_showdown")
+        if ar and ar.get("rows"):
+            lines += ["## Architecture Showdown", "", "| Architecture | Params (M) | AR MB | norm dtype | img/s | VRAM GiB |", "|---|---:|---:|---|---:|---:|"]
+            for r in ar["rows"]:
+                if r.get("status") == "PASS":
+                    lines.append(f"| `{r['name']}` | {r['params_m']} | {r['allreduce_mb_2gpu']} | `{r['blk0_norm_dtype']}` | {r['img_per_s']} | {r['peak_gib']} |")
+                else:
+                    lines.append(f"| `{r['name']}` | - | - | - | - | {r.get('error', '')} |")
+            lines.append("")
+        op = tel.get("opt_showdown")
+        if op and op.get("rows"):
+            lines += ["## Optimizer, Offload & EMA-K Showdown", "", "| Variant | Status | img/s | step ms | VRAM GiB | val drop % |", "|---|---|---:|---:|---:|---:|"]
+            for r in op["rows"]:
+                if r.get("status") == "PASS":
+                    lines.append(f"| `{r['name']}` | PASS | {r['img_per_s']} | {r['step_ms']} | {r['peak_gib']} | {r['val_drop_pct']}% |")
+                else:
+                    lines.append(f"| `{r['name']}` | {r.get('status')} | - | - | - | {r.get('detail') or r.get('error', '')} |")
+            lines.append("")
+        gr = tel.get("generation_showdown")
+        if gr and gr.get("samplers"):
+            lines += ["## Image Generation Sampler Showdown (vs RK4 Reference)", "", "| Sampler | Steps | NFE | ms/img | VRAM GiB | PSNR dB | L-CQI % |", "|---|---:|---:|---:|---:|---:|---:|"]
+            for r in gr["samplers"]:
+                if r.get("status") == "PASS":
+                    lines.append(f"| `{r['sampler']}` | {r['steps']} | {r['nfe']} | {r['ms_per_img']} | {r['peak_gib']} | {r['psnr_vs_rk4_db']} | {r['lcqi_vs_rk4']}% |")
+            lines.append("")
+        lines += ["## All Checks", "", "| Category | Check | Status | Time (s) | Detail |", "|---|---|---|---|---|"]
+        for ch in report["checks"]:
+            det = str(ch["detail"]).replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| {ch['category']} | {ch['name']} | **{ch['status']}** | {ch['elapsed_s'] if ch['elapsed_s'] is not None else '-'} | {det} |")
+        hl = tel.get("error_highlights") or []
+        if hl:
+            lines += ["", "## Recent Error / Warning Highlights (from `lab.log`)", ""]
+            for h in hl[-25:]:
+                safe_h = h.replace("`", "'")
+                lines.append(f"- `{safe_h}`")
+        return "\n".join(lines) + "\n"
+
+    def run(self) -> dict[str, Any]:
+        from src.train.research_bench import generate_comparison_charts
+        self.log(f"Starting diagnostic suite run_id={self.run_id} preset={self.options.preset} mode={self.options.mode}")
+        steps = [
+            ("resources", "Runtime & Versions", self._check_env_and_resources),
+            ("resources", "/dev/shm & Disk I/O", self._check_shm_and_disk_io),
+            ("gpus", "CUDA GPUs & Compute Bench", self._check_gpus_and_bench),
+            ("model", "Model Precision & SC-HFR Oracle", self._check_model_correctness),
+            ("model", "torch.compile Smoke", self._check_torch_compile),
+            ("ddp", "2-GPU NCCL / DDP Test", self._check_ddp_nccl),
+            ("paths", "Project & Dataset Paths", self._check_paths),
+            ("pipeline", "Data Pipeline & Worker Sweep", self._check_data_pipeline),
+            ("research", "Research Methods Showdowns", self._check_research_showdowns),
+            ("generation", "Image Generation Speed & Quality", self._check_generation_showdown),
+            ("integrations", "MEGA & Kaggle Secrets Status", self._check_integrations),
+            ("logs", "Server Log Tail & Error Scan", self._collect_server_logs),
+        ]
+        self.total_steps = len(steps)
+        self.done_steps = 0
+        for cat, name, fn in steps:
+            self._step(cat, name, fn)
+
+        self.charts_saved = generate_comparison_charts(self.telemetry, self.out_dir)
+        counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0}
+        for ch in self.checks:
+            counts[ch["status"]] = counts.get(ch["status"], 0) + 1
+        finished_at = time.time()
+        report = {
+            "run_id": self.run_id,
+            "started_at": self.started_at,
+            "finished_at": finished_at,
+            "duration_s": round(finished_at - self.started_at, 3),
+            "cancelled": bool(self.cancel.is_set()),
+            "options": asdict(self.options),
+            "paused_job": self.context.get("paused_job"),
+            "counts": counts,
+            "rankings": self.rankings,
+            "charts": list(self.charts_saved) + (["gen_comparison_grid.png"] if (self.out_dir / "gen_comparison_grid.png").is_file() else []),
+            "checks": self.checks,
+            "telemetry": self.telemetry,
+        }
+        write_json(self.out_dir / "report.json", report)
+        (self.out_dir / "summary.md").write_text(self._build_summary_md(report), encoding="utf-8")
+        self.log(f"Finished ({self.options.preset}): {counts['PASS']} PASS, {counts['WARN']} WARN, {counts['FAIL']} FAIL, {counts['SKIP']} SKIP in {report['duration_s']:.2f}s.")
+
+        bundle_path = self.out_dir / "bundle.zip"
+        bundle_files = [
+            "report.json", "summary.md", "test_runner.log", "server_logs_tail.log",
+            "gpu_nvidia_smi.txt", "env_versions.json", "config_snapshot.json",
+            *self.charts_saved, "gen_comparison_grid.png",
+        ]
+        seen_arc = set()
+        with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fn in bundle_files:
+                if fn in seen_arc:
+                    continue
+                fp = self.out_dir / fn
+                if fp.is_file():
+                    zf.write(fp, arcname=f"{self.run_id}/{fn}")
+                    seen_arc.add(fn)
+        report["bundle_name"] = f"lab-diagnostics-{self.run_id}.zip"
+        report["bundle_size"] = bundle_path.stat().st_size
+        write_json(self.out_dir / "report.json", report)
+        self.phase = "done" if not self.cancel.is_set() else "cancelled"
+        self.current_check = "complete"
+        self._emit_progress()
+        return report
+
+
+def run_system_diagnostics(
+    cfg: dict[str, Any], out_dir: Path, *,
+    run_id: str | None = None,
+    options: DiagOptions | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    context: dict[str, Any] | None = None,
+    runner_ref: list[Any] | None = None,
+) -> dict[str, Any]:
+    rid = run_id or time.strftime("diag-%Y%m%d-%H%M%S")
+    runner = _DiagRunner(cfg, out_dir, run_id=rid, options=options or options_from_preset("all"), cancel_event=cancel_event, progress_cb=progress_cb, context=context)
+    if runner_ref is not None:
+        runner_ref.append(runner)
+    try:
+        return runner.run()
+    finally:
+        if runner_ref is not None and runner in runner_ref:
+            runner_ref.remove(runner)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Image Training Lab 2x T4 GPU, Pipeline, Research & Generation Diagnostic Suite")
+    parser.add_argument("--preset", choices=list(PRESETS), default="all")
+    parser.add_argument("--out", default="")
+    parser.add_argument("--tiny", action="store_true")
+    parser.add_argument("--mode", choices=("quick", "full"), default=None)
+    args = parser.parse_args()
+    cfg = load_config(tiny=args.tiny)
+    rid = time.strftime("diag-%Y%m%d-%H%M%S")
+    out = Path(args.out) if args.out else (resolve_scratch(cfg) / "diagnostics" / rid)
+    opts = options_from_preset(args.preset, {"mode": args.mode} if args.mode else None)
+    rep = run_system_diagnostics(cfg, out, run_id=rid, options=opts)
+    print((out / "summary.md").read_text(encoding="utf-8"))
+    print(f"Bundle written: {out / 'bundle.zip'} ({rep['bundle_size']} bytes)")
+
+
+if __name__ == "__main__":
+    main()

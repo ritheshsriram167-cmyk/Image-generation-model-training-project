@@ -1,0 +1,300 @@
+"""Pre-labeled dataset caption & metadata ingestion helpers (sidecar .txt, JSONL/CSV, COCO, ImageFolder, HF, EXIF/PNG)."""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+MAX_CAPTION_CHARS = 4096
+MAX_META_BYTES = 64 * 1024 * 1024
+MAX_SIDECAR_BYTES = 64 * 1024
+_IMAGE_KEYS = ("file_name", "filename", "image", "image_path", "path", "file", "name")
+_TEXT_KEYS = ("caption", "captions", "text", "prompt", "description", "label", "labels", "title")
+_GENERIC_DIRS = {
+    "train", "val", "valid", "validation", "test", "images", "img", "imgs",
+    "data", "dataset", "datasets", "train2014", "val2014", "train2017", "val2017",
+    "photos", "raw", "all", "pics", "pictures", "jpeg", "jpg", "png",
+}
+
+
+def clean_external_caption(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            cleaned = clean_external_caption(item)
+            if cleaned:
+                return cleaned
+        return None
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8", errors="ignore")
+        except Exception:
+            return None
+    if not isinstance(raw, str):
+        raw = str(raw)
+    txt = " ".join(raw.replace("\x00", " ").split()).strip()
+    if not txt or len(txt) < 1:
+        return None
+    return txt[:MAX_CAPTION_CHARS]
+
+
+def detect_hf_caption_column(columns: list[str], preferred: str | None = None, label_pref: str | None = None) -> str | None:
+    col_set = set(columns)
+    for cand in (preferred, label_pref):
+        if cand and cand in col_set:
+            return cand
+    low_map = {c.lower(): c for c in columns}
+    for key in _TEXT_KEYS:
+        if key in low_map:
+            return low_map[key]
+    return None
+
+
+def _norm_rel(path_str: str) -> str:
+    return path_str.replace("\\", "/").lstrip("./").strip().lower()
+
+
+def _parse_metadata_rows(rows: list[dict[str, Any]]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        low = {str(k).strip().lower(): v for k, v in row.items()}
+        fname = next((low[k] for k in _IMAGE_KEYS if low.get(k) not in (None, "")), None)
+        text = next((low[k] for k in _TEXT_KEYS if low.get(k) not in (None, "")), None)
+        if not fname or text is None:
+            continue
+        cap = clean_external_caption(text)
+        if not cap:
+            continue
+        norm = _norm_rel(str(fname))
+        out[norm] = cap
+        out.setdefault(Path(norm).name, cap)
+    return out
+
+
+def _parse_coco_json(obj: dict[str, Any]) -> dict[str, str]:
+    images = obj.get("images")
+    annots = obj.get("annotations")
+    if not isinstance(images, list) or not isinstance(annots, list):
+        return {}
+    id_to_name: dict[Any, str] = {}
+    for im in images:
+        if isinstance(im, dict) and im.get("id") is not None and im.get("file_name"):
+            id_to_name[im["id"]] = _norm_rel(str(im["file_name"]))
+    out: dict[str, str] = {}
+    for ann in annots:
+        if not isinstance(ann, dict):
+            continue
+        fname = id_to_name.get(ann.get("image_id"))
+        cap = clean_external_caption(ann.get("caption") or ann.get("text"))
+        if not fname or not cap:
+            continue
+        if fname not in out:
+            out[fname] = cap
+        out.setdefault(Path(fname).name, cap)
+    return out
+
+
+def _parse_jsonl_text(text: str) -> dict[str, str]:
+    rows: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                rows.append(obj)
+        except ValueError:
+            continue
+    return _parse_metadata_rows(rows)
+
+
+def _parse_csv_text(text: str) -> dict[str, str]:
+    try:
+        reader = csv.DictReader(io.StringIO(text))
+        return _parse_metadata_rows(list(reader))
+    except Exception:
+        return {}
+
+
+def index_folder_captions(root: Path) -> dict[str, str]:
+    """Load metadata.jsonl, metadata.csv, captions.csv, or COCO captions JSON under root (bounded size)."""
+    if not root.is_dir():
+        return {}
+    found: dict[str, str] = {}
+    candidates = [
+        root / "metadata.jsonl",
+        root / "metadata.csv",
+        root / "captions.csv",
+    ]
+    ann_dir = root / "annotations"
+    if ann_dir.is_dir():
+        candidates.extend(sorted(ann_dir.glob("captions*.json")))
+    candidates.extend(sorted(root.glob("captions*.json")))
+    seen_paths: set[Path] = set()
+    for p in candidates:
+        if p in seen_paths or not p.is_file():
+            continue
+        seen_paths.add(p)
+        try:
+            if p.stat().st_size > MAX_META_BYTES:
+                continue
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        low_name = p.name.lower()
+        if low_name.endswith(".jsonl"):
+            parsed = _parse_jsonl_text(text)
+        elif low_name.endswith(".csv"):
+            parsed = _parse_csv_text(text)
+        elif low_name.endswith(".json"):
+            try:
+                obj = json.loads(text)
+            except ValueError:
+                parsed = {}
+            else:
+                if isinstance(obj, dict):
+                    parsed = _parse_coco_json(obj)
+                elif isinstance(obj, list):
+                    parsed = _parse_metadata_rows(obj)
+                else:
+                    parsed = {}
+        else:
+            parsed = {}
+        for k, v in parsed.items():
+            found.setdefault(k, v)
+    return found
+
+
+def index_zip_captions(zf: zipfile.ZipFile) -> dict[str, str]:
+    """Index .txt sidecars and metadata JSONL/CSV/COCO JSON inside a ZIP archive (bounded)."""
+    out: dict[str, str] = {}
+    for info in zf.infolist():
+        if info.is_dir() or info.flag_bits & 1:
+            continue
+        norm = _norm_rel(info.filename)
+        base = Path(norm).name
+        if base.startswith("._") or "__macosx" in norm:
+            continue
+        try:
+            if norm.endswith(".txt") and info.file_size <= MAX_SIDECAR_BYTES:
+                cap = clean_external_caption(zf.read(info))
+                if cap:
+                    stem_key = norm[:-4]
+                    out.setdefault(f"__txt__:{stem_key}", cap)
+            elif base in ("metadata.jsonl", "metadata.csv", "captions.csv") and info.file_size <= MAX_META_BYTES:
+                txt = zf.read(info).decode("utf-8", errors="ignore")
+                parsed = _parse_jsonl_text(txt) if base.endswith(".jsonl") else _parse_csv_text(txt)
+                for k, v in parsed.items():
+                    out.setdefault(k, v)
+            elif base.startswith("captions") and base.endswith(".json") and info.file_size <= MAX_META_BYTES:
+                obj = json.loads(zf.read(info).decode("utf-8", errors="ignore"))
+                parsed = _parse_coco_json(obj) if isinstance(obj, dict) else (_parse_metadata_rows(obj) if isinstance(obj, list) else {})
+                for k, v in parsed.items():
+                    out.setdefault(k, v)
+        except (OSError, ValueError, zipfile.BadZipFile):
+            continue
+    return out
+
+
+def read_sidecar_caption(image_path: str) -> str | None:
+    p = Path(image_path)
+    txt = p.with_suffix(".txt")
+    try:
+        if not txt.is_file() or txt.stat().st_size > MAX_SIDECAR_BYTES:
+            return None
+        return clean_external_caption(txt.read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        return None
+
+
+def folder_label_for(root: Path | None, image_path: str) -> str | None:
+    """Use ImageFolder parent subdir name as a fallback short label when nested inside root."""
+    if root is None or not root.is_dir():
+        return None
+    try:
+        rel = Path(image_path).resolve().relative_to(root.resolve())
+    except ValueError:
+        return None
+    if len(rel.parts) < 2:
+        return None
+    parent = rel.parts[-2].strip()
+    if not parent or parent.lower() in _GENERIC_DIRS or re.fullmatch(r"\d+", parent):
+        return None
+    label = re.sub(r"[_-]+", " ", parent).strip()
+    return clean_external_caption(label)
+
+
+def lookup_caption(
+    *,
+    root: Path | None,
+    image_path: str,
+    member: int,
+    meta_map: dict[str, str],
+    member_name: str | None = None,
+    use_folder_labels: bool = True,
+) -> str | None:
+    """Resolve an external caption/label by priority: sidecar .txt -> metadata/COCO -> ImageFolder label."""
+    if member >= 0 and member_name:
+        norm = _norm_rel(member_name)
+        stem = norm.rsplit(".", 1)[0] if "." in norm else norm
+        if (cap := meta_map.get(f"__txt__:{stem}")) is not None:
+            return cap
+        if (cap := meta_map.get(norm)) is not None:
+            return cap
+        if (cap := meta_map.get(Path(norm).name)) is not None:
+            return cap
+        if use_folder_labels and "/" in norm:
+            parent = norm.rsplit("/", 2)[-2] if norm.count("/") >= 1 else ""
+            if parent and parent.lower() not in _GENERIC_DIRS and not re.fullmatch(r"\d+", parent):
+                return clean_external_caption(re.sub(r"[_-]+", " ", parent))
+        return None
+    if (cap := read_sidecar_caption(image_path)) is not None:
+        return cap
+    if meta_map:
+        if root is not None:
+            try:
+                rel = _norm_rel(str(Path(image_path).resolve().relative_to(root.resolve())))
+                if (cap := meta_map.get(rel)) is not None:
+                    return cap
+            except ValueError:
+                pass
+        base = Path(image_path).name.lower()
+        if (cap := meta_map.get(base)) is not None:
+            return cap
+    if use_folder_labels:
+        return folder_label_for(root, image_path)
+    return None
+
+
+def extract_embedded_text(im: Image.Image) -> str | None:
+    """Safely extract PNG/EXIF caption text BEFORE clearing metadata (respects MAX_TEXT_CHUNK)."""
+    info = getattr(im, "info", None) or {}
+    for key in ("caption", "Caption", "Description", "description", "Comment", "comment"):
+        val = info.get(key)
+        if isinstance(val, (str, bytes)):
+            if cap := clean_external_caption(val):
+                return cap
+    try:
+        exif = im.getexif()
+        for tag in (270, 37510):  # ImageDescription, UserComment
+            val = exif.get(tag)
+            if isinstance(val, bytes):
+                if val.startswith(b"ASCII\x00\x00\x00"):
+                    val = val[8:]
+                val = val.decode("utf-8", errors="ignore")
+            if isinstance(val, str):
+                if cap := clean_external_caption(val):
+                    return cap
+    except Exception:
+        pass
+    return None

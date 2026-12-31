@@ -123,7 +123,7 @@ def main() -> None:
             if not ctrl.is_busy() and not getattr(ctrl,"resumed_on_startup",False):
                 same = sorted(set(st.get("datasets",[]))) == sorted(set(datasets))
                 if not same:
-                    ctrl.start_prepare(datasets,train_when_ready=True,force=args.force)
+                    ctrl.start_prepare(datasets, train_when_ready=True, selection=None, force=args.force)
                 elif stage in ("ready","finished") or (stage in ("stopped","failed") and has_manifest):
                     ctrl.start_train(datasets, force=args.force, cycles=c.get("requested_cycles"))
                 elif stage in ("not_started", "stopped", "failed"):

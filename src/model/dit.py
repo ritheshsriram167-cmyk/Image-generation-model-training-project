@@ -212,7 +212,7 @@ class DiTBlock(nn.Module):
         img_mask: Tensor | None = None,
     ) -> Tensor | tuple[Tensor, Tensor]:
         if self.adaln_single and self.adaln_table is not None:
-            mods = t_emb + self.adaln_table.unsqueeze(0)
+            mods = t_emb + self.adaln_table.to(t_emb.dtype).unsqueeze(0)
             a, b, gate, c, d, gain = mods.unsqueeze(2).unbind(dim=1)
         else:
             a, b, gate, c, d, gain = self.modulate(t_emb).unsqueeze(1).chunk(6, dim=-1)
@@ -420,31 +420,37 @@ class DiT(nn.Module):
         if pad_h or pad_w:
             z = F.pad(z, (0, pad_w, 0, pad_h))
         x = self.patches(z).flatten(2).transpose(1, 2)
+        act_dtype = x.dtype
         if not self.rope_2d:
             if z.shape[-2:] != (self.grid_size * p, self.grid_size * p):
                 raise ValueError("Fixed positional embeddings require the configured patch grid")
-            x = x + self.position.to(z.dtype)
+            x = x + self.position.to(act_dtype)
         ph, pw = z.shape[-2:]
         if self.rope_2d:
             rc, rs = self._get_rope(ph // p, pw // p, z.device)
-            rope = (rc[None, None].to(z.dtype), rs[None, None].to(z.dtype))
+            rope = (rc[None, None].to(act_dtype), rs[None, None].to(act_dtype))
         else:
             rope = None
         if self.reg_tokens is not None:
-            x = torch.cat([self.reg_tokens.to(z.dtype).expand(b, -1, -1), x], dim=1)
+            x = torch.cat([self.reg_tokens.to(act_dtype).expand(b, -1, -1), x], dim=1)
         angles = (t.float() * 1000.0).unsqueeze(-1) * self.time_inv_freq
-        t_feat = torch.cat([angles.cos(), angles.sin()], dim=-1).to(z.dtype)
+        t_feat = torch.cat([angles.cos(), angles.sin()], dim=-1).to(act_dtype)
         t_emb = self.time(t_feat)
         mod_in = self.adaln_shared(t_emb).reshape(b, 6, self.width) if (self.adaln_single and self.adaln_shared is not None) else t_emb
 
-        # Pad text length to a multiple of pad_text_mult (e.g. 8) for Turing Cutlass mem_efficient_sdp.
+        # Pad text length to a multiple of pad_text_mult (e.g. 8) for Turing Cutlass mem_efficient_sdp,
+        # accounting for image tokens + registers when dual_stream concatenates both streams.
         h_in = hidden
         m_in = mask.bool()
-        if self.pad_text_mult > 1 and h_in.shape[1] % self.pad_text_mult != 0:
-            pad_len = self.pad_text_mult - (h_in.shape[1] % self.pad_text_mult)
-            h_in = F.pad(h_in, (0, 0, 0, pad_len))
-            m_in = F.pad(m_in, (0, pad_len), value=False)
-        ctx = self.text(h_in.to(z.dtype))
+        if self.pad_text_mult > 1:
+            mult = self.pad_text_mult
+            cur_len = (x.shape[1] + h_in.shape[1]) if self.dual_stream else h_in.shape[1]
+            rem = cur_len % mult
+            if rem != 0:
+                pad_len = mult - rem
+                h_in = F.pad(h_in, (0, 0, 0, pad_len))
+                m_in = F.pad(m_in, (0, pad_len), value=False)
+        ctx = self.text(h_in.to(act_dtype))
         attn_mask = m_in[:, None, None, :]
         if self.text_adapter is not None:
             for ablk in self.text_adapter:
@@ -478,7 +484,7 @@ class DiT(nn.Module):
         if n_reg > 0:
             x = x[:, n_reg:]
         if self.adaln_single and self.final_table is not None:
-            fm = mod_in[:, :2] + self.final_table.unsqueeze(0)
+            fm = mod_in[:, :2] + self.final_table.to(mod_in.dtype).unsqueeze(0)
             scale, shift = fm[:, 0:1], fm[:, 1:2]
         else:
             scale, shift = self.final_mod(t_emb).unsqueeze(1).chunk(2, dim=-1)

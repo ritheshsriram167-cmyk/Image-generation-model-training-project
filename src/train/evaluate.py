@@ -36,7 +36,7 @@ def _polynomial_kid(x: torch.Tensor, y: torch.Tensor) -> float:
     return float((off(k(x, x)) + off(k(y, y)) - 2.0 * k(x, y).mean()).item())
 
 
-def _maybe_empty_cache(device: torch.device, min_free_gb: float = 2.0) -> None:
+def _maybe_empty_cache(device: torch.device, min_free_gb: float = 0.5) -> None:
     if device.type != "cuda" or not torch.cuda.is_available():
         return
     try:
@@ -385,7 +385,12 @@ class Evaluator:
             _move_to(self.vae, self.device)
             _move_to(self.text_enc, self.device)
             sample_batch = _sample_batch(self.c, 8)
-            decode_batch = min(sample_batch,max(1,int(self.c["score"].get("validation_batch",1))))
+            cfg_db = int(self.c["score"].get("validation_batch", 1))
+            if self.device.type == "cuda" and cfg_db <= 1:
+                auto_db = 4 if int(self.c["data"]["image_size"]) <= 256 else 2
+                decode_batch = min(sample_batch, auto_db)
+            else:
+                decode_batch = min(sample_batch, max(1, cfg_db))
             for idx in range(0,len(items),decode_batch):
                 if progress:
                     progress(idx, work)
@@ -496,20 +501,38 @@ class Evaluator:
                 _move_cpu(dino)
                 gen_cls = torch.cat(gen_cls_parts, dim=0)
                 train_vecs = []
-                for idx, it in enumerate(manifest.get("train_items", [])[:5000]):
-                    if progress and idx % 256 == 0:
-                        progress(work - 1, work)
-                    if store.has_dino(it["shard"]):
-                        train_vecs.append(store.dino_cls(it["shard"], it["row"]).float())
-                if train_vecs:
-                    t_mat = torch.nn.functional.normalize(torch.stack(train_vecs, dim=0), dim=-1, eps=1e-6)
+                cand_items = manifest.get("train_items", [])[:5000]
+                if hasattr(store, "_open") and hasattr(store, "_keys"):
+                    by_shard: dict[str, list[int]] = {}
+                    for it in cand_items:
+                        if store.has_dino(it["shard"]):
+                            by_shard.setdefault(it["shard"], []).append(int(it["row"]))
+                    for shard_idx, (sh_name, row_ids) in enumerate(by_shard.items()):
+                        if progress and shard_idx % 2 == 0:
+                            progress(work - 1, work)
+                        if "dino_cls" in store._keys(sh_name):
+                            cls_tensor = store._open(sh_name).get_tensor("dino_cls")
+                            idx_t = torch.as_tensor(row_ids, dtype=torch.long)
+                            train_vecs.append(cls_tensor[idx_t].float())
+                        else:
+                            train_vecs.extend(store.dino_cls(sh_name, r).float().unsqueeze(0) for r in row_ids)
+                    t_mat = torch.cat(train_vecs, dim=0) if train_vecs else None
+                else:
+                    for idx, it in enumerate(cand_items):
+                        if progress and idx % 256 == 0:
+                            progress(work - 1, work)
+                        if store.has_dino(it["shard"]):
+                            train_vecs.append(store.dino_cls(it["shard"], it["row"]).float())
+                    t_mat = torch.stack(train_vecs, dim=0) if train_vecs else None
+                if t_mat is not None and t_mat.shape[0] > 0:
+                    t_mat = torch.nn.functional.normalize(t_mat, dim=-1, eps=1e-6)
                     g_mat = torch.nn.functional.normalize(gen_cls, dim=-1, eps=1e-6)
                     max_sims = (g_mat @ t_mat.T).max(dim=1).values
                     thresh = float(self.c.get("dino", {}).get("copy_threshold", 0.92))
                     flagged = int((max_sims >= thresh).sum().item())
                     out["copy_check"] = {
                         "threshold": thresh,
-                        "checked_train": len(train_vecs),
+                        "checked_train": int(t_mat.shape[0]),
                         "median_sim": round(float(max_sims.median().item()), 4),
                         "max_sim": round(float(max_sims.max().item()), 4),
                         "flagged_near_copies": flagged,
@@ -743,55 +766,68 @@ class Evaluator:
         req_dir = train_dir / "requests"
         if not req_dir.is_dir():
             return
-        for req_file in sorted(req_dir.glob("request-*.json"))[:1]:
-            reply_file = req_dir / req_file.name.replace("request-", "reply-")
-            guide_net = None
-            try:
-                body = read_json(req_file, {})
-                if (body.get("expires",float("inf")) < time.time() or
-                        body.get("attempt") != self.c.get("attempt") or (train_dir/"user_stop").exists()):
-                    continue
-                s_cfg = self.c.get("sample", {})
-                raw_ag = body.get("autoguidance_weight")
-                ag_w = float(s_cfg.get("autoguidance_weight", 0.0) if raw_ag is None else raw_ag)
-                ag_pt = train_dir / "checkpoints" / "autoguidance.pt"
-                if ag_w > 0.0:
-                    if not ag_pt.is_file() or not manifest_hash:
-                        raise ValueError("Autoguidance requires an earlier checkpoint. Set its weight to zero to use CFG.")
-                    from src.model.dit import build_dit
-                    from src.train.checkpoint import load_checkpoint
-                    m = self.c["model"]
-                    repa_flag = bool(m.get("repa") or float(self.c["train"].get("repa_weight", 0.0)) > 0.0)
-                    guide_net = build_dit(m, repa=repa_flag).to(self.device)
-                    guide = load_checkpoint(
-                        self.c, train_dir, guide_net, guide_net, None, None,
-                        manifest_hash, path=ag_pt,
-                    )
-                    if not guide["step"] or (model_step is not None and guide["step"] >= model_step):
-                        raise ValueError("Autoguidance requires a guide trained for fewer steps than the selected model.")
-                    guide_net.eval()
-                imgs = self.samples(
-                    net,
-                    [str(body.get("prompt", ""))],
-                    int(body.get("seed", 42)),
-                    int(body.get("steps", s_cfg["steps"])),
-                    float(body.get("cfg", s_cfg["guidance"])),
-                    sampler=body.get("sampler") or s_cfg.get("sampler", "euler"),
-                    guidance_interval=tuple(body.get("guidance_interval") or s_cfg.get("guidance_interval", (0.0, 1.0))),
-                    rescale_cfg=body.get("rescale_cfg"),
-                    guide_net=guide_net,
-                    autoguidance_weight=ag_w,
-                    best_of=int(body.get("best_of", s_cfg.get("best_of", 1))),
-                    use_preview_decoder=((body.get("preview_decoder") or s_cfg.get("preview_decoder")) == "taesd"),
-                )
-                if req_file.exists():
-                    write_json(reply_file, {"image": image_to_data_url(imgs[0])})
-            except Exception as exc:
-                write_json(reply_file, {"error": str(exc)})
-            finally:
-                del guide_net
+        now = time.time()
+        stopped = (train_dir / "user_stop").exists()
+        chosen = None
+        for req_file in sorted(req_dir.glob("request-*.json")):
+            body = read_json(req_file, {})
+            if (body.get("expires", float("inf")) < now or
+                    body.get("attempt") != self.c.get("attempt") or stopped):
                 req_file.unlink(missing_ok=True)
-                _maybe_empty_cache(self.device)
+                continue
+            if chosen is None:
+                chosen = (req_file, body)
+        if chosen is None:
+            return
+        req_file, body = chosen
+        reply_file = req_dir / req_file.name.replace("request-", "reply-")
+        guide_net = None
+        try:
+            s_cfg = self.c.get("sample", {})
+            raw_ag = body.get("autoguidance_weight")
+            ag_w = float(s_cfg.get("autoguidance_weight", 0.0) if raw_ag is None else raw_ag)
+            ag_pt = train_dir / "checkpoints" / "autoguidance.pt"
+            if ag_w > 0.0:
+                if not ag_pt.is_file() or not manifest_hash:
+                    raise ValueError("Autoguidance requires an earlier checkpoint. Set its weight to zero to use CFG.")
+                from src.model.dit import build_dit
+                from src.train.checkpoint import load_checkpoint
+                m = self.c["model"]
+                repa_flag = bool(m.get("repa") or float(self.c["train"].get("repa_weight", 0.0)) > 0.0)
+                guide_net = build_dit(m, repa=repa_flag).to(self.device)
+                guide = load_checkpoint(
+                    self.c, train_dir, guide_net, guide_net, None, None,
+                    manifest_hash, path=ag_pt,
+                )
+                if not guide["step"] or (model_step is not None and guide["step"] >= model_step):
+                    raise ValueError("Autoguidance requires a guide trained for fewer steps than the selected model.")
+                guide_net.eval()
+            # Cap best_of to 1 while training helpers share GPU 0 to avoid co-residing SigLIP + VAE + T5 + guide.
+            req_best_of = 1 if self.device.type == "cuda" and self.c.get("supervised") else int(body.get("best_of", s_cfg.get("best_of", 1)))
+            imgs = self.samples(
+                net,
+                [str(body.get("prompt", ""))],
+                int(body.get("seed", 42)),
+                int(body.get("steps", s_cfg["steps"])),
+                float(body.get("cfg", s_cfg["guidance"])),
+                sampler=body.get("sampler") or s_cfg.get("sampler", "euler"),
+                guidance_interval=tuple(body.get("guidance_interval") or s_cfg.get("guidance_interval", (0.0, 1.0))),
+                rescale_cfg=body.get("rescale_cfg"),
+                guide_net=guide_net,
+                autoguidance_weight=ag_w,
+                best_of=req_best_of,
+                use_preview_decoder=((body.get("preview_decoder") or s_cfg.get("preview_decoder")) == "taesd"),
+            )
+            if req_file.exists():
+                write_json(reply_file, {"image": image_to_data_url(imgs[0])})
+        except Exception as exc:
+            write_json(reply_file, {"error": str(exc)})
+        finally:
+            if guide_net is not None:
+                guide_net.cpu()
+            del guide_net
+            req_file.unlink(missing_ok=True)
+            _maybe_empty_cache(self.device)
 
 
 def append_history(

@@ -92,8 +92,23 @@ input,textarea,select{width:100%;background:var(--field);color:var(--text);borde
 #list .ds strong{display:block;margin-top:4px;font-weight:650;color:var(--blue);font-size:12.5px}
 #reason,#error,#counts{margin:4px 0 12px;overflow-wrap:anywhere;font-size:13.5px}
 #error{color:var(--bad);font-weight:600}
-#error:empty,#counts:empty,#modelAlert:empty,#megaMsg:empty,#projMsg:empty,#kaggleMsg:empty,#settingsMsg:empty,#evalMsg:empty{display:none}
-#settingsMsg,#evalMsg{margin-top:8px;font-size:13px;font-weight:600;color:var(--blue-deep)}
+#error:empty,#counts:empty,#modelAlert:empty,#megaMsg:empty,#projMsg:empty,#kaggleMsg:empty,#settingsMsg:empty,#evalMsg:empty,#diagMsg:empty{display:none}
+#settingsMsg,#evalMsg,#diagMsg{margin-top:8px;font-size:13px;font-weight:600;color:var(--blue-deep)}
+#diagLogs,#diagSmi,#diagHighlights{max-height:290px;overflow:auto;font:12px/1.65 ui-monospace,Consolas,monospace;color:var(--text);white-space:pre-wrap;background:var(--field);border:1px solid var(--line);border-radius:8px;padding:12px;word-break:break-word}
+#diagLogs{height:290px}
+.diagOpts{display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-top:8px}
+.diagOpts label.checkRow{margin:0;font-weight:600;color:var(--text);font-size:13px}
+.diagBar{height:8px;background:#cfe4f9;border-radius:99px;overflow:hidden;margin:10px 0 6px}
+.diagBar i{display:block;height:100%;width:0;background:var(--shine)}
+.diagDetail{white-space:normal;max-width:520px;line-height:1.45}
+.presetGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin:10px 0 12px}
+.presetBtn{display:block;text-align:left;padding:12px;border-radius:12px;border:1px solid var(--line);background:#f7fbff;cursor:pointer;font-family:inherit;color:var(--text)}
+.presetBtn strong{display:block;font-size:13.5px;margin-bottom:3px}
+.presetBtn small{display:block;color:var(--dim);font-size:11.5px;line-height:1.35;margin:0}
+.presetBtn.on{border-color:var(--blue);background:#e7f3ff;box-shadow:0 6px 18px #2a6fb824}
+.diagChartGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px;margin-top:10px}
+.diagChartGrid figure{margin:0;padding:10px;border-radius:10px;border:1px solid var(--line);background:#f9fcff}
+.diagChartGrid img{width:100%;height:auto;aspect-ratio:auto;object-fit:contain;border-radius:6px;border:1px solid #d5e6f8}
 .graphGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px;margin-top:12px}
 .graphGrid figure{margin:0;padding:10px;border-radius:10px;border:1px solid var(--line);background:#f9fcff}
 .graphGrid img{width:100%;height:auto;aspect-ratio:auto;object-fit:contain;border-radius:6px;border:1px solid #d5e6f8}
@@ -169,6 +184,7 @@ tr:last-child td{border-bottom:none}
     <button data-p="projects"><svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects &amp; MEGA</button>
     <button data-p="models"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>Models</button>
     <button data-p="test" disabled><svg viewBox="0 0 24 24"><path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 17v4M17 19h4"/></svg>Test Model</button>
+    <button data-p="sysTest" id="sysTestNav"><svg viewBox="0 0 24 24"><path d="M9 3h6M10 3v5l-5.5 9.5A2 2 0 0 0 6.2 20h11.6a2 2 0 0 0 1.7-2.5L14 8V3M7 15h10"/></svg>Test</button>
   </nav>
   <div class="sideFoot"><span class="badge" id="connBadge" style="margin:0 0 8px;display:inline-flex">● Connecting…</span><br><span id="coreSplitFoot">CPU core split: detecting…</span><br>T4-DiT-v2 · SC-HFR Latent<br>3-Tier Labels · Fixed Size<br>Auto MEGA Secrets Sync</div>
 </aside>
@@ -668,6 +684,163 @@ tr:last-child td{border-bottom:none}
     </div>
   </div>
 </section>
+
+<!-- =================== TAB 6: TEST (SYSTEM / 2x T4 GPU / PATHS / PIPELINE) =================== -->
+<section id="sysTest">
+  <div class="top">
+    <div>
+      <h2>Test</h2>
+      <span class="badge" id="diagStateBadge">Idle</span>
+      <span class="badge blue" id="diagGpuBadge">Detecting…</span>
+      <span class="badge ok" id="diagPassBadge" hidden>0 PASS</span>
+      <span class="badge warn" id="diagWarnBadge" hidden>0 WARN</span>
+      <span class="badge bad" id="diagFailBadge" hidden>0 FAIL</span>
+      <span class="badge" id="diagSkipBadge" hidden>0 SKIP</span>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn" id="diagStartBtn" type="button">Run Full Test</button>
+      <button class="btn danger" id="diagStopBtn" type="button" disabled>Stop Test</button>
+      <a class="btn ghost sm" id="diagDlZip" hidden download>Download Full Bundle (.zip)</a>
+      <a class="btn ghost sm" id="diagDlTxt" hidden download>Summary (.txt)</a>
+      <a class="btn ghost sm" id="diagDlJson" hidden download>JSON (.json)</a>
+    </div>
+  </div>
+
+  <div class="banner" id="diagPauseWarn" hidden style="background:linear-gradient(120deg,#fff6e2,#fffaf0);border-color:#f2d292">
+    <div>
+      <strong id="diagPauseWarnTitle">Active job running</strong>
+      <span id="diagPauseWarnDesc">Starting Test will safely pause the active job, save its state/checkpoint, free both GPUs, and run diagnostics.</span>
+    </div>
+  </div>
+
+  <div class="banner" id="diagResumeBanner" hidden>
+    <div>
+      <strong id="diagResumeTitle">Previous task paused safely</strong>
+      <span id="diagResumeDesc">Download the report below first, then resume when ready.</span>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn sm" id="diagResumeBtn" type="button">Resume Previous Task</button>
+      <button class="btn ghost sm" id="diagDismissBtn" type="button">Dismiss</button>
+    </div>
+  </div>
+
+  <div class="card compact">
+    <div class="sectionTitle" style="margin-bottom:4px">
+      <h3>Test Presets — 2× T4 GPU, Research Papers &amp; Image Generation</h3>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <label for="diagMode" style="margin:0">Depth</label>
+        <select id="diagMode" style="width:auto;margin:0;padding:6px 10px">
+          <option value="full">Full (complete Kaggle T4×2 benchmarks)</option>
+          <option value="quick">Quick (short steps / fast preview)</option>
+        </select>
+        <label for="diagRunSelect" style="margin:0">Report</label>
+        <select id="diagRunSelect" style="width:auto;margin:0;padding:6px 10px">
+          <option value="">Latest run</option>
+        </select>
+        <button class="btn ghost sm" id="diagCopyBtn" type="button" disabled>Copy Summary</button>
+      </div>
+    </div>
+    <div class="presetGrid" id="diagPresetGrid">
+      <button type="button" class="presetBtn on" data-preset="all"><strong>All-in-One Kaggle T4×2</strong><small>Hardware + 2-GPU NCCL + pipeline + all research methods + samplers + charts + ZIP</small></button>
+      <button type="button" class="presetBtn" data-preset="gpu_pipeline"><strong>2× T4 GPU &amp; Pipeline</strong><small>P2P, TFLOPS, NCCL no_sync overlap, /dev/shm, DataLoader worker sweep &amp; paths</small></button>
+      <button type="button" class="presetBtn" data-preset="research"><strong>Research Methods Showdown</strong><small>L0/L1/E1/L3/L6/SC-HFR, T4-DiT-v2 vs Classic vs E5, AdamW/Muon/NAdam/CPU offload</small></button>
+      <button type="button" class="presetBtn" data-preset="generation"><strong>Image Gen Speed &amp; Quality</strong><small>Euler/Heun/AB2/AM2-PC vs RK4, CFG/Rescale/Interval, SD-VAE vs TAESD, K4 flip</small></button>
+      <button type="button" class="presetBtn" data-preset="quick"><strong>Quick Health Check</strong><small>Fast ~15–30s sanity pass for versions, paths, oracle, IPC &amp; log errors</small></button>
+    </div>
+    <div class="diagOpts">
+      <label class="checkRow"><input id="diagOptDdp" type="checkbox" checked> 2-GPU NCCL / DDP</label>
+      <label class="checkRow"><input id="diagOptGpuBench" type="checkbox" checked> GPU matmul bench</label>
+      <label class="checkRow"><input id="diagOptPipeline" type="checkbox" checked> Pipeline &amp; IPC sweep</label>
+      <label class="checkRow"><input id="diagOptCompile" type="checkbox" checked> torch.compile probe</label>
+      <label class="checkRow"><input id="diagOptResearch" type="checkbox" checked> Research ablations</label>
+      <label class="checkRow"><input id="diagOptGen" type="checkbox" checked> Generation showdown</label>
+      <label class="checkRow"><input id="diagOptAutoResume" type="checkbox"> Auto-resume previous task</label>
+    </div>
+    <p id="diagMsg" role="status"></p>
+    <p style="font-size:12px;color:var(--dim);margin-top:6px">Accessible anytime — even during training or preparation. All logs, reports, comparison charts, env snapshots, and <code>nvidia-smi</code> output are strictly scrubbed of secrets and packaged into one downloadable ZIP bundle.</p>
+  </div>
+
+  <div class="card compact" id="diagWinnersCard" hidden>
+    <div class="sectionTitle" style="margin-bottom:8px"><h3>Best Methods Summary (Measured)</h3><small style="margin:0">Ranked strictly from completed benchmarks on this machine</small></div>
+    <div class="grid stats" style="margin:0">
+      <div class="card stat" style="padding:12px"><small>Best Loss (Quality / Speed)</small><b id="diagWinLoss" style="font-size:14px">–</b></div>
+      <div class="card stat" style="padding:12px"><small>Best Architecture</small><b id="diagWinArch" style="font-size:14px">–</b></div>
+      <div class="card stat" style="padding:12px"><small>Best Optimizer / Offload</small><b id="diagWinOpt" style="font-size:14px">–</b></div>
+      <div class="card stat" style="padding:12px"><small>Best Image Generator</small><b id="diagWinGen" style="font-size:14px">–</b></div>
+    </div>
+  </div>
+
+  <div class="card compact" id="diagProgressCard">
+    <div class="sectionTitle" style="margin-bottom:2px">
+      <small id="diagPhaseText" style="margin:0">Ready to run diagnostic suite across GPUs, CPU, RAM, /dev/shm, disk paths, and data pipeline.</small>
+      <small id="diagElapsedText" style="margin:0"></small>
+    </div>
+    <div class="diagBar"><i id="diagProgBar"></i></div>
+    <div class="grid stats" style="margin:12px 0 0">
+      <div class="card stat" style="padding:12px"><small>CPU / RAM / /dev/shm</small><b id="diagTileRes" style="font-size:15px">–</b></div>
+      <div class="card stat" style="padding:12px"><small>GPUs &amp; VRAM</small><b id="diagTileGpu" style="font-size:15px">–</b></div>
+      <div class="card stat" style="padding:12px"><small>2-GPU NCCL / DDP</small><b id="diagTileDdp" style="font-size:15px">–</b></div>
+      <div class="card stat" style="padding:12px"><small>Paths &amp; Disk I/O</small><b id="diagTilePath" style="font-size:15px">–</b></div>
+      <div class="card stat" style="padding:12px"><small>Pipeline &amp; IPC</small><b id="diagTilePipe" style="font-size:15px">–</b></div>
+      <div class="card stat" style="padding:12px"><small>Log Warnings / Errors</small><b id="diagTileErr" style="font-size:15px">–</b></div>
+    </div>
+  </div>
+
+  <div class="card compact" id="diagResearchTables" hidden>
+    <div class="sectionTitle"><h3>Research Showdown Tables</h3><small style="margin:0">Same weights, batch &amp; seed across every candidate</small></div>
+    <h3 style="font-size:13.5px;margin:8px 0 6px">1. Loss &amp; Objective Comparison</h3>
+    <div class="tableWrap"><table><thead><tr><th>Method</th><th>Paper / Source</th><th>img/s</th><th>step ms</th><th>VRAM</th><th>gmax</th><th>val drop %</th><th>L-CQI end</th></tr></thead><tbody id="diagLossRows"></tbody></table></div>
+    <h3 style="font-size:13.5px;margin:14px 0 6px">2. Architecture Comparison (T4-DiT-v2 vs Classic vs E5 vs Dual-Stream)</h3>
+    <div class="tableWrap"><table><thead><tr><th>Architecture</th><th>Params (M)</th><th>AR MB (2×)</th><th>blk0.norm</th><th>img/s</th><th>step ms</th><th>VRAM</th><th>val drop %</th></tr></thead><tbody id="diagArchRows"></tbody></table></div>
+    <h3 style="font-size:13.5px;margin:14px 0 6px">3. Optimizer, CPU Offload, Grad-Ckpt &amp; Zero-Sync EMA-K</h3>
+    <div class="tableWrap"><table><thead><tr><th>Variant</th><th>Status</th><th>img/s</th><th>step ms</th><th>VRAM</th><th>val drop %</th></tr></thead><tbody id="diagOptRows"></tbody></table></div>
+  </div>
+
+  <div class="card compact" id="diagGenTables" hidden>
+    <div class="sectionTitle"><h3>Image Generation Speed &amp; Quality (vs RK4 Reference)</h3><small id="diagGenMeta" style="margin:0"></small></div>
+    <h3 style="font-size:13.5px;margin:8px 0 6px">1. ODE Samplers (Euler / Heun / AB2 / AM2-PC)</h3>
+    <div class="tableWrap"><table><thead><tr><th>Sampler</th><th>Steps</th><th>NFE</th><th>ms/img</th><th>ms/NFE</th><th>VRAM</th><th>PSNR dB</th><th>L-CQI %</th><th>Sharpness</th></tr></thead><tbody id="diagSamplerRows"></tbody></table></div>
+    <h3 style="font-size:13.5px;margin:14px 0 6px">2. Guidance Tricks (K1 Bypass / Rescale-CFG / Limited Interval)</h3>
+    <div class="tableWrap"><table><thead><tr><th>Config</th><th>NFE</th><th>ms/img</th><th>latent std</th><th>|z|&gt;4 %</th><th>L-CQI vs CFG4</th></tr></thead><tbody id="diagCfgRows"></tbody></table></div>
+  </div>
+
+  <div class="card compact" id="diagChartsCard" hidden>
+    <div class="sectionTitle"><h3>Comparison Charts &amp; Sample Grid</h3><small style="margin:0">All PNGs are included in Download Full Bundle (.zip)</small></div>
+    <div class="diagChartGrid" id="diagChartGallery"></div>
+  </div>
+
+  <div class="card compact">
+    <div class="sectionTitle">
+      <h3>Check Results</h3>
+      <small id="diagRunMeta" style="margin:0">No report yet</small>
+    </div>
+    <div class="tableWrap">
+      <table>
+        <thead><tr><th>Category</th><th>Check</th><th>Status</th><th>Time</th><th>Detail / Measurements</th></tr></thead>
+        <tbody id="diagCheckRows"><tr><td colspan="5" style="color:var(--dim)">Click <b>Run Full Test</b> to inspect your 2 T4 GPUs, compute resources, dataset paths, and pipeline, then download the complete ZIP log bundle.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="grid two">
+    <div class="card">
+      <div class="sectionTitle"><h3 style="font-size:14.5px">Error / Warning Highlights (from lab.log)</h3></div>
+      <pre id="diagHighlights">No highlights captured yet.</pre>
+    </div>
+    <div class="card">
+      <div class="sectionTitle"><h3 style="font-size:14.5px">GPU / nvidia-smi Snapshot</h3></div>
+      <pre id="diagSmi">Run a test to capture nvidia-smi output.</pre>
+    </div>
+  </div>
+
+  <div class="card compact">
+    <div class="sectionTitle">
+      <h3 style="font-size:14.5px">Test Runner Live Log (scrubbed)</h3>
+      <small style="margin:0">Included in Download Full Bundle (.zip) as <code>test_runner.log</code></small>
+    </div>
+    <pre id="diagLogs">Waiting for test run…</pre>
+  </div>
+</section>
 </main>
 
 <script>
@@ -690,7 +863,7 @@ const labels={
 const phaseName=k=>k==="captioning"&&!s.three_tier_captions?"Short and long captions":labels[k]||k;
 let catalogBusy=false,catalogLoaded=false,scanTimer,previewBusy=false,pollTimer,repeatPoll=false,failures=0,authExpired=false,lastLatencyMs=null,sourceError="",actionLabel="",catalogEpoch=0;
 const testNav=document.querySelector('nav [data-p="test"]');
-let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",manualSecretKey="",settingsLoaded=false,chartsDirty=true;
+let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",manualSecretKey="",diagKey="",diagRunsKey="",diagChartKey="",diagPreset="all",diagSelectedRun="",diagData=null,diagBusy=false,diagLastRunId="",settingsLoaded=false,chartsDirty=true;
 const sizeLabel=n=>n+" × "+n;
 const sizeControls=[$("trainSize"),$("prepSize")];
 const fmt=n=>Number.isFinite(n)?n.toLocaleString("en-US"):"–";
@@ -1103,7 +1276,7 @@ function renderModels(busy){
 }
 function render(){
   const p=s.prep,busy=!!s.job||s.busy||pending||generating||!connected,same=renderSelection(busy);
-  renderSize(busy);renderProjectsAndMega(busy);renderModels(busy);
+  renderSize(busy);renderProjectsAndMega(busy);renderModels(busy);renderDiagnostics();
   $("backupPanel").hidden=!connected||s.kaggle||s.backup?.backend==="none";
   const resized=selectedSize!=null&&selectedSize!==s.image_size&&!lockedSize();
   const ready=same&&!resized&&p.stage==="ready";
@@ -1172,12 +1345,12 @@ function render(){
   $("realTop1").textContent=Number.isFinite(res.real_top1_pct)?res.real_top1_pct.toFixed(1)+"%":"–";
   $("sharpPct").textContent=Number.isFinite(res.sharpness_pct)?res.sharpness_pct.toFixed(1)+"%":"–";
   $("cpuWait").textContent=(Number.isFinite(s.perf?.cpu_pct)?s.perf.cpu_pct+"%":"–")+" / "+(Number.isFinite(s.perf?.data_wait_pct)?s.perf.data_wait_pct.toFixed(1)+"%":"–");
-  $("state").textContent=s.resuming?"Recovering":s.job==="export"?"Exporting":s.job==="eval"?"Testing":s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
+  $("state").textContent=s.resuming?"Recovering":s.job==="export"?"Exporting":s.job==="eval"?"Testing":s.job==="diagnostics"?"System Test":s.running?"Training":s.job==="prepare"?"Preparing":s.job==="generate"?"Generating":
     s.error?"Stopped":datasets.some(d=>d.state==="scanning")?"Indexing":finished?"Finished":s.step?"Stopped":"Idle";
   $("state").classList.toggle("run",!!s.running);
   $("ckpt").textContent=s.checkpoint?s.checkpoint+(s.running?" · live EMA":""):"No checkpoint yet";
-  testNav.disabled=!s.checkpoint||!connected||s.resuming||s.recovery_failed||s.job==="prepare";
-  $("gen").disabled=testNav.disabled||generating||s.job==="generate"||s.job==="export"||s.job==="eval";
+  testNav.disabled=!s.checkpoint||!connected||s.resuming||s.recovery_failed||s.job==="prepare"||s.job==="diagnostics";
+  $("gen").disabled=testNav.disabled||generating||s.job==="generate"||s.job==="export"||s.job==="eval"||s.job==="diagnostics";
   $("runEvalBtn").disabled=busy||!s.checkpoint||!s.data_run_id;
   $("saveSettingsBtn").disabled=busy;
   $("resetDefaultsBtn").disabled=busy;
@@ -1360,6 +1533,14 @@ async function poll(){
       if((sourceError||!catalogLoaded)&&!catalogBusy)void refreshCatalog();
       if(d.plan&&d.prep.stage==="ready"&&reviewKey!==key&&!previewBusy&&$("data").classList.contains("on"))void refreshPreview(key);
     }
+    const diagSig=(d.diagnostics?.run_id||"")+":"+(d.diagnostics?.phase||"")+":"+(d.diagnostics?.done||0);
+    if($("sysTest").classList.contains("on")&&(d.diagnostics?.running||diagSig!==diagLastRunId)&&!diagBusy){
+      diagLastRunId=diagSig;
+      void refreshDiagnostics(diagSelectedRun);
+    }else if(d.diagnostics?.run_id&&!diagData&&!diagBusy){
+      diagLastRunId=diagSig;
+      void refreshDiagnostics("");
+    }
   }catch(e){
     if(e?.status===401){
       authExpired=true;connected=false;
@@ -1376,7 +1557,7 @@ async function poll(){
   }
   finally{
     polling=false;
-    const active=s.busy||pending||initial||catalogBusy||requestedSecretCheck!==null||s.mega?.secret_diag?.scanning||datasets.some(r=>r.state==="scanning");
+    const active=s.busy||pending||initial||catalogBusy||s.diagnostics?.running||requestedSecretCheck!==null||s.mega?.secret_diag?.scanning||datasets.some(r=>r.state==="scanning");
     const jitter=Math.round(Math.random()*300);
     const delay=repeatPoll?0:failures?Math.min(8000,1500*2**Math.min(failures-1,3))+jitter:document.hidden?8000:active?1800:5500;
     repeatPoll=false;
@@ -1698,11 +1879,283 @@ $("gen").onclick=async()=>{
   finally{generating=false;render()}
 };
 $("save").onclick=()=>{const a=document.createElement("a");a.download="sample.png";a.href=$("out").toDataURL();a.click()};
+// =================== TEST (SYSTEM / 2x T4 GPU / PATHS / PIPELINE) ===================
+async function refreshDiagnostics(runId=""){
+  if(diagBusy||authExpired)return;
+  diagBusy=true;
+  try{
+    const qs=runId?"?run_id="+encodeURIComponent(runId):"";
+    const d=await api("/api/diagnostics"+qs);
+    diagData=d;
+    renderDiagnostics();
+  }catch(e){
+    if($("sysTest").classList.contains("on"))$("diagMsg").textContent=e.message;
+  }finally{diagBusy=false}
+}
+function renderDiagnostics(){
+  const live=s.diagnostics||{};
+  const activeRun=!!live.running;
+  const view=(diagSelectedRun&&diagData&&diagData.run_id===diagSelectedRun)?diagData:(activeRun?{...diagData,...live,checks:diagData?.run_id===live.run_id?diagData.checks:(live.checks||[]),logs:diagData?.run_id===live.run_id?diagData.logs:[]}:(diagData||live));
+  const phase=view.phase||"idle";
+  const badgeCls=phase==="running"||phase==="pausing"||phase==="starting"||phase==="cancelling"?"blue":
+    phase==="failed"?"bad":phase==="cancelled"?"warn":view.counts?.FAIL>0?"bad":view.counts?.WARN>0?"warn":phase==="done"?"ok":"";
+  $("diagStateBadge").className="badge "+badgeCls;
+  $("diagStateBadge").textContent=phase==="pausing"?"Pausing active task…":
+    phase==="cancelling"?"Stopping test…":
+    phase==="running"?"Running "+fmt(view.done||0)+" / "+fmt(view.total||11):
+    phase==="done"?"Complete":phase==="cancelled"?"Stopped":phase==="failed"?"Failed":"Idle";
+  $("diagGpuBadge").textContent=connected?(s.gpu?.length?s.gpu.length+" GPU":"CPU only"):"Connecting…";
+  const c=view.counts;
+  for(const [id,k] of [["diagPassBadge","PASS"],["diagWarnBadge","WARN"],["diagFailBadge","FAIL"],["diagSkipBadge","SKIP"]]){
+    const el=$(id);
+    if(c&&Number.isFinite(c[k])){el.hidden=false;el.textContent=c[k]+" "+k}
+    else el.hidden=true;
+  }
+  const hasOtherJob=!!s.job&&s.job!=="diagnostics";
+  $("diagPauseWarn").hidden=!hasOtherJob||activeRun;
+  if(hasOtherJob&&!activeRun){
+    $("diagPauseWarnTitle").textContent="Active task running: "+s.job;
+    $("diagPauseWarnDesc").textContent="Clicking Run Full Test will safely pause '"+s.job+"' (saving checkpoint/state first), free the GPUs, and then run all diagnostic checks.";
+  }
+  const pj=live.paused_job;
+  $("diagResumeBanner").hidden=!pj||activeRun;
+  if(pj&&!activeRun){
+    $("diagResumeTitle").textContent=pj.resumable?"Previous '"+pj.kind+"' job paused safely"+(pj.step?" at step "+fmt(pj.step):""):"Previous '"+pj.kind+"' task was stopped before the test";
+    $("diagResumeDesc").textContent=pj.resumable?"Download your test report below first, then click Resume to continue training/preparation from the saved checkpoint.":"You can dismiss this notice or start a new task anytime.";
+    $("diagResumeBtn").hidden=!pj.resumable;
+    $("diagResumeBtn").disabled=!!s.job||pending||!connected;
+    $("diagResumeBtn").textContent="Resume "+(pj.kind==="prepare"?"Preparation":"Training");
+  }
+  $("diagStartBtn").disabled=!connected||activeRun||pending||!!s.resuming;
+  const presetShort={all:"Full Suite",gpu_pipeline:"GPU & Pipeline",research:"Research",generation:"Gen Test",quick:"Quick Check"}[diagPreset]||"Test";
+  $("diagStartBtn").textContent=activeRun?"Test Running…":hasOtherJob?"Pause '"+s.job+"' & Run "+presetShort:"Run "+presetShort;
+  $("diagStopBtn").disabled=!activeRun||!connected;
+  const rid=view.run_id||"";
+  const ready=!!view.bundle_ready&&!!rid&&!(activeRun&&rid===live.run_id);
+  const q=rid?"?run_id="+encodeURIComponent(rid):"";
+  for(const [id,fmtName,label] of [
+    ["diagDlZip","zip","Download Full Bundle (.zip)"+(view.bundle_size?" · "+bytes(view.bundle_size):"")],
+    ["diagDlTxt","txt","Summary (.txt)"],
+    ["diagDlJson","json","JSON (.json)"],
+  ]){
+    const a=$(id);
+    a.hidden=!ready;
+    if(ready){
+      a.href="/api/diagnostics/download"+(q?q+"&format="+fmtName:"?format="+fmtName);
+      a.textContent=label;
+    }
+  }
+  $("diagCopyBtn").disabled=!(view.summary_md);
+  const done=Number(view.done||0),tot=Math.max(1,Number(view.total||11));
+  $("diagProgBar").style.width=(phase==="done"?100:Math.max(0,Math.min(100,100*done/tot)))+"%";
+  $("diagPhaseText").textContent=activeRun?(view.current_check||"Running diagnostics…"):
+    view.error?("Error: "+view.error):
+    phase==="done"?"Completed "+rid+(view.duration_s!=null?" in "+view.duration_s.toFixed(1)+"s":"")+" — click Download Full Bundle (.zip) to share all logs and results.":
+    phase==="cancelled"?"Test stopped ("+rid+"). Partial report & logs are downloadable.":
+    "Ready to run diagnostics across both T4 GPUs, CPU, RAM, /dev/shm, paths, and data pipeline.";
+  $("diagElapsedText").textContent=view.started_at?fmtDur(((activeRun?Date.now()/1000:(view.finished_at||Date.now()/1000))-view.started_at)):"";
+  $("diagRunMeta").textContent=rid?(rid+(view.bundle_size?" · "+bytes(view.bundle_size):"")):"No report yet";
+
+  // Populate previous runs dropdown
+  const runs=diagData?.runs||[];
+  const nextRunsKey=JSON.stringify([diagSelectedRun,runs.map(r=>[r.run_id,r.bundle_size])]);
+  if(nextRunsKey!==diagRunsKey){
+    diagRunsKey=nextRunsKey;
+    const sel=$("diagRunSelect");
+    const opts=[new Option("Latest run","")];
+    for(const r of runs){
+      const cc=r.counts?` (${r.counts.PASS}P/${r.counts.WARN}W/${r.counts.FAIL}F)`:"";
+      opts.push(new Option(r.run_id+cc,r.run_id));
+    }
+    sel.replaceChildren(...opts);
+    sel.value=diagSelectedRun;
+  }
+
+  const checks=view.checks||[];
+  const byCat=cat=>{
+    const sub=checks.filter(x=>x.category===cat);
+    if(!sub.length)return "–";
+    if(sub.some(x=>x.status==="FAIL"))return "FAIL";
+    if(sub.some(x=>x.status==="WARN"))return "WARN";
+    if(sub.every(x=>x.status==="SKIP"))return "SKIP";
+    return "PASS";
+  };
+  const tel=view.telemetry||{};
+  $("diagTileRes").textContent=tel.env?.ram?.available_gib!=null?tel.env.ram.available_gib+"/"+tel.env.ram.total_gib+" GiB RAM":byCat("resources");
+  $("diagTileGpu").textContent=Array.isArray(tel.gpus)?(tel.gpus.length?tel.gpus.length+" GPU · "+tel.gpus.map(g=>g.free_gib+"G").join("/"):"CPU only"):byCat("gpus");
+  $("diagTileDdp").textContent=byCat("ddp");
+  $("diagTilePath").textContent=byCat("paths");
+  $("diagTilePipe").textContent=byCat("pipeline");
+  const hl=tel.error_highlights||[];
+  $("diagTileErr").textContent=checks.some(x=>x.category==="logs")?hl.length+" line"+(hl.length===1?"":"s"):"–";
+
+  const nextKey=JSON.stringify([rid,checks,tel.error_highlights?.length||0,view.rankings||{},view.charts||[]]);
+  if(nextKey!==diagKey){
+    diagKey=nextKey;
+    const rk=view.rankings||{};
+    const hasRk=!!(rk.loss||rk.architecture||rk.optimizer||rk.generation);
+    $("diagWinnersCard").hidden=!hasRk;
+    if(hasRk){
+      $("diagWinLoss").textContent=rk.loss?(rk.loss.best_quality||"–")+" / "+(rk.loss.best_speed||"–"):"–";
+      $("diagWinArch").textContent=rk.architecture?(rk.architecture.best_speed||"–")+" (min: "+(rk.architecture.smallest_params||"–")+")":"–";
+      $("diagWinOpt").textContent=rk.optimizer?(rk.optimizer.best_speed||"–")+(rk.optimizer.cpu_offload_vs_gpu_pct!=null?" (CPU "+rk.optimizer.cpu_offload_vs_gpu_pct+"%)":""):"–";
+      $("diagWinGen").textContent=rk.generation?(rk.generation.best_balanced||rk.generation.best_quality||"–")+" · fast: "+(rk.generation.best_fastest||"–"):"–";
+    }
+    const ls=(tel.loss_showdown||{}).rows||[],ar=(tel.arch_showdown||{}).rows||[],op=(tel.opt_showdown||{}).rows||[];
+    $("diagResearchTables").hidden=!(ls.length||ar.length||op.length);
+    $("diagLossRows").replaceChildren(...ls.map(r=>{
+      const tr=document.createElement("tr");
+      if(r.status==="PASS")tr.append(node("td",r.name),node("td",r.paper||""),node("td",String(r.img_per_s)),node("td",String(r.step_ms)),node("td",r.peak_gib+" GiB"),node("td",String(r.grad_norm_max)),node("td",r.val_drop_pct+"%"),node("td",r.lcqi_end+"%"));
+      else{const td=node("td",r.error||r.status);td.colSpan=6;tr.append(node("td",r.name),node("td",r.paper||""),td)}
+      return tr;
+    }));
+    $("diagArchRows").replaceChildren(...ar.map(r=>{
+      const tr=document.createElement("tr");
+      if(r.status==="PASS")tr.append(node("td",r.name),node("td",String(r.params_m)),node("td",String(r.allreduce_mb_2gpu)),node("td",r.blk0_norm_dtype),node("td",String(r.img_per_s)),node("td",String(r.step_ms)),node("td",r.peak_gib+" GiB"),node("td",r.val_drop_pct+"%"));
+      else{const td=node("td",r.error||r.status);td.colSpan=7;tr.append(node("td",r.name),td)}
+      return tr;
+    }));
+    $("diagOptRows").replaceChildren(...op.map(r=>{
+      const tr=document.createElement("tr");
+      if(r.status==="PASS")tr.append(node("td",r.name),node("td","PASS"),node("td",String(r.img_per_s)),node("td",String(r.step_ms)),node("td",r.peak_gib+" GiB"),node("td",r.val_drop_pct+"%"));
+      else{const td=node("td",r.detail||r.error||"–");td.colSpan=4;tr.append(node("td",r.name),node("td",r.status),td)}
+      return tr;
+    }));
+    const gr=tel.generation_showdown||{};
+    const samps=gr.samplers||[],cfgs=gr.guidance_tricks||[];
+    $("diagGenTables").hidden=!(samps.length||cfgs.length);
+    const da=gr.decoder_audit||{};
+    $("diagGenMeta").textContent=(gr.checkpoint_used?"ckpt="+gr.checkpoint_used:"")+(da.taesd_speedup_x?" · TAESD "+da.taesd_speedup_x+"x ("+da.taesd_vs_sd_psnr_db+" dB)":"")+(da.k4_latent_flip_loss_db!=null?" · K4 flip="+da.k4_latent_flip_loss_db+" dB":"");
+    $("diagSamplerRows").replaceChildren(...samps.map(r=>{
+      const tr=document.createElement("tr");
+      if(r.status==="PASS")tr.append(node("td",r.sampler),node("td",String(r.steps)),node("td",String(r.nfe)),node("td",String(r.ms_per_img)),node("td",String(r.ms_per_nfe)),node("td",r.peak_gib+" GiB"),node("td",String(r.psnr_vs_rk4_db)),node("td",r.lcqi_vs_rk4+"%"),node("td",String(r.sharpness)));
+      else{const td=node("td",r.error||r.status);td.colSpan=7;tr.append(node("td",r.sampler),node("td",String(r.steps)),td)}
+      return tr;
+    }));
+    $("diagCfgRows").replaceChildren(...cfgs.map(r=>{
+      const tr=document.createElement("tr");
+      if(r.status==="PASS")tr.append(node("td",r.name),node("td",String(r.nfe)),node("td",String(r.ms_per_img)),node("td",String(r.latent_std)),node("td",r.clip_gt4_pct+"%"),node("td",r.lcqi_vs_cfg4!=null?r.lcqi_vs_cfg4+"%":"–"));
+      else{const td=node("td",r.error||r.status);td.colSpan=5;tr.append(node("td",r.name),td)}
+      return tr;
+    }));
+    const charts=view.charts||[];
+    const cKey=rid+":"+charts.join(",");
+    if(cKey!==diagChartKey){
+      diagChartKey=cKey;
+      $("diagChartsCard").hidden=!(charts.length&&rid);
+      $("diagChartGallery").replaceChildren(...charts.map(fn=>{
+        const fig=document.createElement("figure"),img=new Image();
+        const url="/api/diagnostics/chart/"+encodeURIComponent(fn)+"?run_id="+encodeURIComponent(rid);
+        img.loading="lazy";img.src=url;img.alt=fn;
+        const cap=document.createElement("figcaption");cap.style.marginTop="6px";cap.style.fontSize="12px";
+        const a=node("a",fn,"");a.href=url;a.target="_blank";a.rel="noopener noreferrer";cap.append(a);
+        fig.append(img,cap);return fig;
+      }));
+    }
+    if(!checks.length){
+      const tr=document.createElement("tr"),td=node("td","No checks recorded yet. Click Run Full Test above.");td.colSpan=5;td.style.color="var(--dim)";tr.append(td);
+      $("diagCheckRows").replaceChildren(tr);
+    }else{
+      $("diagCheckRows").replaceChildren(...checks.map(ch=>{
+        const tr=document.createElement("tr");
+        const stCls=ch.status==="PASS"?"ok":ch.status==="FAIL"?"bad":ch.status==="WARN"?"warn":"";
+        const tdS=document.createElement("td");tdS.append(node("span",ch.status,"badge "+stCls));
+        const tdD=node("td",ch.detail||"–","diagDetail");
+        tr.append(node("td",ch.category),node("td",ch.name),tdS,node("td",ch.elapsed_s!=null?ch.elapsed_s.toFixed(2)+"s":"–"),tdD);
+        return tr;
+      }));
+    }
+    $("diagHighlights").textContent=hl.length?hl.join("\n"):"No recent errors/warnings found in lab.log.";
+    $("diagSmi").textContent=view.nvidia_smi||"No nvidia-smi output captured yet.";
+  }
+  const logLines=view.logs||[];
+  if(logLines.length){
+    const el=$("diagLogs");
+    const stick=el.scrollHeight-el.scrollTop-el.clientHeight<40;
+    const nextTxt=logLines.join("\n")+"\n";
+    if(el.textContent!==nextTxt){el.textContent=nextTxt;if(stick)el.scrollTop=el.scrollHeight}
+  }
+}
+const DIAG_PRESETS={
+  all:{mode:"full",ddp:true,gpu:true,pipe:true,comp:true,res:true,gen:true},
+  gpu_pipeline:{mode:"full",ddp:true,gpu:true,pipe:true,comp:true,res:false,gen:false},
+  research:{mode:"full",ddp:false,gpu:true,pipe:false,comp:false,res:true,gen:false},
+  generation:{mode:"full",ddp:false,gpu:false,pipe:false,comp:false,res:false,gen:true},
+  quick:{mode:"quick",ddp:false,gpu:false,pipe:true,comp:false,res:false,gen:false},
+};
+function selectDiagPreset(p){
+  const cfg=DIAG_PRESETS[p];if(!cfg)return;
+  diagPreset=p;
+  $("diagMode").value=cfg.mode;
+  $("diagOptDdp").checked=cfg.ddp;
+  $("diagOptGpuBench").checked=cfg.gpu;
+  $("diagOptPipeline").checked=cfg.pipe;
+  $("diagOptCompile").checked=cfg.comp;
+  $("diagOptResearch").checked=cfg.res;
+  $("diagOptGen").checked=cfg.gen;
+  document.querySelectorAll("#diagPresetGrid .presetBtn").forEach(b=>b.classList.toggle("on",b.dataset.preset===p));
+  renderDiagnostics();
+}
+document.querySelectorAll("#diagPresetGrid .presetBtn").forEach(b=>b.onclick=()=>selectDiagPreset(b.dataset.preset));
+$("diagMode").onchange=()=>renderDiagnostics();
+$("diagRunSelect").onchange=()=>{
+  diagSelectedRun=$("diagRunSelect").value;
+  void refreshDiagnostics(diagSelectedRun);
+};
+$("diagStartBtn").onclick=async()=>{
+  diagSelectedRun="";
+  $("diagMsg").textContent="Starting preset '"+diagPreset+"' (pausing any active job safely first)…";
+  const body={
+    preset:diagPreset,
+    mode:$("diagMode").value,
+    include_ddp:$("diagOptDdp").checked,
+    include_gpu_bench:$("diagOptGpuBench").checked,
+    include_pipeline:$("diagOptPipeline").checked,
+    include_compile:$("diagOptCompile").checked,
+    include_research:$("diagOptResearch").checked,
+    include_generation:$("diagOptGen").checked,
+    auto_resume:$("diagOptAutoResume").checked,
+  };
+  try{
+    const res=await api("/api/diagnostics/start",body);
+    $("diagMsg").textContent=res.paused_job
+      ?"Pausing active '"+res.paused_job.kind+"' task safely, then running '"+diagPreset+"' ("+res.run_id+")…"
+      :"Running preset '"+diagPreset+"' ("+res.run_id+")…";
+    diagLastRunId="";
+    await poll();
+    await refreshDiagnostics("");
+  }catch(e){$("diagMsg").textContent=e.message}
+};
+$("diagStopBtn").onclick=async()=>{
+  $("diagMsg").textContent="Stopping test…";
+  try{await api("/api/diagnostics/stop",{});await poll()}
+  catch(e){$("diagMsg").textContent=e.message}
+};
+$("diagResumeBtn").onclick=async()=>{
+  $("diagMsg").textContent="Resuming previous task…";
+  try{await api("/api/diagnostics/resume",{});$("diagMsg").textContent="Previous task resumed.";await poll()}
+  catch(e){$("diagMsg").textContent=e.message}
+};
+$("diagDismissBtn").onclick=async()=>{
+  try{await api("/api/diagnostics/dismiss",{});await poll()}
+  catch(e){$("diagMsg").textContent=e.message}
+};
+$("diagCopyBtn").onclick=async()=>{
+  if(!diagData?.summary_md)return;
+  try{
+    await navigator.clipboard.writeText(diagData.summary_md);
+    $("diagMsg").textContent="Summary copied to clipboard — paste it directly in chat.";
+  }catch{
+    $("diagMsg").textContent="Could not copy automatically; use Summary (.txt) download instead.";
+  }
+};
+
 function show(p,doPoll=true){
   document.querySelectorAll("section").forEach(e=>e.classList.toggle("on",e.id===p));
   document.querySelectorAll("nav button").forEach(e=>e.classList.toggle("on",e.dataset.p===p));
   if(p==="train"){chartsDirty=true;render()}
-  if(doPoll&&((p==="data"&&!initial)||p==="models"||p==="projects"))void poll();
+  if(p==="sysTest"){renderDiagnostics();void refreshDiagnostics(diagSelectedRun)}
+  if(doPoll&&((p==="data"&&!initial)||p==="models"||p==="projects"||p==="sysTest"))void poll();
 }
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>show(b.dataset.p));
 addEventListener("resize",()=>{chartsDirty=true;render()});

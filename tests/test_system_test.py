@@ -1,0 +1,253 @@
+"""Tests for the always-accessible Test (system diagnostics) runner, pause/resume, API, and ZIP bundle."""
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from src.config import load_config
+from src.control.secrets_scanner import clear_manual_secrets, set_manual_secret
+from src.server.api import create_app
+from src.server.auth import COOKIE_NAME
+from src.train.system_test import DiagOptions, run_system_diagnostics, scrub_diag
+
+
+def test_scrub_diag_redacts_secrets_and_preserves_traceback():
+    set_manual_secret("MEGA_PASSWORD", "MyDummyManualPass!99")
+    try:
+        raw = (
+            "Traceback (most recent call last):\n"
+            "  File 'train.py', line 123, in train_loop\n"
+            "RuntimeError: failed connecting for alice@example.com "
+            "at https://secret.example.com/k/1/2/?token=abc123 "
+            "hf_abcdefghijkl KGAT_xyz987 MyDummyManualPass!99 password=OtherPassValue"
+        )
+        out = scrub_diag(raw)
+        assert "Traceback" in out
+        assert "RuntimeError" in out
+        assert "alice@example.com" not in out
+        assert "abc123" not in out
+        assert "hf_abcdefghijkl" not in out
+        assert "KGAT_xyz987" not in out
+        assert "MyDummyManualPass!99" not in out
+        assert "OtherPassValue" not in out
+        assert "[EMAIL]" in out
+        assert "[URL]" in out
+        assert "[REDACTED]" in out
+    finally:
+        clear_manual_secrets()
+
+
+def test_run_system_diagnostics_produces_clean_bundle_cpu(tmp_path: Path):
+    cfg = load_config(tiny=True)
+    cfg["storage"]["scratch_dir"] = str(tmp_path / "scratch")
+    scratch = Path(cfg["storage"]["scratch_dir"])
+    scratch.mkdir(parents=True)
+    (scratch / "lab.log").write_text(
+        "10:00:00  MEGA connected\n"
+        "10:00:01  RuntimeError: sample boom for user@example.com token=SECRETTOKEN12345\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "diag_out"
+    rep = run_system_diagnostics(
+        cfg,
+        out,
+        run_id="diag-test-001",
+        options=DiagOptions(mode="full", include_ddp=True, include_gpu_bench=True, include_pipeline=True, include_compile=True),
+        context={"integrations": {"mega": {"connected": False}, "kaggle_guard": {"api_verified": False}, "catalog": {"ready": 0, "scanning": 0, "failed": 0}}},
+    )
+    expected_files = (
+        "report.json",
+        "summary.md",
+        "test_runner.log",
+        "server_logs_tail.log",
+        "gpu_nvidia_smi.txt",
+        "env_versions.json",
+        "config_snapshot.json",
+        "bundle.zip",
+    )
+    for fn in expected_files:
+        assert (out / fn).is_file(), f"Missing {fn}"
+    bundle_text_hits = []
+    with zipfile.ZipFile(out / "bundle.zip", "r") as zf:
+        names = set(zf.namelist())
+        for fn in expected_files[:-1]:
+            assert f"diag-test-001/{fn}" in names
+        for member in names:
+            txt = zf.read(member).decode("utf-8", errors="replace")
+            if "SECRETTOKEN12345" in txt or "user@example.com" in txt:
+                bundle_text_hits.append(member)
+    assert not bundle_text_hits, f"Secret leaked in {bundle_text_hits}"
+    by_name = {c["name"]: c for c in rep["checks"]}
+    assert by_name["Muon / AdamW Parameter Split"]["status"] == "PASS"
+    assert by_name["SC-HFR Oracle Zero-Loss Sanity"]["status"] == "PASS"
+    assert by_name["Calibration Snapshot/Restore"]["status"] == "PASS"
+    assert by_name["Server Log Tail & Error Scan"]["status"] == "WARN"
+    assert rep["bundle_size"] > 0
+
+
+def test_diagnostics_api_pauses_active_job_downloads_bundle_and_guards_traversal(tmp_path: Path):
+    cfg = load_config(tiny=True)
+    cfg["storage"]["scratch_dir"] = str(tmp_path / "scratch")
+    cfg["storage"]["output_dir"] = str(tmp_path / "out")
+    cfg["storage"]["backup"] = "none"
+    token = "test-diag-token-xyz"
+    app = create_app(cfg, token)
+    with TestClient(app) as client:
+        client.cookies.set(COOKIE_NAME, token)
+        ctrl = app.state.controller
+
+        # Verify frontend exposes an always-enabled "Test" nav button and #sysTest section.
+        home = client.get("/")
+        assert home.status_code == 200
+        assert 'id="sysTestNav"' in home.text
+        m = re.search(r'<button[^>]*data-p="sysTest"[^>]*>', home.text)
+        assert m is not None and "disabled" not in m.group(0)
+        assert '<section id="sysTest">' in home.text
+
+        # Simulate an active training task that exits cooperatively when _stop_event is set.
+        stopped_flag = threading.Event()
+        def _fake_train():
+            while not ctrl._stop_event.is_set():
+                time.sleep(0.05)
+            stopped_flag.set()
+            with ctrl._lock:
+                ctrl._active_kind = None
+                ctrl._active_thread = None
+
+        fake_t = threading.Thread(target=_fake_train, daemon=True)
+        with ctrl._lock:
+            ctrl._stop_event.clear()
+            ctrl._active_kind = "train"
+            ctrl._active_thread = fake_t
+            ctrl.state.update(datasets=["/fake/ds"], stage="training")
+        fake_t.start()
+
+        res = client.post(
+            "/api/diagnostics/start",
+            json={"mode": "quick", "include_ddp": False, "include_gpu_bench": False, "include_pipeline": True, "include_compile": False},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["ok"] is True
+        assert body["paused_job"]["kind"] == "train"
+        assert body["paused_job"]["resumable"] is True
+
+        # Wait for fake training job to pause & diagnostics to finish.
+        deadline = time.monotonic() + 30.0
+        final = None
+        while time.monotonic() < deadline:
+            d = client.get("/api/diagnostics")
+            assert d.status_code == 200
+            payload = d.json()
+            if not payload["running"] and payload["phase"] in ("done", "failed", "cancelled"):
+                final = payload
+                break
+            time.sleep(0.15)
+        assert stopped_flag.is_set(), "Active job was not paused before running diagnostics"
+        assert final is not None and final["phase"] == "done", final
+        assert final["bundle_ready"] is True
+
+        # Test all three download formats.
+        rid = final["run_id"]
+        rz = client.get(f"/api/diagnostics/download?format=zip&run_id={rid}")
+        assert rz.status_code == 200
+        assert rz.headers["content-type"].startswith("application/zip")
+        assert "attachment" in rz.headers.get("content-disposition", "")
+        assert len(rz.content) > 500
+        assert rz.content[:2] == b"PK"
+
+        rt = client.get(f"/api/diagnostics/download?format=txt&run_id={rid}")
+        assert rt.status_code == 200
+        assert "Diagnostic Report" in rt.text
+
+        rj = client.get(f"/api/diagnostics/download?format=json&run_id={rid}")
+        assert rj.status_code == 200
+        assert json.loads(rj.text)["run_id"] == rid
+
+        # Traversal & invalid format rejected.
+        assert client.get("/api/diagnostics/download?format=zip&run_id=../evil").status_code == 400
+        assert client.get("/api/diagnostics/download?format=exe").status_code == 400
+        assert client.get("/api/diagnostics?run_id=../evil").status_code == 400
+
+        # Status includes compact diagnostics summary & paused_job.
+        st = client.get("/api/status").json()
+        assert st["diagnostics"]["run_id"] == rid
+        assert st["diagnostics"]["bundle_ready"] is True
+        assert st["diagnostics"]["paused_job"]["kind"] == "train"
+
+        # Dismiss paused banner clears paused_job.
+        assert client.post("/api/diagnostics/dismiss", json={}).status_code == 200
+        assert client.get("/api/status").json()["diagnostics"]["paused_job"] is None
+
+
+def test_all_presets_research_generation_showdowns_and_charts(tmp_path: Path):
+    from src.train.system_test import PRESETS, options_from_preset
+
+    assert set(PRESETS) == {"all", "gpu_pipeline", "research", "generation", "quick"}
+    cfg = load_config(tiny=True)
+    cfg["storage"]["scratch_dir"] = str(tmp_path / "scratch")
+    Path(cfg["storage"]["scratch_dir"]).mkdir(parents=True)
+    out = tmp_path / "diag_all"
+    opts = options_from_preset("all", {"mode": "quick"})
+    rep = run_system_diagnostics(cfg, out, run_id="diag-all-001", options=opts)
+    assert rep["options"]["preset"] == "all"
+    assert rep["rankings"]["loss"]["best_quality"]
+    assert rep["rankings"]["architecture"]["best_speed"]
+    assert rep["rankings"]["optimizer"]["best_speed"]
+    assert rep["rankings"]["generation"]["best_quality"]
+    tel = rep["telemetry"]
+    assert len(tel["loss_showdown"]["rows"]) >= 4
+    assert len(tel["arch_showdown"]["rows"]) >= 3
+    assert len(tel["opt_showdown"]["rows"]) >= 2
+    samplers_seen = {r["sampler"] for r in tel["generation_showdown"]["samplers"]}
+    assert {"euler", "heun", "ab2", "am2_pc"} <= samplers_seen
+    # Verify charts & sample grid generated and packaged in bundle.zip
+    with zipfile.ZipFile(out / "bundle.zip", "r") as zf:
+        arc = set(zf.namelist())
+        for fn in ("chart_losses.png", "chart_architecture.png", "chart_optimizers.png", "chart_samplers.png", "gen_comparison_grid.png"):
+            assert f"diag-all-001/{fn}" in arc, f"Missing {fn} in bundle.zip"
+    assert (out / "summary.md").is_file()
+    md = (out / "summary.md").read_text(encoding="utf-8")
+    assert "Winner Summary" in md
+    assert "Research Loss Showdown" in md
+    assert "Image Generation Sampler Showdown" in md
+
+
+def test_diagnostics_chart_endpoint_and_presets_in_api(tmp_path: Path):
+    cfg = load_config(tiny=True)
+    cfg["storage"]["scratch_dir"] = str(tmp_path / "scratch")
+    cfg["storage"]["output_dir"] = str(tmp_path / "out")
+    cfg["storage"]["backup"] = "none"
+    token = "test-chart-tok"
+    app = create_app(cfg, token)
+    with TestClient(app) as client:
+        client.cookies.set(COOKIE_NAME, token)
+        home = client.get("/")
+        assert home.status_code == 200
+        for p in ("all", "gpu_pipeline", "research", "generation", "quick"):
+            assert f'data-preset="{p}"' in home.text
+        res = client.post("/api/diagnostics/start", json={"preset": "generation", "mode": "quick"})
+        assert res.status_code == 200
+        deadline = time.monotonic() + 30.0
+        payload = None
+        while time.monotonic() < deadline:
+            payload = client.get("/api/diagnostics").json()
+            if not payload["running"] and payload["phase"] == "done":
+                break
+            time.sleep(0.15)
+        assert payload and payload["phase"] == "done", payload
+        assert "all" in payload["presets"]
+        rid = payload["run_id"]
+        rc = client.get(f"/api/diagnostics/chart/chart_samplers.png?run_id={rid}")
+        assert rc.status_code == 200
+        assert rc.headers["content-type"].startswith("image/png")
+        assert rc.content[:8] == b"\x89PNG\r\n\x1a\n"
+        assert client.get(f"/api/diagnostics/chart/../evil.png?run_id={rid}").status_code in (400, 404)
+        assert client.get("/api/diagnostics/chart/chart_samplers.png?run_id=../evil").status_code == 400
+

@@ -281,6 +281,7 @@ class MegaClient:
 
     def __init__(self, *, http_client: httpx.Client | None = None, api_url: str = MEGA_API_URL):
         self._client = http_client
+        self._persistent: httpx.Client | None = None
         self._api_url = api_url
         self._seq = secrets.randbelow(0xFFFFFFFF)
         self._lock = threading.RLock()
@@ -291,10 +292,24 @@ class MegaClient:
         self.email: str = ""
 
     def _http(self) -> httpx.Client:
-        return self._client if self._client is not None else httpx.Client(timeout=180.0)
+        if self._client is not None:
+            return self._client
+        with self._lock:
+            if self._persistent is None or self._persistent.is_closed:
+                self._persistent = httpx.Client(timeout=180.0)
+            return self._persistent
 
     def _owns_client(self) -> bool:
-        return self._client is None
+        return False
+
+    def close(self) -> None:
+        with self._lock:
+            if self._persistent is not None:
+                try:
+                    self._persistent.close()
+                except Exception:
+                    pass
+                self._persistent = None
 
     def _api_request(self, payload: dict[str, Any], *, require_sid: bool = True, retries: int = 5) -> Any:
         params: dict[str, str] = {"id": str(self._next_seq())}
@@ -1288,19 +1303,27 @@ class MegaSync:
                 if n["parent"] == specs_dir["id"] and n["type"] == 0 and n["name"].endswith(".json")
             ]
             spec_nodes.sort(key=lambda r: (r["ts"], r["name"]), reverse=True)
-            for sn in spec_nodes:
-                if sn["name"].startswith("v") and sn["name"].endswith("_specs.json"):
-                    m = re.match(r"^v(\d+)_", sn["name"])
-                    if m:
-                        vnum = int(m.group(1))
-                        if vnum not in specs_by_version:
-                            doc = client.download_json(sn)
-                            if doc:
-                                specs_by_version[vnum] = doc
-                elif sn["name"].startswith("project_meta_v") and not latest_meta:
-                    doc = client.download_json(sn)
-                    if doc:
-                        latest_meta = doc
+            idx_node = next((sn for sn in spec_nodes if sn["name"] == "index.json"), None)
+            idx_doc = client.download_json(idx_node) if idx_node else None
+            if isinstance(idx_doc, dict) and isinstance(idx_doc.get("versions"), dict):
+                for v_str, sdoc in idx_doc["versions"].items():
+                    if str(v_str).isdigit() and isinstance(sdoc, dict):
+                        specs_by_version[int(v_str)] = sdoc
+                latest_meta = idx_doc.get("latest_meta") or {}
+            else:
+                for sn in spec_nodes:
+                    if sn["name"].startswith("v") and sn["name"].endswith("_specs.json"):
+                        m = re.match(r"^v(\d+)_", sn["name"])
+                        if m:
+                            vnum = int(m.group(1))
+                            if vnum not in specs_by_version:
+                                doc = client.download_json(sn)
+                                if doc:
+                                    specs_by_version[vnum] = doc
+                    elif sn["name"].startswith("project_meta_v") and not latest_meta:
+                        doc = client.download_json(sn)
+                        if doc:
+                            latest_meta = doc
 
         cal_by_version: dict[int, dict[str, Any]] = {}
         if cal_dir:

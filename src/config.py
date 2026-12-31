@@ -51,7 +51,8 @@ def core_plan() -> dict[str, Any]:
                 "label": f"CPU {env_ctrl} ctrl · CPUs {workers[0]}-{workers[-1]} train",
             }
     can_pin = hasattr(os, "sched_setaffinity")
-    if can_pin and len(cpus) >= 2:
+    force_isolate = os.environ.get("LAB_ISOLATE_CTRL_CORE", "").strip().lower() in ("1", "true", "yes")
+    if can_pin and len(cpus) >= 2 and (len(cpus) > 4 or force_isolate):
         ctrl = cpus[0]
         workers = cpus[1:]
         w_label = str(workers[0]) if len(workers) == 1 else f"{workers[0]}-{workers[-1]}"
@@ -60,6 +61,7 @@ def core_plan() -> dict[str, Any]:
             "total": len(cpus),
             "control_core": ctrl,
             "worker_cores": workers,
+            "worker_nice": 0,
             "label": f"CPU {ctrl} ctrl · CPUs {w_label} train",
         }
     return {
@@ -67,7 +69,8 @@ def core_plan() -> dict[str, Any]:
         "total": max(1, len(cpus)),
         "control_core": None,
         "worker_cores": cpus or [0],
-        "label": f"{max(1, len(cpus))} CPU core{'s' if len(cpus) != 1 else ''} (shared)",
+        "worker_nice": 10 if (os.name == "posix" and len(cpus) >= 2) else 0,
+        "label": f"{max(1, len(cpus))} CPU core{'s' if len(cpus) != 1 else ''} (shared, workers nice +10)" if len(cpus) >= 2 else f"{max(1, len(cpus))} CPU core (shared)",
     }
 
 
@@ -84,25 +87,41 @@ def pin_control_thread() -> bool:
 
 
 def pin_worker_thread() -> bool:
-    """Pin the calling thread/process to worker CPU cores, leaving CPU 0 free for UI/API."""
+    """Pin workers to non-control cores when isolated, or lower priority (nice +10) on <=4 vCPUs."""
     plan = core_plan()
-    if not plan["isolated"] or not plan["worker_cores"]:
-        return False
-    try:
-        os.sched_setaffinity(0, {int(x) for x in plan["worker_cores"]})
-        return True
-    except (AttributeError, OSError):
-        return False
+    if plan["isolated"] and plan["worker_cores"]:
+        try:
+            os.sched_setaffinity(0, {int(x) for x in plan["worker_cores"]})
+            return True
+        except (AttributeError, OSError):
+            return False
+    nice_val = int(plan.get("worker_nice") or 0)
+    if nice_val > 0 and hasattr(os, "nice"):
+        try:
+            if os.nice(0) < nice_val:
+                os.nice(nice_val - os.nice(0))
+            return True
+        except OSError:
+            return False
+    return False
 
 
 def worker_env(base_env: dict[str, str] | None = None, *, world: int = 1) -> dict[str, str]:
-    """Build subprocess environment declaring the core split and clamping BLAS/OMP threads."""
+    """Build subprocess environment declaring the core split, clamping BLAS/OMP threads, and scrubbing secrets."""
     env = dict(os.environ if base_env is None else base_env)
-    if "LAB_SECRET_SNAPSHOT" in env:
-        # Account access belongs to the controller. GPU workers only need model access.
-        for key in ("MEGA_EMAIL", " MEGA_PASSWORD", "MEGA_PASSWORD", "MEGA", "MEGA_CREDENTIALS",
-                    "KAGGLE_API_TOKEN", "KAGGLE_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY"):
+    # Always strip account/notification secret aliases from GPU/data worker subprocesses.
+    secret_prefixes = ("MEGA", "KAGGLE_API", "KAGGLE_TOKEN", "KAGGLE_USER", "KAGGLE_KEY", "KAGGLE_KERNEL",
+                       "NTFY_", "DISCORD_WEBHOOK", "TELEGRAM_", "WEBHOOK_URL", "LAB_WEBHOOK_URL")
+    for key in list(env.keys()):
+        norm = key.strip().upper()
+        if norm in ("MEGA_EMAIL", "MEGA_MAIL", "MEGA_PASSWORD", "MEGA_PASS", "MEGA_PWD", "MEGA_FOLDER", "MEGA",
+                    "MEGA_CREDENTIALS", "KAGGLE_API_TOKEN", "KAGGLE_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY",
+                    "KAGGLE_KERNEL_SLUG", "LAB_AUTO_RESUME_KERNEL", "NTFY_TOPIC", "DISCORD_WEBHOOK_URL",
+                    "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "WEBHOOK_URL", "LAB_WEBHOOK_URL") or (
+                    "LAB_SECRET_SNAPSHOT" in env and any(norm.startswith(p) for p in secret_prefixes)):
             env.pop(key, None)
+    if "LAB_SECRET_SNAPSHOT" in env:
+        env.pop("HF_TOKEN", None)
     plan = core_plan()
     n_workers = worker_cpu_count()
     threads = str(max(1, n_workers // max(1, int(world))))
@@ -330,6 +349,13 @@ def validate_config(c: dict) -> None:
         raise ValueError("autoguidance_frac must be in [0, 1]")
     if not (0 <= float(t.get("ema_decay_fast", 0.999)) <= 1):
         raise ValueError("ema_decay_fast must be in [0, 1]")
+    if str(c["caption"].get("mode", "auto")).lower() not in ("auto", "florence", "external_only", "hybrid"):
+        raise ValueError("caption.mode must be auto, florence, external_only, or hybrid")
+    if str(d.get("subset_balance", "uniform_union")).lower() not in ("uniform_union", "balanced"):
+        raise ValueError("data.subset_balance must be uniform_union or balanced")
+    if d.get("per_source_cap") is not None:
+        positive(d["per_source_cap"], "per_source_cap")
+    positive(d.get("min_per_source", 0), "min_per_source", zero=True)
     positive(d.get("min_sharpness", 0.0), "min_sharpness", zero=True, integer=False)
     positive(c["score"].get("prompt_accuracy_images", 100), "prompt_accuracy_images")
     if c["sample"].get("sampler", "euler") not in ("euler", "heun", "ab2"):
@@ -445,6 +471,13 @@ def with_image_size(c: dict, size: int, *, default_size=None, min_side=None) -> 
     if type(size) is not int or size not in sizes:
         raise ValueError(f"Unsupported training size. Choose one of {sizes}.")
     minimum = min(min_side, size) if size < default_size else min_side
+    if size > default_size and minimum < size:
+        import warnings
+        warnings.warn(
+            f"Image size {size} exceeds default {default_size} while min_short_side={minimum}; smaller sources will be upscaled unless min_short_side is raised.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     cfg = dict(c, data=dict(c["data"], image_size=size, min_short_side=minimum),
                model=dict(c["model"], latent=size // 8))
     validate_config(cfg)
@@ -507,11 +540,20 @@ def train_run_id(c: dict, data_run_id: str) -> str:
         "min_snr_gamma": c["train"].get("min_snr_gamma", 0.0),
         "time_shift": c["train"].get("time_shift", 0.0),
         "ema_decay": c["train"].get("ema_decay", 0.9999),
+        "ema_decay_fast": c["train"].get("ema_decay_fast", 0.999),
         "ema_update_every": c["train"].get("ema_update_every", 1),
+        "ema_cpu": bool(c["train"].get("ema_cpu", False)),
         "dual_ema": bool(c["train"].get("dual_ema", False)),
         "optimizer": c["train"].get("optimizer", "adamw"),
+        "optimizer_cpu": bool(c["train"].get("optimizer_cpu", False)),
+        "muon_lr": c["train"].get("muon_lr"),
+        "muon_momentum": c["train"].get("muon_momentum"),
+        "batch_per_gpu": c["train"].get("batch_per_gpu", "auto"),
+        "grad_accum": c["train"].get("grad_accum", 1),
         "direction_loss_weight": c["train"].get("direction_loss_weight", 0.0),
         "repa_weight": c["train"].get("repa_weight", 0.0),
+        "repa_off_after": c["train"].get("repa_off_after", 0.8),
+        "autoguidance_frac": c["train"].get("autoguidance_frac", 0.125),
         "flow_convention": "noise_t1_data_t0",
         "flips": c["data"]["flips"],
     }
@@ -556,9 +598,10 @@ def session_budget(c: dict) -> dict:
     def p95(phase):
         values = sorted(read_json(resolve_scratch(c)/f"{phase}_times.json", []))
         return values[math.ceil(.95*len(values))-1] if values else 0.
-    # Prior observations only ever increase the operator's reserve.
-    recovery = p95("save") + (2*p95("upload") if c["storage"]["backup"]!="none" else 0.)
-    reserve = max(float(session["stop_margin_minutes"]) * 60, 1.25*recovery)
+    # Prior observations only ever increase the operator's reserve (include MEGA uploads on Kaggle too).
+    needs_upload = c["storage"]["backup"] != "none" or is_kaggle()
+    recovery = p95("save") + (2 * p95("upload") if needs_upload else 0.0)
+    reserve = max(float(session["stop_margin_minutes"]) * 60, 1.25 * recovery)
     c["budget"] = dict(start=now, end=now + seconds, stop=now + max(0, seconds - reserve))
     return c["budget"]
 
@@ -602,6 +645,8 @@ def setup_runtime(c: dict) -> dict:
     threads = str(max(1, cpu_count() // gpus))
     os.environ.setdefault("OMP_NUM_THREADS", threads)
     os.environ.setdefault("MKL_NUM_THREADS", threads)
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", threads)
+    os.environ.setdefault("NUMEXPR_NUM_THREADS", threads)
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     os.environ.setdefault("PYTHONUNBUFFERED", "1")
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")

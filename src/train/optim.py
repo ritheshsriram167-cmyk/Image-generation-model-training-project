@@ -133,16 +133,17 @@ class CombinedOptimizer:
 
 def _split_muon_params(net) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter]]:
     """Route strictly 2D internal transformer/projector weights to Muon; everything else to AdamW."""
+    excluded = ("adaln", "modulate", "final_mod", "norm", "embed", "reg_tokens", "table")
     muon_params: list[torch.nn.Parameter] = []
     adam_params: list[torch.nn.Parameter] = []
     for name, p in net.named_parameters():
         if not p.requires_grad:
             continue
+        low = name.lower()
         is_hidden_matrix = (
             p.ndim == 2
             and (name.startswith("blocks.") or name.startswith("text_adapter.") or name.startswith("skip_projs."))
-            and "modulate" not in name
-            and "final_mod" not in name
+            and not any(tok in low for tok in excluded)
         )
         if is_hidden_matrix:
             muon_params.append(p)

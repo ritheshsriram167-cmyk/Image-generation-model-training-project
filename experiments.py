@@ -21,7 +21,35 @@ from src.train.train import train_loop
 from src.model.dit import build_dit
 
 EXPERIMENTS: dict[str, dict] = {
-    "E0": {"desc": "Baseline with Section 1 bug fixes", "overrides": {}},
+    "E0": {
+        "desc": "Isolated baseline (velocity MSE, hold_cosine, AdamW, classic DiT without T4-DiT-v2 research defaults)",
+        "overrides": {
+            "train": {
+                "loss_type": "mse",
+                "lr_schedule": "hold_cosine",
+                "optimizer": "adamw",
+                "direction_loss_weight": 0.0,
+                "repa_weight": 0.0,
+                "dual_ema": False,
+                "min_snr_gamma": 0.0,
+                "time_shift": 0.0,
+            },
+            "model": {
+                "swiglu": False,
+                "rmsnorm": False,
+                "rope_2d": False,
+                "qk_norm": False,
+                "adaln_single": False,
+                "fused_qkv": False,
+                "registers": 0,
+                "pad_text_mult": 0,
+                "text_adapter_layers": 0,
+                "long_skip": False,
+                "dual_stream": False,
+                "repa": False,
+            },
+        },
+    },
     "E1": {
         "desc": "Logit-normal flow + velocity direction loss + dual EMA (0.999 & 0.9999) + 10% dropout + fp32/fp16 autocast",
         "overrides": {"train": {"direction_loss_weight": 1.0, "dual_ema": True, "caption_dropout": 0.1}},
@@ -93,6 +121,7 @@ def run_experiment(name: str, base_cfg: dict, data_dir: Path, out_root: Path, st
     if not base_manifest.get("manifest_hash"):
         raise ValueError("Experiments require a verified preparation manifest")
     base_cfg = with_image_size(base_cfg, base_manifest.get("image_size", base_cfg["data"]["image_size"]))
+    base_cfg = _deep_merge(base_cfg, EXPERIMENTS["E0"]["overrides"])
     if name in ("E2", "E3", "E4", "E5", "E6"):
         base_cfg = _deep_merge(base_cfg, EXPERIMENTS["E1"]["overrides"])
     c = _deep_merge(base_cfg, spec["overrides"])

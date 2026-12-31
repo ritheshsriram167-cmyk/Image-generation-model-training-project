@@ -22,22 +22,36 @@ if _fd.isdigit():
 
 
 def error_kind(exc):
-    """Kaggle may wrap HTTPError in ConnectionError. Inspect the cause before the wrapper."""
-    cause = exc.__cause__ or exc
-    code = getattr(cause, "code", None)
-    if code in (401, 403) or type(exc).__name__ == "CredentialError":
-        return "denied"
-    if code == 429:
+    """Kaggle may wrap HTTPError in ConnectionError. Walk full __cause__/__context__ chain."""
+    codes, messages = set(), []
+    cur = exc
+    seen: set[int] = set()
+    for _ in range(6):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        resp = getattr(cur, "response", None)
+        for obj, field in ((cur, "code"), (cur, "status_code"), (resp, "status_code")):
+            val = getattr(obj, field, None)
+            if isinstance(val, int):
+                codes.add(val)
+        if isinstance(cur, KeyError) or type(cur).__name__ == "NotFoundError":
+            codes.add(404)
+        if type(cur).__name__ == "CredentialError":
+            codes.add(403)
+        messages.append(str(cur).lower())
+        cur = cur.__cause__ or cur.__context__
+    message = " ".join(messages)
+    if 429 in codes or "rate limit" in message or "too many requests" in message:
         return "rate_limited"
-    if code in (400, 422):
+    if codes & {401, 403}:
+        return "denied"
+    if 400 in codes or 422 in codes:
         return "invalid"
-    if isinstance(code, int) and code >= 500:
+    if any(c >= 500 for c in codes):
         return "service_error"
-    if code == 404 or isinstance(exc, KeyError) or type(exc).__name__ == "NotFoundError":
-        return "missing"
-    message = str(exc).lower()
-    if any(s in message for s in ("no user secrets exist", "no user secret exists",
-                                  "secret not found", "does not exist", "not attached")):
+    if 404 in codes or any(s in message for s in ("no user secrets exist", "no user secret exists",
+                                                  "secret not found", "does not exist", "not attached")):
         return "missing"
     if isinstance(exc, TimeoutError) or "timeout" in message or "timed out" in message:
         return "timeout"

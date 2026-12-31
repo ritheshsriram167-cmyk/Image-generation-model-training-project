@@ -35,9 +35,28 @@ def normalize_caption(text: str) -> str:
     ).strip()
 
 
+_ABBREV_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|St|vs|etc|e\.g|i\.e|U\.S|U\.K)\.$", re.I)
+
+
+def _split_sentences(text: str) -> list[str]:
+    parts = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+    if len(parts) <= 1:
+        return parts
+    merged: list[str] = []
+    for part in parts:
+        if merged and _ABBREV_RE.search(merged[-1]):
+            merged[-1] = f"{merged[-1]} {part}"
+        else:
+            merged.append(part)
+    return merged
+
+
 def short_caption(text: str) -> str:
-    first = re.split(r"[.!?]\s+", text.strip())[0].strip()
-    return first or text.strip()
+    sents = _split_sentences(text)
+    if not sents:
+        return text.strip()
+    first = sents[0]
+    return first.rstrip(".!?").strip() if len(sents) > 1 and not _ABBREV_RE.search(first) else first
 
 
 _CLAUSE_STOP = re.compile(
@@ -67,20 +86,25 @@ def extract_short_label(text: str) -> str:
 
 
 def medium_caption(long_text: str, native_medium: str | None = None) -> str:
-    """Concise subject + background/context caption (between short label and full description)."""
+    """Concise subject + background/context caption without hard mid-clause slicing."""
     if native_medium:
         cand = normalize_caption(native_medium)
         if caption_ok(cand):
             return cand
     norm = normalize_caption(long_text)
-    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", norm) if s.strip()]
+    sents = _split_sentences(norm)
     if not sents:
         return norm
     med = sents[0]
     if len(med.split()) < 8 and len(sents) > 1:
         med = f"{sents[0]} {sents[1]}"
     words = med.split()
-    return " ".join(words[:28]).rstrip(",;:") if len(words) > 28 else med
+    if len(words) > 36:
+        # Prefer ending at a natural clause boundary before falling back to 36 words.
+        prefix = " ".join(words[:36])
+        cut = max(prefix.rfind(","), prefix.rfind(";"))
+        return (prefix[:cut] if cut >= len(prefix) // 2 else prefix).rstrip(",;:")
+    return med
 
 
 def build_caption_tiers(long_raw: str, native_medium: str | None = None) -> tuple[str, str, str]:
@@ -89,6 +113,16 @@ def build_caption_tiers(long_raw: str, native_medium: str | None = None) -> tupl
     med_cap = medium_caption(long_cap, native_medium=native_medium)
     short_cap = extract_short_label(med_cap)
     return short_cap, med_cap, long_cap
+
+
+def external_caption_ok(text: str) -> bool:
+    """Relaxed validator for pre-labeled captions/ImageFolder labels (accepts 1-2 word class tags)."""
+    words = re.findall(r"\w+", text.lower())
+    if not words or "\ufffd" in text:
+        return False
+    if len(words) >= 6 and max(Counter(zip(words, words[1:], words[2:])).values(), default=0) >= 4:
+        return False
+    return True
 
 
 def caption_ok(text: str) -> bool:
@@ -105,7 +139,7 @@ def caption_ok(text: str) -> bool:
 
 def flippable(text: str) -> bool:
     return not re.search(
-        r"""\b(left|right|letters?|words?|text|signs?|writing|written|logos?|labels?|numbers?|reads?|says?|clock|printed|watermark|typography|font|headlines?|banners?|license plate|jersey)\b|["“”0-9]""",
+        r"""\b(left|right|letters?|words?|text|signs?|writing|written|logos?|labels?|reads?|says?|clock|printed|watermark|typography|font|headlines?|banners?|license plate|jersey|numbered|serial)\b|[“”"]""",
         text,
         re.I,
     )
@@ -138,9 +172,9 @@ def _encode_png(im: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb: int) -> dict:
+def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb: int, *, preserve_embedded_text: bool = False) -> dict:
     """Decode once and use the same center crop for the caption and training sizes.
-    PNG encoding is deferred to the writer thread and performed ONLY for kept images."""
+    PNG encoding is deferred to the writer thread and performed ONLY for kept val/review images."""
     data, err = read_raw_bytes(item["path"], int(item.get("member", -1)), int(max_file_mb) * 2**20)
     if data is not None and item.get("sha256"):
         import hashlib
@@ -151,6 +185,10 @@ def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb:
     try:
         with Image.open(io.BytesIO(data)) as im:
             im.load()
+            embedded_caption = None
+            if preserve_embedded_text:
+                from src.data.labels import extract_embedded_text
+                embedded_caption = extract_embedded_text(im)
             try:
                 ImageOps.exif_transpose(im, in_place=True)
             except (OSError, ValueError, SyntaxError, EOFError, TypeError, KeyError, AttributeError, IndexError, struct.error):
@@ -167,7 +205,7 @@ def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb:
             cap_im.info.clear()
             vae_im.info.clear()
             arr = np.asarray(vae_im, dtype=np.uint8).copy()
-            return {
+            out = {
                 "ok": True,
                 "item": item,
                 "cap_im": cap_im,
@@ -176,6 +214,9 @@ def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb:
                 "dhash": dhash64(vae_im),
                 "thumb": color_thumb_hex(vae_im),
             }
+            if embedded_caption:
+                out["embedded_caption"] = embedded_caption
+            return out
     except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError, Image.DecompressionBombError, struct.error, OverflowError):
         return {"ok": False, "reason": "corrupt", "item": item}
 
@@ -468,6 +509,8 @@ def process_unit(
     stop_event: threading.Event | None = None,
     backup_cb=None,
     encode_pool: ThreadPoolExecutor | None = None,
+    pre_pool: ThreadPoolExecutor | None = None,
+    captioner_factory=None,
     dino=None,
 ) -> dict:
     if not (run_dir / "scaling_factor.json").exists():
@@ -479,15 +522,37 @@ def process_unit(
     max_mb = int(c["data"]["max_file_mb"])
     flips = bool(c["data"]["flips"])
     beams = int(c["caption"]["num_beams"])
-    cap_bs = max(1, getattr(captioner, "batch_size", 8))
+    cap_mode = str(c["caption"].get("mode", "auto")).lower()
+    preserve_emb = bool(c["data"].get("preserve_embedded_text", False))
+    split_seed = int(c["data"].get("split_seed", 42))
+    val_frac = float(c["data"].get("val_fraction", 0.02))
+    coord_meta = read_json(run_dir / "coordinator.json", {}) or {}
+    total_est = int(coord_meta.get("accepted") or len(items))
+    png_prob = 1.0 if total_est <= 300 else min(1.0, max(0.08, val_frac * 2.0, 200.0 / max(1, total_est)))
+    cap_bs = max(1, getattr(captioner, "batch_size", 8)) if captioner is not None else 8
     vae_bs = max(1, getattr(vae, "batch_size", 8))
     chunk_sz = max(cap_bs, vae_bs, 8)
     per_batch = chunk_sz * (4 * cap_sz**2 + 3 * img_sz**2)
     prefetch_batches = min(max(1, int(c["data"].get("prefetch_batches", 6))),
                            max(1, (512 << 20) // max(1, per_batch)))
 
+    def _entry_ext_cap(entry: dict) -> str | None:
+        if cap_mode == "florence":
+            return None
+        from src.data.labels import clean_external_caption
+        cand = clean_external_caption(entry["item"].get("caption") or entry.get("embedded_caption"))
+        return cand if (cand and external_caption_ok(cand)) else None
+
+    def _ensure_captioner():
+        nonlocal captioner, cap_bs, can_overlap_cap
+        if captioner is None and captioner_factory is not None:
+            captioner = captioner_factory()
+            cap_bs = max(1, getattr(captioner, "batch_size", 8))
+            can_overlap_cap = hasattr(captioner, "preprocess") and hasattr(captioner, "caption_inputs")
+        return captioner
+
     def _submit_batch(slice_items: list[dict]) -> list:
-        return [decode_pool.submit(decode_and_crop, it, img_sz, cap_sz, max_mb) for it in slice_items]
+        return [decode_pool.submit(decode_and_crop, it, img_sz, cap_sz, max_mb, preserve_embedded_text=preserve_emb) for it in slice_items]
 
     def _partition_loaded(loaded_batch: list[dict]) -> list[dict]:
         nonlocal processed, rejected_count
@@ -519,7 +584,7 @@ def process_unit(
                 good_out.append(entry)
         return good_out
 
-    can_overlap_cap = hasattr(captioner, "preprocess") and hasattr(captioner, "caption_inputs")
+    can_overlap_cap = captioner is not None and hasattr(captioner, "preprocess") and hasattr(captioner, "caption_inputs")
 
     def _pre_chunks(imgs: list[Image.Image], bs: int) -> list[tuple[list[Image.Image], dict]]:
         return [
@@ -551,13 +616,18 @@ def process_unit(
     def _prepare_batch(futures, bs):
         deadline = time.monotonic() + item_timeout
         decoded = [f.result(timeout=max(0., deadline-time.monotonic())) for f in futures]
-        if can_overlap_cap:
-            images = [r["cap_im"] for r in decoded if r["ok"] and
-                      (min_sharp <= 0 or float(r.get("sharpness",0)) >= min_sharp)]
-            return decoded, _pre_chunks(images,bs)
+        if can_overlap_cap and cap_mode != "external_only":
+            images = [
+                r["cap_im"] for r in decoded
+                if r["ok"]
+                and (min_sharp <= 0 or float(r.get("sharpness", 0)) >= min_sharp)
+                and (cap_mode == "hybrid" or _entry_ext_cap(r) is None)
+            ]
+            if images:
+                return decoded, _pre_chunks(images, bs)
         return decoded, None
 
-    def _queue_next():
+    def _queue_next(active_pre_pool):
         nonlocal next_offset
         if not pending_batches:
             return None
@@ -565,7 +635,7 @@ def process_unit(
         if next_offset < len(items):
             pending_batches.append(_submit_batch(items[next_offset:next_offset+chunk_sz]))
             next_offset += chunk_sz
-        return pre_pool.submit(_prepare_batch, batch, cap_bs)
+        return active_pre_pool.submit(_prepare_batch, batch, cap_bs)
 
     last_report = {}
     def report(stage, finished, **counts):
@@ -576,16 +646,19 @@ def process_unit(
         _write_heartbeat(run_dir,worker_id,unit_id,finished,len(items),stage,
                          kept=kept_count,rejected=rejected_count,**counts)
 
-    with ThreadPoolExecutor(1) as pre_pool:
-        cur_pre_fut = _queue_next()
+    from contextlib import nullcontext
+    pre_ctx = nullcontext(pre_pool) if pre_pool is not None else ThreadPoolExecutor(1)
+    with pre_ctx as active_pre_pool:
+        cur_pre_fut = _queue_next(active_pre_pool)
         try:
             while cur_pre_fut is not None:
                 if _should_abort(run_dir,stop_event):
                     raise InterruptedError("Worker aborted cleanly.")
+                check_disk(c, run_dir)
                 before = processed
                 report("decoding",before)
                 loaded, pre_pairs = cur_pre_fut.result(timeout=item_timeout)
-                cur_pre_fut = _queue_next()
+                cur_pre_fut = _queue_next(active_pre_pool)
                 good = _partition_loaded(loaded)
                 if not good:
                     report("encoding",processed,captioned=processed)
@@ -593,55 +666,80 @@ def process_unit(
                 if _should_abort(run_dir,stop_event):
                     raise InterruptedError("Worker aborted cleanly.")
                 report("captioning",before,decoded=processed)
-                if pre_pairs is not None:
+                ext_caps = [_entry_ext_cap(g) for g in good]
+                need_florence_idxs = [
+                    i for i, ec in enumerate(ext_caps)
+                    if (cap_mode == "florence") or (cap_mode == "hybrid") or (cap_mode == "auto" and ec is None)
+                ]
+                florence_by_idx: dict[int, str] = {}
+                native_meds: list[str | None] = [ext_caps[i] if cap_mode == "hybrid" else None for i in range(len(good))]
+                if need_florence_idxs:
+                    active_cap = _ensure_captioner()
+                    if active_cap is None:
+                        raise RuntimeError("Florence-2 captioner unavailable for unlabeled images.")
+                    f_imgs = [good[i]["cap_im"] for i in need_florence_idxs]
                     raw_caps = []
-                    oom_fallback = False
-                    for chunk_imgs, chunk_inputs in pre_pairs:
-                        if len(chunk_imgs) > cap_bs:
-                            oom_fallback = True
-                            break
-                        try:
-                            raw_caps.extend(captioner.caption_inputs(chunk_inputs, num_beams=beams))
-                        except Exception as exc:
-                            if _is_oom(exc) and len(chunk_imgs) > 1:
+                    if pre_pairs is not None and len(f_imgs) == sum(len(ci) for ci, _ in pre_pairs):
+                        oom_fallback = False
+                        for chunk_imgs, chunk_inputs in pre_pairs:
+                            if len(chunk_imgs) > cap_bs:
                                 oom_fallback = True
                                 break
-                            raise
-                    if oom_fallback:
-                        if torch.cuda.is_available():
-                            gc.collect()
-                            torch.cuda.empty_cache()
-                        if len(chunk_imgs) <= cap_bs:
-                            cap_bs = _shrink_batch(len(chunk_imgs))
+                            try:
+                                raw_caps.extend(active_cap.caption_inputs(chunk_inputs, num_beams=beams))
+                            except Exception as exc:
+                                if _is_oom(exc) and len(chunk_imgs) > 1:
+                                    oom_fallback = True
+                                    break
+                                raise
+                        if oom_fallback:
+                            if torch.cuda.is_available():
+                                gc.collect()
+                                torch.cuda.empty_cache()
+                            done_n = len(raw_caps)
+                            cap_bs = _shrink_batch(max(1, min(cap_bs, len(chunk_imgs))))
+                            tail_caps, cap_bs = _run_adaptive(
+                                f_imgs[done_n:], cap_bs,
+                                lambda imgs: active_cap.caption_batch(imgs, num_beams=beams),
+                                "Captioner",
+                            )
+                            raw_caps.extend(tail_caps)
+                            active_cap.batch_size = cap_bs
+                    else:
                         raw_caps, cap_bs = _run_adaptive(
-                            [g["cap_im"] for g in good],
-                            cap_bs,
-                            lambda imgs: captioner.caption_batch(imgs, num_beams=beams),
+                            f_imgs, cap_bs,
+                            lambda imgs: active_cap.caption_batch(imgs, num_beams=beams),
                             "Captioner",
                         )
-                        captioner.batch_size = cap_bs
-                else:
-                    raw_caps, cap_bs = _run_adaptive(
-                        [g["cap_im"] for g in good],
-                        cap_bs,
-                        lambda imgs: captioner.caption_batch(imgs, num_beams=beams),
-                        "Captioner",
-                    )
-                    captioner.batch_size = cap_bs
-
-                native_meds: list[str | None] = [None] * len(good)
-                if three_tier and bool(c["caption"].get("dual_florence_pass", False)) and hasattr(captioner, "task"):
-                    native_meds, cap_bs = _run_adaptive(
-                        [g["cap_im"] for g in good], cap_bs,
-                        lambda imgs: captioner.caption_batch(imgs, num_beams=1, task="<CAPTION>"),
-                        "Captioner-medium",
-                    )
-                    captioner.batch_size = cap_bs
+                        active_cap.batch_size = cap_bs
+                    for idx_local, orig_i in enumerate(need_florence_idxs):
+                        florence_by_idx[orig_i] = raw_caps[idx_local]
+                    if three_tier and bool(c["caption"].get("dual_florence_pass", False)) and hasattr(active_cap, "task"):
+                        med_raws, cap_bs = _run_adaptive(
+                            f_imgs, cap_bs,
+                            lambda imgs: active_cap.caption_batch(imgs, num_beams=1, task="<CAPTION>"),
+                            "Captioner-medium",
+                        )
+                        active_cap.batch_size = cap_bs
+                        for idx_local, orig_i in enumerate(need_florence_idxs):
+                            if native_meds[orig_i] is None:
+                                native_meds[orig_i] = med_raws[idx_local]
 
                 valid_entries = []
-                for entry, raw, nat_m in zip(good, raw_caps, native_meds, strict=True):
+                for gi, (entry, ext_c, nat_m) in enumerate(zip(good, ext_caps, native_meds, strict=True)):
+                    if cap_mode == "external_only" and ext_c is None:
+                        rejected_count += 1
+                        meta_rows.append({
+                            "id": entry["item"]["id"], "sha256": entry["item"]["sha256"],
+                            "source": entry["item"]["source"], "license": entry["item"]["license"],
+                            "kept": False, "reason": "missing_external_caption",
+                        })
+                        continue
+                    used_external = (cap_mode in ("auto", "external_only") and ext_c is not None)
+                    raw = ext_c if used_external else florence_by_idx.get(gi, ext_c or "")
                     short_cap, med_cap, norm = build_caption_tiers(raw, native_medium=nat_m)
-                    if not caption_ok(norm):
+                    is_valid = external_caption_ok(norm) if used_external else caption_ok(norm)
+                    if not is_valid:
                         rejected_count += 1
                         meta_rows.append({
                             "id": entry["item"]["id"],
@@ -772,7 +870,15 @@ def process_unit(
                             med_seqs.append(me16)
                         short_seqs.append(se16)
                         img_id = entry["item"]["id"]
-                        kept_png_jobs.append((img_id, entry["vae_arr"]))
+                        # Write candidate PNGs only for deterministic val split + bounded review sample
+                        # (avoids writing 100% of raw PNGs on huge datasets).
+                        if png_prob >= 1.0:
+                            kept_png_jobs.append((img_id, entry["vae_arr"]))
+                        else:
+                            import hashlib as _hl
+                            hv = int.from_bytes(_hl.sha256(f"{split_seed}:{entry['item']['sha256']}".encode("utf8")).digest()[:4], "big") / (2**32)
+                            if hv <= png_prob:
+                                kept_png_jobs.append((img_id, entry["vae_arr"]))
                         meta_rows.append({
                             "id": img_id,
                             "sha256": entry["item"]["sha256"],
@@ -896,10 +1002,14 @@ def run_worker(
 
     _write_heartbeat(run_dir, worker_id, "", 0, 0, "initializing")
     want_dino = bool(c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0)
+    cap_mode = str(c["caption"].get("mode", "auto")).lower()
     dino = None
+    captioner = None
     gpus = 1
     if use_tiny:
-        captioner = TinyCaptioner(c, device)
+        captioner_factory = lambda: TinyCaptioner(c, device)
+        if cap_mode in ("florence", "hybrid"):
+            captioner = captioner_factory()
         vae = TinyVAE(c, device)
         text_enc = TinyTextEncoder(c, device)
         if want_dino:
@@ -907,8 +1017,11 @@ def run_worker(
         num_loaders = 2
         num_encoders = 2
     else:
-        _write_heartbeat(run_dir,worker_id,"",0,3,"loading_captioner")
-        captioner = RealCaptioner(c, device)
+        def captioner_factory():
+            _write_heartbeat(run_dir, worker_id, "", 0, 3, "loading_captioner")
+            return RealCaptioner(c, device)
+        if cap_mode in ("florence", "hybrid"):
+            captioner = captioner_factory()
         _write_heartbeat(run_dir,worker_id,"",1,3,"loading_vae")
         vae = RealVAE(c, device)
         _write_heartbeat(run_dir,worker_id,"",2,3,"loading_text_encoder")
@@ -919,8 +1032,8 @@ def run_worker(
         gpus = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
         # Keep enough loader/encoder threads per GPU to overlap FUSE reads & PNG zlib writes on Kaggle T4 x2.
         cores = max(1, cpu_count() // gpus)
-        num_loaders = min(16, max(2, cores * 2))
-        num_encoders = min(8, max(1, cores))
+        num_loaders = min(16, max(4, cores * 2))
+        num_encoders = min(8, max(2, cores))
         if device.type == "cuda":
             torch.set_num_threads(min(torch.get_num_threads(), max(1, cores // 2)))
     # Persist VAE scaling_factor once so DDP rank 1 never needs to load SD-VAE during normal training.
@@ -936,7 +1049,10 @@ def run_worker(
     pending_writes = []
     totals = {"worker_id": worker_id, "units": 0, "kept": 0, "rejected": 0}
     try:
-        with ThreadPoolExecutor(num_loaders) as decode_pool, ThreadPoolExecutor(num_encoders) as encode_pool, ThreadPoolExecutor(1) as writer_pool:
+        with (ThreadPoolExecutor(num_loaders) as decode_pool,
+              ThreadPoolExecutor(num_encoders) as encode_pool,
+              ThreadPoolExecutor(1) as pre_pool,
+              ThreadPoolExecutor(1) as writer_pool):
             while True:
                 if _should_abort(run_dir, stop_event):
                     break
@@ -966,7 +1082,9 @@ def run_worker(
                 _write_heartbeat(run_dir, worker_id, unit["unit_id"], 0, len(unit["items"]), "processing")
                 res = process_unit(
                     c, run_dir, unit, captioner, vae, text_enc, decode_pool, writer_pool,
-                    worker_id=worker_id, stop_event=stop_event, backup_cb=backup_cb, encode_pool=encode_pool,
+                    worker_id=worker_id, stop_event=stop_event, backup_cb=backup_cb,
+                    encode_pool=encode_pool, pre_pool=pre_pool,
+                    captioner_factory=(None if cap_mode == "external_only" else captioner_factory),
                     dino=dino,
                 )
                 pending_writes.append(res["future"])
@@ -985,6 +1103,11 @@ def run_worker(
                     pending_writes.pop(0).result(timeout=c["server"]["heartbeat_timeout_seconds"])
             for fut in pending_writes:
                 fut.result(timeout=c["server"]["heartbeat_timeout_seconds"])
+            for f in [decode_pool.submit(clear_zip_cache) for _ in range(num_loaders)]:
+                try:
+                    f.result(timeout=5)
+                except Exception:
+                    pass
         _write_heartbeat(run_dir,worker_id,"",0,0,"finished")
         return totals
     finally:

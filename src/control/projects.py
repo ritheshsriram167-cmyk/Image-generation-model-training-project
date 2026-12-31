@@ -210,7 +210,15 @@ class ProjectStore:
                 raise ValueError(f"Unknown project: {project_id}")
             rec = idx["projects"][project_id]
             for k, v in fields.items():
-                if k in ("mega_folder_id", "model_config", "last_dataset_ids", "last_subset_id", "loss_type", "arch_preset", "lr_schedule", "ema_update_every", "cycles"):
+                if k in (
+                    "mega_folder_id", "model_config", "last_dataset_ids", "last_subset_id",
+                    "loss_type", "arch_preset", "lr_schedule", "ema_update_every", "ema_decay", "dual_ema",
+                    "lr", "final_lr", "warmup_steps", "weight_decay", "grad_clip", "optimizer",
+                    "batch_per_gpu", "grad_accum", "cycles", "eval_every_cycles", "patience",
+                    "time_shift", "min_snr_gamma", "direction_loss_weight", "repa_weight",
+                    "caption_dropout", "short_caption_ratio", "medium_caption_ratio",
+                    "checkpoint_minutes", "show_results_after_training", "results_every_cycles",
+                ):
                     rec[k] = v
             rec["updated_at"] = time.time()
             self._save_index(idx)

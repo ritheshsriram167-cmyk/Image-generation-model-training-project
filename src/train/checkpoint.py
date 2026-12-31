@@ -11,7 +11,7 @@ from typing import Any, Callable
 import numpy as np
 import torch
 
-from src.config import check_disk, digest
+from src.config import check_disk, digest, read_json
 
 
 def checkpoints_dir(train_dir: Path) -> Path:
@@ -251,8 +251,12 @@ def write_checkpoint(
             del prior
         except Exception as exc:
             print(f"Preserving unrecognized checkpoint {candidate.name}: {exc}",flush=True)
+    pending_doc = read_json(train_dir / "mega_pending.json", {}) or {}
+    held_paths = {str(Path(p).resolve()) for p in (pending_doc.get("paths") or ()) if p}
     for old in current[keep:]:
         if is_pending_upload is not None and is_pending_upload(old):
+            continue
+        if str(old.resolve()) in held_paths:
             continue
         old.unlink(missing_ok=True)
     # The numbered checkpoint has already been verified and is only ever replaced atomically.
@@ -307,8 +311,17 @@ def _validate_state(state, net, optimizer, scaler):
     if "schfr_state" in scheduler:
         sh = scheduler["schfr_state"]
         if isinstance(sh, torch.Tensor):
-            if (sh.shape != (17,) or sh.dtype != torch.float32
-                    or not torch.isfinite(sh).all() or not (sh > 0).all()):
+            valid_17 = sh.shape == (17,) and sh.dtype == torch.float32 and torch.isfinite(sh).all() and (sh > 0).all()
+            valid_19 = (
+                sh.shape == (19,) and sh.dtype == torch.float32 and torch.isfinite(sh).all()
+                and (sh[:17] > 0).all() and 0.0 <= float(sh[17].item()) <= 1.0 and float(sh[18].item()) >= 0.0
+            )
+            valid_20 = (
+                sh.shape == (20,) and sh.dtype == torch.float32 and torch.isfinite(sh).all()
+                and (sh[:17] > 0).all() and 0.0 <= float(sh[17].item()) <= 1.0
+                and float(sh[18].item()) >= 0.0 and float(sh[19].item()) > 0.0
+            )
+            if not (valid_17 or valid_19 or valid_20):
                 raise ValueError("Invalid SC-HFR calibration tensor")
         elif not isinstance(sh, dict):
             raise ValueError("Invalid SC-HFR calibration state")

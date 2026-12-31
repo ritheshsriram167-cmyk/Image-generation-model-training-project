@@ -18,12 +18,12 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset
 
-from src.config import record_timing, resolve_scratch, check_disk, cpu_count, digest, patch_grid, read_json, write_json, validate_config, objective_tags
+from src.config import record_timing, resolve_scratch, check_disk, cpu_count, worker_cpu_count, digest, patch_grid, read_json, write_json, validate_config, objective_tags
 from src.train.schedule import Event, events, lr_at_step, periodic_events, trim_history
 from src.data.shards import ShardStore
 from src.data.worker import RealTextEncoder, RealVAE
 from src.model.dit import build_dit, count_parameters
-from src.model.flow import L6Balance, SCHFRCalibration, flow_losses
+from src.model.flow import L6Balance, SCHFRCalibration, compute_sc_loss, flow_losses
 from src.model.sample import image_to_data_url
 from src.tiny import TinyTextEncoder, TinyVAE
 from src.train.checkpoint import load_checkpoint, publish_verified_checkpoint, snapshot_checkpoint, unwrap_model, write_checkpoint, write_named_checkpoint
@@ -81,6 +81,17 @@ class _StepShardDataset(Dataset):
         if self._store is None:
             self._store = ShardStore(self.data_run_dir, self.manifest)
         return self._store
+
+    def close(self) -> None:
+        if self._store is not None:
+            try:
+                self._store.close()
+            except Exception:
+                pass
+            self._store = None
+
+    def __del__(self):
+        self.close()
 
     def _epoch_index(self, epoch: int, offset: int) -> int:
         if self.n <= 1:
@@ -244,31 +255,43 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
             is_schfr = lt == "sc_hfr_latent"
             probe_cal = SCHFRCalibration(device) if is_schfr else None
             probe_l6 = L6Balance(device) if lt == "l6_norm_adaptive" else None
+            probe_scaler = torch.amp.GradScaler("cuda", enabled=True, init_scale=4096.0)
 
-            def probe_loss():
+            def probe_loss(probe_idx: int):
                 return flow_losses(
                     net, z, h, mask, dino_feats=dino, l6_balance=probe_l6, schfr_cal=probe_cal,
                     curriculum_alpha=0.5 if is_schfr else 1.0,
-                    self_correct=is_schfr,
+                    self_correct=(is_schfr and (probe_idx % 6 == 0)),
+                    defer_reduce=True,
                     loss_type=t.get("loss_type", "mse"), time_shift=t.get("time_shift", 0.0),
                     min_snr_gamma=t.get("min_snr_gamma", 0.0), direction_weight=t.get("direction_loss_weight", 0.0),
                     repa_weight=weight, use_repa=weight > 0,
                 )[0]
 
-            for _ in range(2):
+            for pi in range(2):
                 opt.zero_grad(set_to_none=True)
                 with torch.autocast("cuda", dtype=torch.float16):
-                    loss = probe_loss()
-                loss.backward()
-                opt.step()
+                    loss = probe_loss(pi)
+                probe_scaler.scale(loss).backward()
+                probe_scaler.step(opt)
+                probe_scaler.update()
+                if probe_cal is not None:
+                    probe_cal.discard_pending()
+                if probe_l6 is not None:
+                    probe_l6.discard_pending()
             torch.cuda.synchronize(device)
             t0 = time.monotonic()
-            for _ in range(3):
+            for pi in range(2, 5):
                 opt.zero_grad(set_to_none=True)
                 with torch.autocast("cuda", dtype=torch.float16):
-                    loss = probe_loss()
-                loss.backward()
-                opt.step()
+                    loss = probe_loss(pi)
+                probe_scaler.scale(loss).backward()
+                probe_scaler.step(opt)
+                probe_scaler.update()
+                if probe_cal is not None:
+                    probe_cal.discard_pending()
+                if probe_l6 is not None:
+                    probe_l6.discard_pending()
             torch.cuda.synchronize(device)
             dt = max(time.monotonic() - t0, 1e-6)
             peak = torch.cuda.max_memory_allocated(device)
@@ -358,23 +381,49 @@ def _restore_live_weights(net, saved_live: dict[str, torch.Tensor]) -> None:
     base_net.load_state_dict(saved_live)
 
 
+def _shutdown_loader(loader: DataLoader | None) -> None:
+    if loader is None:
+        return
+    it = getattr(loader, "_iterator", None)
+    if it is not None and hasattr(it, "_shutdown_workers"):
+        try:
+            it._shutdown_workers()
+        except Exception:
+            pass
+    ds = getattr(loader, "dataset", None)
+    if ds is not None and hasattr(ds, "close"):
+        try:
+            ds.close()
+        except Exception:
+            pass
+
+
 def _make_loader(data_run_dir: Path, manifest: dict, c: dict, rank: int, world: int, start_pos: int, batch_size: int, amp: bool):
-    num_workers = 0 if c.get("tiny") else min(8,max(1, cpu_count() // max(1, world)))
-    prefetch = max(1,int(c["train"].get("prefetch_factor",4)))
-    if num_workers and os.name=="posix" and Path("/dev/shm").is_dir():
+    num_workers = 0 if c.get("tiny") else min(8, max(1, worker_cpu_count() // max(1, world)))
+    prefetch = max(1, int(c["train"].get("prefetch_factor", 4)))
+    if num_workers and os.name == "posix" and Path("/dev/shm").is_dir():
         req_workers = num_workers
         m = c["model"]
-        row_bytes = 16*m["latent"]**2 + (2*m["text_dim"]+1)*c["text"]["max_tokens"]
-        if c["train"].get("repa_weight",0)>0:
+        row_bytes = 16 * m["latent"] ** 2 + (2 * m["text_dim"] + 1) * c["text"]["max_tokens"]
+        if c["train"].get("repa_weight", 0) > 0:
             dino = c["dino"]
-            row_bytes += 2*patch_grid(m["latent"],m["patch"])**2*dino["dim"]
+            row_bytes += 2 * patch_grid(m["latent"], m["patch"]) ** 2 * dino["dim"]
         shm = os.statvfs("/dev/shm")
-        slots = int(.65*shm.f_bavail*shm.f_frsize) // (row_bytes*batch_size*world)
-        num_workers = min(num_workers,max(0,slots-1))
-        if num_workers:
-            prefetch = min(prefetch,(slots-1)//num_workers)
+        free_bytes = shm.f_bavail * shm.f_frsize
+        free_mb = free_bytes / (1024 * 1024)
+        denom = max(1, row_bytes * batch_size * world)
+        slots = int(0.65 * free_bytes) // denom
+        if free_mb < 256 and rank == 0:
+            print(f"Warning: /dev/shm is low ({free_mb:.0f} MiB free); sizing DataLoader defensively.", flush=True)
+        if slots >= 2:
+            num_workers = min(num_workers, max(1, slots - 1))
+            prefetch = max(1, min(prefetch, (slots - 1) // num_workers))
+        elif slots >= 1:
+            num_workers = min(num_workers, 1)
+            prefetch = 1
+        else:
+            num_workers = 0
         if rank == 0 and num_workers < req_workers:
-            free_mb = (shm.f_bavail * shm.f_frsize) / (1024 * 1024)
             print(
                 f"Warning: /dev/shm ({free_mb:.0f} MiB free) clamped DataLoader num_workers "
                 f"from {req_workers} to {num_workers} (prefetch={prefetch}). "
@@ -423,6 +472,7 @@ def train_loop(
     amp = dev.type == "cuda"
     main = rank == 0
     multi = world > 1 and dist.is_initialized()
+    torch.set_num_threads(max(1, worker_cpu_count() // max(1, world)))
     if main:
         last_check = time.monotonic()
         _write_heartbeat(train_dir, rank, 0, 0, "checking_data")
@@ -471,7 +521,19 @@ def train_loop(
     if not rows_per_cycle:
         raise ValueError("No training rows after cleaning and validation")
     accum = int(t["grad_accum"])
-    if (isinstance(choice, dict) and t["batch_per_gpu"] == "auto" and choice.get("world") == world
+    m = c["model"]
+    gpu_name = torch.cuda.get_device_name(dev) if amp else "cpu"
+    batch_recipe_hash = digest({k: t.get(k) for k in ("loss_type", "repa_weight", "grad_checkpointing", "ema_cpu", "dual_ema", "optimizer", "optimizer_cpu")} | objective_tags(t), 12)
+    batch_model_hash = digest(m, 12)
+    batch_key = {
+        "world": world,
+        "recipe_hash": batch_recipe_hash,
+        "model_hash": batch_model_hash,
+        "image_size": int(c["data"]["image_size"]),
+        "gpu_name": gpu_name,
+    }
+    if (isinstance(choice, dict) and t["batch_per_gpu"] == "auto"
+            and all(choice.get(k) == v for k, v in batch_key.items())
             and type(choice.get("batch")) is int and choice["batch"] > 0):
         batch_size = choice["batch"]
     else:
@@ -488,7 +550,7 @@ def train_loop(
         dist.all_reduce(bs_tensor, op=dist.ReduceOp.MIN)
         batch_size = int(bs_tensor.item())
     if main:
-        write_json(train_dir / "batch.json", {"world": world, "batch": batch_size})
+        write_json(train_dir / "batch.json", {**batch_key, "batch": batch_size})
     effective = batch_size * world * accum
     if main and str(t["batch_per_gpu"]) == "auto" and abs(effective - 128) >= 64:
         print(
@@ -562,19 +624,26 @@ def train_loop(
     data_pos = loaded["data_pos"]
     saved_sched = loaded.get("scheduler", {})
     loss_type = str(t.get("loss_type", "mse")).lower()
-    balance = (L6Balance(dev, saved_sched.get("l6_history"), distributed=multi)
+    is_new_dataset = bool(loaded.get("new_dataset"))
+    balance = (L6Balance(dev, None if is_new_dataset else saved_sched.get("l6_history"), distributed=multi)
                if loss_type == "l6_norm_adaptive" else None)
+    if balance is not None and not is_new_dataset and saved_sched.get("l6_w_mean") is not None:
+        balance.restore(saved_sched.get("l6_history"), w_mean=float(saved_sched["l6_w_mean"]))
     cal_file = train_dir / "calibration_state.json"
-    saved_cal_doc = read_json(cal_file, {}) or {}
-    saved_schfr = saved_sched.get("schfr_state")
+    raw_cal_doc = read_json(cal_file, {}) or {}
+    cal_matches = (
+        not is_new_dataset
+        and isinstance(raw_cal_doc, dict)
+        and raw_cal_doc.get("manifest_hash") == manifest["manifest_hash"]
+        and str(raw_cal_doc.get("loss_type") or "").lower() == loss_type
+    )
+    saved_cal_doc = raw_cal_doc if cal_matches else {}
+    saved_schfr = None if is_new_dataset else saved_sched.get("schfr_state")
     if saved_schfr is None and isinstance(saved_cal_doc.get("schfr"), dict):
         saved_schfr = saved_cal_doc["schfr"]
     schfr_cal = (SCHFRCalibration(dev, saved_schfr, distributed=multi)
                  if loss_type == "sc_hfr_latent" else None)
-    if balance is not None and loaded.get("new_dataset") and isinstance(saved_cal_doc.get("l6_history"), list):
-        hist_l6 = torch.as_tensor(saved_cal_doc["l6_history"], device=dev, dtype=torch.float32)
-        if hist_l6.shape == (17,) and torch.isfinite(hist_l6).all() and (hist_l6 > 0).all():
-            balance.restore(hist_l6)
+    sc_alpha_floor = float(schfr_cal.curriculum_alpha) if (schfr_cal is not None and not is_new_dataset and schfr_cal.updates > 0) else 0.0
 
     def _export_calibration_json(step_val: int) -> dict:
         cal_doc: dict[str, Any] = {
@@ -601,6 +670,7 @@ def train_loop(
         extra = {"schedule_batch": schedule_batch}
         if balance is not None:
             extra["l6_history"] = balance.snapshot()
+            extra["l6_w_mean"] = float(balance._w_mean.detach().item())
         if schfr_cal is not None:
             extra["schfr_state"] = schfr_cal.snapshot_tensor()
         return extra
@@ -665,7 +735,7 @@ def train_loop(
         return result
 
     if t.get("compile") and amp and hasattr(torch, "compile"):
-        net = torch.compile(net)
+        net = torch.compile(net, dynamic=True)
     wrapped = DDP(net, device_ids=[rank] if amp else None, gradient_as_bucket_view=True) if multi else net
 
     scaling_factor = _resolve_scaling_factor(c, data_run_dir, manifest)
@@ -784,6 +854,9 @@ def train_loop(
             step=s_val, data_pos=pos_val, manifest_hash=manifest["manifest_hash"],
             lr_factor=factor_val, gen=gen, ema_fast=ema_fast,
         )
+        # Materialize pure CPU/JSON calibration snapshot on main thread BEFORE spawning save_pool work.
+        cal_snapshot = _export_calibration_json(s_val)
+
         def commit():
             start = time.perf_counter()
             if numbered:
@@ -793,7 +866,7 @@ def train_loop(
                     publish_verified_checkpoint(train_dir, "best", path)
             else:
                 write_named_checkpoint(train_dir, "best", snap)
-            write_json(cal_file, _export_calibration_json(s_val))
+            write_json(cal_file, cal_snapshot)
             if c.get("supervised"):
                 record_timing(resolve_scratch(c), "save", time.perf_counter()-start)
             return time.monotonic() if numbered else last_ckpt_time
@@ -859,6 +932,7 @@ def train_loop(
                 if not replay_final:
                     attempts += 1
                 try:
+                    sc_alpha = sc_alpha_floor
                     for j in range(0 if replay_final else accum):
                         batch = _ready(next_batch)
                         if len(batch) == 5:
@@ -874,30 +948,70 @@ def train_loop(
                         latents = (means.float() + std * eps) * scaling_factor
                         sync = not multi or (j + 1 == accum)
                         sc_frac = progress if progress is not None else local_step / max(1, horizon)
-                        sc_alpha = min(1.0, max(0.0, (local_step - 1) / max(1.0, 0.18 * horizon))) if loss_type == "sc_hfr_latent" and not max_cycles_mode else 1.0
+                        if loss_type == "sc_hfr_latent":
+                            sc_horizon = max(200, int(0.18 * eval_every_cycles * steps_per_cycle)) if max_cycles_mode else max(1.0, 0.18 * horizon)
+                            raw_alpha = min(1.0, max(0.0, (local_step - 1) / sc_horizon))
+                            sc_alpha = max(sc_alpha_floor, raw_alpha)
+                        else:
+                            sc_alpha = 1.0
                         do_sc = (loss_type == "sc_hfr_latent" and j + 1 == accum and local_step >= 15 and local_step % 6 == 0)
                         t_draw = None
                         if schfr_cal is not None and local_step >= 20:
                             t_draw = schfr_cal.sample_timesteps(latents.size(0), generator=gen, shift=t_shift)
-                        with nullcontext() if sync else wrapped.no_sync():
-                            with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
-                                loss, _parts = flow_losses(
-                                    wrapped, latents, hidden, mask,
-                                    dino_feats=dino_feats, rng=gen, l6_balance=balance,
-                                    schfr_cal=schfr_cal, curriculum_alpha=sc_alpha,
-                                    progress=sc_frac, self_correct=do_sc,
-                                    sc_net=unwrap_model(wrapped) if multi else None,
-                                    t=t_draw,
-                                    loss_type=loss_type,
-                                    min_snr_gamma=min_snr_g,
-                                    time_shift=t_shift,
-                                    direction_weight=dir_weight,
-                                    repa_weight=repa_weight,
-                                    use_repa=use_repa_step,
+                        # When multi+do_sc, defer self_correct backward so wrapped DDP marks every param ready once.
+                        if multi and do_sc:
+                            with wrapped.no_sync():
+                                with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
+                                    loss, parts = flow_losses(
+                                        wrapped, latents, hidden, mask,
+                                        dino_feats=dino_feats, rng=gen, l6_balance=balance,
+                                        schfr_cal=schfr_cal, curriculum_alpha=sc_alpha,
+                                        progress=sc_frac, self_correct=True,
+                                        defer_self_correct=True, defer_reduce=True,
+                                        use_iw=(t_draw is not None),
+                                        t=t_draw,
+                                        loss_type=loss_type,
+                                        min_snr_gamma=min_snr_g,
+                                        time_shift=t_shift,
+                                        direction_weight=dir_weight,
+                                        repa_weight=repa_weight,
+                                        use_repa=use_repa_step,
+                                    )
+                                    loss = loss / accum
+                                loss_acc += loss.detach()
+                                sc_batch = parts.get("sc_batch")
+                                if sc_batch is not None:
+                                    scaler.scale(loss).backward()
+                            if sc_batch is not None:
+                                sc_loss = (0.20 / accum) * compute_sc_loss(
+                                    wrapped, sc_batch[0], sc_batch[1], sc_batch[2], sc_batch[3], sc_batch[4],
+                                    amp_on=sc_batch[6], amp_dtype=sc_batch[7], target_sobel_cache=sc_batch[5],
                                 )
-                                loss = loss / accum
-                            loss_acc += loss.detach()
-                            scaler.scale(loss).backward()
+                                loss_acc += sc_loss.detach()
+                                scaler.scale(sc_loss).backward()
+                            else:
+                                scaler.scale(loss).backward()
+                        else:
+                            with nullcontext() if sync else wrapped.no_sync():
+                                with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
+                                    loss, _parts = flow_losses(
+                                        wrapped, latents, hidden, mask,
+                                        dino_feats=dino_feats, rng=gen, l6_balance=balance,
+                                        schfr_cal=schfr_cal, curriculum_alpha=sc_alpha,
+                                        progress=sc_frac, self_correct=do_sc,
+                                        defer_reduce=True,
+                                        use_iw=(t_draw is not None),
+                                        t=t_draw,
+                                        loss_type=loss_type,
+                                        min_snr_gamma=min_snr_g,
+                                        time_shift=t_shift,
+                                        direction_weight=dir_weight,
+                                        repa_weight=repa_weight,
+                                        use_repa=use_repa_step,
+                                    )
+                                    loss = loss / accum
+                                loss_acc += loss.detach()
+                                scaler.scale(loss).backward()
                         if (not max_cycles_mode) and step + 1 == total_steps and j + 1 == accum:
                             next_batch = None
                         else:
@@ -916,9 +1030,9 @@ def train_loop(
 
                 if oom_hit:
                     if balance is not None:
-                        balance.pending.zero_()
+                        balance.discard_pending()
                     if schfr_cal is not None:
-                        schfr_cal.pending.zero_()
+                        schfr_cal.discard_pending()
                     oom_shrinks += 1
                     new_bs = max(1, int(batch_size * 0.75))
                     if multi:
@@ -938,6 +1052,7 @@ def train_loop(
                     write_json(oom_batch_file, {"batch_per_gpu":batch_size,"pending_restart":False})
                     if main:
                         print(f"Live OOM recovered: shrank batch_per_gpu to {batch_size} ({oom_shrinks}/3)", flush=True)
+                    _shutdown_loader(loader)
                     loader, data_iter = _make_loader(data_run_dir, manifest, c, rank, world, data_pos, batch_size, amp)
                     next_batch, w_s = _fetch_next()
                     data_wait_acc += w_s
@@ -949,27 +1064,28 @@ def train_loop(
                     bad = (~(torch.isfinite(loss_acc) & torch.isfinite(norm))).float()
                     control_tick = main and time.monotonic() - last_control >= .5
                     if multi:
-                        decision = torch.stack((loss_acc,bad,torch.full_like(bad,float(control_tick))))
+                        decision = torch.stack((loss_acc, bad, torch.full_like(bad, float(control_tick))))
                         dist.all_reduce(decision)
                         loss_acc = decision[0] / world
-                        rejected, tick = torch.stack((decision[1]+(~torch.isfinite(loss_acc)).float(),decision[2])).tolist()
+                        rejected, tick = torch.stack((decision[1] + (~torch.isfinite(loss_acc)).float(), decision[2])).tolist()
                         skipped, control_tick = bool(rejected), bool(tick)
                     else:
                         skipped = bool(bad.item())
                     if skipped:
                         if balance is not None:
-                            balance.pending.zero_()
+                            balance.discard_pending()
                         if schfr_cal is not None:
-                            schfr_cal.pending.zero_()
+                            schfr_cal.discard_pending()
                         if amp:
                             scaler.update(new_scale=scaler.get_scale() * scaler.get_backoff_factor())
                     else:
                         scaler.step(optimizer)
                         scaler.update()
                         if balance is not None:
-                            balance.commit()
+                            balance.commit(sync=multi)
                         if schfr_cal is not None:
-                            schfr_cal.commit(curriculum_alpha=sc_alpha)
+                            schfr_cal.commit(curriculum_alpha=sc_alpha, sync=multi)
+                            sc_alpha_floor = max(sc_alpha_floor, sc_alpha)
                     optimizer.zero_grad(set_to_none=True)
                     # Rejected attempts consume their inputs but never advance optimizer time.
                     data_pos += effective
@@ -1037,9 +1153,10 @@ def train_loop(
                             data_pos = restored["data_pos"]
                             r_sched = restored.get("scheduler", {})
                             if balance is not None:
-                                balance.restore(r_sched.get("l6_history"))
+                                balance.restore(r_sched.get("l6_history"), w_mean=r_sched.get("l6_w_mean"))
                             if schfr_cal is not None:
                                 schfr_cal.restore(r_sched.get("schfr_state"))
+                                sc_alpha_floor = float(schfr_cal.curriculum_alpha) if schfr_cal.updates > 0 else 0.0
                             dataset_start = int(r_sched.get("dataset_start_step", 0))
                             best_score = float(r_sched["best_score"]) if r_sched.get("best_score") is not None else float("-inf")
                             best_val_score = float(r_sched["best_val_score"]) if r_sched.get("best_val_score") is not None else float("-inf")
@@ -1062,6 +1179,7 @@ def train_loop(
                                 balance.restore()
                             if schfr_cal is not None:
                                 schfr_cal.restore()
+                                sc_alpha_floor = 0.0
                             step = attempts = dataset_start = 0
                             schedule_batch = effective
                             ag_saved = False
@@ -1088,6 +1206,7 @@ def train_loop(
                         start_images = trained_images
                         started = time.monotonic()
                         # Recreate DataLoader from restored data_pos so shards match checkpoint state.
+                        _shutdown_loader(loader)
                         loader, data_iter = _make_loader(data_run_dir, manifest, c, rank, world, data_pos, batch_size, amp)
                         next_batch, w_s = _fetch_next()
                         data_wait_acc += w_s
@@ -1110,20 +1229,28 @@ def train_loop(
                 ag_fraction = float(t.get("autoguidance_frac", 0.125))
                 if (main and not ag_saved and ag_fraction > 0 and fraction >= ag_fraction
                         and (max_cycles_mode or step < total_steps) and not cancelled()):
-                    _finish_ema()
-                    ag_snap = snapshot_checkpoint(
-                        c, net, ema, optimizer, scaler, {
-                            **schedule_state(),
-                            "lr_factor": lr_factor, "lr_scale": lr_scale, "attempts": attempts,
-                            "noise_schema": 1, "topology": topology(), "horizon": max(total_steps, step),
-                            "cycle": cycle, "total_cycles": total_cycles, "trained_images":trained_images, "dataset_start_step":dataset_start, "autoguidance_saved": True,
-                        },
-                        step=step, data_pos=data_pos, manifest_hash=manifest["manifest_hash"],
-                        lr_factor=lr_factor, gen=gen, ema_fast=ema_fast,
-                    )
-                    write_named_checkpoint(train_dir, "autoguidance", ag_snap)
-                    del ag_snap
-                    ag_saved = True
+                    if pending_save is not None:
+                        last_ckpt_time = pending_save.result(timeout=timeout)
+                        pending_save = None
+                    try:
+                        check_disk(c, train_dir)
+                    except OSError as exc:
+                        print(f"Skipping autoguidance snapshot due to low disk: {exc}", flush=True)
+                    else:
+                        _finish_ema()
+                        ag_snap = snapshot_checkpoint(
+                            c, net, ema, optimizer, scaler, {
+                                **schedule_state(),
+                                "lr_factor": lr_factor, "lr_scale": lr_scale, "attempts": attempts,
+                                "noise_schema": 1, "topology": topology(), "horizon": max(total_steps, step),
+                                "cycle": cycle, "total_cycles": total_cycles, "trained_images":trained_images, "dataset_start_step":dataset_start, "autoguidance_saved": True,
+                            },
+                            step=step, data_pos=data_pos, manifest_hash=manifest["manifest_hash"],
+                            lr_factor=lr_factor, gen=gen, ema_fast=ema_fast,
+                        )
+                        write_named_checkpoint(train_dir, "autoguidance", ag_snap)
+                        del ag_snap
+                        ag_saved = True
 
                 # The control tick was agreed by all ranks in the finite-value reduction.
                 at_end = not max_cycles_mode and step >= total_steps
@@ -1343,9 +1470,11 @@ def train_loop(
                             selected_ema.to(ema_dev)
 
                 if run_report or (not stop_now and due & (Event.REQUEST|Event.VALIDATE|Event.PREVIEW|Event.SCORE|Event.KID|Event.SAVE)):
-                    late_stop = torch.tensor(int(main and cancelled()),device=dev)
+                    late_stop = torch.tensor(int(main and cancelled()), device=dev)
                     if multi:
-                        dist.broadcast(late_stop,src=0)
+                        if not main:
+                            _write_heartbeat(train_dir, rank, step, total_steps, "waiting_rank0")
+                        dist.broadcast(late_stop, src=0)
                         while not main and late_stop.item() == report_in_progress:
                             _write_heartbeat(train_dir, rank, step, total_steps, "results")
                             dist.broadcast(late_stop, src=0)
@@ -1492,6 +1621,7 @@ def train_loop(
                 print(f"Pending checkpoint save failed during exit: {save_exc}", flush=True)
         raise
     finally:
+        _shutdown_loader(loader if "loader" in locals() else None)
         eval_store.close()
         del text_enc, vae, evaluator
         gc.collect()

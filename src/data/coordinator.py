@@ -18,6 +18,7 @@ from PIL import Image
 from src.config import run_id, check_disk, digest, pin_scan_thread, read_json, write_json
 from src.data.catalog import (allowed_roots, catalog_images, hash_stream, hf_dataset, inventory_local, inventory_versions,
                               resolve_scan_workers, sampled_rows, validate_source)
+from src.data.labels import clean_external_caption, index_folder_captions, index_zip_captions, lookup_caption
 from src.data.shards import release_incomplete_claims, unit_dirs, write_work_unit
 
 _zip_local = threading.local()
@@ -47,7 +48,7 @@ def _open_zip(path: str) -> zipfile.ZipFile:
         return zf
     zf = zipfile.ZipFile(path)
     cache[path] = zf
-    if len(cache) > 2:
+    while len(cache) > 8:
         _, evicted = cache.popitem(last=False)
         try:
             evicted.close()
@@ -111,6 +112,7 @@ def inspect_candidate(candidate: tuple, settings: dict, archives: _ScanZipReader
     source_id, src_license, path, member, is_hf_temp = candidate[:5]
     in_memory: bytes | None = candidate[5] if len(candidate) > 5 else None
     catalog_sha = candidate[6] if len(candidate) > 6 else None
+    ext_caption: str | None = candidate[7] if len(candidate) > 7 else None
     max_bytes = int(settings["max_file_mb"]) * 2**20
 
     def reject(reason):
@@ -161,7 +163,7 @@ def inspect_candidate(candidate: tuple, settings: dict, archives: _ScanZipReader
             Image.DecompressionBombError, struct.error, NotImplementedError):
         return reject("unreadable")
 
-    return {
+    rec = {
         "ok": True,
         "id": sha[:20] + "-" + digest([path, member], 8),
         "sha256": sha,
@@ -173,6 +175,9 @@ def inspect_candidate(candidate: tuple, settings: dict, archives: _ScanZipReader
         "height": h,
         "hf_temp": is_hf_temp,
     }
+    if ext_caption:
+        rec["caption"] = ext_caption
+    return rec
 
 
 def _stream_candidates(
@@ -182,48 +187,76 @@ def _stream_candidates(
     subset: dict | None,
     inventory: dict | None = None,
 ) -> Iterator[tuple]:
+    use_folder_labels = bool(c["data"].get("use_folder_labels", True))
+    folder_meta_cache: dict[str, tuple[Path | None, dict[str, str]]] = {}
+    zip_meta_cache: dict[str, tuple[dict[str, str], list[str]]] = {}
+
+    def _local_ext_caption(source_id: str, root: Path | None, file_path: str, member: int) -> str | None:
+        if member >= 0:
+            if file_path not in zip_meta_cache:
+                try:
+                    with zipfile.ZipFile(file_path) as zf:
+                        zip_meta_cache[file_path] = (index_zip_captions(zf), [i.filename for i in zf.infolist()])
+                except (OSError, zipfile.BadZipFile):
+                    zip_meta_cache[file_path] = ({}, [])
+            zmap, names = zip_meta_cache[file_path]
+            mname = names[member] if 0 <= member < len(names) else None
+            return lookup_caption(root=root, image_path=file_path, member=member, meta_map=zmap,
+                                  member_name=mname, use_folder_labels=use_folder_labels)
+        if source_id not in folder_meta_cache:
+            froot = root if (root is not None and root.is_dir()) else None
+            folder_meta_cache[source_id] = (froot, index_folder_captions(froot) if froot else {})
+        froot, fmap = folder_meta_cache[source_id]
+        return lookup_caption(root=froot, image_path=file_path, member=-1, meta_map=fmap,
+                              use_folder_labels=use_folder_labels)
+
     def _hf_candidate(source_id: str, idx: int, raw: bytes) -> tuple[str, bool, bytes]:
         raw_dir = run_dir / "hf_raw" / digest(source_id, 12)
         raw_file = raw_dir / f"{idx}"
         return str(raw_file), True, raw
 
+    roots = allowed_roots(c)
     if subset is not None:
         hf_cache = {}
-        roots = allowed_roots(c)
-        local_sources = {row["id"] for row in subset["sources"] if validate_source(row["id"], roots) is not None}
+        local_sources = {row["id"]: validate_source(row["id"], roots) for row in subset["sources"]}
+        local_sources = {k: v for k, v in local_sources.items() if v is not None}
         for source_id, src_license, path, member, _size, stamp in sampled_rows(c, subset, with_hash=True):
             if source_id in local_sources:
-                yield source_id, src_license, path, member, False, None, stamp
+                ext_cap = _local_ext_caption(source_id, local_sources[source_id], path, member)
+                yield source_id, src_license, path, member, False, None, stamp, ext_cap
             else:
                 if source_id not in hf_cache:
                     hf_cache[source_id] = hf_dataset(source_id, c["data"])
-                ds, real_lic = hf_cache[source_id]
-                val = ds[member][c["data"]["hf_column"]] or {}
+                ds, real_lic, cap_col = hf_cache[source_id]
+                row_obj = ds[member]
+                val = row_obj[c["data"]["hf_column"]] or {}
+                ext_cap = clean_external_caption(row_obj.get(cap_col)) if cap_col else None
                 if val.get("bytes") is not None:
                     staged, is_temp, mem = _hf_candidate(source_id, member, val["bytes"])
-                    yield source_id, real_lic, staged, -1, is_temp, mem
+                    yield source_id, real_lic, staged, -1, is_temp, mem, None, ext_cap
                 else:
-                    yield source_id, real_lic, str(val.get("path") or ""), -1, False
+                    yield source_id, real_lic, str(val.get("path") or ""), -1, False, None, None, ext_cap
         return
 
-    roots = allowed_roots(c)
     for name in sorted(set(dataset_ids)):
         resolved = validate_source(name, roots)
         if resolved is not None:
             version = (inventory or {}).get(name)
             rows = catalog_images(c, version, resolved) if version else inventory_local(resolved, fingerprint_files=False)
             for file_path, member, _size, stamp in rows:
-                yield name, "local/user-provided", file_path, member, False, None, stamp
+                ext_cap = _local_ext_caption(name, resolved, file_path, member)
+                yield name, "local/user-provided", file_path, member, False, None, stamp, ext_cap
         else:
-            ds, src_lic = hf_dataset(name, c["data"])
+            ds, src_lic, cap_col = hf_dataset(name, c["data"])
             col = c["data"]["hf_column"]
             for idx, row in enumerate(ds):
                 val = row[col] or {}
+                ext_cap = clean_external_caption(row.get(cap_col)) if cap_col else None
                 if val.get("bytes") is not None:
                     staged, is_temp, mem = _hf_candidate(name, idx, val["bytes"])
-                    yield name, src_lic, staged, -1, is_temp, mem
+                    yield name, src_lic, staged, -1, is_temp, mem, None, ext_cap
                 else:
-                    yield name, src_lic, str(val.get("path") or ""), -1, False
+                    yield name, src_lic, str(val.get("path") or ""), -1, False, None, None, ext_cap
 
 
 def _write_hf_bytes(c, run_dir: Path, path: Path, raw: bytes) -> None:
@@ -280,7 +313,7 @@ def _restore_hf_inputs(c, run_dir, ledger, datasets):
         if path.is_file():
             continue
         if source not in datasets:
-            datasets[source], _ = hf_dataset(source, c["data"])
+            datasets[source], _, _ = hf_dataset(source, c["data"])
         raw = datasets[source][int(path.name)][c["data"]["hf_column"]]["bytes"]
         if raw is None or hashlib.sha256(raw).hexdigest() != item["sha256"]:
             raise ValueError("Remote source changed")
