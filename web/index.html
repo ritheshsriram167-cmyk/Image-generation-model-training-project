@@ -2034,15 +2034,16 @@ function renderDiagnostics(){
   const ready=!!view.bundle_ready&&!!rid&&!(activeRun&&rid===live.run_id);
   renderTrial(view,activeRun,ready);
   const q=rid?"?run_id="+encodeURIComponent(rid):"";
-  for(const [id,fmtName,label] of [
-    ["diagDlZip","zip","Download Full Bundle (.zip)"+(view.bundle_size?" · "+bytes(view.bundle_size):"")],
-    ["diagDlTxt","txt","Summary (.txt)"],
-    ["diagDlJson","json","JSON (.json)"],
+  for(const [id,fmtName,label,fname] of [
+    ["diagDlZip","zip","Download Full Bundle (.zip)"+(view.bundle_size?" · "+bytes(view.bundle_size):""),view.bundle_name||("lab-diagnostics-"+rid+".zip")],
+    ["diagDlTxt","txt","Summary (.txt)","lab-diagnostics-"+rid+"-summary.txt"],
+    ["diagDlJson","json","JSON (.json)","lab-diagnostics-"+rid+".json"],
   ]){
     const a=$(id);
     a.hidden=!ready;
     if(ready){
       a.href="/api/diagnostics/download"+(q?q+"&format="+fmtName:"?format="+fmtName);
+      a.download=fname;
       a.textContent=label;
     }
   }

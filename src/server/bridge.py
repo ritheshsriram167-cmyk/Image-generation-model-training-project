@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from src.config import ROOT
@@ -42,12 +42,12 @@ _REMOTE_BOOTSTRAP = r'''
 import base64, concurrent.futures, glob, json, os, sys, threading, urllib.error, urllib.request
 from pathlib import Path
 
-if not globals().get("__lab_bridge_ready"):
-    __lab_bridge_lock = threading.Lock()
-    __lab_bridge_cfg_lock = threading.Lock()
-    __lab_bridge_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="lab-rpc")
-    __lab_bridge_cfg = {"port": 8000, "token": "", "ts": 0.0}
-    __lab_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+if globals().get("__lab_bridge_ver", 0) < 2:
+    __lab_bridge_lock = globals().get("__lab_bridge_lock") or threading.Lock()
+    __lab_bridge_cfg_lock = globals().get("__lab_bridge_cfg_lock") or threading.Lock()
+    __lab_bridge_pool = globals().get("__lab_bridge_pool") or concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="lab-rpc")
+    __lab_bridge_cfg = globals().get("__lab_bridge_cfg") or {"port": 8000, "token": "", "ts": 0.0}
+    __lab_opener = globals().get("__lab_opener") or urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def __lab_emit(prefix, rid, text):
         with __lab_bridge_lock:
@@ -110,13 +110,15 @@ if not globals().get("__lab_bridge_ready"):
             return True
         return False
 
-    def __lab_do_http(rid, method, path, b64_body, ctype, timeout_s):
+    def __lab_do_http(rid, method, path, b64_body, ctype, timeout_s, range_hdr=""):
         def _once():
             with __lab_bridge_cfg_lock:
                 port = int(__lab_bridge_cfg.get("port") or 8000)
                 tok = str(__lab_bridge_cfg.get("token") or "")
             url = f"http://127.0.0.1:{port}{path}"
-            headers = {"Cookie": f"lab_v2_token={tok}"}
+            headers = {"Cookie": f"lab_v2_token={tok}", "Accept-Encoding": "identity"}
+            if range_hdr:
+                headers["Range"] = range_hdr
             data = None
             if method.upper() == "POST":
                 data = base64.b64decode(b64_body) if b64_body else b"{}"
@@ -153,24 +155,27 @@ if not globals().get("__lab_bridge_ready"):
             low = {k.lower(): v for k, v in hdrs.items()}
             ct = low.get("content-type", "application/json")
             cd = low.get("content-disposition", "")
-            if len(raw) <= 786432:
-                meta = {"s": int(status), "ct": ct, "cd": cd, "b": base64.b64encode(raw).decode("ascii")}
+            cr = low.get("content-range", "")
+            cl = low.get("content-length", "")
+            ar = low.get("accept-ranges", "")
+            if len(raw) <= 262144:
+                meta = {"s": int(status), "ct": ct, "cd": cd, "cr": cr, "cl": cl, "ar": ar, "b": base64.b64encode(raw).decode("ascii")}
                 __lab_emit("LAB_RPC", rid, json.dumps(meta))
             else:
                 b64 = base64.b64encode(raw).decode("ascii")
-                chunk_sz = 524288
+                chunk_sz = 196608
                 total = (len(b64) + chunk_sz - 1) // chunk_sz
                 for idx in range(total):
                     part = b64[idx * chunk_sz : (idx + 1) * chunk_sz]
                     __lab_emit("LAB_CHUNK", rid, f"{idx}/{total}:{part}")
-                meta = {"s": int(status), "ct": ct, "cd": cd, "chunks": total}
+                meta = {"s": int(status), "ct": ct, "cd": cd, "cr": cr, "cl": cl, "ar": ar, "chunks": total}
                 __lab_emit("LAB_RPC", rid, json.dumps(meta))
         except Exception as exc:
             msg = json.dumps({"error": f"Bridge upstream error: {type(exc).__name__}", "detail": f"Bridge upstream error: {type(exc).__name__}"}).encode()
             __lab_emit("LAB_RPC", rid, json.dumps({"s": 502, "ct": "application/json", "cd": "", "b": base64.b64encode(msg).decode("ascii")}))
 
-    def __lab_dispatch(rid, method, path, b64_body="", ctype="application/json", timeout_s=35.0):
-        __lab_bridge_pool.submit(__lab_do_http, rid, method, path, b64_body, ctype, float(timeout_s))
+    def __lab_dispatch(rid, method, path, b64_body="", ctype="application/json", timeout_s=35.0, range_hdr=""):
+        __lab_bridge_pool.submit(__lab_do_http, rid, method, path, b64_body, ctype, float(timeout_s), range_hdr)
 
     def __lab_heartbeat():
         ok = __lab_load_cfg(probe_live=True)
@@ -181,6 +186,7 @@ if not globals().get("__lab_bridge_ready"):
         __lab_emit("LAB_HB", str(port), f"{int(ok)}:{alive}")
 
     __lab_bridge_ready = True
+    __lab_bridge_ver = 2
 
 __lab_ok = __lab_load_cfg(probe_live=True)
 with __lab_bridge_cfg_lock:
@@ -282,6 +288,7 @@ class KaggleJupyterBridge:
         self._boot_msg_id: str | None = None
         self._boot_ok = False
         self._last_hb_at = 0.0
+        self._last_rx_at = 0.0
         self._hb_event: asyncio.Event | None = None
         self._hb_interval_s = 25.0
         self._lock = threading.Lock()
@@ -489,6 +496,7 @@ class KaggleJupyterBridge:
     def _handle_stream_line(self, line: str, gen: int) -> None:
         if gen != self._gen:
             return
+        self._last_rx_at = time.monotonic()
         if line.startswith("LAB_BOOT_OK:") or line.startswith("LAB_HB:"):
             parts = line.split(":")
             if line.startswith("LAB_BOOT_OK:"):
@@ -548,7 +556,14 @@ class KaggleJupyterBridge:
                             self._remote_ready = True
                         elif code in (502, 503):
                             self._remote_ready = False
-                fut.set_result((code, str(meta.get("ct", "application/json")), str(meta.get("cd", "")), raw))
+                hdrs = {
+                    "ct": str(meta.get("ct", "application/json")),
+                    "cd": str(meta.get("cd", "")),
+                    "cr": str(meta.get("cr", "")),
+                    "cl": str(meta.get("cl", "")),
+                    "ar": str(meta.get("ar", "")),
+                }
+                fut.set_result((code, hdrs, raw))
             except Exception as exc:
                 fut.set_exception(BridgeDisconnectedError(f"Malformed RPC reply: {exc}"))
 
@@ -606,6 +621,10 @@ class KaggleJupyterBridge:
                 pass
             if stop_ev.is_set() or gen != self._gen:
                 return
+            # Data chunks actively flowing over the WebSocket already prove liveness;
+            # firing __lab_heartbeat() mid-download starves the proxy and drops the socket.
+            if self._remote_ready and (time.monotonic() - self._last_rx_at) < 20.0:
+                continue
             hb_ev = asyncio.Event()
             self._hb_event = hb_ev
             try:
@@ -728,7 +747,7 @@ class KaggleJupyterBridge:
                     pass
                 backoff = min(15.0, backoff * 2.0)
 
-    async def request(
+    async def request_meta(
         self,
         method: str,
         path: str,
@@ -736,13 +755,15 @@ class KaggleJupyterBridge:
         body: bytes = b"",
         content_type: str = "application/json",
         timeout_s: float = 35.0,
-    ) -> tuple[int, str, str, bytes]:
+        range_hdr: str = "",
+        attempts: int | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
         is_get = method.upper() == "GET"
-        attempts = 2 if is_get else 1
+        max_attempts = attempts if attempts is not None else (2 if is_get else 1)
         last_exc: BaseException | None = None
-        for attempt in range(attempts):
+        for attempt in range(max_attempts):
             if self._state != "connected" or self._ws is None:
-                for _ in range(25):
+                for _ in range(35):
                     if self._state == "connected" and self._ws is not None:
                         break
                     if self._state in ("auth_error", "disconnected"):
@@ -757,7 +778,7 @@ class KaggleJupyterBridge:
             fut: asyncio.Future = loop.create_future()
             self._pending[rid] = fut
             b64_body = base64.b64encode(body).decode("ascii") if body else ""
-            code = f"__lab_dispatch({rid!r}, {method.upper()!r}, {path!r}, {b64_body!r}, {content_type!r}, {float(timeout_s)})"
+            code = f"__lab_dispatch({rid!r}, {method.upper()!r}, {path!r}, {b64_body!r}, {content_type!r}, {float(timeout_s)}, {range_hdr!r})"
             t0 = time.monotonic()
             msg_id = ""
             try:
@@ -777,7 +798,7 @@ class KaggleJupyterBridge:
                 last_exc = exc
                 if self._state in ("auth_error", "disconnected"):
                     raise
-                if attempt + 1 < attempts:
+                if attempt + 1 < max_attempts:
                     await asyncio.sleep(0.6)
                     continue
                 raise
@@ -786,6 +807,20 @@ class KaggleJupyterBridge:
                     self._pending_msg_ids.pop(msg_id, None)
         assert last_exc is not None
         raise last_exc
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes = b"",
+        content_type: str = "application/json",
+        timeout_s: float = 35.0,
+    ) -> tuple[int, str, str, bytes]:
+        code, hdrs, raw = await self.request_meta(
+            method, path, body=body, content_type=content_type, timeout_s=timeout_s,
+        )
+        return code, hdrs.get("ct", "application/json"), hdrs.get("cd", ""), raw
 
 
 _BRIDGE_HTML = r"""<!doctype html>
@@ -984,6 +1019,61 @@ def create_bridge_app(bridge: KaggleJupyterBridge | None = None, *, initial_url:
             target += f"?{request.url.query}"
         body = await request.body() if request.method == "POST" else b""
         ctype = request.headers.get("content-type", "application/json")
+        if request.method == "GET" and path.rstrip("/").endswith("/download"):
+            slice_bytes = 524288  # 512 KiB per HTTP Range slice (gentle on Jupyter WebSocket)
+            req_range = request.headers.get("range", "").strip()
+            m_req = re.fullmatch(r"bytes=(\d+)-(\d*)", req_range)
+            start_pos = int(m_req.group(1)) if m_req else 0
+            req_end = int(m_req.group(2)) if (m_req and m_req.group(2)) else None
+            first_end = start_pos + slice_bytes - 1 if req_end is None else min(req_end, start_pos + slice_bytes - 1)
+            try:
+                status_code, resp_hdrs, first_raw = await br.request_meta(
+                    "GET", target, timeout_s=45.0, range_hdr=f"bytes={start_pos}-{first_end}", attempts=3,
+                )
+            except PermissionError as exc:
+                return JSONResponse({"error": str(exc), "detail": str(exc)}, status_code=401)
+            except (BridgeDisconnectedError, asyncio.TimeoutError) as exc:
+                msg = _scrub(str(exc) or "Kaggle Jupyter bridge reconnecting…")
+                return JSONResponse({"error": msg, "detail": msg}, status_code=503)
+
+            resp_ct = resp_hdrs.get("ct", "application/octet-stream").split(";", 1)[0].strip() or "application/octet-stream"
+            hdrs = {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Accept-Ranges": "bytes",
+                "X-Lab-Bridge": "jupyter-ws-stream",
+            }
+            if resp_hdrs.get("cd"):
+                hdrs["Content-Disposition"] = resp_hdrs["cd"]
+
+            cr = resp_hdrs.get("cr", "")
+            m_cr = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+)", cr.strip())
+            if status_code == 206 and m_cr:
+                got_start, got_end, total = int(m_cr.group(1)), int(m_cr.group(2)), int(m_cr.group(3))
+                final_end = total - 1 if req_end is None else min(req_end, total - 1)
+                hdrs["Content-Length"] = str(final_end - got_start + 1)
+                out_status = 206 if m_req else 200
+                if out_status == 206:
+                    hdrs["Content-Range"] = f"bytes {got_start}-{final_end}/{total}"
+
+                async def _stream_slices():
+                    yield first_raw
+                    pos = got_end + 1
+                    while pos <= final_end:
+                        end_i = min(final_end, pos + slice_bytes - 1)
+                        sc, _h, chunk = await br.request_meta(
+                            "GET", target, timeout_s=45.0, range_hdr=f"bytes={pos}-{end_i}", attempts=4,
+                        )
+                        if sc not in (200, 206) or not chunk:
+                            raise BridgeDisconnectedError(f"Download slice failed (HTTP {sc}) at byte {pos}/{total}.")
+                        yield chunk
+                        pos += len(chunk)
+
+                return StreamingResponse(_stream_slices(), status_code=out_status, media_type=resp_ct, headers=hdrs)
+
+            hdrs["Content-Length"] = str(len(first_raw))
+            return Response(content=first_raw, status_code=status_code, media_type=resp_ct, headers=hdrs)
+
         slow = any(k in path for k in ("generate", "download", "confirm", "mega", "secrets", "gdrive", "eval", "results", "diagnostics"))
         timeout_s = 120.0 if slow else (15.0 if path == "ping" else 35.0)
         try:

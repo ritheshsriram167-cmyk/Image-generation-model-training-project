@@ -146,6 +146,16 @@ class GenerateBody(BaseModel):
     best_of: int = Field(default=1, ge=1, le=8)
 
 
+class _SelectiveGZipMiddleware(GZipMiddleware):
+    """Skip gzip for binary/file download routes so Content-Length and HTTP Range stay exact."""
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and str(scope.get("path", "")).rstrip("/").endswith("/download"):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
 def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     cfg = copy.deepcopy(c)
     ctrl = Controller(cfg)
@@ -187,7 +197,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             await asyncio.to_thread(ctrl.shutdown)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024)
     server_started_at = time.monotonic()
 
     @app.middleware("http")
