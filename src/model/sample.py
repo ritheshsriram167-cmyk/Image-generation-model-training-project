@@ -324,8 +324,8 @@ def generate_images(
     prompts: list[str],
     *,
     seed: int = 42,
-    steps: int = 40,
-    guidance: float = 5.0,
+    steps: int | None = None,
+    guidance: float | None = None,
     sampler: str | None = None,
     guidance_interval: tuple[float, float] | None = None,
     rescale_cfg: float | None = None,
@@ -338,9 +338,13 @@ def generate_images(
 ) -> list[Image.Image]:
     dev = device or next(net.parameters()).device
     s_cfg = c.get("sample", {})
-    use_sampler = sampler or s_cfg.get("sampler", "euler")
+    if steps is None:
+        steps = int(s_cfg.get("steps", 4))
+    if guidance is None:
+        guidance = float(s_cfg.get("guidance", 4.0))
+    use_sampler = sampler or s_cfg.get("sampler", "am2_pc")
     iv = guidance_interval if guidance_interval is not None else tuple(s_cfg.get("guidance_interval", (0.0, 1.0)))
-    r_cfg = float(s_cfg.get("rescale_cfg", 0.0) if rescale_cfg is None else rescale_cfg)
+    r_cfg = float(s_cfg.get("rescale_cfg", 0.5) if rescale_cfg is None else rescale_cfg)
     ag_w = float(s_cfg.get("autoguidance_weight", 0.0) if autoguidance_weight is None else autoguidance_weight)
     batch = len(prompts)
     size = int(c["model"]["latent"])

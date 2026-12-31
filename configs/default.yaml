@@ -139,7 +139,7 @@ train:
   preview_steps: 0        # zero follows sample.steps
   lr_schedule: wsd        # wsd (warmup-stable-decay) | hold_cosine | cosine
 sample:
-  steps: 16
+  steps: 4                  # 360p pilot, 2026-12-31. Keep 16 as a comparison setting.
   guidance: 4.0
   sampler: am2_pc           # am2_pc (best T4 winner: 1-NFE PC) | ab2 | heun | euler
   guidance_interval: [0.0, 1.0]  # limited-interval CFG: e.g. [0.2, 0.8] (t=1 noise, t=0 data)

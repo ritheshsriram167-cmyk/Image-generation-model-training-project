@@ -16,13 +16,13 @@ from src.data.catalog import allowed_roots, sampled_rows, validate_source
 from src.train.system_test import _kill_proc_quiet, scrub_diag
 
 
-def _inputs(runner, work, cfg):
+def _inputs(runner, work, cfg, *, minimum=10):
     source = runner.context.get("trial_source")
     if not source:
         raise ValueError("Open Test in the lab and choose a scanned dataset.")
     total = source["images"]
-    if total < 10:
-        raise ValueError("The selected dataset needs ten or more images.")
+    if total < minimum:
+        raise ValueError(f"The selected dataset needs at least {minimum} images.")
     local_path = validate_source(source["id"], allowed_roots(runner.cfg))
     plan = dict(total=total, count=min(total, 160), sources=[source], seed=cfg["seed"])
     candidates = [[path, member, digest.hex() if digest else None]
@@ -32,15 +32,15 @@ def _inputs(runner, work, cfg):
                hf=None if local_path is not None else source["id"]))
 
 
-def _launch(work, arm, gpu):
+def _launch(work, arm, gpu, *, module="src.train.prototype_worker"):
     env = worker_env(world=1 if arm == 0 else 2)
     for key in ("KAGGLE_USER_SECRETS_TOKEN", "KAGGLE_IAP_TOKEN", "LAB_SECRET_SNAPSHOT",
                 "LAB_NOTEBOOK_SECRET_FD", "RANK", "LOCAL_RANK", "WORLD_SIZE"):
         env.pop(key, None)
     env.update(CUDA_VISIBLE_DEVICES=gpu, TOKENIZERS_PARALLELISM="false", PYTHONUNBUFFERED="1")
     with (work / f"worker_{arm}.log").open("wb") as log:
-        return subprocess.Popen([sys.executable, "-m", "src.train.prototype_worker", str(work), str(arm)],
-                                cwd=ROOT, env=env, start_new_session=True, stdout=log, stderr=subprocess.STDOUT)
+        return subprocess.Popen([sys.executable, "-m", module, str(work), str(arm)],
+                                cwd=ROOT, env=env, start_new_session=os.name=="posix", stdout=log, stderr=subprocess.STDOUT)
 
 
 def _monitor(devices):
@@ -76,7 +76,7 @@ def _collect_pair(runner, work, report, mark, usage):
     timed = all(mark <= r["train_s"] <= mark+2 for r in rows)
     pair = dict(target_s=mark, matched=timed, arms=rows, comparisons=[])
     # Look for cheaper settings that reach both observed alignment scores of
-    # the baseline at its normal 16 steps. Do not turn this into a quality score.
+    # the original 16-step baseline. Do not turn this into a quality score.
     ref = next(s for s in rows[0]["samples"] if s["sample_steps"] == 16)
     candidates = []
     if timed and "novel" in ref and ref["novel"]["margin"] > 0:

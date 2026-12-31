@@ -106,7 +106,12 @@ input,textarea,select{width:100%;background:var(--field);color:var(--text);borde
 .trialLane:last-child{border-left-color:var(--ok)}
 .trialLane strong,.trialLane small{display:block}
 #trialStatus{font-weight:600;color:var(--blue-deep);margin:10px 0}
-#trialResult td,#trialResult th{white-space:nowrap}
+#trialResult td,#trialResult th,#fidelityResult td,#fidelityResult th{white-space:nowrap}
+#fidelityOptions{padding:14px;border-radius:12px;background:#eef7ff;margin:12px 0}
+#fidelityOptions .controls{align-items:end}
+#fidelityOptions select,#fidelityOptions input[type=number]{width:100%}
+#fidelityStatus{margin:10px 0;font-weight:600}
+#fidelityDecisions{padding-left:20px}
 .diagOpts label.checkRow{margin:0;font-weight:600;color:var(--text);font-size:13px}
 .diagBar{height:8px;background:#cfe4f9;border-radius:99px;overflow:hidden;margin:10px 0 6px}
 .diagBar i{display:block;height:100%;width:0;background:var(--shine)}
@@ -667,7 +672,7 @@ tr:last-child td{border-bottom:none}
         </label>
       </div>
       <div class="row">
-        <label>Steps<input id="steps" type="number" value="16" min="1" max="100"></label>
+        <label>Steps<input id="steps" type="number" value="4" min="1" max="100"></label>
         <label>Guidance (CFG)<input id="cfg" type="number" value="4" step="0.5" min="0" max="20"></label>
         <label>Rescale-CFG (φ)<input id="rescaleCfg" type="number" value="0.5" step="0.05" min="0" max="1"></label>
       </div>
@@ -737,7 +742,7 @@ tr:last-child td{border-bottom:none}
 
   <div class="card compact">
     <div class="sectionTitle" style="margin-bottom:4px">
-      <h3>Test Presets — 2× T4 GPU, Research Papers &amp; Image Generation</h3>
+      <h3>Training experiments and system tests</h3>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         <label for="diagMode" style="margin:0">Depth</label>
         <select id="diagMode" style="width:auto;margin:0;padding:6px 10px">
@@ -752,12 +757,30 @@ tr:last-child td{border-bottom:none}
       </div>
     </div>
     <div class="presetGrid" id="diagPresetGrid">
+      <button type="button" class="presetBtn" data-preset="fidelity"><strong>Time to 90% fidelity</strong><small>One T4 · Test 1 then Test 2 · one and two images · 360p and 480p · optional 160p</small></button>
       <button type="button" class="presetBtn" data-preset="prototypes"><strong>360p training comparison</strong><small>Test 1 vs Test 2 · ten images · one T4 each · compare at 2, 5 and optionally 10 minutes</small></button>
       <button type="button" class="presetBtn on" data-preset="all"><strong>All-in-One Kaggle T4×2</strong><small>Hardware + 2-GPU NCCL + pipeline + all research methods + samplers + charts + ZIP</small></button>
       <button type="button" class="presetBtn" data-preset="gpu_pipeline"><strong>2× T4 GPU &amp; Pipeline</strong><small>P2P, TFLOPS, NCCL no_sync overlap, /dev/shm, DataLoader worker sweep &amp; paths</small></button>
       <button type="button" class="presetBtn" data-preset="research"><strong>Research Methods Showdown</strong><small>L0/L1/E1/L3/L6/SC-HFR, T4-DiT-v2 vs Classic vs E5, AdamW/Muon/NAdam/CPU offload</small></button>
       <button type="button" class="presetBtn" data-preset="generation"><strong>Image Gen Speed &amp; Quality</strong><small>Euler/Heun/AB2/AM2-PC vs RK4, CFG/Rescale/Interval, SD-VAE vs TAESD, K4 flip</small></button>
       <button type="button" class="presetBtn" data-preset="quick"><strong>Quick Health Check</strong><small>Fast ~15–30s sanity pass for versions, paths, oracle, IPC &amp; log errors</small></button>
+    </div>
+    <div id="fidelityOptions" hidden>
+      <div class="row">
+        <div class="trialLane"><strong>Test 1 · Fixed SC-HFR</strong><small>Train at the target resolution from cycle one.</small></div>
+        <div class="trialLane"><strong>Test 2 · Progressive L3</strong><small>Train at a smaller size for 48 seconds, then at the target size.</small></div>
+      </div>
+      <p>Both methods use GPU 0 in sequence. Each cycle trains once on every selected photo. At each check, every generated photo must score at least 90% pixel CQI against its source.</p>
+      <div class="controls">
+        <label style="flex:2;min-width:180px">Scanned dataset<select id="fidelitySource"></select></label>
+        <label>Seed<input id="fidelitySeed" type="number" value="42" min="0" max="2147483647" step="1" required></label>
+        <label>Check every<select id="fidelityEvery"><option value="1">Cycle (slow)</option><option value="10">10 cycles</option><option value="25" selected>25 cycles</option><option value="50">50 cycles</option><option value="100">100 cycles</option></select></label>
+        <label>Stop each stage at 90% or<select id="fidelityMinutes"><option value="0" selected>Manual or session stop</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="20">20 minutes</option></select></label>
+      </div>
+      <label class="checkRow"><input id="fidelityContinue" type="checkbox" checked> Start two-image training from the best one-image weights at the same resolution</label>
+      <label class="checkRow"><input id="fidelity160" type="checkbox" checked> Include two images at 160p from fresh weights</label>
+      <small>Generates from noise at four steps. Each stage also checks 1, 2, 4, 8 and 16 sampling steps at its best checkpoint. The ZIP includes prompts and generated copies of your photos. Project weights stay unchanged.</small>
+      <div class="controls"><button type="button" class="btn" id="fidelityRun">Run fidelity test</button><small id="fidelityHint"></small></div>
     </div>
     <div id="trialOptions" hidden>
       <div class="row">
@@ -789,6 +812,20 @@ tr:last-child td{border-bottom:none}
     <p style="font-size:12px;color:var(--dim);margin-top:6px">Accessible anytime — even during training or preparation. All logs, reports, comparison charts, env snapshots, and <code>nvidia-smi</code> output are strictly scrubbed of secrets and packaged into one downloadable ZIP bundle.</p>
   </div>
 
+  <div class="card compact" id="fidelityResult" hidden>
+    <div class="sectionTitle"><h3>Time to 90% pixel CQI</h3><small id="fidelityMeta"></small></div>
+    <p id="fidelityStatus" role="status"></p>
+    <small id="fidelityVae"></small>
+    <div class="tableWrap">
+      <table><thead><tr><th>Test</th><th>Size</th><th>Photos</th><th>Start</th><th>43% cycle / s</th><th>90% cycle / s</th><th>Cycles run</th><th>Train s</th><th>Wall s</th><th>ms/cycle</th><th>Total cycles / s</th><th>Best per photo</th><th>New seed min CQI</th><th>Min steps ≥90%</th><th>GPU use</th></tr></thead>
+      <tbody id="fidelityRows"></tbody></table>
+    </div>
+    <small>Milestones show the first observed cycle and training seconds. Wall time includes checks. Totals include previous training for a continued model. Unreached stages stop at the limit. Reproducing a training photo measures memorization.</small>
+    <ul id="fidelityDecisions"></ul>
+    <details><summary>Sampling steps at the best four-step checkpoint</summary>
+      <div class="tableWrap"><table><thead><tr><th>Test</th><th>Size</th><th>Photos</th><th>Steps</th><th>Minimum CQI</th><th>ms/image</th></tr></thead><tbody id="fidelitySweep"></tbody></table></div>
+    </details>
+  </div>
   <div class="card compact" id="trialResult" hidden>
     <div class="sectionTitle"><h3>360p comparison · 4, 8 and 16 sampling steps</h3><small id="trialMeta"></small></div>
     <div id="trialStatus" role="status"></div>
@@ -1907,7 +1944,7 @@ $("gen").onclick=async()=>{
   generating=true;render();$("msg").textContent="Generating fixed-size image…";
   try{
     const d=await api("/api/generate",{
-      prompt,steps:Math.max(1,+$("steps").value||16),cfg:+$("cfg").value,
+      prompt,steps:Math.max(1,+$("steps").value||4),cfg:+$("cfg").value,
       seed:+$("seed").value,sampler:$("sampler").value,
       rescale_cfg:+$("rescaleCfg").value,preview_decoder:$("decoder").value,
       autoguidance_weight:+$("agWeight").value||0,best_of:+$("bestOf").value||1
@@ -1932,6 +1969,55 @@ async function refreshDiagnostics(runId=""){
   }catch(e){
     if($("sysTest").classList.contains("on"))$("diagMsg").textContent=e.message;
   }finally{diagBusy=false}
+}
+let fidelityCatalogKey=null,fidelityResultsKey=null;
+function renderFidelity(view,activeRun){
+  if(diagPreset==="fidelity"){
+    const src=$("fidelitySource"),eligible=datasets.filter(d=>d.state==="ready"&&d.images>=2);
+    const key=JSON.stringify(eligible.map(d=>[d.id,d.images,d.version]));
+    if(fidelityCatalogKey!==key){
+      fidelityCatalogKey=key;
+      const old=src.value;
+      src.replaceChildren(...eligible.map(d=>new Option(d.id+" · "+fmt(d.images)+" images",d.id)));
+      if(eligible.length)src.value=eligible.find(d=>d.id===old)?.id||eligible.find(d=>selected.has(d.id))?.id||eligible[0].id;
+      else src.add(new Option("No eligible scanned dataset",""));
+    }
+    for(const el of $("fidelityOptions").querySelectorAll("input,select"))el.disabled=activeRun;
+    const minutes=Number($("fidelityMinutes").value),stages=$("fidelity160").checked?10:8;
+    const error=!src.value?"Scan a dataset with at least two photos first.":
+      !$("fidelitySeed").validity.valid?"Choose an integer seed between 0 and 2147483647.":"";
+    $("fidelityHint").textContent=error||(minutes?stages+" stages · up to "+(minutes*stages)+" min plus setup, final checks and step sweeps.":
+      "A stage can use all remaining session time if 90% is unreachable. Stop saves a partial report.");
+    $("diagStartBtn").disabled||=!!error;
+    $("fidelityRun").disabled=$("diagStartBtn").disabled;
+    $("fidelityRun").textContent=$("diagStartBtn").textContent;
+  }
+  const f=view.telemetry?.fidelity;
+  $("fidelityResult").hidden=!f;
+  if(!f)return;
+  const live=f.live||f.partial;
+  $("fidelityMeta").textContent=f.gpu+" · seed "+f.seed+" · "+f.rows.length+" / "+f.cases.length+" stages";
+  const latest=live?.last?" · last scores "+live.last.cqi.map(n=>format(n,2)+"%").join(" / "):"";
+  $("fidelityStatus").textContent=(view.running?view.current_check||"Starting…":
+    f.interrupted||(f.rows.length===f.cases.length?"Completed all stages.":"Partial report. See the checks and log."))+latest;
+  const cacheKey=JSON.stringify([view.run_id,f.rows.length,!!f.inputs]);
+  if(cacheKey===fidelityResultsKey)return;
+  fidelityResultsKey=cacheKey;
+  $("fidelityVae").textContent=Object.entries(f.inputs?.resolutions||{}).map(([h,m])=>
+    h+"p VAE round trip "+m.vae_cqi.join("% / ")+"% · "+m.upscaled.filter(Boolean).length+"/2 upscaled").join("   |   ");
+  const makeRow=values=>{const tr=node("tr");for(const v of values)tr.append(node("td",String(v)));return tr};
+  const point=x=>x?fmt(x.cycles)+" / "+format(x.train_s,2):"Unreached";
+  $("fidelityRows").replaceChildren(...f.rows.map(r=>makeRow([r.arm,r.height+"p",r.count,r.parent_best?"Continued":"Fresh",
+    point(r.milestones["43"]),point(r.milestones["90"]),fmt(r.cycles),format(r.train_s,2),format(r.wall_s,2),
+    format(r.mean_cycle_ms,2),fmt(r.total_cycles)+" / "+format(r.total_train_s,2),
+    r.best.cqi.map(n=>format(n,2)+"%").join(" / "),format(r.alternate_seed.minimum,2)+"%",r.min_steps??"–",r.gpu_pct==null?"–":r.gpu_pct+"%"])));
+  const who=n=>n?"Test "+n:"tie or unavailable";
+  $("fidelityDecisions").replaceChildren(...f.comparisons.map(p=>node("li",p.count+" photo(s) · "+p.height+
+    "p · highest minimum score "+who(p.top_cqi)+" · "+(p.reached.length?
+    "fastest training to 90% "+who(p.fastest)+" · fewest cycles "+who(p.fewest_cycles):"neither reached 90% at four steps")+
+    " · fewest sampling steps to 90% "+who(p.fewest_sampler_steps))));
+  $("fidelitySweep").replaceChildren(...f.rows.flatMap(r=>r.sweep.map(x=>makeRow([r.arm,r.height+"p",r.count,
+    x.steps,format(x.minimum,2)+"%",format(x.ms_image,2)]))));
 }
 let trialCatalogKey=null,trialRowsKey=null;
 function renderTrial(view,activeRun,ready){
@@ -2002,6 +2088,7 @@ function renderDiagnostics(){
   $("diagStateBadge").textContent=phase==="pausing"?"Pausing active task…":
     phase==="cancelling"?"Stopping test…":
     phase==="prototypes"?"Comparing prototypes":
+    phase==="fidelity"?"Measuring fidelity":
     view.running||phase==="running"?"Running "+fmt(view.done||0)+" / "+fmt(view.total||11):
     phase==="done"?(view.counts?.FAIL>0?"Checks failed":"Complete"):phase==="cancelled"?"Stopped":phase==="failed"?"Failed":"Idle";
   $("diagGpuBadge").textContent=connected?(s.gpu?.length?s.gpu.length+" GPU":"CPU only"):"Connecting…";
@@ -2027,12 +2114,13 @@ function renderDiagnostics(){
     $("diagResumeBtn").textContent="Resume "+(pj.kind==="prepare"?"Preparation":"Training");
   }
   $("diagStartBtn").disabled=!connected||activeRun||pending||!!s.resuming;
-  const presetShort={prototypes:"360p Comparison",all:"Full Suite",gpu_pipeline:"GPU & Pipeline",research:"Research",generation:"Gen Test",quick:"Quick Check"}[diagPreset]||"Test";
+  const presetShort={fidelity:"90% Fidelity Test",prototypes:"360p Comparison",all:"Full Suite",gpu_pipeline:"GPU & Pipeline",research:"Research",generation:"Gen Test",quick:"Quick Check"}[diagPreset]||"Test";
   $("diagStartBtn").textContent=activeRun?"Test Running…":hasOtherJob?"Pause '"+s.job+"' & Run "+presetShort:"Run "+presetShort;
   $("diagStopBtn").disabled=!activeRun||!connected;
   const rid=view.run_id||"";
   const ready=!!view.bundle_ready&&!!rid&&!(activeRun&&rid===live.run_id);
   renderTrial(view,activeRun,ready);
+  renderFidelity(view,activeRun);
   const q=rid?"?run_id="+encodeURIComponent(rid):"";
   for(const [id,fmtName,label,fname] of [
     ["diagDlZip","zip","Download Full Bundle (.zip)"+(view.bundle_size?" · "+bytes(view.bundle_size):""),view.bundle_name||("lab-diagnostics-"+rid+".zip")],
@@ -2180,6 +2268,7 @@ function renderDiagnostics(){
   }
 }
 const DIAG_PRESETS={
+  fidelity:{mode:"full",ddp:false,gpu:false,pipe:false,comp:false,res:false,gen:false},
   prototypes:{mode:"full",ddp:false,gpu:false,pipe:false,comp:false,res:false,gen:false},
   all:{mode:"full",ddp:true,gpu:true,pipe:true,comp:false,res:true,gen:true},
   gpu_pipeline:{mode:"full",ddp:true,gpu:true,pipe:true,comp:false,res:false,gen:false},
@@ -2191,8 +2280,10 @@ function selectDiagPreset(p){
   const cfg=DIAG_PRESETS[p];if(!cfg)return;
   diagPreset=p;
   $("trialOptions").hidden=p!=="prototypes";
-  $("diagMode").disabled=p==="prototypes";
-  for(const label of $("diagSuiteOptions").querySelectorAll("label"))label.hidden=p==="prototypes"&&!label.contains($("diagOptAutoResume"));
+  $("fidelityOptions").hidden=p!=="fidelity";
+  const experiment=p==="prototypes"||p==="fidelity";
+  $("diagMode").disabled=experiment;
+  for(const label of $("diagSuiteOptions").querySelectorAll("label"))label.hidden=experiment&&!label.contains($("diagOptAutoResume"));
   $("diagMode").value=cfg.mode;
   $("diagOptDdp").checked=cfg.ddp;
   $("diagOptGpuBench").checked=cfg.gpu;
@@ -2206,6 +2297,8 @@ function selectDiagPreset(p){
 document.querySelectorAll("#diagPresetGrid .presetBtn").forEach(b=>b.onclick=()=>selectDiagPreset(b.dataset.preset));
 $("diagMode").onchange=()=>renderDiagnostics();
 $("trialRun").onclick=()=>$("diagStartBtn").click();
+$("fidelityRun").onclick=()=>$("diagStartBtn").click();
+$("fidelityOptions").oninput=()=>renderDiagnostics();
 for(const id of ["trialSource","trialMinutes","trialSeed","trialSwap"])$(id).oninput=()=>renderDiagnostics();
 $("diagRunSelect").onchange=()=>{
   diagSelectedRun=$("diagRunSelect").value;
@@ -2228,6 +2321,11 @@ $("diagStartBtn").onclick=async()=>{
   if(diagPreset==="prototypes"){
     Object.assign(body,{trial_source:$("trialSource").value,trial_minutes:Number($("trialMinutes").value),
       trial_seed:Number($("trialSeed").value),swap_gpus:$("trialSwap").checked});
+  }
+  if(diagPreset==="fidelity"){
+    Object.assign(body,{trial_source:$("fidelitySource").value,trial_seed:Number($("fidelitySeed").value),
+      fidelity_every:Number($("fidelityEvery").value),fidelity_minutes:Number($("fidelityMinutes").value),
+      fidelity_160:$("fidelity160").checked,fidelity_continue:$("fidelityContinue").checked});
   }
   try{
     const res=await api("/api/diagnostics/start",body);

@@ -86,7 +86,11 @@ class EvalRunBody(BaseModel):
 
 
 class DiagnosticsStartBody(BaseModel):
-    preset: Literal["all", "gpu_pipeline", "research", "generation", "quick", "prototypes"] = "all"
+    preset: Literal["all", "gpu_pipeline", "research", "generation", "quick", "prototypes", "fidelity"] = "all"
+    fidelity_minutes: Literal[0, 5, 10, 20] = 0
+    fidelity_every: Literal[1, 10, 25, 50, 100] = 25
+    fidelity_160: bool = True
+    fidelity_continue: bool = True
     trial_source: str | None = Field(default=None, max_length=1024)
     trial_minutes: Literal[5, 10] = 5
     trial_seed: int = Field(default=42, ge=0, le=2147483647, strict=True)
@@ -135,7 +139,7 @@ class DeleteManualSecretBody(BaseModel):
 class GenerateBody(BaseModel):
     request_id: str | None = Field(default=None,pattern=r"^[A-Za-z0-9_-]{1,64}$")
     prompt: str = Field(min_length=1, max_length=1000)
-    steps: int = Field(default=16, ge=1, le=100)
+    steps: int = Field(default=4, ge=1, le=100)
     cfg: float = Field(default=4.0, ge=0.0, le=20.0, allow_inf_nan=False)
     seed: int = Field(default=42, ge=0, le=2**53 - 1)
     sampler: Literal["euler", "heun", "ab2", "am2_pc"] | None = None
@@ -476,8 +480,11 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
                 len(body.guidance_interval) != 2 or not (0.0 <= body.guidance_interval[0] <= body.guidance_interval[1] <= 1.0)
             ):
                 raise HTTPException(422, "guidance_interval must be [low, high] within [0, 1].")
+            default_sample = ctrl.c["sample"]
+            steps = body.steps if "steps" in body.model_fields_set else int(default_sample["steps"])
+            guidance = body.cfg if "cfg" in body.model_fields_set else float(default_sample["guidance"])
             image = await asyncio.to_thread(
-                ctrl.generate, body.prompt, body.steps, body.cfg, body.seed, body.request_id,
+                ctrl.generate, body.prompt, steps, guidance, body.seed, body.request_id,
                 sampler=body.sampler, guidance_interval=body.guidance_interval,
                 rescale_cfg=body.rescale_cfg, preview_decoder=body.preview_decoder,
                 autoguidance_weight=body.autoguidance_weight, best_of=body.best_of,

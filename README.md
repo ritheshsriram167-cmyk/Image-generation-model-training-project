@@ -1,6 +1,8 @@
 # Image Training Lab v2
 
-For a ten-image pilot on two T4s, open **Test → 360p training comparison**. The [comparison guide](docs/PROTOTYPE_360P.md) explains the two training methods, prompt evaluation, timing, and downloads. This preset uses its own temporary models and has no effect on the default training recipe.
+For a single T4, open **Test → Time to 90% fidelity**. The [fidelity guide](docs/FIDELITY.md) explains the one- and two-photo experiments, the earlier Kaggle measurements and the four-step generation default.
+
+For a ten-image pilot on two T4s, open **Test → 360p training comparison**. The [comparison guide](docs/PROTOTYPE_360P.md) explains the two training methods, prompt evaluation, timing, and downloads. Both experiments use temporary models and leave project weights alone.
 
 See the [training research review](docs/RESEARCH_CHANGES.md) for the corrected L3 and L6 formulas, schedule changes, checkpoint compatibility and [schedule forecast script](research_schedule.py). The new loss revisions require a separate training run when an existing checkpoint uses an earlier recipe.
 

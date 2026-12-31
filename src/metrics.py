@@ -195,7 +195,8 @@ def _rgb_to_ycbcr255(x: Tensor) -> Tensor:
     return torch.stack([y, cb, cr], dim=1)
 
 
-def compute_cqi(pred: Image.Image | np.ndarray | Tensor, target: Image.Image | np.ndarray | Tensor) -> float:
+def compute_cqi(pred: Image.Image | np.ndarray | Tensor, target: Image.Image | np.ndarray | Tensor,
+                *, round_score: bool = True) -> float:
     """Calibrated pixel Composite Quality Index in [0, 100] (exact=100, pure noise ~0.7)."""
     p = _to_bchw01(pred)
     t = _to_bchw01(target)
@@ -218,7 +219,8 @@ def compute_cqi(pred: Image.Image | np.ndarray | Tensor, target: Image.Image | n
     p_val = _fft_phase_coherence(p, t)
     vp, vt = _lap_var(p.mean(dim=1, keepdim=True)), _lap_var(t.mean(dim=1, keepdim=True))
     l_val = math.exp(-0.5 * abs(math.log((vp + 1e-6) / (vt + 1e-6))))
-    return round(100.0 * (s_val ** 0.25) * (c_val ** 0.25) * (e_val ** 0.20) * (p_val ** 0.15) * (l_val ** 0.15), 2)
+    score = 100.0 * (s_val ** 0.25) * (c_val ** 0.25) * (e_val ** 0.20) * (p_val ** 0.15) * (l_val ** 0.15)
+    return round(score, 2) if round_score else score
 
 
 def compute_latent_cqi(pred: Tensor, target: Tensor) -> float:

@@ -186,10 +186,31 @@ def test_diagnostics_api_pauses_active_job_downloads_bundle_and_guards_traversal
         assert client.get("/api/status").json()["diagnostics"]["paused_job"] is None
 
 
+def test_fidelity_comparison_requires_a_joint_hit_and_counts_prior_work():
+    from src.train.fidelity_trial import _cases, _compare
+
+    assert [s["arm"] for s in _cases(True)] == [1]*5 + [2]*5
+    assert [(s["count"], s["height"]) for s in _cases(False)[:4]] == [(1,360),(1,480),(2,360),(2,480)]
+    a = dict(arm=1, count=2, height=360, stop="limit", best={"minimum":89.999},
+             total_cycles=20, total_train_s=2, min_steps=None)
+    b = dict(a, arm=2, stop="target", total_cycles=100, total_train_s=40, best={"minimum":90.1}, min_steps=4)
+    assert _compare([a]) == []
+    pair, = _compare([a,b])
+    assert pair["reached"] == [2] and pair["fastest"] == pair["fewest_cycles"] == 2
+    assert pair["fewest_sampler_steps"] == 2
+    a.update(stop="target", total_cycles=120, total_train_s=31, best={"minimum":90.2}, min_steps=2)
+    pair, = _compare([a,b])
+    assert pair["fastest"] == 1 and pair["fewest_cycles"] == 2
+    assert pair["fewest_sampler_steps"] == 1
+
+
 def test_all_presets_research_generation_showdowns_and_charts(tmp_path: Path):
     from src.train.system_test import PRESETS, options_from_preset
 
-    assert set(PRESETS) == {"all", "gpu_pipeline", "research", "generation", "quick", "prototypes"}
+    assert set(PRESETS) == {"all", "gpu_pipeline", "research", "generation", "quick", "prototypes", "fidelity"}
+    single = options_from_preset("fidelity", {"fidelity_minutes": 0, "fidelity_every": 1, "include_ddp": True})
+    assert single.fidelity_minutes == 0 and single.fidelity_every == 1
+    assert single.fidelity_continue and not single.include_ddp and not single.include_compile
     trial = options_from_preset("prototypes", {"trial_minutes": 10, "trial_seed": 81,
                                                 "swap_gpus": True, "include_compile": True})
     assert (trial.trial_minutes, trial.trial_seed, trial.swap_gpus) == (10, 81, True)
@@ -234,8 +255,10 @@ def test_diagnostics_chart_endpoint_and_presets_in_api(tmp_path: Path):
         client.cookies.set(COOKIE_NAME, token)
         home = client.get("/")
         assert home.status_code == 200
-        for p in ("all", "gpu_pipeline", "research", "generation", "quick", "prototypes"):
+        for p in ("all", "gpu_pipeline", "research", "generation", "quick", "prototypes", "fidelity"):
             assert f'data-preset="{p}"' in home.text
+        assert client.post("/api/diagnostics/start", json={"preset": "fidelity"}).status_code == 409
+        assert client.post("/api/diagnostics/start", json={"preset": "fidelity", "fidelity_every": 0}).status_code == 422
         assert client.post("/api/diagnostics/start", json={"preset": "prototypes"}).status_code == 409
         assert client.post("/api/diagnostics/start", json={"preset": "prototypes", "trial_minutes": 4}).status_code == 422
         res = client.post("/api/diagnostics/start", json={"preset": "generation", "mode": "quick"})

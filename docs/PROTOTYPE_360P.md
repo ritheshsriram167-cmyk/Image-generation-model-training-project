@@ -2,6 +2,8 @@
 
 ## Running the pilot
 
+The December 31 pilot led to a four-step AM2-PC generation default. This comparison keeps its original 16-step reference for continuity. See [Time to 90% fidelity](FIDELITY.md) for the results and the separate one-T4 experiment.
+
 1. Use the updated project on both Kaggle and the local dashboard. Select GPU T4 ×2. Internet is needed to fetch uncached public model weights.
 2. In **Datasets**, let the source finish scanning. Select a source with at least 10 distinct readable images, preferably 14 or more with enough detail for 640 × 360 crops.
 3. Open **Test → 360p training comparison**. Choose the source, seed 42 and five minutes. Run the comparison. The existing lab pause and resume controls apply if a job is already active.

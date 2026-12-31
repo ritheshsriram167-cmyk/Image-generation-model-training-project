@@ -2641,14 +2641,18 @@ class Controller:
         preset = str(raw.get("preset") or "all")
         opts = options_from_preset(preset, raw)
         trial_source = None
-        if opts.preset == "prototypes":
+        if opts.preset in ("prototypes", "fidelity"):
+            fidelity = opts.preset == "fidelity"
+            minimum = 2 if fidelity else 10
             if not raw.get("trial_source"):
-                raise ValueError("Select a scanned dataset for the 360p comparison.")
+                raise ValueError("Select a scanned dataset for this comparison.")
             trial_source = self.catalog.selected([raw["trial_source"]])[0]
-            if trial_source.get("images", 0) < 10:
-                raise ValueError("Choose a dataset with at least ten images.")
+            if trial_source.get("images", 0) < minimum:
+                raise ValueError(f"Choose a dataset with at least {minimum} images.")
             import torch
-            if torch.cuda.device_count() < 2 or self.c.get("tiny"):
+            if fidelity and (not torch.cuda.is_available() or self.c.get("tiny")):
+                raise ValueError("The fidelity comparison needs one CUDA GPU and real images.")
+            if not fidelity and (torch.cuda.device_count() < 2 or self.c.get("tiny")):
                 raise ValueError("Select GPU T4 x2 for this real-image comparison.")
         with self._lock:
             self._claim()
@@ -2882,8 +2886,9 @@ class Controller:
                         rankings=prog.get("rankings") or {},
                         charts=prog.get("charts") or [],
                     )
-                    if prog.get("prototypes"):
-                        self._diag_state["telemetry"] = {"prototypes": prog["prototypes"]}
+                    for section in ("prototypes", "fidelity"):
+                        if prog.get(section):
+                            self._diag_state["telemetry"] = {section: prog[section]}
 
             out_dir = self._diag_dir / run_id
             rep = run_system_diagnostics(

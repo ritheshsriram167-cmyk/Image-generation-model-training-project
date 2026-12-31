@@ -35,7 +35,7 @@ SWITCH_S = 48
 DEVICE = torch.device("cuda:0")  # the supervisor exposes only the assigned device
 
 
-def _read_image(row, source, data):
+def _read_image(row, source, data, *, size=FULL):
     path, member, expected = row
     limit = data["max_file_mb"] * 2**20
     caption = None
@@ -61,10 +61,10 @@ def _read_image(row, source, data):
             if im.width * im.height > data["max_pixels"]:
                 return None
             rgb = to_rgb_white(ImageOps.exif_transpose(im))
-            upscaled = rgb.width < FULL[0] or rgb.height < FULL[1]
-            cropped = ImageOps.fit(rgb, FULL, method=Image.Resampling.LANCZOS)
+            upscaled = rgb.width < size[0] or rgb.height < size[1]
+            cropped = ImageOps.fit(rgb, size, method=Image.Resampling.LANCZOS)
             cropped.info.clear()
-            return cropped, caption, hashlib.sha256(cropped.tobytes()).hexdigest(), upscaled
+            return cropped, caption, hashlib.sha256(cropped.tobytes()).hexdigest(), upscaled, rgb.size
     except (OSError, ValueError, Image.DecompressionBombError, SyntaxError):
         return None
 
@@ -94,7 +94,7 @@ def _prepare(work, cfg, status):
         raise ValueError(f"Found only {len(chosen)} distinct readable crops. Choose a dataset with at least 10.")
     # Prefer real 360p detail when available. Tell the report about any upscaling.
     chosen.sort(key=lambda r: r[3])
-    images, captions, hashes, resized = map(list, zip(*chosen[:N+4]))
+    images, captions, hashes, resized, _ = map(list, zip(*chosen[:N+4]))
     missing = [i for i, t in enumerate(captions) if not t]
     if missing:
         status(f"Captioning {len(missing)} images with Florence")
@@ -153,6 +153,8 @@ def _prepare(work, cfg, status):
 
 
 class Trial:
+    train_count = N
+
     def __init__(self, cfg, work, arm, status):
         self.cfg, self.work, self.arm, self.status = cfg, work, arm, status
         self.inputs = read_json(work / "inputs.json")
@@ -200,6 +202,7 @@ class Trial:
         self.lr = 0.
 
     def _update(self, elapsed):
+        batch = self.train_count
         coarse = self.arm == 2 and elapsed < SWITCH_S
         means, std = self.latents["coarse" if coarse else "full"]
         progress = min(1., elapsed / self.end)
@@ -208,14 +211,14 @@ class Trial:
         # One complete pass per update. Independent caption RNG keeps tier/dropout
         # choices paired by update despite different latent sizes and calibration.
         self.rng.manual_seed(self.seed + 2*self.step + 1)
-        u = torch.rand(N, device=DEVICE, generator=self.rng)
-        idx = torch.arange(N, device=DEVICE)
-        idx = torch.where(u < .25, idx+self.count, torch.where(u < .50, idx+self.count+N, idx))
+        u = torch.rand(batch, device=DEVICE, generator=self.rng)
+        idx = torch.arange(batch, device=DEVICE)
+        idx = torch.where(u < .25, idx+self.count, torch.where(u < .50, idx+self.count+batch, idx))
         idx = torch.where(u >= .9, len(self.h)-1, idx)
         self.rng.manual_seed(self.seed + 2*self.step + 2)
-        z = (means[:N] + std[:N] * torch.randn(means[:N].shape, device=DEVICE, generator=self.rng)) * self.scale
+        z = (means[:batch] + std[:batch] * torch.randn(means[:batch].shape, device=DEVICE, generator=self.rng)) * self.scale
         alpha = min(1., progress/.18)
-        draw = self.cal.sample_timesteps(N, generator=self.rng) if self.cal and self.step >= 19 else None
+        draw = self.cal.sample_timesteps(batch, generator=self.rng) if self.cal and self.step >= 19 else None
         self.opt.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.float16):
             loss, _ = flow_losses(
@@ -253,7 +256,7 @@ class Trial:
         self._update(SWITCH_S + 1)
         self.opt.zero_grad(set_to_none=True)
         # Warm inference and the VAE outside the measured segments.
-        self._sample(0, 2, 2)
+        self._sample(0, min(2, self.train_count), 2)
         torch.cuda.synchronize()
 
     def warmup(self):

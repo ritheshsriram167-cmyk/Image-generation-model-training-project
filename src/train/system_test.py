@@ -1,6 +1,7 @@
 """Complete Kaggle 2x T4 GPU, Pipeline, Research Methods & Generation Benchmark Suite.
 
 Presets (selectable from the UI "Test" tab or CLI `--preset`):
+  - fidelity     : Single GPU, 1 then 2 images, training cycles and time to 90% pixel CQI
   - prototypes   : Matched 360p training comparison on two GPUs using a scanned source
   - all          : Full Kaggle T4 x2 Suite (resources + 2-GPU NCCL/DDP + pipeline + research + generation + charts)
   - gpu_pipeline : 2x T4 GPU, NCCL/DDP (no_sync vs sync), /dev/shm, DataLoader sweep, paths & connection
@@ -50,6 +51,13 @@ from src.config import (
 )
 
 PRESETS: dict[str, dict[str, Any]] = {
+    "fidelity": {
+        "label": "Time to 90% fidelity",
+        "desc": "One GPU, one then two images. Compare SC-HFR and progressive L3 against the same source crops.",
+        "mode": "full", "include_ddp": False, "include_gpu_bench": False,
+        "include_pipeline": False, "include_compile": False,
+        "include_research": False, "include_generation": False,
+    },
     "prototypes": {
         "label": "360p training comparison",
         "desc": "Two independent T4 runs, ten images, equal training time and paired prompt samples.",
@@ -370,6 +378,10 @@ class DiagOptions:
     trial_minutes: int = 5
     trial_seed: int = 42
     swap_gpus: bool = False
+    fidelity_minutes: int = 0
+    fidelity_every: int = 25
+    fidelity_160: bool = True
+    fidelity_continue: bool = True
 
 
 def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) -> DiagOptions:
@@ -378,6 +390,15 @@ def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) ->
         raise ValueError(f"Unknown preset '{preset}'. Choose one of: {list(PRESETS)}.")
     base = {k: v for k, v in PRESETS[p].items() if k not in ("label", "desc")}
     raw = dict(overrides or {})
+    if p == "fidelity":
+        minutes, every, seed = raw.get("fidelity_minutes", 0), raw.get("fidelity_every", 25), raw.get("trial_seed", 42)
+        if (type(minutes) is not int or minutes not in (0, 5, 10, 20) or type(every) is not int
+                or every not in (1, 10, 25, 50, 100) or type(seed) is not int or not 0 <= seed <= 2147483647):
+            raise ValueError("Invalid fidelity budget, evaluation interval or seed.")
+        return DiagOptions(preset=p, **base, trial_seed=seed, fidelity_minutes=minutes, fidelity_every=every,
+                           fidelity_160=bool(raw.get("fidelity_160", True)),
+                           fidelity_continue=bool(raw.get("fidelity_continue", True)),
+                           auto_resume=bool(raw.get("auto_resume")))
     if p == "prototypes":
         minutes, seed = raw.get("trial_minutes", 5), raw.get("trial_seed", 42)
         if minutes not in (5, 10) or type(seed) is not int or not 0 <= seed <= 2147483647:
@@ -455,6 +476,7 @@ class _DiagRunner:
             "logs": tail,
             "rankings": copy.deepcopy(self.rankings),
             "prototypes": copy.deepcopy(self.telemetry.get("prototypes")),
+            "fidelity": copy.deepcopy(self.telemetry.get("fidelity")),
             "charts": list(self.charts_saved),
         })
 
@@ -705,7 +727,10 @@ class _DiagRunner:
         ]
         if p2p:
             desc.append("P2P=" + ",".join(f"{r['src']}->{r['dst']}:{int(r['p2p'])}" for r in p2p))
-        self.add_check("gpus", f"CUDA GPUs ({count}) & Compute Bench", "PASS" if count >= 2 else "WARN", " | ".join(desc), elapsed_s=time.perf_counter() - t0, data={"gpus": gpu_infos, "p2p": p2p, "nvidia_smi": smi_rows})
+        required = 1 if self.options.preset == "fidelity" else 2
+        title = f"CUDA GPUs ({count})" + (" & Compute Bench" if self.options.include_gpu_bench else "")
+        self.add_check("gpus", title, "PASS" if count >= required else "WARN", " | ".join(desc),
+                       elapsed_s=time.perf_counter() - t0, data={"gpus": gpu_infos, "p2p": p2p, "nvidia_smi": smi_rows})
 
     # ------------------------------------------------------------------
     # Correctness checks
@@ -1318,6 +1343,9 @@ finally:
             f"- **CPUs:** {os.cpu_count()} | Core plan: `{env.get('core_plan', {}).get('label', '?')}` | RAM: `{env.get('ram', {})}`",
             "",
         ]
+        if tel.get("fidelity"):
+            from src.train.fidelity_trial import fidelity_summary
+            lines.extend(fidelity_summary(tel["fidelity"]))
         if tel.get("prototypes"):
             from src.train.prototype_trial import comparison_summary
             lines.extend(comparison_summary(tel["prototypes"]))
@@ -1402,7 +1430,11 @@ finally:
             ("integrations", "MEGA & Kaggle Secrets Status", self._check_integrations),
             ("logs", "Server Log Tail & Error Scan", self._collect_server_logs),
         ]
-        if self.options.preset == "prototypes":
+        if self.options.preset == "fidelity":
+            from src.train.fidelity_trial import run_fidelity
+            steps = [resources, devices, ("fidelity", "Time to 90% fidelity", lambda: run_fidelity(self))]
+            self.total_steps = 3 + 2 * (4 + int(self.options.fidelity_160))
+        elif self.options.preset == "prototypes":
             from src.train.prototype_trial import run_comparison
             steps = [resources, devices, ("prototypes", "360p training comparison", lambda: run_comparison(self))]
             self.total_steps = 3 + self.options.trial_minutes * 60
@@ -1412,7 +1444,7 @@ finally:
         for cat, name, fn in steps:
             self._step(cat, name, fn)
 
-        if self.options.preset != "prototypes":
+        if self.options.preset not in ("prototypes", "fidelity"):
             self.charts_saved = generate_comparison_charts(self.telemetry, self.out_dir)
         counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0}
         for ch in self.checks:
@@ -1487,6 +1519,11 @@ def main() -> None:
     parser.add_argument("--trial-minutes", type=int, choices=(5,10), default=5)
     parser.add_argument("--trial-seed", type=int, default=42)
     parser.add_argument("--swap-gpus", action="store_true")
+    parser.add_argument("--fidelity-minutes", type=int, choices=(0,5,10,20), default=0,
+                        help="Wall time per stage, zero waits for the target or session stop")
+    parser.add_argument("--fidelity-every", type=int, choices=(1,10,25,50,100), default=25)
+    parser.add_argument("--fidelity-160", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--fidelity-continue", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--out", default="")
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--mode", choices=("quick", "full"), default=None)
@@ -1496,11 +1533,11 @@ def main() -> None:
     out = Path(args.out).resolve() if args.out else (resolve_scratch(cfg) / "diagnostics" / rid)
     opts = options_from_preset(args.preset, vars(args))
     context = {}
-    if opts.preset == "prototypes":
+    if opts.preset in ("prototypes", "fidelity"):
         from src.config import setup_runtime
         from src.data.catalog import Catalog
         if args.tiny or not args.trial_source:
-            parser.error("Use a real dataset with --trial-source for the two-GPU comparison.")
+            parser.error("Use a real dataset with --trial-source for this comparison.")
         setup_runtime(cfg)
         catalog = Catalog(cfg)
         try:
