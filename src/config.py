@@ -559,7 +559,7 @@ def session_budget(c: dict) -> dict:
 
 
 def setup_runtime(c: dict) -> dict:
-    """Create scratch caches, set thread limits, and pull optional Kaggle secrets into env."""
+    """Create scratch caches and set thread limits. Only the controller polls Secrets."""
     session_budget(c)
     scratch = resolve_scratch(c)
     scratch.mkdir(parents=True, exist_ok=True)
@@ -588,12 +588,6 @@ def setup_runtime(c: dict) -> dict:
             sub_dir.mkdir(parents=True, exist_ok=True)
             os.environ[var] = str(sub_dir)
         tempfile.tempdir = str(scratch / "tmp")
-        if not c.get("offline_benchmark"):
-            try:
-                from src.control.secrets_scanner import refresh_live_secrets
-                refresh_live_secrets()
-            except Exception:
-                pass
     gpus = 1
     try:
         import torch

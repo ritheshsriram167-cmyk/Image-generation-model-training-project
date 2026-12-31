@@ -61,100 +61,48 @@ def _scrub(text: str, token: str = "") -> str:
     return " ".join(s.split())[:240]
 
 
-def _hydrate_kaggle_secrets() -> list[str]:
-    """Scan Kaggle Secrets into env (names logged ONLY; values are never printed)."""
-    found: list[str] = []
-    groups = {
-        "MEGA_EMAIL": ("MEGA_EMAIL", "MEGA_MAIL", "Mega_Email", "Mega_mail", "Mega mail", "mega_email", "mega_mail"),
-        "MEGA_PASSWORD": ("MEGA_PASSWORD", "MEGA_PASS", "Mega_Password", "Mega_password", "Mega password", "mega_password"),
-        "MEGA": ("MEGA", "Mega", "mega"),
-        "MEGA_FOLDER": ("MEGA_FOLDER", "Mega_Folder"),
-        "KAGGLE_API_TOKEN": ("KAGGLE_API_TOKEN", "KAGGLE_TOKEN"),
-        "KAGGLE_USERNAME": ("KAGGLE_USERNAME", "Kaggle_Username"),
-        "KAGGLE_KEY": ("KAGGLE_KEY", "Kaggle_Key", "kaggle_key"),
-        "KAGGLE_KERNEL_SLUG": ("KAGGLE_KERNEL_SLUG", "LAB_AUTO_RESUME_KERNEL"),
-        "HF_TOKEN": ("HF_TOKEN",),
-        "NTFY_TOPIC": ("NTFY_TOPIC",),
-        "DISCORD_WEBHOOK_URL": ("DISCORD_WEBHOOK_URL",),
-        "TELEGRAM_BOT_TOKEN": ("TELEGRAM_BOT_TOKEN",),
-        "TELEGRAM_CHAT_ID": ("TELEGRAM_CHAT_ID",),
-        "WEBHOOK_URL": ("WEBHOOK_URL", "LAB_WEBHOOK_URL"),
-    }
-    has_tok_env = bool(os.getenv("KAGGLE_USER_SECRETS_TOKEN", "").strip())
-    client_err = ""
-    lookup_err = ""
-    try:
-        from kaggle_secrets import UserSecretsClient
-        client = UserSecretsClient()
-    except Exception as exc:
-        client = None
-        client_err = type(exc).__name__
-    for canonical, candidates in groups.items():
-        if os.getenv(canonical, "").strip():
-            found.append(canonical)
-            continue
-        if client is None:
-            continue
-        for name in (canonical, " " + canonical, *candidates[1:]):
-            try:
-                val = client.get_secret(name)
-                if isinstance(val, str) and val.strip():
-                    os.environ[canonical] = val.strip()
-                    found.append(name)
-                    break
-            except Exception as exc:
-                msg = _scrub(f"{type(exc).__name__}: {exc}")
-                if "connectionerror" in msg.lower() or "timeout" in msg.lower():
-                    lookup_err = "Kaggle Secrets unavailable. The running lab will retry."
-                    client = None
-                    break
-                if not lookup_err and "not found" not in msg.lower() and "does not exist" not in msg.lower():
-                    lookup_err = f"{name} -> {type(exc).__name__}"
-                continue
-    if not found:
-        if not has_tok_env:
-            print("[SECRETS-DIAG] KAGGLE_USER_SECRETS_TOKEN is missing from this kernel environment! After toggling secrets ON in Add-ons -> Secrets, run 'Restart & run all' so Kaggle attaches them.", flush=True)
-        elif client_err:
-            print(f"[SECRETS-DIAG] UserSecretsClient init failed: {client_err}", flush=True)
-        elif lookup_err:
-            print(f"[SECRETS-DIAG] get_secret failed: {lookup_err}", flush=True)
-        else:
-            print("[SECRETS-DIAG] Client reachable, but none of the expected secret labels returned a value. Check exact secret names & checkmarks in Add-ons -> Secrets, then restart the kernel.", flush=True)
-    return found
-
-
 def _notebook_secret_reader(channel, process):
-    """Answer backend retries in the original notebook environment only."""
+    """Serve the lab's four account labels over a private inherited socket only."""
+    allowed = {"MEGA_EMAIL", "MEGA_MAIL", "MEGA_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY"}
     with channel:
         channel.settimeout(2)
         while process.poll() is None:
             try:
-                request = channel.recv(16)
-                if len(request) != 16:
-                    return
+                packet = channel.recv(256)
             except socket.timeout:
                 continue
             except OSError:
                 return
-            values = {}
+            tag, label = packet[:16], packet[16:].decode("utf8", "replace")
+            if len(tag) != 16:
+                return
+            response = {"state": "unavailable"}
+            if label.strip().upper().replace(" ", "_") in allowed:
+                try:
+                    from kaggle_secrets import UserSecretsClient
+                    value = UserSecretsClient().get_secret(label)
+                    if isinstance(value, str) and value.strip():
+                        response = {"state": "found", "value": value}
+                    else:
+                        response = {"state": "invalid"}
+                except Exception as exc:
+                    code = getattr(exc.__cause__ or exc, "code", None)
+                    msg = str(exc).lower()
+                    if code in (401, 403) or type(exc).__name__ == "CredentialError":
+                        response["state"] = "denied"
+                    elif code == 429:
+                        response["state"] = "rate_limited"
+                    elif code == 404 or type(exc).__name__ == "NotFoundError" or any(
+                        phrase in msg for phrase in ("no user secrets exist", "no user secret exists",
+                                                    "secret not found", "does not exist", "not attached")
+                    ):
+                        response["state"] = "missing"
+                    elif isinstance(exc, TimeoutError) or "timeout" in msg:
+                        response["state"] = "timeout"
+                    elif isinstance(exc, OSError):
+                        response["state"] = "offline"
             try:
-                from kaggle_secrets import UserSecretsClient
-                client = UserSecretsClient()
-                for key in ("MEGA_EMAIL", "MEGA_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY"):
-                    for label in (key, " " + key, key + " "):
-                        try:
-                            value = client.get_secret(label)
-                        except Exception as exc:
-                            if "connection" in type(exc).__name__.lower() or "timeout" in type(exc).__name__.lower():
-                                break
-                            continue
-                        if isinstance(value, str) and value.strip():
-                            values[key] = value.strip()
-                            break
-            except Exception:
-                pass
-            try:
-                channel.send(request + json.dumps(values).encode())
+                channel.send(tag + json.dumps(response).encode())
             except OSError:
                 return
 
@@ -356,8 +304,6 @@ def launch_lab() -> None:
             raise ValueError("Invalid DATASET_PATH. Copy your dataset folder path from Kaggle.")
 
     flags = [val for name in paths for val in ("--dataset", name)]
-    found_secrets = _hydrate_kaggle_secrets()
-    print(f"[SECRETS] Detected Kaggle secrets ({len(found_secrets)}): {', '.join(found_secrets) or 'none'}", flush=True)
     root = Path("/kaggle/temp")
     root.mkdir(exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="lab-", dir=root))
@@ -485,7 +431,8 @@ def launch_lab() -> None:
                 with backend:
                     fd = backend.fileno()
                     process = sp.Popen(
-                        serve_cmd, cwd=folder, env=dict(env, LAB_NOTEBOOK_SECRET_FD=str(fd)),
+                        serve_cmd, cwd=folder, env=dict(env, LAB_NOTEBOOK_SECRET_FD=str(fd),
+                                                       LAB_NOTEBOOK_SECRET_PROTOCOL="2"),
                         pass_fds=(fd,), stdout=sp.PIPE, stderr=sp.STDOUT, start_new_session=True,
                     )
                 threading.Thread(target=_notebook_secret_reader, args=(notebook, process), daemon=True).start()
@@ -681,4 +628,4 @@ except KeyboardInterrupt:
 except Exception as error:
     msg = _scrub(f"{type(error).__name__}: {error}")
     show(msg, done=0, total=1)
-    print(f"[ERROR] {error}", flush=True)
+    print(f"[ERROR] {msg}", flush=True)

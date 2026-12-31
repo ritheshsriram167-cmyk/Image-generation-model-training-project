@@ -148,9 +148,10 @@ class Controller:
         self.projects = ProjectStore(self.scratch)
         self.mega = MegaSync(
             self.scratch,
+            use_kaggle_secrets=False,
             keep_versions=int(c["storage"].get("mega_keep_versions", 10)),
         )
-        self.kaggle_guard = KaggleGuard(self.scratch)
+        self.kaggle_guard = KaggleGuard(self.scratch, use_kaggle_secrets=False)
         self._mega_pool = ThreadPoolExecutor(1, thread_name_prefix="mega-sync")
         self._mega_sync_lock = threading.Lock()
         self._handoff_done = False
@@ -162,6 +163,8 @@ class Controller:
         self._sample_sessions: dict[str, str] = {}
         self._watchdog_stop = threading.Event()
         self._secret_thread = None
+        self._secret_wake = threading.Event()
+        self._secret_request = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
         self._last_stall_hb: float | None = None
         self._watchdog_restart_train = False
@@ -628,6 +631,7 @@ class Controller:
         with self._lock:
             self._closing = True
             self._watchdog_stop.set()
+            self._secret_wake.set()
             if self._active_kind:
                 self.stop()
             th = self._active_thread

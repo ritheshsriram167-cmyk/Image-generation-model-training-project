@@ -26,15 +26,8 @@ def scrub(text: str, extra: tuple[str, ...] = ()) -> str:
 
 
 def _read_secret(name: str) -> str:
-    env_val = os.getenv(name, "").strip()
-    if env_val:
-        return env_val
-    try:
-        from src.control.secrets_scanner import _get_kaggle_client, _lookup_secret
-        val, _src, _matched = _lookup_secret((name,), _get_kaggle_client())
-        return val
-    except Exception:
-        return ""
+    from src.control.secrets_scanner import read_secret
+    return read_secret(name)
 
 
 def _with_retries(fn, label: str, attempts: int = 3):
