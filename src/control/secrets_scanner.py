@@ -1,6 +1,7 @@
 """Single writer for live Kaggle credentials. Public reports contain label metadata only."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -8,6 +9,16 @@ import threading
 import time
 
 from src.control.secret_reader import CORE, TEMPORARY, Reader, clean, error_kind
+
+MAX_MANUAL_SECRETS = 32
+_MANUAL_RATE_MAX = 30
+_MANUAL_RATE_WINDOW_S = 60.0
+_MANUAL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.-]{0,63}$")
+_ENV_MISSING = object()
+
+
+class ManualSecretRateLimitError(RuntimeError):
+    """Raised when too many manual secret updates occur within the rate-limit window."""
 
 # Ordered candidate names per logical secret (first match wins).
 MEGA_EMAIL_NAMES = (
@@ -63,9 +74,9 @@ def mask_email(email: str) -> str:
 
 
 def scrub_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
-    """Remove tokens, passwords, session IDs, emails, and webhook URLs from logs/errors."""
+    """Remove tokens, passwords, session IDs, emails, manual secrets, and webhook URLs from logs/errors."""
     out = str(text or "")
-    for secret in extra:
+    for secret in (*manual_secret_values(), *extra):
         if secret and len(secret) >= 3:
             out = out.replace(secret, "[REDACTED]")
     out = re.sub(r"KGAT_[A-Za-z0-9_-]+", "[REDACTED]", out)
@@ -93,8 +104,12 @@ _KAGGLE = tuple(k for k in _GROUPS if k not in _MEGA)
 _EXPORT = ("HF_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN")
 _STATE = threading.RLock()
 _SCAN = threading.Lock()
+_ENV_LOCK = threading.RLock()
 _KAGGLE_CLIENT_CACHE = None
 _live = {}         # key -> (value, provider, matched label), never returned as public status
+_manual = {}       # canonical key -> (value, "manual", label, updated_at), session memory only
+_manual_custom = {}  # casefolded name -> (value, "manual", label, updated_at), session memory only
+_manual_attempts = []
 _results = {}      # key -> last lookup outcome, independent of retained credentials
 _exported = {}     # key -> (original environment value, last value written by the lab)
 _checked = 0.0
@@ -182,6 +197,140 @@ def _export(key, value):
         _exported.pop(key, None)
 
 
+def _normalize_manual_name(raw_name: str) -> tuple[str, str, bool]:
+    """Validate a manual secret name and map known aliases to their canonical _GROUPS key."""
+    name = str(raw_name or "").strip()
+    if not name or "\x00" in name or "\r" in name or "\n" in name or not _MANUAL_NAME_RE.match(name):
+        raise ValueError("Enter a valid secret name (letters, numbers, _, -, ., or spaces; max 64 chars).")
+    low = name.lower()
+    snake = re.sub(r"[\s-]+", "_", name).upper()
+    for canon_key, aliases in _GROUPS.items():
+        if low == canon_key.lower() or snake == canon_key:
+            return canon_key, canon_key, True
+        if any(low == a.strip().lower() for a in aliases):
+            return canon_key, name, True
+    return name.casefold(), name, False
+
+
+def manual_secret_values() -> tuple[str, ...]:
+    """Internal scrubber helper. NEVER expose returned values via any API or log."""
+    with _STATE:
+        return tuple(
+            entry[0]
+            for entry in (*_manual.values(), *_manual_custom.values())
+            if entry and entry[0]
+        )
+
+
+def list_manual_secrets() -> list[dict]:
+    """Public metadata only (name, canonical key, timestamp). Values are never included."""
+    with _STATE:
+        entries = []
+        for canon_key, (_val, _src, label, ts) in _manual.items():
+            entries.append({
+                "name": label,
+                "canonical_key": canon_key,
+                "is_known": True,
+                "updated_at": ts,
+            })
+        for _cf_key, (_val, _src, label, ts) in _manual_custom.items():
+            entries.append({
+                "name": label,
+                "canonical_key": None,
+                "is_known": False,
+                "updated_at": ts,
+            })
+    entries.sort(key=lambda r: (not r["is_known"], (r["canonical_key"] or r["name"]).lower()))
+    return entries
+
+
+def set_manual_secret(raw_name: str, raw_value: str) -> dict:
+    """Store a secret strictly in session memory (never persisted, logged, or exported to os.environ)."""
+    key, label, is_known = _normalize_manual_name(raw_name)
+    if not isinstance(raw_value, str) or "\x00" in raw_value or "\r" in raw_value or "\n" in raw_value:
+        raise ValueError("Enter a valid single-line secret value.")
+    val = raw_value if (is_known and key == "MEGA_PASSWORD") else raw_value.strip()
+    if not val or not val.strip() or len(val) > 4096:
+        raise ValueError("Enter a valid secret value (non-empty, max 4096 chars).")
+    now_mono = time.monotonic()
+    now_wall = time.time()
+    with _STATE:
+        _manual_attempts[:] = [ts for ts in _manual_attempts if (now_mono - ts) < _MANUAL_RATE_WINDOW_S]
+        if len(_manual_attempts) >= _MANUAL_RATE_MAX:
+            raise ManualSecretRateLimitError("Too many manual secret updates. Wait 60 seconds and try again.")
+        _manual_attempts.append(now_mono)
+        exists = (key in _manual) if is_known else (key in _manual_custom)
+        if not exists and (len(_manual) + len(_manual_custom)) >= MAX_MANUAL_SECRETS:
+            raise ValueError(f"Maximum of {MAX_MANUAL_SECRETS} manual secrets reached. Remove an entry first.")
+        record = (val, "manual", label, now_wall)
+        if is_known:
+            _manual[key] = record
+        else:
+            _manual_custom[key] = record
+    return {
+        "name": label,
+        "canonical_key": key if is_known else None,
+        "is_known": is_known,
+        "updated_at": now_wall,
+    }
+
+
+def delete_manual_secret(raw_name: str) -> dict:
+    """Remove a single manual secret from session memory."""
+    key, label, is_known = _normalize_manual_name(raw_name)
+    with _STATE:
+        if is_known:
+            removed = _manual.pop(key, None) is not None
+        else:
+            removed = _manual_custom.pop(key, None) is not None
+    return {
+        "name": label,
+        "canonical_key": key if is_known else None,
+        "is_known": is_known,
+        "removed": removed,
+    }
+
+
+def clear_manual_secrets() -> int:
+    """Wipe all session-only manual secrets from memory (does not alter Kaggle Secrets cache or os.environ)."""
+    with _STATE:
+        count = len(_manual) + len(_manual_custom)
+        _manual.clear()
+        _manual_custom.clear()
+        return count
+
+
+@contextmanager
+def scoped_kaggle_api_env(kg: dict):
+    """Temporarily expose manual Kaggle API creds to KaggleApi.authenticate() only, then restore os.environ."""
+    sources = kg.get("sources") or {}
+    has_manual = any((sources.get(k) or {}).get("source") == "manual" for k in ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"))
+    if not has_manual:
+        yield
+        return
+    keys = ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN")
+    with _ENV_LOCK:
+        saved = {k: os.environ[k] if k in os.environ else _ENV_MISSING for k in keys}
+        try:
+            mapping = {
+                "KAGGLE_USERNAME": kg.get("username") or "",
+                "KAGGLE_KEY": kg.get("key") or "",
+                "KAGGLE_API_TOKEN": kg.get("api_token") or "",
+            }
+            for k, v in mapping.items():
+                if v:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+            yield
+        finally:
+            for k, old_val in saved.items():
+                if old_val is _ENV_MISSING:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old_val
+
+
 def reset_secret_cache():
     global _KAGGLE_CLIENT_CACHE, _checked, _completed, _client_error, _relay, _retry_after
     if STARTUP_ONLY:
@@ -190,6 +339,9 @@ def reset_secret_cache():
         for key in tuple(_exported):
             _export(key, "")
         _live.clear()
+        _manual.clear()
+        _manual_custom.clear()
+        _manual_attempts.clear()
         _results.clear()
         _KAGGLE_CLIENT_CACHE = None
         _checked = _completed = _retry_after = 0.0
@@ -235,9 +387,22 @@ def _read_batch(reader, keys, old, full):
     return found, outcomes
 
 
-def _snapshot(keys):
+def _snapshot_live(keys):
     with _STATE:
         return {key: _live[key] if key in _live else _environment(key) for key in keys}
+
+
+def _snapshot(keys):
+    with _STATE:
+        out = {}
+        for key in keys:
+            if key in _manual:
+                out[key] = _manual[key][:3]
+            elif key in _live:
+                out[key] = _live[key]
+            else:
+                out[key] = _environment(key)
+        return out
 
 
 def _sdk_credentials(rows):
@@ -288,9 +453,11 @@ def refresh_live_secrets(*, full=False, force=True, stop=None):
                     # Transport errors keep the last working value, marked stale in the UI.
                 _results.update(outcomes)
                 _relay = reader.used_notebook
+                after_live = _snapshot_live(_GROUPS)
+                with _ENV_LOCK:
+                    for key, value in _sdk_credentials(after_live).items():
+                        _export(key, value)
                 after = _snapshot(_GROUPS)
-                for key, value in _sdk_credentials(after).items():
-                    _export(key, value)
                 _checked = time.time()
                 _completed = time.monotonic()
                 _retry_after = _completed + 120 if reader.throttled else 0.0
@@ -310,8 +477,12 @@ def secret_diagnostics():
     """Fixed messages only. The SDK can include response bodies in exception text."""
     with _STATE:
         states = dict(_results)
-        cached = [k for k in _live if states.get(k) in TEMPORARY]
-        failed = [k for k in CORE if states.get(k) in TEMPORARY | {"denied", "invalid"}]
+        manual_entries = list_manual_secrets()
+        manual_keys = set(_manual.keys())
+        manual_names = sorted(r["name"] for r in manual_entries)
+        manual_custom_names = sorted(r["name"] for r in manual_entries if not r["is_known"])
+        cached = [k for k in _live if k not in manual_keys and states.get(k) in TEMPORARY]
+        failed = [k for k in CORE if k not in manual_keys and states.get(k) in TEMPORARY | {"denied", "invalid"}]
         kinds = {states[k] for k in failed}
         client_error = _client_error if not _relay else ""
         if STARTUP_ONLY and "rate_limited" in kinds:
@@ -344,6 +515,9 @@ def secret_diagnostics():
             "lookup_error": hint,
             "failed_names": failed,
             "cached_names": cached,
+            "manual_names": manual_names,
+            "manual_custom_names": manual_custom_names,
+            "manual_entries": manual_entries,
             "labels": states,
             "hint": hint,
         }
@@ -353,7 +527,10 @@ def _resolve(keys, client, use_kaggle, force):
     if client is not None:
         found, _ = _read_batch(Reader(client, notebook=False), keys, {}, True)
         with _STATE:
-            return {key: found[key] if key in found else _environment(key) for key in keys}
+            return {
+                key: _manual[key][:3] if key in _manual else (found[key] if key in found else _environment(key))
+                for key in keys
+            }
     if use_kaggle:
         refresh_live_secrets(full=True, force=force)
     return _snapshot(keys)
@@ -365,8 +542,10 @@ def _sources(rows):
 
 
 def read_secret(name):
-    if name not in _GROUPS:
-        return ""
+    with _STATE:
+        if name not in _GROUPS:
+            cf = str(name or "").strip().casefold()
+            return _manual_custom[cf][0] if cf in _manual_custom else ""
     if name in _EXPORT:
         return _sdk_credentials(_snapshot(_EXPORT))[name]
     return _snapshot((name,))[name][0]
@@ -458,11 +637,11 @@ def _report(rows, client):
 
 
 def load_secrets_into_env(*, client=None, _use_kaggle=True):
-    """Compatibility helper for callers explicitly requesting environment hydration."""
+    """Compatibility helper for callers explicitly requesting environment hydration (never exports manual secrets)."""
     rows = _resolve(_GROUPS, client, _use_kaggle, True)
-    with _STATE:
-        for key, (value, _, _) in rows.items():
-            if value and not os.getenv(key):
+    with _STATE, _ENV_LOCK:
+        for key, (value, src, _) in rows.items():
+            if value and src != "manual" and not os.getenv(key):
                 _export(key, value)
     return _report(rows, client)
 

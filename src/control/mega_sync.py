@@ -4,7 +4,8 @@ Design guarantees:
 - Zero external unmaintained `mega.py` / legacy `tenacity` dependency; built on `httpx` + `cryptography`.
 - Supports BOTH MEGA v1 (prepare_key/stringhash) and v2 (PBKDF2-HMAC-SHA512 100k) accounts.
 - Supports BOTH `tsid` and RSA `csid` session authentication (pure-Python modular exponentiation).
-- Automatically discovers credentials from Kaggle Secrets / environment (no login UI ever!).
+- Automatically discovers credentials from Kaggle Secrets / environment, with an optional
+  session-only in-memory manual fallback when Kaggle Secrets is rate limited (never persisted).
 - Stores ONLY model outputs, final weights, named specs/accuracy metrics, calibration JSONs,
   permanent training logs, and generated graph/scorecard PNGs.
   Raw dataset images/shards/archives are strictly blocked from upload.
@@ -54,6 +55,10 @@ PERMANENT_SUBFOLDERS = ("logs", "specs", "graphs", "calibration", "final")
 
 class MegaError(RuntimeError):
     """Raised when a MEGA API call fails or returns an error code."""
+
+
+class MegaRateLimitError(MegaError):
+    """Raised when too many manual login attempts occur in a short window."""
 
 
 MEGA_ERROR_CODES = {
@@ -717,6 +722,11 @@ class MegaSync:
         self._masked_email = ""
         self._raw_email = ""
         self._raw_password = ""
+        self._manual_email = ""
+        self._manual_password = ""
+        self._manual_folder_name = ""
+        self._auth_source = ""
+        self._manual_attempts: list[float] = []
         self._storage: dict[str, Any] = {}
         self._connecting = False
         self._last_error: str | None = None
@@ -724,23 +734,42 @@ class MegaSync:
         self._last_upload_label: str | None = None
         self._connected_at: float | None = None
 
-    def _set_secret_info(self, info: dict) -> None:
+    def _manual_active_locked(self) -> bool:
+        return bool(self._auth_source == "manual" and self._manual_email and self._manual_password)
+
+    def _set_secret_info(self, info: dict, *, source: str = "secrets") -> None:
         self._folder_name = info["folder_name"]
         self._raw_email = info["email"]
         self._raw_password = info["password"]
         self._masked_email = mask_email(info["email"])
+        self._auth_source = source if info.get("configured") else ""
 
     def _matches(self, info):
         return (info["email"], info["password"], info["folder_name"]) == (
             self._raw_email, self._raw_password, self._folder_name)
 
-    def _scrub(self, msg: str) -> str:
-        return scrub_secrets(msg, extra=(self._raw_password, self._client.sid if self._client else ""))
+    def _scrub(self, msg: str, extra: tuple[str, ...] = ()) -> str:
+        return scrub_secrets(
+            msg,
+            extra=(
+                self._raw_password,
+                self._manual_password,
+                self._raw_email,
+                self._manual_email,
+                self._client.sid if self._client else "",
+                *extra,
+            ),
+        )
 
     def is_connected(self) -> bool:
         with self._lock:
-            return bool(self._connected and self._client is not None and self._client.sid
-                        and self._matches(scan_mega_secrets(_use_kaggle=False)))
+            if not (self._connected and self._client is not None and self._client.sid):
+                return False
+            if self._manual_active_locked():
+                return (self._raw_email, self._raw_password, self._folder_name) == (
+                    self._manual_email, self._manual_password, self._manual_folder_name
+                )
+            return self._matches(scan_mega_secrets(_use_kaggle=False))
 
     def add_pending_path(self, path: Path | str) -> None:
         with self._lock:
@@ -766,12 +795,29 @@ class MegaSync:
                 raise
             return fn(self._require_client())
 
-    def auto_connect(self, *, from_env=False) -> dict[str, Any]:
-        """Scan Kaggle Secrets / env and log into MEGA automatically (zero login UI)."""
+    def auto_connect(self, *, from_env=False, override_manual: bool = False) -> dict[str, Any]:
+        """Scan Kaggle Secrets / env and log into MEGA automatically (preserving active manual session unless overridden)."""
         with self._op_lock:
-            info = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets and not from_env, force_refresh=True)
             with self._lock:
-                self._set_secret_info(info)
+                if self._manual_active_locked() and not override_manual:
+                    info = {
+                        "email": self._manual_email,
+                        "password": self._manual_password,
+                        "folder_name": self._manual_folder_name,
+                        "configured": True,
+                    }
+                    auth_src = "manual"
+                else:
+                    info = None
+                    auth_src = "secrets"
+            if info is None:
+                info = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets and not from_env, force_refresh=True)
+            with self._lock:
+                if auth_src == "secrets" and override_manual:
+                    self._manual_email = ""
+                    self._manual_password = ""
+                    self._manual_folder_name = ""
+                self._set_secret_info(info, source=auth_src)
                 self._connected = False
                 self._client = None
                 self._storage = {}
@@ -791,7 +837,7 @@ class MegaSync:
                     self._connected_at = time.time()
                     self._last_error = None
             except Exception as exc:
-                err_txt = self._scrub(str(exc)) if isinstance(exc, MegaError) else "MEGA login failed. Check network access and retry."
+                err_txt = self._scrub(str(exc), extra=(info["email"], info["password"])) if isinstance(exc, MegaError) else "MEGA login failed. Check network access and retry."
                 with self._lock:
                     self._connected = False
                     self._client = None
@@ -800,6 +846,81 @@ class MegaSync:
             finally:
                 with self._lock:
                     self._connecting = False
+            return self.public_status()
+
+    def manual_connect(self, email: str, password: str, *, folder_name: str | None = None) -> dict[str, Any]:
+        """Connect to MEGA using session-only in-memory credentials (never persisted or logged)."""
+        clean_email = str(email or "").strip()
+        raw_pw = "" if password is None else str(password)
+        if not clean_email or "@" not in clean_email or "\x00" in clean_email or "\r" in clean_email or "\n" in clean_email or len(clean_email) > 254:
+            raise ValueError("Enter a valid MEGA email address.")
+        if not raw_pw or not raw_pw.strip() or "\x00" in raw_pw or len(raw_pw) > 1024:
+            raise ValueError("Enter a valid MEGA password.")
+        now = time.monotonic()
+        with self._lock:
+            self._manual_attempts = [ts for ts in self._manual_attempts if (now - ts) < 60.0]
+            if len(self._manual_attempts) >= 5:
+                raise MegaRateLimitError("Too many manual MEGA login attempts. Wait 60 seconds and try again.")
+            self._manual_attempts.append(now)
+
+        with self._op_lock:
+            base_folder = folder_name if (folder_name is not None and str(folder_name).strip()) else (
+                scan_mega_secrets(_use_kaggle=False).get("folder_name") or "ImageTrainingLab"
+            )
+            clean_folder = re.sub(r"[^A-Za-z0-9 _.-]", "", str(base_folder)).strip() or "ImageTrainingLab"
+            with self._lock:
+                self._connecting = True
+            try:
+                client = MegaClient(http_client=self._http_client)
+                quota = client.login(clean_email, raw_pw)
+                client.ensure_folder_path([clean_folder])
+                with self._lock:
+                    self._manual_email = clean_email
+                    self._manual_password = raw_pw
+                    self._manual_folder_name = clean_folder
+                    self._folder_name = clean_folder
+                    self._raw_email = clean_email
+                    self._raw_password = raw_pw
+                    self._masked_email = mask_email(clean_email)
+                    self._auth_source = "manual"
+                    self._client = client
+                    self._connected = True
+                    self._storage = quota
+                    self._connected_at = time.time()
+                    self._last_error = None
+            except Exception as exc:
+                err_txt = self._scrub(str(exc), extra=(clean_email, raw_pw)) if isinstance(exc, MegaError) else "MEGA login failed. Check credentials and network access."
+                with self._lock:
+                    # Never retain a failed manual password in memory.
+                    if not self._connected:
+                        self._last_error = err_txt
+                status = self.public_status()
+                status["connected"] = False
+                status["error"] = err_txt
+                return status
+            finally:
+                with self._lock:
+                    self._connecting = False
+            return self.public_status()
+
+    def clear_manual_credentials(self) -> dict[str, Any]:
+        """Drop session-only manual credentials from memory and disconnect manual MEGA client."""
+        with self._op_lock:
+            with self._lock:
+                was_manual = self._auth_source == "manual" or bool(self._manual_email or self._manual_password)
+                self._manual_email = ""
+                self._manual_password = ""
+                self._manual_folder_name = ""
+                if was_manual:
+                    self._auth_source = ""
+                    self._raw_email = ""
+                    self._raw_password = ""
+                    self._masked_email = ""
+                    self._connected = False
+                    self._client = None
+                    self._storage = {}
+                    self._connected_at = None
+                    self._last_error = None
             return self.public_status()
 
     def refresh_storage(self) -> dict[str, Any]:
@@ -1356,24 +1477,45 @@ class MegaSync:
         with self._lock:
             info = scan_mega_secrets(_use_kaggle=False)
             diag = secret_diagnostics()
-            current = self._matches(info)
-            connected = bool(current and self._connected and self._client and self._client.sid)
-            error = self._last_error if current else None
-            if not info["configured"]:
-                missing = [k for k in ("MEGA_EMAIL", "MEGA_PASSWORD") if not info["sources"][k]["found"]]
-                if diag["kaggle_env"] and not diag["last_poll"]:
-                    error = "Checking Kaggle Secrets…"
-                elif any(k in diag["failed_names"] for k in missing):
-                    error = "Could not verify " + ", ".join(missing) + ". " + diag["hint"]
-                else:
-                    error = "Enable " + " and ".join(missing) + " in Kaggle Secrets for this notebook."
+            manual_active = self._manual_active_locked()
+            if manual_active:
+                connected = bool(
+                    self._connected and self._client and self._client.sid
+                    and (self._raw_email, self._raw_password, self._folder_name)
+                    == (self._manual_email, self._manual_password, self._manual_folder_name)
+                )
+                auth_source = "manual"
+                configured = True
+                folder_name = self._manual_folder_name
+                error = self._last_error
+            else:
+                current = self._matches(info)
+                connected = bool(current and self._connected and self._client and self._client.sid)
+                uses_manual_secret = any(
+                    (info["sources"].get(k) or {}).get("source") == "manual"
+                    for k in ("MEGA_EMAIL", "MEGA_PASSWORD")
+                )
+                auth_source = ("manual_secrets" if uses_manual_secret else "secrets") if connected else ""
+                configured = info["configured"]
+                folder_name = info["folder_name"]
+                error = self._last_error if current else None
+                if not info["configured"]:
+                    missing = [k for k in ("MEGA_EMAIL", "MEGA_PASSWORD") if not info["sources"][k]["found"]]
+                    if diag["kaggle_env"] and not diag["last_poll"]:
+                        error = "Checking Kaggle Secrets…"
+                    elif any(k in diag["failed_names"] for k in missing):
+                        error = "Could not verify " + ", ".join(missing) + ". " + diag["hint"]
+                    else:
+                        error = "Enable " + " and ".join(missing) + " in Kaggle Secrets for this notebook."
             return {
                 "provider": "mega",
-                "configured": info["configured"],
+                "configured": configured,
                 "connected": connected,
                 "connecting": self._connecting,
+                "auth_source": auth_source,
+                "manual_active": manual_active,
                 "email": self._masked_email if connected else "",
-                "folder_name": info["folder_name"],
+                "folder_name": folder_name,
                 "storage": dict(self._storage) if connected else {},
                 "no_raw_data_policy": True,
                 "keep_versions": self._keep_versions,

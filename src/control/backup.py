@@ -15,8 +15,13 @@ from src.config import is_kaggle, record_timing, read_json, resolve_output_dir, 
 
 def scrub(text: str, extra: tuple[str, ...] = ()) -> str:
     cleaned = str(text or "")
-    for val in extra:
-        if val and len(val) >= 4:
+    try:
+        from src.control.secrets_scanner import manual_secret_values
+        manual_vals = manual_secret_values()
+    except Exception:
+        manual_vals = ()
+    for val in (*manual_vals, *extra):
+        if val and len(val) >= 3:
             cleaned = cleaned.replace(val, "[REDACTED]")
     cleaned = re.sub(r"hf_[A-Za-z0-9]{10,}", "[REDACTED]", cleaned)
     cleaned = re.sub(r"KGAT_[A-Za-z0-9_-]+", "[REDACTED]", cleaned)

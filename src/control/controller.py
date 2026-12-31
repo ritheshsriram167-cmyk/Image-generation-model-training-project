@@ -724,6 +724,9 @@ class Controller:
                 self._perform_session_handoff(reason="controller shutdown")
             except Exception:
                 pass
+        self.mega.clear_manual_credentials()
+        from src.control.secrets_scanner import clear_manual_secrets
+        clear_manual_secrets()
         if self._lease.is_locked:
             self._lease.release()
 

@@ -984,7 +984,7 @@ def create_bridge_app(bridge: KaggleJupyterBridge | None = None, *, initial_url:
             target += f"?{request.url.query}"
         body = await request.body() if request.method == "POST" else b""
         ctype = request.headers.get("content-type", "application/json")
-        slow = any(k in path for k in ("generate", "download", "confirm", "mega", "gdrive", "eval", "results"))
+        slow = any(k in path for k in ("generate", "download", "confirm", "mega", "secrets", "gdrive", "eval", "results"))
         timeout_s = 120.0 if slow else (15.0 if path == "ping" else 35.0)
         try:
             status_code, resp_ct, resp_cd, raw = await br.request(

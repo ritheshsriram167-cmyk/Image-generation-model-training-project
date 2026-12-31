@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from src.config import read_json, write_json
-from src.control.secrets_scanner import mask_email, scan_kaggle_secrets, scan_mega_secrets, scrub_secrets, secret_diagnostics
+from src.control.secrets_scanner import mask_email, scan_kaggle_secrets, scan_mega_secrets, scoped_kaggle_api_env, scrub_secrets, secret_diagnostics
 
 DEFAULT_MAX_AUTO_RESUMES = 10
 
@@ -79,8 +79,9 @@ class KaggleGuard:
                 return self.public_status()
             try:
                 from kaggle.api.kaggle_api_extended import KaggleApi
-                api = KaggleApi()
-                api.authenticate()
+                with scoped_kaggle_api_env(kg):
+                    api = KaggleApi()
+                    api.authenticate()
                 owner = api.get_config_value(api.CONFIG_NAME_USER) or kg["username"]
                 # Loading a configured username alone cannot establish that the key works.
                 items = api.dataset_list(mine=True)
@@ -279,8 +280,9 @@ class KaggleGuard:
                 return {"triggered": False, "reason": "Kaggle API secret missing."}
             try:
                 from kaggle.api.kaggle_api_extended import KaggleApi
-                api = KaggleApi()
-                api.authenticate()
+                with scoped_kaggle_api_env(kg):
+                    api = KaggleApi()
+                    api.authenticate()
                 with tempfile.TemporaryDirectory(prefix="lab-resume-") as tmp:
                     tmp_path = Path(tmp)
                     api.kernels_pull(slug, path=str(tmp_path), metadata=True)
@@ -315,10 +317,15 @@ class KaggleGuard:
         diag = secret_diagnostics()
         with self._lock:
             current = self._api_credentials == (kg["username"], kg["key"], kg["api_token"])
+            manual_api_active = any(
+                (kg["sources"].get(k) or {}).get("source") == "manual"
+                for k in ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN")
+            )
             return {
                 "api_configured": kg["configured"],
                 "api_verified": current and self._api_verified,
                 "verifying": current and self._verifying,
+                "manual_api_active": manual_api_active,
                 "username": mask_email(self._api_username) if current else "",
                 "kernel_slug": kg["kernel_slug"],
                 "auto_resume_enabled": bool(

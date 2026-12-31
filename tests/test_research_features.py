@@ -929,3 +929,487 @@ def test_dataset_names_skips_parent_of_preset(tmp_path):
         assert str(parent) not in names, "Parent mount must not duplicate configured child preset!"
     finally:
         ctrl.shutdown()
+
+
+def test_mega_manual_connect_session_only_and_preserves_secrets_path(tmp_path, monkeypatch):
+    import os
+    from src.control import mega_sync as ms_mod
+    from src.control import secrets_scanner as ss
+
+    dummy_email = "manual-dummy@example.com"
+    dummy_pw = "Dummy Pass! 99"
+    wrong_pw = "Wrong Dummy Pass! 00"
+    fake_http, _calls, _names, _deleted = _make_fake_mega_server(dummy_email, dummy_pw, mode="v2")
+
+    ss.reset_secret_cache()
+    for k in ("MEGA_EMAIL", "MEGA_PASSWORD", "MEGA", "MEGA_FOLDER"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("KAGGLE_KERNEL_RUN_TYPE", "Interactive")
+
+    class _RateLimitedSecretsClient:
+        def get_secret(self, name: str) -> str:
+            raise RuntimeError("429 Too Many Requests: rate limit exceeded")
+
+    monkeypatch.setattr(ss, "_KAGGLE_CLIENT_CACHE", _RateLimitedSecretsClient())
+    ss.refresh_live_secrets(force=True)
+    # Force MegaClient inside MegaSync to talk strictly to the in-memory fake MEGA server.
+    real_mega_client = ms_mod.MegaClient
+    monkeypatch.setattr(ms_mod, "MegaClient", lambda **_kw: real_mega_client(http_client=fake_http))
+
+    # Avoid mutating host env or hitting real network.
+    c = load_config(tiny=True, overrides={"storage": {"scratch_dir": str(tmp_path), "backup": "none"}})
+    app = create_app(c, "tok-manual")
+    try:
+        with TestClient(app) as client:
+            client.get("/?token=tok-manual")
+
+            # Confirm Kaggle Secrets lookup failure/rate-limit is surfaced prior to manual connect.
+            pre = client.get("/api/mega/status").json()
+            assert pre["connected"] is False
+            assert pre["manual_active"] is False
+            assert pre["auth_source"] == ""
+
+            # Wrong password must fail cleanly, never echo raw email/password, never persist bad password.
+            bad = client.post("/api/mega/manual-connect", json={"email": dummy_email, "password": wrong_pw})
+            assert bad.status_code == 200
+            bad_doc = bad.json()
+            assert bad_doc["connected"] is False
+            assert bad_doc["manual_active"] is False
+            assert dummy_email not in json.dumps(bad_doc)
+            assert wrong_pw not in json.dumps(bad_doc)
+
+            # Valid dummy credentials (preserving spaces inside password) connect in session-only memory.
+            ok = client.post(
+                "/api/mega/manual-connect",
+                json={"email": f"  {dummy_email}  ", "password": dummy_pw, "folder_name": "ManualVault/..bad"},
+                headers={"Origin": "http://testserver"},
+            )
+            assert ok.status_code == 200
+            doc = ok.json()
+            assert doc["connected"] is True
+            assert doc["manual_active"] is True
+            assert doc["auth_source"] == "manual"
+            assert doc["email"] == "ma***@example.com"
+            assert doc["folder_name"] == "ManualVault..bad"
+            assert doc["storage"]["total_bytes"] == 20 * 1024**3
+
+            # Never echo or persist raw dummy credentials anywhere.
+            st_api = client.get("/api/status").json()
+            ms_api = client.get("/api/mega/status").json()
+            for blob in (json.dumps(doc), json.dumps(st_api), json.dumps(ms_api)):
+                assert dummy_email not in blob
+                assert dummy_pw not in blob
+                assert wrong_pw not in blob
+            assert os.environ.get("MEGA_EMAIL") is None
+            assert os.environ.get("MEGA_PASSWORD") is None
+            for disk_file in tmp_path.rglob("*"):
+                if disk_file.is_file() and disk_file.suffix in (".json", ".log", ".txt", ".yaml", ".yml"):
+                    txt = disk_file.read_text(encoding="utf-8", errors="ignore")
+                    assert dummy_email not in txt
+                    assert dummy_pw not in txt
+                    assert wrong_pw not in txt
+
+            # Wrong password while a valid manual session is active must NOT destroy the working session.
+            bad2 = client.post("/api/mega/manual-connect", json={"email": dummy_email, "password": wrong_pw})
+            assert bad2.status_code == 200
+            assert bad2.json()["connected"] is False
+            assert wrong_pw not in json.dumps(bad2.json())
+            assert client.get("/api/mega/status").json()["connected"] is True
+
+            # Clear removes manual credentials from session memory and restores Kaggle Secrets status.
+            cleared = client.post("/api/mega/manual-clear", json={}, headers={"Origin": "http://testserver"})
+            assert cleared.status_code == 200
+            cl_doc = cleared.json()
+            assert cl_doc["connected"] is False
+            assert cl_doc["manual_active"] is False
+            assert cl_doc["auth_source"] == ""
+            assert dummy_email not in json.dumps(cl_doc)
+            assert dummy_pw not in json.dumps(cl_doc)
+    finally:
+        ss.reset_secret_cache()
+
+
+def test_mega_manual_survives_secret_poll_handles_esid_relogin_and_clears_on_shutdown(tmp_path, monkeypatch):
+    from src.control import controller as ctrl_mod
+    from src.control import secrets_scanner as ss
+
+    dummy_email = "relogin-dummy@example.com"
+    dummy_pw = "Keep Space 42!"
+    fake_http, _calls, _names, _deleted = _make_fake_mega_server(dummy_email, dummy_pw, mode="v2")
+    ss.reset_secret_cache()
+    monkeypatch.delenv("MEGA_EMAIL", raising=False)
+    monkeypatch.delenv("MEGA_PASSWORD", raising=False)
+
+    ms = MegaSync(tmp_path / "sync", http_client=fake_http, use_kaggle_secrets=False)
+    st = ms.manual_connect(dummy_email, dummy_pw)
+    assert st["connected"] is True and st["manual_active"] is True
+
+    # Background secret polling (auto_connect from env while Secrets are missing/rate-limited) must keep manual session alive.
+    assert ms.is_connected() is True
+    st_after_poll = ms.auto_connect(from_env=True)
+    assert st_after_poll["connected"] is True
+    assert st_after_poll["auth_source"] == "manual"
+    assert st_after_poll["manual_active"] is True
+
+    # Simulated -15 ESID expiry auto-relogs in using in-memory manual credentials.
+    attempts = {"n": 0}
+    def _flaky_op(client):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise __import__("src.control.mega_sync", fromlist=["MegaError"]).MegaError("MEGA API error (-15): session expired")
+        return client.get_storage_space()
+
+    quota = ms._run_with_relogin(_flaky_op)
+    assert attempts["n"] == 2
+    assert quota["total_bytes"] == 20 * 1024**3
+
+    # Manual clear wipes in-memory fields completely.
+    cleared = ms.clear_manual_credentials()
+    assert cleared["manual_active"] is False and cleared["connected"] is False
+    assert ms._manual_email == "" and ms._manual_password == "" and ms._raw_password == "" and ms._auth_source == ""
+
+    # Kaggle Secrets path still works afterward when Secrets/env become available.
+    monkeypatch.setenv("MEGA_EMAIL", dummy_email)
+    monkeypatch.setenv("MEGA_PASSWORD", dummy_pw)
+    st_sec = ms.auto_connect(from_env=True)
+    assert st_sec["connected"] is True
+    assert st_sec["auth_source"] == "secrets"
+    assert st_sec["manual_active"] is False
+
+    # Controller.shutdown() clears manual credentials from memory.
+    monkeypatch.delenv("MEGA_EMAIL", raising=False)
+    monkeypatch.delenv("MEGA_PASSWORD", raising=False)
+    cfg = load_config(tiny=True, overrides={"storage": {"scratch_dir": str(tmp_path / "ctrl"), "backup": "none"}})
+    ctrl = ctrl_mod.Controller(cfg)
+    ctrl.mega._http_client = fake_http
+    ctrl.mega._use_kaggle_secrets = False
+    assert ctrl.mega.manual_connect(dummy_email, dummy_pw)["connected"] is True
+    assert ctrl.mega._manual_password == dummy_pw
+    ctrl.shutdown()
+    assert ctrl.mega._manual_password == "" and ctrl.mega._manual_email == ""
+    assert ctrl.mega._auth_source == "" and ctrl.mega.is_connected() is False
+    ss.reset_secret_cache()
+
+
+def test_mega_manual_endpoint_restrictions_rate_limit_and_ui_masking(tmp_path, monkeypatch):
+    from src.control import mega_sync as ms_mod
+
+    dummy_email = "limit-dummy@example.com"
+    dummy_pw = "Super Dummy Pw 7"
+    fake_http, _calls, _names, _deleted = _make_fake_mega_server(dummy_email, "OtherValidPw!1", mode="v2")
+    real_mega_client = ms_mod.MegaClient
+    monkeypatch.setattr(ms_mod, "MegaClient", lambda **_kw: real_mega_client(http_client=fake_http))
+    monkeypatch.delenv("MEGA_EMAIL", raising=False)
+    monkeypatch.delenv("MEGA_PASSWORD", raising=False)
+
+    c = load_config(tiny=True, overrides={"storage": {"scratch_dir": str(tmp_path), "backup": "none"}})
+    with TestClient(create_app(c, "tok-sec")) as client:
+        # Unauthenticated request rejected (401).
+        unauth = client.post("/api/mega/manual-connect", json={"email": dummy_email, "password": dummy_pw})
+        assert unauth.status_code == 401
+
+        client.get("/?token=tok-sec")
+
+        # Non-JSON Content-Type rejected (415).
+        form_post = client.post(
+            "/api/mega/manual-connect",
+            content=f"email={dummy_email}&password={dummy_pw}",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        assert form_post.status_code == 415
+
+        # Cross-origin POST rejected (403) on both connect and clear endpoints.
+        for path in ("/api/mega/manual-connect", "/api/mega/manual-clear"):
+            xorig = client.post(
+                path,
+                json={"email": dummy_email, "password": dummy_pw} if path.endswith("connect") else {},
+                headers={"Origin": "https://evil.example"},
+            )
+            assert xorig.status_code == 403
+        # Sandboxed null origin also rejected (403).
+        null_orig = client.post(
+            "/api/mega/manual-connect",
+            json={"email": dummy_email, "password": dummy_pw},
+            headers={"Origin": "null"},
+        )
+        assert null_orig.status_code == 403
+
+        # Invalid email / whitespace-only password rejected without echoing dummy password (400 / 422).
+        bad_email = client.post("/api/mega/manual-connect", json={"email": "not-an-email", "password": dummy_pw})
+        assert bad_email.status_code == 400 and dummy_pw not in bad_email.text
+        blank_pw = client.post("/api/mega/manual-connect", json={"email": dummy_email, "password": "   "})
+        assert blank_pw.status_code == 400
+        too_short = client.post("/api/mega/manual-connect", json={"email": "a", "password": dummy_pw})
+        assert too_short.status_code == 422 and dummy_pw not in too_short.text
+
+        # Rate limit: 5 attempts allowed per 60s, 6th returns 429.
+        for _ in range(3):  # 2 valid-format attempts above (bad_email & blank_pw) failed validation before limiter.
+            resp = client.post("/api/mega/manual-connect", json={"email": dummy_email, "password": dummy_pw})
+            assert resp.status_code == 200
+        for _ in range(2):
+            resp = client.post("/api/mega/manual-connect", json={"email": dummy_email, "password": dummy_pw})
+            assert resp.status_code == 200
+        limited = client.post("/api/mega/manual-connect", json={"email": dummy_email, "password": dummy_pw})
+        assert limited.status_code == 429
+        assert dummy_pw not in limited.text
+
+    html = (Path(__file__).resolve().parents[1] / "web/index.html").read_text(encoding="utf-8")
+    for required in (
+        'id="megaManualForm" autocomplete="off"',
+        'id="megaManualEmail" type="password" autocomplete="off"',
+        'id="megaManualPassword" type="password" autocomplete="new-password"',
+        'id="megaManualConnectBtn"',
+        'id="megaManualClearBtn"',
+        'action("mega/manual-connect",{email,password})',
+        '$("megaManualPassword").value=""',
+        "mega/manual-clear",
+    ):
+        assert required in html, f"Missing expected manual MEGA UI safeguard: {required}"
+    assert "console.log" not in html
+
+
+def test_manual_kaggle_secrets_known_aliases_custom_and_no_leak(tmp_path, monkeypatch):
+    import os
+    import sys
+    from src.control import backup as backup_mod
+    from src.control import mega_sync as ms_mod
+    from src.control import secrets_scanner as ss
+
+    dummy_email = "sec-manual@example.com"
+    dummy_pw = "Manual Sec Pass! 88"
+    dummy_kg_user = "dummy-kg-user"
+    dummy_kg_tok = "KGAT_dummy_manual_token_123456"
+    dummy_custom_val = "DummyCustomSecret!77"
+
+    fake_http, _calls, _names, _deleted = _make_fake_mega_server(dummy_email, dummy_pw, mode="v2")
+    real_mega_client = ms_mod.MegaClient
+    monkeypatch.setattr(ms_mod, "MegaClient", lambda **_kw: real_mega_client(http_client=fake_http))
+
+    ss.reset_secret_cache()
+    for k in ("MEGA_EMAIL", "MEGA_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN", "CUSTOM_TEST_SECRET"):
+        monkeypatch.delenv(k, raising=False)
+
+    class _RateLimitedClient:
+        def get_secret(self, _name: str) -> str:
+            raise RuntimeError("429 Too Many Requests: rate limit exceeded")
+
+    monkeypatch.setattr(ss, "_KAGGLE_CLIENT_CACHE", _RateLimitedClient())
+    ss.refresh_live_secrets(force=True)
+
+    seen_env_in_auth = {}
+
+    class _FakeKaggleApi:
+        CONFIG_NAME_USER = "username"
+
+        def authenticate(self):
+            seen_env_in_auth["KAGGLE_API_TOKEN"] = os.environ.get("KAGGLE_API_TOKEN")
+            seen_env_in_auth["KAGGLE_USERNAME"] = os.environ.get("KAGGLE_USERNAME")
+
+        def get_config_value(self, _k):
+            return dummy_kg_user
+
+        def dataset_list(self, mine=True):
+            return []
+
+    monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "kaggle.api", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "kaggle.api.kaggle_api_extended", SimpleNamespace(KaggleApi=_FakeKaggleApi))
+
+    c = load_config(tiny=True, overrides={"storage": {"scratch_dir": str(tmp_path), "backup": "none"}})
+    try:
+        with TestClient(create_app(c, "tok-ms")) as client:
+            client.get("/?token=tok-ms")
+
+            # Alias "Mega mail" -> MEGA_EMAIL, and MEGA_PASSWORD preserves spaces.
+            r1 = client.post("/api/secrets/manual", json={"name": "Mega mail", "value": f"  {dummy_email}  "})
+            assert r1.status_code == 200 and r1.json()["canonical_key"] == "MEGA_EMAIL"
+            assert r1.json()["saved_name"] == "Mega mail"
+            assert r1.json()["mega"]["connected"] is False
+
+            r2 = client.post("/api/secrets/manual", json={"name": "MEGA_PASSWORD", "value": dummy_pw})
+            assert r2.status_code == 200
+            r2_doc = r2.json()
+            assert r2_doc["mega"]["connected"] is True
+            assert r2_doc["mega"]["manual_active"] is False
+            assert r2_doc["mega"]["auth_source"] == "manual_secrets"
+            assert r2_doc["mega"]["email"] == "se***@example.com"
+
+            # Manual Kaggle API credentials verify via scoped temporary env, leaving os.environ clean afterward.
+            r3 = client.post("/api/secrets/manual", json={"name": "KAGGLE_USERNAME", "value": dummy_kg_user})
+            assert r3.status_code == 200 and r3.json()["kaggle_guard"]["api_verified"] is False
+            r4 = client.post("/api/secrets/manual", json={"name": "Kaggle key", "value": dummy_kg_tok})
+            assert r4.status_code == 200
+            r4_doc = r4.json()
+            assert r4_doc["canonical_key"] == "KAGGLE_KEY"
+            assert r4_doc["kaggle_guard"]["api_verified"] is True
+            assert r4_doc["kaggle_guard"]["manual_api_active"] is True
+            assert seen_env_in_auth["KAGGLE_API_TOKEN"] == dummy_kg_tok
+            assert seen_env_in_auth["KAGGLE_USERNAME"] == dummy_kg_user
+            assert os.environ.get("KAGGLE_API_TOKEN") is None
+            assert os.environ.get("KAGGLE_KEY") is None
+            assert os.environ.get("KAGGLE_USERNAME") is None
+
+            # Custom secret name works in memory without ever touching os.environ or responses.
+            r5 = client.post("/api/secrets/manual", json={"name": "CUSTOM_TEST_SECRET", "value": dummy_custom_val})
+            assert r5.status_code == 200
+            assert r5.json()["canonical_key"] is None and r5.json()["is_known"] is False
+            assert ss.read_secret("CUSTOM_TEST_SECRET") == dummy_custom_val
+            assert os.environ.get("CUSTOM_TEST_SECRET") is None
+
+            # Scrubbers redact manual values automatically.
+            assert dummy_custom_val not in ss.scrub_secrets(f"boom {dummy_custom_val}")
+            assert dummy_custom_val not in backup_mod.scrub(f"boom {dummy_custom_val}")
+            assert dummy_pw not in backup_mod.scrub(f"err {dummy_pw}")
+
+            # Background live refresh must preserve all manual secrets AND never export them to os.environ.
+            ss.refresh_live_secrets(force=True)
+            assert ss.read_secret("CUSTOM_TEST_SECRET") == dummy_custom_val
+            assert ss.scan_mega_secrets(_use_kaggle=False)["configured"] is True
+            assert os.environ.get("KAGGLE_API_TOKEN") is None
+            assert os.environ.get("KAGGLE_KEY") is None
+            assert os.environ.get("KAGGLE_USERNAME") is None
+            ss.load_secrets_into_env(_use_kaggle=False)
+            assert os.environ.get("KAGGLE_API_TOKEN") is None
+            assert os.environ.get("KAGGLE_KEY") is None
+            assert os.environ.get("KAGGLE_USERNAME") is None
+            assert os.environ.get("MEGA_EMAIL") is None
+            assert os.environ.get("MEGA_PASSWORD") is None
+            assert os.environ.get("CUSTOM_TEST_SECRET") is None
+
+            # Zero values in any API endpoint or disk artifact.
+            blobs = [
+                json.dumps(r1.json()), json.dumps(r2_doc), json.dumps(r3.json()),
+                json.dumps(r4_doc), json.dumps(r5.json()),
+                json.dumps(client.get("/api/secrets/manual").json()),
+                json.dumps(client.get("/api/mega/status").json()),
+                json.dumps(client.get("/api/kaggle/status").json()),
+                json.dumps(client.get("/api/status").json()),
+            ]
+            for secret_val in (dummy_email, dummy_pw, dummy_kg_tok, dummy_custom_val):
+                for b in blobs:
+                    assert secret_val not in b
+                for disk_file in tmp_path.rglob("*"):
+                    if disk_file.is_file() and disk_file.suffix in (".json", ".log", ".txt", ".yaml", ".yml"):
+                        assert secret_val not in disk_file.read_text(encoding="utf-8", errors="ignore")
+            assert os.environ.get("MEGA_EMAIL") is None
+            assert os.environ.get("MEGA_PASSWORD") is None
+
+            # Names only are listed in diagnostics.
+            diag = client.get("/api/secrets/manual").json()["secret_diag"]
+            assert "CUSTOM_TEST_SECRET" in diag["manual_custom_names"]
+            assert "Mega mail" in diag["manual_names"]
+            assert "MEGA_PASSWORD" in diag["manual_names"]
+            assert "MEGA_EMAIL" not in diag["failed_names"]
+            assert "KAGGLE_KEY" not in diag["failed_names"]
+
+            # Delete a single manual secret -> disconnects MEGA cleanly; custom secret remains.
+            d1 = client.post("/api/secrets/manual/delete", json={"name": "MEGA_PASSWORD"})
+            assert d1.status_code == 200 and d1.json()["removed"] is True
+            assert d1.json()["mega"]["connected"] is False
+            assert ss.read_secret("CUSTOM_TEST_SECRET") == dummy_custom_val
+
+            d2 = client.post("/api/secrets/manual/delete", json={"name": "KAGGLE_KEY"})
+            assert d2.status_code == 200 and d2.json()["kaggle_guard"]["api_verified"] is False
+
+            # Clear all wipes remaining manual secrets.
+            cl = client.post("/api/secrets/manual/clear", json={})
+            assert cl.status_code == 200 and cl.json()["cleared"] >= 3
+            assert cl.json()["manual_secrets"] == []
+            assert ss.read_secret("CUSTOM_TEST_SECRET") == ""
+
+            # Re-add and verify Controller.shutdown() clears manual secrets from memory.
+            assert client.post("/api/secrets/manual", json={"name": "CUSTOM_TEST_SECRET", "value": dummy_custom_val}).status_code == 200
+            assert ss.read_secret("CUSTOM_TEST_SECRET") == dummy_custom_val
+        assert ss.read_secret("CUSTOM_TEST_SECRET") == ""
+
+        # Existing env/Kaggle Secrets path still works after manual clear.
+        monkeypatch.setenv("MEGA_EMAIL", dummy_email)
+        monkeypatch.setenv("MEGA_PASSWORD", dummy_pw)
+        mg_env = ss.scan_mega_secrets(_use_kaggle=False)
+        assert mg_env["configured"] is True and mg_env["sources"]["MEGA_EMAIL"]["source"] == "env"
+    finally:
+        ss.reset_secret_cache()
+
+
+def test_manual_kaggle_secrets_restrictions_validation_rate_limit_and_ui(tmp_path, monkeypatch):
+    from src.control import secrets_scanner as ss
+
+    dummy_val = "DummyRestrictedVal!55"
+    ss.reset_secret_cache()
+    c = load_config(tiny=True, overrides={"storage": {"scratch_dir": str(tmp_path), "backup": "none"}})
+    try:
+        with TestClient(create_app(c, "tok-ssec")) as client:
+            # Unauthenticated rejected (401).
+            assert client.post("/api/secrets/manual", json={"name": "MY_KEY", "value": dummy_val}).status_code == 401
+            assert client.get("/api/secrets/manual").status_code == 401
+
+            client.get("/?token=tok-ssec")
+
+            # Non-JSON rejected (415).
+            assert client.post(
+                "/api/secrets/manual",
+                content=f"name=MY_KEY&value={dummy_val}",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            ).status_code == 415
+
+            # Cross-origin, null origin, and loopback-to-non-loopback Host rejected (403).
+            for path, payload in (
+                ("/api/secrets/manual", {"name": "MY_KEY", "value": dummy_val}),
+                ("/api/secrets/manual/delete", {"name": "MY_KEY"}),
+                ("/api/secrets/manual/clear", {}),
+            ):
+                assert client.post(path, json=payload, headers={"Origin": "https://evil.example"}).status_code == 403
+                assert client.post(path, json=payload, headers={"Origin": "null"}).status_code == 403
+                assert client.post(
+                    path, json=payload, headers={"Origin": "http://127.0.0.1:9999", "Host": "demo.trycloudflare.com"},
+                ).status_code == 403
+
+            # Invalid names / blank / multiline values rejected without echoing dummy value (400/422).
+            for bad_body in (
+                {"name": "123_BAD", "value": dummy_val},
+                {"name": "BAD\nNAME", "value": dummy_val},
+                {"name": "GOOD_NAME", "value": "   "},
+                {"name": "GOOD_NAME", "value": f"line1\n{dummy_val}"},
+            ):
+                resp = client.post("/api/secrets/manual", json=bad_body)
+                assert resp.status_code in (400, 422)
+                assert dummy_val not in resp.text
+
+            # Rate limit: 30 updates allowed in 60s, 31st returns 429 without echoing dummy value.
+            for i in range(30):
+                ok = client.post("/api/secrets/manual", json={"name": f"CUSTOM_{i}", "value": dummy_val})
+                assert ok.status_code == 200
+            lim = client.post("/api/secrets/manual", json={"name": "CUSTOM_0", "value": dummy_val})
+            assert lim.status_code == 429 and dummy_val not in lim.text
+
+            # Verify max 32 manual entries cap (direct helper check after resetting window).
+            ss.reset_secret_cache()
+            for i in range(30):
+                ss.set_manual_secret(f"CAP_{i}", dummy_val)
+            ss._manual_attempts.clear()
+            ss.set_manual_secret("CAP_30", dummy_val)
+            ss.set_manual_secret("CAP_31", dummy_val)
+            with pytest.raises(ValueError, match="Maximum"):
+                ss.set_manual_secret("CAP_32", dummy_val)
+            # Updating an existing key still works at the cap.
+            ss.set_manual_secret("CAP_0", "UpdatedDummy!2")
+            assert ss.read_secret("CAP_0") == "UpdatedDummy!2"
+
+        html = (Path(__file__).resolve().parents[1] / "web/index.html").read_text(encoding="utf-8")
+        for required in (
+            'id="secretManualForm" autocomplete="off"',
+            'id="secretManualName"',
+            'id="secretManualValue" type="password" autocomplete="new-password"',
+            'id="secretManualSaveBtn"',
+            'id="secretManualClearAllBtn"',
+            'id="manualSecretList"',
+            '$("secretManualValue").value=""',
+            'action("secrets/manual",{name,value})',
+            "secrets/manual/delete",
+            "secrets/manual/clear",
+            "manual (memory)",
+        ):
+            assert required in html, f"Missing expected manual secrets UI safeguard: {required}"
+        assert "console.log" not in html
+    finally:
+        ss.reset_secret_cache()

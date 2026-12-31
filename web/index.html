@@ -472,7 +472,7 @@ tr:last-child td{border-bottom:none}
         <span class="badge" id="megaBadge">Checking secrets…</span>
       </div>
       <p id="megaSummaryText" style="font-size:13px;color:var(--dim);margin-bottom:8px">
-        The lab uses <code>MEGA_EMAIL</code> and <code>MEGA_PASSWORD</code> from Kaggle Secrets.
+        Uses <code>MEGA_EMAIL</code> and <code>MEGA_PASSWORD</code> from Kaggle Secrets automatically. If Secrets is rate limited, use the session-only manual fallback below.
       </p>
       <div class="card" style="padding:12px;margin-bottom:10px;background:#f4f9ff;box-shadow:none">
         <small style="margin-bottom:2px">Live MEGA Account Storage</small>
@@ -490,6 +490,28 @@ tr:last-child td{border-bottom:none}
         <button class="btn ghost sm" id="megaSyncBtn" disabled>Upload Latest + Specs</button>
         <button class="btn ghost sm" id="megaRestoreBtn" disabled>Recover Latest + Calibrate</button>
       </div>
+      <details id="megaManualBox" style="margin-top:12px;padding:11px 12px;border:1px solid var(--line);border-radius:10px;background:#f4f9ff">
+        <summary style="cursor:pointer;color:var(--blue);font-weight:700;font-size:13px">Manual MEGA sign-in (session-only fallback when Secrets is rate limited)</summary>
+        <form id="megaManualForm" autocomplete="off" style="margin-top:10px">
+          <div class="row">
+            <label for="megaManualEmail">MEGA Email (masked)
+              <input id="megaManualEmail" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="Masked email input" required>
+            </label>
+            <label for="megaManualPassword">MEGA Password (masked)
+              <input id="megaManualPassword" type="password" autocomplete="new-password" spellcheck="false" placeholder="Masked password input" required>
+            </label>
+          </div>
+          <div class="checkRow" style="margin:0 0 8px">
+            <input id="megaManualShowEmail" type="checkbox">
+            <label for="megaManualShowEmail" style="margin:0">Show email while typing (password stays masked)</label>
+          </div>
+          <div class="controls" style="margin:6px 0">
+            <button class="btn sm" id="megaManualConnectBtn" type="submit">Connect manually (memory only)</button>
+            <button class="btn danger sm" id="megaManualClearBtn" type="button" hidden>Clear manual session</button>
+          </div>
+          <small style="margin:4px 0 0;color:var(--dim)">Held in server memory for this session only — never written to Kaggle Secrets, files, logs, or Git. Cleared on Clear or restart.</small>
+        </form>
+      </details>
       <p id="megaMsg" role="status"></p>
     </div>
   </div>
@@ -510,6 +532,42 @@ tr:last-child td{border-bottom:none}
     <div class="controls">
       <button class="btn ghost sm" id="kgHandoffBtn">Send Precision Status Beacon</button>
     </div>
+    <details id="secretManualBox" style="margin-top:12px;padding:11px 12px;border:1px solid var(--line);border-radius:10px;background:#f4f9ff">
+      <summary style="cursor:pointer;color:var(--blue);font-weight:700;font-size:13px">Manual Kaggle Secrets (session-only memory — add secret name &amp; value)</summary>
+      <form id="secretManualForm" autocomplete="off" style="margin-top:10px">
+        <div class="row">
+          <label for="secretManualName">Secret Name
+            <input id="secretManualName" type="text" list="knownSecretNames" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="64" placeholder="e.g. KAGGLE_KEY, HF_TOKEN, or custom" required>
+            <datalist id="knownSecretNames">
+              <option value="KAGGLE_USERNAME"></option>
+              <option value="KAGGLE_KEY"></option>
+              <option value="KAGGLE_API_TOKEN"></option>
+              <option value="KAGGLE_KERNEL_SLUG"></option>
+              <option value="HF_TOKEN"></option>
+              <option value="MEGA_EMAIL"></option>
+              <option value="MEGA_PASSWORD"></option>
+              <option value="MEGA"></option>
+              <option value="MEGA_FOLDER"></option>
+              <option value="NTFY_TOPIC"></option>
+              <option value="DISCORD_WEBHOOK_URL"></option>
+              <option value="TELEGRAM_BOT_TOKEN"></option>
+              <option value="TELEGRAM_CHAT_ID"></option>
+              <option value="WEBHOOK_URL"></option>
+            </datalist>
+          </label>
+          <label for="secretManualValue">Secret Value (masked)
+            <input id="secretManualValue" type="password" autocomplete="new-password" spellcheck="false" maxlength="4096" placeholder="Masked secret value" required>
+          </label>
+        </div>
+        <div class="controls" style="margin:6px 0">
+          <button class="btn sm" id="secretManualSaveBtn" type="submit">Save secret (memory only)</button>
+          <button class="btn danger sm" id="secretManualClearAllBtn" type="button" hidden>Clear all manual secrets</button>
+        </div>
+        <small style="margin:4px 0 0;color:var(--dim)">Values are always masked, never echoed or shown again, and held in server memory for this session only — never written to Kaggle Secrets, files, logs, or Git. Cleared on Remove, Clear, or restart.</small>
+      </form>
+      <div id="manualSecretList" style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px"></div>
+      <p id="secretManualMsg" role="status" style="margin-top:6px"></p>
+    </details>
     <p id="kaggleMsg" role="status"></p>
   </div>
 
@@ -632,7 +690,7 @@ const labels={
 const phaseName=k=>k==="captioning"&&!s.three_tier_captions?"Short and long captions":labels[k]||k;
 let catalogBusy=false,catalogLoaded=false,scanTimer,previewBusy=false,pollTimer,repeatPoll=false,failures=0,authExpired=false,lastLatencyMs=null,sourceError="",actionLabel="",catalogEpoch=0;
 const testNav=document.querySelector('nav [data-p="test"]');
-let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",settingsLoaded=false,chartsDirty=true;
+let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",manualSecretKey="",settingsLoaded=false,chartsDirty=true;
 const sizeLabel=n=>n+" × "+n;
 const sizeControls=[$("trainSize"),$("prepSize")];
 const fmt=n=>Number.isFinite(n)?n.toLocaleString("en-US"):"–";
@@ -826,7 +884,7 @@ function renderSecretChips(containerId,secretsObj,keys){
     const info=secretsObj?.[k]||{},state=diag.labels?.[k];
     const cached=diag.cached_names?.includes(k);
     const optional=!["MEGA_EMAIL","MEGA_PASSWORD","KAGGLE_USERNAME","KAGGLE_KEY"].includes(k);
-    const source=info.source==="env"?"environment":info.source==="notebook"?"notebook":"Kaggle";
+    const source=info.source==="manual"?"manual (memory)":info.source==="env"?"environment":info.source==="notebook"?"notebook":"Kaggle";
     let text=info.found?(cached?"cached":source):({
       missing:optional?"optional":"not attached",denied:"access denied",invalid:"empty or invalid",
       rate_limited:"rate limited",timeout:"timed out",no_session:"no session",
@@ -852,9 +910,10 @@ function renderProjectsAndMega(busy){
 
   const diag=kg.secret_diag||mg.secret_diag||{};
   if(requestedSecretCheck!==null&&(diag.last_poll>requestedSecretCheck.previous||Date.now()>requestedSecretCheck.until))requestedSecretCheck=null;
-  const checking=!connected||!s.mega||(s.kaggle&&!diag.last_poll&&!mg.configured);
+  const checking=!connected||!s.mega||(s.kaggle&&!diag.last_poll&&!mg.configured&&!mg.manual_active);
   const megaIssue=diag.failed_names?.some(k=>k==="MEGA_EMAIL"||k==="MEGA_PASSWORD");
-  const megaLabel=checking?"Checking secrets…":mg.connected?"Connected"+(mg.email?" · "+mg.email:""):
+  const manualTag=(mg.manual_active||mg.auth_source==="manual_secrets")&&mg.connected?" · Manual (memory)":"";
+  const megaLabel=checking?"Checking secrets…":mg.connected?"Connected"+(mg.email?" · "+mg.email:"")+manualTag:
     mg.connecting?"Signing in…":mg.configured?(mg.error?"Login failed":"Credentials detected"):
     megaIssue?"Lookup incomplete":"Credentials missing";
   $("megaBadge").textContent=megaLabel;
@@ -893,13 +952,17 @@ function renderProjectsAndMega(busy){
     pending||!connected||refreshBusy||diag.retry_in>0||s.resuming||s.recovery_failed:busy;
   $("megaReconnectBtn").textContent=diag.startup_only?"Reconnect using cache":s.kaggle?(refreshBusy?"Checking…":"Refresh Kaggle Secrets"):"Reconnect";
   $("megaScanBtn").disabled=busy||!mg.connected;
+  $("megaManualConnectBtn").disabled=pending||!connected||!!mg.connecting;
+  $("megaManualClearBtn").hidden=!mg.manual_active;
+  $("megaManualClearBtn").disabled=pending||!connected;
   for(const b of [$("megaSyncBtn"),$("megaSyncTop"),$("megaRestoreBtn"),$("megaRestoreTop")]){
     b.disabled=busy||!mg.connected||!active;
   }
 
   // Kaggle 3h session guard card
   const apiIssue=diag.failed_names?.some(k=>k.startsWith("KAGGLE_"));
-  $("kaggleApiBadge").textContent=kg.api_verified?"Kaggle API verified":kg.verifying?"Verifying…":
+  const kgManualTag=kg.api_verified&&kg.manual_api_active?" · Manual (memory)":"";
+  $("kaggleApiBadge").textContent=kg.api_verified?"Kaggle API verified"+kgManualTag:kg.verifying?"Verifying…":
     kg.api_configured?(kg.error?"Verification failed":"Credentials detected"):
     checking?"Checking secrets…":apiIssue?"Lookup incomplete":"API credentials missing";
   $("kaggleApiBadge").className="badge "+(kg.api_verified?"ok":kg.api_configured||apiIssue?"warn":"");
@@ -911,6 +974,38 @@ function renderProjectsAndMega(busy){
   $("kgBeaconEvent").textContent=kg.last_beacon?.event||"Pending";
   $("kgNotifyState").textContent=kg.last_notify_status||(kg.notify_configured?"Push channel configured":"Console & MEGA logs");
   renderSecretChips("kaggleSecretChips",kg.secrets,["MEGA_EMAIL","MEGA_PASSWORD","MEGA","KAGGLE_USERNAME","KAGGLE_KEY","KAGGLE_API_TOKEN","KAGGLE_KERNEL_SLUG","HF_TOKEN","NTFY_TOPIC","DISCORD_WEBHOOK_URL","TELEGRAM_BOT_TOKEN"]);
+  const manualEntries=Array.isArray(diag.manual_entries)?diag.manual_entries:[];
+  $("secretManualSaveBtn").disabled=pending||!connected;
+  $("secretManualClearAllBtn").hidden=!manualEntries.length;
+  $("secretManualClearAllBtn").disabled=pending||!connected;
+  const nextManualKey=JSON.stringify([pending,connected,manualEntries.map(m=>[m.name,m.canonical_key,m.updated_at])]);
+  if(nextManualKey!==manualSecretKey){
+    manualSecretKey=nextManualKey;
+    if(!manualEntries.length){
+      $("manualSecretList").replaceChildren(node("small","No manual secrets stored in this session.","sub"));
+    }else{
+      $("manualSecretList").replaceChildren(...manualEntries.map(entry=>{
+        const chip=node("span",null,"secretChip ok");
+        const label=entry.canonical_key&&entry.canonical_key!==entry.name
+          ?entry.name+" → "+entry.canonical_key+" · manual (memory)"
+          :entry.name+" · manual (memory)";
+        chip.append(node("span",label));
+        const rm=node("button","Remove","btn ghost sm");
+        rm.type="button";
+        rm.style.marginLeft="6px";
+        rm.style.padding="1px 6px";
+        rm.style.fontSize="11px";
+        rm.disabled=pending||!connected;
+        rm.onclick=async()=>{
+          $("secretManualMsg").textContent="Removing manual secret from memory…";
+          const res=await action("secrets/manual/delete",{name:entry.name});
+          $("secretManualMsg").textContent=res?.ok?"Removed '"+entry.name+"' from session memory.":(notice||"Could not remove manual secret.");
+        };
+        chip.append(rm);
+        return chip;
+      }));
+    }
+  }
   $("kgHandoffBtn").disabled=busy;
 
   const nextProjKey=JSON.stringify([active?.id,plist.map(p=>[p.id,p.version_count,p.latest_step,p.updated_at])]);
@@ -1412,6 +1507,57 @@ $("megaReconnectBtn").onclick=$("megaReconnectTop").onclick=triggerMegaReconnect
 $("megaScanBtn").onclick=triggerMegaScan;
 $("megaSyncBtn").onclick=$("megaSyncTop").onclick=triggerSync;
 $("megaRestoreBtn").onclick=$("megaRestoreTop").onclick=triggerRestore;
+$("megaManualShowEmail").onchange=()=>{$("megaManualEmail").type=$("megaManualShowEmail").checked?"email":"password"};
+$("megaManualForm").onsubmit=async e=>{
+  e.preventDefault();
+  const email=$("megaManualEmail").value.trim();
+  const password=$("megaManualPassword").value;
+  if(!email||!password){$("megaMsg").textContent="Enter both MEGA email and password.";return}
+  $("megaMsg").textContent="Connecting to MEGA using session-only memory…";
+  // Clear password from the DOM right away so it never lingers in browser form state.
+  $("megaManualPassword").value="";
+  const res=await action("mega/manual-connect",{email,password});
+  if(res?.connected){
+    $("megaManualEmail").value="";
+    $("megaManualEmail").type="password";
+    $("megaManualShowEmail").checked=false;
+    const free=res.storage?.free_label||"";
+    const total=res.storage?.total_label||"";
+    $("megaMsg").textContent="MEGA connected (session-only memory)!"+(total?" Storage: "+free+" free of "+total+".":"");
+  }else{
+    $("megaMsg").textContent=res?.error||notice||"Manual MEGA sign-in failed.";
+  }
+};
+$("megaManualClearBtn").onclick=async()=>{
+  $("megaMsg").textContent="Clearing manual MEGA session…";
+  const res=await action("mega/manual-clear",{});
+  $("megaManualEmail").value="";
+  $("megaManualPassword").value="";
+  $("megaMsg").textContent=res?"Manual MEGA credentials cleared from server memory.":notice;
+};
+$("secretManualForm").onsubmit=async e=>{
+  e.preventDefault();
+  const name=$("secretManualName").value.trim();
+  const value=$("secretManualValue").value;
+  if(!name||!value){$("secretManualMsg").textContent="Enter both a secret name and value.";return}
+  $("secretManualMsg").textContent="Saving secret in session-only memory…";
+  // Clear secret value from the DOM immediately so it never lingers in browser form state.
+  $("secretManualValue").value="";
+  const res=await action("secrets/manual",{name,value});
+  if(res?.ok){
+    $("secretManualName").value="";
+    $("secretManualMsg").textContent="Saved '"+res.saved_name+"' in session-only memory (value masked).";
+  }else{
+    $("secretManualMsg").textContent=notice||"Could not save manual secret.";
+  }
+};
+$("secretManualClearAllBtn").onclick=async()=>{
+  $("secretManualMsg").textContent="Clearing all manual secrets from memory…";
+  const res=await action("secrets/manual/clear",{});
+  $("secretManualName").value="";
+  $("secretManualValue").value="";
+  $("secretManualMsg").textContent=res?.ok?"Cleared "+res.cleared+" manual secret(s) from session memory.":(notice||"Could not clear manual secrets.");
+};
 function fillSettingsForm(st){
   if(!st)return;
   const tr=st.train||{},sa=st.sample||{},sc=st.score||{},sto=st.storage||{};

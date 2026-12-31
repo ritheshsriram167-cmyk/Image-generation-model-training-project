@@ -101,6 +101,21 @@ class TrainStartBody(TrainingOptions):
     add_cycles: int | None = Field(default=None, ge=1)
 
 
+class ManualMegaConnectBody(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=1024)
+    folder_name: str | None = Field(default=None, max_length=100)
+
+
+class ManualSecretBody(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    value: str = Field(min_length=1, max_length=4096)
+
+
+class DeleteManualSecretBody(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+
+
 class GenerateBody(BaseModel):
     request_id: str | None = Field(default=None,pattern=r"^[A-Za-z0-9_-]{1,64}$")
     prompt: str = Field(min_length=1, max_length=1000)
@@ -512,6 +527,138 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
                 ctrl.log(f"MEGA scan after connect skipped: {scrub(str(exc))}")
         request.state.remember_lab = bool(info.get("connected"))
         return info
+
+    def _check_same_origin(req: Request) -> None:
+        from urllib.parse import urlparse
+        origin = req.headers.get("origin", "").strip()
+        if not origin:
+            return
+        ohost = (urlparse(origin).hostname or "").lower()
+        host_hdr = req.headers.get("host", "").strip()
+        rhost = (urlparse(f"http://{host_hdr}").hostname or "").lower() if host_hdr else ""
+        loopback = ("127.0.0.1", "localhost", "::1")
+        if ohost != rhost and not (ohost in loopback and rhost in loopback):
+            raise HTTPException(403, "Cross-origin credential submission rejected.")
+
+    @app.post("/api/mega/manual-connect")
+    async def mega_manual_connect(body: ManualMegaConnectBody, request: Request):
+        _check_same_origin(request)
+        from src.control.mega_sync import MegaRateLimitError
+        try:
+            info = await asyncio.to_thread(
+                ctrl.mega.manual_connect, body.email, body.password, folder_name=body.folder_name,
+            )
+        except MegaRateLimitError as exc:
+            raise HTTPException(429, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if info.get("connected"):
+            ctrl.log("MEGA connected via session-only manual credentials (memory only).")
+            try:
+                await asyncio.to_thread(ctrl.scan_and_import_mega_projects)
+            except Exception as exc:
+                ctrl.log(f"MEGA scan after manual connect skipped: {scrub(str(exc))}")
+        request.state.remember_lab = bool(info.get("connected"))
+        return info
+
+    @app.post("/api/mega/manual-clear")
+    async def mega_manual_clear(request: Request):
+        _check_same_origin(request)
+        info = await asyncio.to_thread(ctrl.mega.clear_manual_credentials)
+        ctrl.log("Manual MEGA credentials cleared from session memory.")
+        return info
+
+    @app.get("/api/secrets/manual")
+    async def secrets_manual_list():
+        from src.control.secrets_scanner import list_manual_secrets, secret_diagnostics
+        return {
+            "manual_secrets": list_manual_secrets(),
+            "secret_diag": secret_diagnostics(),
+        }
+
+    @app.post("/api/secrets/manual")
+    async def secrets_manual_set(body: ManualSecretBody, request: Request):
+        _check_same_origin(request)
+        from src.control.secrets_scanner import (
+            ManualSecretRateLimitError,
+            list_manual_secrets,
+            scan_kaggle_secrets,
+            scan_mega_secrets,
+            set_manual_secret,
+        )
+        try:
+            meta = set_manual_secret(body.name, body.value)
+        except ManualSecretRateLimitError as exc:
+            raise HTTPException(429, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        ctrl.log("Manual secret saved in session memory (value masked).")
+        canon = meta.get("canonical_key")
+        mega_info = ctrl.mega.public_status()
+        if canon in ("MEGA_EMAIL", "MEGA_PASSWORD", "MEGA", "MEGA_FOLDER") and not mega_info.get("manual_active"):
+            if scan_mega_secrets(_use_kaggle=False)["configured"]:
+                mega_info = await asyncio.to_thread(ctrl.mega.auto_connect, from_env=True)
+                if mega_info.get("connected"):
+                    try:
+                        await asyncio.to_thread(ctrl.scan_and_import_mega_projects)
+                    except Exception as exc:
+                        ctrl.log(f"MEGA scan after manual secret skipped: {scrub(str(exc))}")
+        kaggle_info = ctrl.kaggle_guard.public_status()
+        if canon in ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"):
+            if scan_kaggle_secrets(_use_kaggle=False)["configured"]:
+                kaggle_info = await asyncio.to_thread(ctrl.kaggle_guard.scan_and_verify_api, from_env=True)
+        return {
+            "ok": True,
+            "saved_name": meta["name"],
+            "canonical_key": canon,
+            "is_known": meta["is_known"],
+            "manual_secrets": list_manual_secrets(),
+            "mega": mega_info,
+            "kaggle_guard": kaggle_info,
+        }
+
+    @app.post("/api/secrets/manual/delete")
+    async def secrets_manual_delete(body: DeleteManualSecretBody, request: Request):
+        _check_same_origin(request)
+        from src.control.secrets_scanner import delete_manual_secret, list_manual_secrets
+        try:
+            res = delete_manual_secret(body.name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        ctrl.log("Manual secret removed from session memory.")
+        canon = res.get("canonical_key")
+        mega_info = ctrl.mega.public_status()
+        if res["removed"] and canon in ("MEGA_EMAIL", "MEGA_PASSWORD", "MEGA", "MEGA_FOLDER") and not mega_info.get("manual_active"):
+            mega_info = await asyncio.to_thread(ctrl.mega.auto_connect, from_env=True)
+        kaggle_info = ctrl.kaggle_guard.public_status()
+        if res["removed"] and canon in ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"):
+            kaggle_info = await asyncio.to_thread(ctrl.kaggle_guard.scan_and_verify_api, from_env=True)
+        return {
+            "ok": True,
+            "removed": res["removed"],
+            "name": res["name"],
+            "manual_secrets": list_manual_secrets(),
+            "mega": mega_info,
+            "kaggle_guard": kaggle_info,
+        }
+
+    @app.post("/api/secrets/manual/clear")
+    async def secrets_manual_clear(request: Request):
+        _check_same_origin(request)
+        from src.control.secrets_scanner import clear_manual_secrets, list_manual_secrets
+        cleared = clear_manual_secrets()
+        ctrl.log("All manual secrets cleared from session memory.")
+        mega_info = ctrl.mega.public_status()
+        if cleared and not mega_info.get("manual_active"):
+            mega_info = await asyncio.to_thread(ctrl.mega.auto_connect, from_env=True)
+        kaggle_info = await asyncio.to_thread(ctrl.kaggle_guard.scan_and_verify_api, from_env=True) if cleared else ctrl.kaggle_guard.public_status()
+        return {
+            "ok": True,
+            "cleared": cleared,
+            "manual_secrets": list_manual_secrets(),
+            "mega": mega_info,
+            "kaggle_guard": kaggle_info,
+        }
 
     @app.post("/api/mega/scan")
     async def mega_scan():
