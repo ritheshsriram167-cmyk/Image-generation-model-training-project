@@ -718,7 +718,7 @@ class MegaSync:
         self._raw_email = ""
         self._raw_password = ""
         self._storage: dict[str, Any] = {}
-        self._secret_report: dict[str, Any] = {}
+        self._connecting = False
         self._last_error: str | None = None
         self._last_upload_at: float | None = None
         self._last_upload_label: str | None = None
@@ -729,20 +729,18 @@ class MegaSync:
         self._raw_email = info["email"]
         self._raw_password = info["password"]
         self._masked_email = mask_email(info["email"])
-        self._secret_report = {
-            "configured": info["configured"],
-            "has_email": info["has_email"],
-            "has_password": info["has_password"],
-            "has_mega_secret": info["has_mega_secret"],
-            "sources": info["sources"],
-        }
+
+    def _matches(self, info):
+        return (info["email"], info["password"], info["folder_name"]) == (
+            self._raw_email, self._raw_password, self._folder_name)
 
     def _scrub(self, msg: str) -> str:
         return scrub_secrets(msg, extra=(self._raw_password, self._client.sid if self._client else ""))
 
     def is_connected(self) -> bool:
         with self._lock:
-            return bool(self._connected and self._client is not None and self._client.sid)
+            return bool(self._connected and self._client is not None and self._client.sid
+                        and self._matches(scan_mega_secrets(_use_kaggle=False)))
 
     def add_pending_path(self, path: Path | str) -> None:
         with self._lock:
@@ -774,14 +772,16 @@ class MegaSync:
             info = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets and not from_env, force_refresh=True)
             with self._lock:
                 self._set_secret_info(info)
+                self._connected = False
+                self._client = None
+                self._storage = {}
+                self._connected_at = None
+                self._last_error = None
                 if not info["configured"]:
-                    self._connected = False
-                    self._client = None
-                    self._storage = {}
-                    self._last_error = None
                     return self.public_status()
-            client = MegaClient(http_client=self._http_client)
+                self._connecting = True
             try:
+                client = MegaClient(http_client=self._http_client)
                 quota = client.login(info["email"], info["password"])
                 client.ensure_folder_path([info["folder_name"]])
                 with self._lock:
@@ -791,12 +791,15 @@ class MegaSync:
                     self._connected_at = time.time()
                     self._last_error = None
             except Exception as exc:
-                err_txt = self._scrub(str(exc))
+                err_txt = self._scrub(str(exc)) if isinstance(exc, MegaError) else "MEGA login failed. Check network access and retry."
                 with self._lock:
                     self._connected = False
                     self._client = None
                     self._storage = {}
                     self._last_error = err_txt
+            finally:
+                with self._lock:
+                    self._connecting = False
             return self.public_status()
 
     def refresh_storage(self) -> dict[str, Any]:
@@ -1351,30 +1354,33 @@ class MegaSync:
 
     def public_status(self) -> dict[str, Any]:
         with self._lock:
-            if not self._secret_report:
-                self._set_secret_info(scan_mega_secrets(_use_kaggle=False))
+            info = scan_mega_secrets(_use_kaggle=False)
             diag = secret_diagnostics()
-            error = self._last_error
-            if not self._secret_report.get("configured"):
-                if diag.get("service_unavailable") or diag.get("client_error"):
-                    error = "Cannot reach Kaggle Secrets to check MEGA credentials. Retrying automatically."
+            current = self._matches(info)
+            connected = bool(current and self._connected and self._client and self._client.sid)
+            error = self._last_error if current else None
+            if not info["configured"]:
+                missing = [k for k in ("MEGA_EMAIL", "MEGA_PASSWORD") if not info["sources"][k]["found"]]
+                if diag["kaggle_env"] and not diag["last_poll"]:
+                    error = "Checking Kaggle Secrets…"
+                elif any(k in diag["failed_names"] for k in missing):
+                    error = "Could not verify " + ", ".join(missing) + ". " + diag["hint"]
                 else:
-                    missing = [name for name in ("MEGA_EMAIL", "MEGA_PASSWORD")
-                               if not self._secret_report["sources"][name]["found"]]
-                    error = "Enable these Kaggle secrets for MEGA: " + ", ".join(missing)
+                    error = "Enable " + " and ".join(missing) + " in Kaggle Secrets for this notebook."
             return {
                 "provider": "mega",
-                "configured": bool(self._secret_report.get("configured")),
-                "connected": bool(self._connected),
-                "email": self._masked_email if self._connected else "",
-                "folder_name": self._folder_name,
-                "storage": dict(self._storage),
+                "configured": info["configured"],
+                "connected": connected,
+                "connecting": self._connecting,
+                "email": self._masked_email if connected else "",
+                "folder_name": info["folder_name"],
+                "storage": dict(self._storage) if connected else {},
                 "no_raw_data_policy": True,
                 "keep_versions": self._keep_versions,
                 "permanent_folders": list(PERMANENT_SUBFOLDERS),
-                "secrets": self._secret_report.get("sources", {}),
+                "secrets": info["sources"],
                 "secret_diag": diag,
-                "connected_at": self._connected_at,
+                "connected_at": self._connected_at if connected else None,
                 "last_upload_at": self._last_upload_at,
                 "last_upload_label": self._last_upload_label,
                 "error": error,

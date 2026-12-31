@@ -472,7 +472,7 @@ tr:last-child td{border-bottom:none}
         <span class="badge" id="megaBadge">Checking secrets…</span>
       </div>
       <p id="megaSummaryText" style="font-size:13px;color:var(--dim);margin-bottom:8px">
-        Automatically reads <code>MEGA_EMAIL</code>, <code>MEGA_PASSWORD</code>, and optional <code>MEGA</code> from Kaggle Secrets. No login form or password entry is ever shown here.
+        The lab checks <code>MEGA_EMAIL</code> and <code>" MEGA_PASSWORD"</code> (one leading space). It also accepts <code>MEGA_PASSWORD</code> without the space.
       </p>
       <div class="card" style="padding:12px;margin-bottom:10px;background:#f4f9ff;box-shadow:none">
         <small style="margin-bottom:2px">Live MEGA Account Storage</small>
@@ -506,6 +506,7 @@ tr:last-child td{border-bottom:none}
     </div>
     <small>Detected Secret Names (values are never shown or logged)</small>
     <div class="secretGrid" id="kaggleSecretChips"></div>
+    <small id="kgSecretStatus" role="status"></small>
     <div class="controls">
       <button class="btn ghost sm" id="kgHandoffBtn">Send Precision Status Beacon</button>
     </div>
@@ -817,14 +818,24 @@ function draw(id,data,a){
   line();x.strokeStyle=a;x.lineWidth=2;x.lineJoin="round";x.stroke();
   const e=p[p.length-1];x.fillStyle=a;x.beginPath();x.arc(e[0],e[1],3.5,0,7);x.fill();
 }
+let requestedSecretCheck=null;
 function renderSecretChips(containerId,secretsObj,keys){
   const el=$(containerId);if(!el)return;
-  el.replaceChildren(...keys.map(k=>{
-    const info=secretsObj?.[k]||{};
-    const found=!!info.found;
-    const label=found?(info.matched_name||k)+(info.source==="kaggle_secret"?" · Kaggle":" · Env"):k;
-    return node("span",(found?"✓ ":s.mega?.secret_diag?.service_unavailable?"? ":"✗ ")+label,"secretChip"+(found?" ok":""));
-  }));
+  const diag=s.kaggle_guard?.secret_diag||s.mega?.secret_diag||{};
+  const nodes=keys.map(k=>{
+    const info=secretsObj?.[k]||{},state=diag.labels?.[k];
+    const cached=diag.cached_names?.includes(k);
+    const optional=!["MEGA_EMAIL","MEGA_PASSWORD","KAGGLE_USERNAME","KAGGLE_KEY"].includes(k);
+    const source=info.source==="env"?"environment":info.source==="notebook"?"notebook":"Kaggle";
+    let text=info.found?(cached?"cached":source):({
+      missing:optional?"optional":"not attached",denied:"access denied",invalid:"empty or invalid",
+      rate_limited:"rate limited",timeout:"timed out",no_session:"no session",
+      offline:"offline",service_error:"lookup failed",unavailable:"unavailable"
+    })[state]||(s.kaggle?"checking":"not set");
+    if(info.found&&info.matched_name&&info.matched_name!==k)text+=" via "+JSON.stringify(info.matched_name);
+    return node("span",(info.found?"✓ ":"")+k+" · "+text,"secretChip"+(info.found&&!cached?" ok":""));
+  });
+  el.replaceChildren(...nodes);
 }
 function renderProjectsAndMega(busy){
   const active=s.project,mg=s.mega||{},kg=s.kaggle_guard||{},vers=s.versions||[],plist=s.projects?.projects||[];
@@ -839,8 +850,13 @@ function renderProjectsAndMega(busy){
   $("bannerSessionGuard").textContent=sess.remaining_s!=null?"3h Guard: "+fmtDur(sess.remaining_s):"3h Guard: active";
   $("bannerSessionGuard").className="badge "+(sess.ending?"bad":(sess.remaining_s!=null&&sess.remaining_s<1200)?"warn":"ok");
 
-  const checking=!connected||!s.mega;
-  const megaLabel=checking?"Checking secrets…":mg.connected?"Connected"+(mg.email?" · "+mg.email:""):mg.configured?"Retry connect":mg.secret_diag?.service_unavailable?"Secrets unavailable":"Secrets missing";
+  const diag=kg.secret_diag||mg.secret_diag||{};
+  if(requestedSecretCheck!==null&&(diag.last_poll>requestedSecretCheck.previous||Date.now()>requestedSecretCheck.until))requestedSecretCheck=null;
+  const checking=!connected||!s.mega||(s.kaggle&&!diag.last_poll&&!mg.configured);
+  const megaIssue=diag.failed_names?.some(k=>k==="MEGA_EMAIL"||k==="MEGA_PASSWORD");
+  const megaLabel=checking?"Checking secrets…":mg.connected?"Connected"+(mg.email?" · "+mg.email:""):
+    mg.connecting?"Signing in…":mg.configured?(mg.error?"Login failed":"Credentials detected"):
+    megaIssue?"Lookup incomplete":"Credentials missing";
   $("megaBadge").textContent=megaLabel;
   $("megaBadge").className="badge "+(checking?"":mg.connected?"ok":mg.configured?"warn":"bad");
 
@@ -848,7 +864,7 @@ function renderProjectsAndMega(busy){
   const barCls="quotaBar"+(usedPct>=90?" bad":usedPct>=75?" warn":"");
   const quotaText=mg.connected&&st.total_label?`${st.used_label} used / ${st.total_label} total · ${st.free_label} free (${usedPct.toFixed(1)}%)`:"";
   $("megaQuotaTitle").textContent=mg.connected?(st.free_label?st.free_label+" free":"Connected"):megaLabel;
-  $("megaQuotaSub").textContent=mg.connected?(quotaText||"Storage quota fetched."):(mg.error||"Enable MEGA_EMAIL and MEGA_PASSWORD in Kaggle Secrets.");
+  $("megaQuotaSub").textContent=mg.connected?(quotaText||"Storage quota fetched."):(mg.error||megaLabel);
   $("megaQuotaBar").className=barCls;
   $("megaQuotaBar").firstChild.style.width=(mg.connected?usedPct:0)+"%";
   $("megaMiniBar").className=barCls;
@@ -856,7 +872,7 @@ function renderProjectsAndMega(busy){
 
   $("megaMiniStatus").textContent=checking?megaLabel:mg.connected
     ?"MEGA Connected · "+(st.free_label||"–")+" free of "+(st.total_label||"–")+" · keep last "+(mg.keep_versions||10)+" models"
-    :(mg.error||"Add MEGA_EMAIL & MEGA_PASSWORD to Kaggle Secrets");
+    :(mg.error||megaLabel);
   $("megaMiniMeta").textContent=mg.last_upload_at
     ?"Last uploaded: "+new Date(mg.last_upload_at*1000).toLocaleString()+" · "+(mg.last_upload_label||"")+" (permanent logs/specs/graphs · zero raw images)"
     :"Rolling last "+(mg.keep_versions||10)+" .pt models (older auto-deleted). Logs, specs, calibration & graph PNGs stored permanently; raw datasets blocked.";
@@ -865,21 +881,28 @@ function renderProjectsAndMega(busy){
   $("megaFolderDisplay").textContent="Remote Folder: "+folderPath+"  {models/ (last "+(mg.keep_versions||10)+") · logs/ · specs/ · graphs/ · calibration/ · final/}";
 
   renderSecretChips("megaSecretChips",mg.secrets,["MEGA_EMAIL","MEGA_PASSWORD","MEGA","MEGA_FOLDER"]);
-  const diag=kg.secret_diag||mg.secret_diag||{};
+  const refreshBusy=diag.scanning||requestedSecretCheck!==null;
   $("secretPollStatus").hidden=!s.kaggle;
-  $("secretPollStatus").textContent=diag.client_error?diag.hint+" Retrying automatically.":
-    (diag.last_poll?"Last secret check "+new Date(diag.last_poll*1000).toLocaleTimeString():"Waiting for the first background check")+
-    " · Rechecks every 30 seconds"+(diag.lookup_error?" · "+diag.lookup_error:"");
-  $("megaReconnectBtn").disabled=busy;
-  $("megaReconnectTop").disabled=busy;
+  $("secretPollStatus").textContent=[
+    refreshBusy?"Checking Kaggle Secrets…":diag.last_poll?"Last checked "+new Date(diag.last_poll*1000).toLocaleTimeString():"Waiting for the first check…",
+    diag.cached_names?.length?"Using saved credentials during a lookup failure":"",
+    diag.retry_in?"Kaggle rate limit · retry in "+diag.retry_in+" s":"Automatic checks every 30 seconds"
+  ].filter(Boolean).join(" · ");
+  $("megaReconnectBtn").disabled=$("megaReconnectTop").disabled=s.kaggle?
+    pending||!connected||refreshBusy||diag.retry_in>0||s.resuming||s.recovery_failed:busy;
+  $("megaReconnectBtn").textContent=s.kaggle?(refreshBusy?"Checking…":"Refresh Kaggle Secrets"):"Reconnect";
   $("megaScanBtn").disabled=busy||!mg.connected;
   for(const b of [$("megaSyncBtn"),$("megaSyncTop"),$("megaRestoreBtn"),$("megaRestoreTop")]){
     b.disabled=busy||!mg.connected||!active;
   }
 
   // Kaggle 3h session guard card
-  $("kaggleApiBadge").textContent=kg.api_verified?"Kaggle API Verified":kg.api_configured?"API Key Detected":"No Kaggle API Key";
-  $("kaggleApiBadge").className="badge "+(kg.api_verified?"ok":kg.api_configured?"warn":"");
+  const apiIssue=diag.failed_names?.some(k=>k.startsWith("KAGGLE_"));
+  $("kaggleApiBadge").textContent=kg.api_verified?"Kaggle API verified":kg.verifying?"Verifying…":
+    kg.api_configured?(kg.error?"Verification failed":"Credentials detected"):
+    checking?"Checking secrets…":apiIssue?"Lookup incomplete":"API credentials missing";
+  $("kaggleApiBadge").className="badge "+(kg.api_verified?"ok":kg.api_configured||apiIssue?"warn":"");
+  $("kgSecretStatus").textContent=kg.error||(apiIssue&&!kg.api_configured?diag.hint:"");
   $("kgRemaining").textContent=sess.remaining_s!=null?fmtDur(sess.remaining_s):"Unlimited";
   $("kgElapsed").textContent="Elapsed: "+fmtDur(sess.elapsed_s||0);
   $("kgUser").textContent=kg.username||(kg.api_configured?"Configured":"–");
@@ -1257,7 +1280,7 @@ async function poll(){
   }
   finally{
     polling=false;
-    const active=s.busy||pending||initial||catalogBusy||datasets.some(r=>r.state==="scanning");
+    const active=s.busy||pending||initial||catalogBusy||requestedSecretCheck!==null||s.mega?.secret_diag?.scanning||datasets.some(r=>r.state==="scanning");
     const jitter=Math.round(Math.random()*300);
     const delay=repeatPoll?0:failures?Math.min(8000,1500*2**Math.min(failures-1,3))+jitter:document.hidden?8000:active?1800:5500;
     repeatPoll=false;
@@ -1352,8 +1375,15 @@ $("createProj").onclick=async()=>{
   else $("projMsg").textContent=notice;
 };
 async function triggerMegaReconnect(){
+  const previous=s.mega?.secret_diag?.last_poll||0;
   $("megaMsg").textContent="Scanning Kaggle Secrets and connecting to MEGA…";
   const res=await action("mega/connect",{});
+  if(res?.refresh_pending){
+    requestedSecretCheck={previous,until:Date.now()+30000};
+    $("megaMsg").textContent="";
+    render();
+    return;
+  }
   if(res?.connected){
     const free=res.storage?.free_label||"";
     const total=res.storage?.total_label||"";

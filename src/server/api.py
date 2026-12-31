@@ -491,13 +491,17 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.post("/api/mega/connect")
     async def mega_connect(request: Request):
-        from src.control.secrets_scanner import reset_secret_cache, refresh_live_secrets
-        reset_secret_cache()
         if ctrl._kaggle:
-            await asyncio.to_thread(refresh_live_secrets, full=True)
-        info = await asyncio.to_thread(ctrl.mega.auto_connect, from_env=ctrl._kaggle)
+            try:
+                ctrl.request_secret_refresh()
+            except RuntimeError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            info = ctrl.mega.public_status()
+            request.state.remember_lab = bool(info.get("connected"))
+            return {**info, "refresh_pending": True}
+        info = await asyncio.to_thread(ctrl.mega.auto_connect)
         try:
-            await asyncio.to_thread(ctrl.kaggle_guard.scan_and_verify_api, from_env=ctrl._kaggle)
+            await asyncio.to_thread(ctrl.kaggle_guard.scan_and_verify_api)
         except Exception as exc:
             ctrl.log(f"Kaggle secret re-verify skipped: {scrub(str(exc))}")
         if info.get("connected"):

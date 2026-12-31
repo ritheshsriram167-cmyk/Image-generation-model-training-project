@@ -29,6 +29,10 @@ def error_kind(exc):
         return "denied"
     if code == 429:
         return "rate_limited"
+    if code in (400, 422):
+        return "invalid"
+    if isinstance(code, int) and code >= 500:
+        return "service_error"
     if code == 404 or isinstance(exc, KeyError) or type(exc).__name__ == "NotFoundError":
         return "missing"
     message = str(exc).lower()
@@ -51,8 +55,9 @@ def clean(key, raw):
     return raw if key == "MEGA_PASSWORD" else raw.strip()
 
 
-# A slow SDK request can outlive a refresh. Never queue more calls behind a hung client.
-_sdk_slot = threading.Lock()
+# A timed-out lookup may still run inside Kaggle's SDK. Isolate it from unrelated
+# labels, but never accumulate unbounded workers when the service is offline.
+_sdk_slot = threading.BoundedSemaphore(4)
 
 
 def _bounded_read(client, label, timeout):
@@ -88,6 +93,7 @@ class Reader:
         self.channel = _CHANNEL if notebook else None
         self.deadline = time.monotonic() + timeout
         self.direct_error = "" if client is not None else "no_session"
+        self.timeouts = set()
         self.relay_error = ""
         self.legacy = None
         self.used_notebook = False
@@ -141,11 +147,13 @@ class Reader:
             if relay_state == "rate_limited":
                 self.throttled = True
                 return "", relay_state, ""
+        if key in self.timeouts:
+            return "", "timeout", ""
         if self.direct_error:
             return "", (relay_state or self.relay_error or self.direct_error), ""
-        raw, state = _bounded_read(self.client, label, min(4.0, self.deadline - time.monotonic()))
+        raw, state = _bounded_read(self.client, label, min(2.5, self.deadline - time.monotonic()))
         if state == "timeout":
-            self.direct_error = state
+            self.timeouts.add(key)
         if state == "rate_limited":
             self.throttled = True
         value = clean(key, raw)

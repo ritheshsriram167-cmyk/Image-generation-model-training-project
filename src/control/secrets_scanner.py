@@ -25,8 +25,9 @@ MEGA_EMAIL_NAMES = (
     "MEGA_USERNAME",
 )
 MEGA_PASSWORD_NAMES = (
-    "MEGA_PASSWORD",
+    # The notebook's attached label starts with one ASCII space. Pass it verbatim.
     " MEGA_PASSWORD",
+    "MEGA_PASSWORD",
     "MEGA_PASS",
     "Mega_Password",
     "Mega_password",
@@ -76,10 +77,10 @@ def scrub_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
 
 
 _GROUPS = {
-    "MEGA_EMAIL": MEGA_EMAIL_NAMES,
     "MEGA_PASSWORD": MEGA_PASSWORD_NAMES,
-    "KAGGLE_USERNAME": KAGGLE_USER_NAMES,
     "KAGGLE_KEY": KAGGLE_KEY_NAMES,
+    "KAGGLE_USERNAME": KAGGLE_USER_NAMES,
+    "MEGA_EMAIL": MEGA_EMAIL_NAMES,
     "KAGGLE_API_TOKEN": KAGGLE_TOKEN_NAMES,
     "MEGA": MEGA_COMBINED_NAMES,
     "MEGA_FOLDER": MEGA_FOLDER_NAMES,
@@ -99,6 +100,7 @@ _results = {}      # key -> last lookup outcome, independent of retained credent
 _exported = {}     # key -> (original environment value, last value written by the lab)
 _checked = 0.0
 _completed = 0.0
+_retry_after = 0.0
 _scanning = False
 _client_error = ""
 _relay = False
@@ -155,20 +157,21 @@ def _export(key, value):
 
 
 def reset_secret_cache():
-    global _KAGGLE_CLIENT_CACHE, _checked, _completed, _client_error, _relay
+    global _KAGGLE_CLIENT_CACHE, _checked, _completed, _client_error, _relay, _retry_after
     with _SCAN, _STATE:
         for key in tuple(_exported):
             _export(key, "")
         _live.clear()
         _results.clear()
         _KAGGLE_CLIENT_CACHE = None
-        _checked = _completed = 0.0
+        _checked = _completed = _retry_after = 0.0
         _client_error = ""
         _relay = False
 
 
 def _labels(key, previous, full):
-    names = [key]
+    # The first configured Kaggle label can differ from the app's internal key.
+    names = [_GROUPS[key][0], key]
     if previous:
         names.append(previous)
     if key in CORE:
@@ -190,15 +193,16 @@ def _read_batch(reader, keys, old, full):
                     continue
                 label = names[key][pos]
                 if pos and outcomes.get(key) not in ("missing", "invalid"):
-                    # Still try a previous good label and the leading-space spelling, even
-                    # if Kaggle wrapped a single label's HTTP error as a connection error.
-                    if label not in (old.get(key, ("", "", ""))[2], " " + key):
+                    # Keep the internal spelling and a previously working alias as fallbacks.
+                    if label not in (key, old.get(key, ("", "", ""))[2], " " + key):
                         continue
                 value, state, source = reader.read(key, label)
                 if value:
                     found[key] = (value, source, label)
                     outcomes[key] = "found"
-                elif state != "missing" or key not in outcomes:
+                elif key not in outcomes or label == old.get(key, ("", "", ""))[2]:
+                    # An optional spelling must never turn a confirmed result for the
+                    # actual label into a different failure (e.g. invalid whitespace).
                     outcomes[key] = state
     return found, outcomes
 
@@ -208,12 +212,24 @@ def _snapshot(keys):
         return {key: _live[key] if key in _live else _environment(key) for key in keys}
 
 
+def _sdk_credentials(rows):
+    # A modern access token is sometimes saved under the legacy KEY label.
+    # Pass it to the SDK as a token while preserving the original label in the UI.
+    values = {key: rows[key][0] for key in _EXPORT}
+    if values["KAGGLE_KEY"].startswith("KGAT_"):
+        values["KAGGLE_API_TOKEN"] = values["KAGGLE_API_TOKEN"] or values["KAGGLE_KEY"]
+        values["KAGGLE_KEY"] = ""
+    return values
+
+
 def refresh_live_secrets(*, full=False, force=True, stop=None):
     """Publish one consistent snapshot. Status readers never wait for network I/O."""
-    global _KAGGLE_CLIENT_CACHE, _checked, _completed, _scanning, _relay
+    global _KAGGLE_CLIENT_CACHE, _checked, _completed, _scanning, _relay, _retry_after
     requested = time.monotonic()
     with _SCAN:
         with _STATE:
+            if requested < _retry_after:
+                return set()
             if _completed and (_completed >= requested or (not force and requested - _completed < 30)):
                 return set()
             if force or _completed:
@@ -227,6 +243,13 @@ def refresh_live_secrets(*, full=False, force=True, stop=None):
             if stop is not None and stop.is_set():
                 return set()
             with _STATE:
+                # Never authenticate a changed account using the other half of a stale pair.
+                for pair in (("MEGA_EMAIL", "MEGA_PASSWORD"), ("KAGGLE_USERNAME", "KAGGLE_KEY")):
+                    if (all(k in old for k in pair) and any(outcomes[k] in TEMPORARY for k in pair)
+                            and any(k in found and old[k][0] != found[k][0] for k in pair)):
+                        for k in pair:
+                            if k in found:
+                                outcomes[k] = "unavailable"
                 for key, state in outcomes.items():
                     if state == "found":
                         _live[key] = found[key]
@@ -235,12 +258,19 @@ def refresh_live_secrets(*, full=False, force=True, stop=None):
                     # Transport errors keep the last working value, marked stale in the UI.
                 _results.update(outcomes)
                 _relay = reader.used_notebook
-                for key in _EXPORT:
-                    _export(key, _live.get(key, ("",))[0])
                 after = _snapshot(_GROUPS)
+                for key, value in _sdk_credentials(after).items():
+                    _export(key, value)
                 _checked = time.time()
                 _completed = time.monotonic()
+                _retry_after = _completed + 120 if reader.throttled else 0.0
                 return {key for key in _GROUPS if before[key][0] != after[key][0]}
+        except Exception:
+            with _STATE:
+                _results.update(dict.fromkeys(_GROUPS, "service_error"))
+                _checked = time.time()
+                _completed = time.monotonic()
+            raise
         finally:
             with _STATE:
                 _scanning = False
@@ -271,6 +301,7 @@ def secret_diagnostics():
             "has_secrets_token_env": bool(os.getenv("KAGGLE_USER_SECRETS_TOKEN")),
             "client_ready": _KAGGLE_CLIENT_CACHE is not None or _relay,
             "last_poll": _checked,
+            "retry_in": max(0, int(_retry_after - time.monotonic() + 0.999)),
             "scanning": _scanning,
             "notebook_reader": _relay,
             "service_unavailable": bool(kinds & TEMPORARY),
@@ -301,6 +332,8 @@ def _sources(rows):
 def read_secret(name):
     if name not in _GROUPS:
         return ""
+    if name in _EXPORT:
+        return _sdk_credentials(_snapshot(_EXPORT))[name]
     return _snapshot((name,))[name][0]
 
 
@@ -320,7 +353,7 @@ def _parse_combined_mega(raw: str) -> dict[str, str]:
                         break
                 for k in ("password", "pass", "pwd", "MEGA_PASSWORD"):
                     if obj.get(k):
-                        out["password"] = str(obj[k]).strip()
+                        out["password"] = str(obj[k])
                         break
                 for k in ("folder", "folder_name", "MEGA_FOLDER"):
                     if obj.get(k):
@@ -359,8 +392,9 @@ def _mega_info(rows):
 
 def _kaggle_info(rows):
     rows = {k: rows[k] for k in _KAGGLE}
-    token = rows["KAGGLE_API_TOKEN"][0]
-    user, key = rows["KAGGLE_USERNAME"][0], rows["KAGGLE_KEY"][0]
+    credentials = _sdk_credentials(rows)
+    token = credentials["KAGGLE_API_TOKEN"]
+    user, key = credentials["KAGGLE_USERNAME"], credentials["KAGGLE_KEY"]
     return {
         "api_token": token, "username": user, "key": key,
         "kernel_slug": rows["KAGGLE_KERNEL_SLUG"][0], "hf_token": rows["HF_TOKEN"][0],

@@ -36,7 +36,7 @@ LAB_V2_GPU_COUNT=2 python -u tests/gpu_check.py
 
 The smoke script bootstraps its project root without PYTHONPATH. It requires the device count, a common finite smoke batch with 10% memory headroom, helper inference and the requested multi-GPU NCCL reduction. A single-device check uses `LAB_V2_GPU_COUNT=1`. This setting controls the check only. Production training uses all visible devices. Confirm full-workload memory separately.
 
-[START_KAGGLE.py](START_KAGGLE.py) and the [one-cell notebook](Kaggle_Web_Launcher.ipynb) run the same commands. `LAB_V2_REPO_URL` optionally supplies your repository. The launcher installs dependencies, runs the smoke check by default and then passes `LAB_V2_ARGS` to run.py. The default `--tunnel` opens an authenticated temporary Cloudflare link. Set the variable to an empty string for loopback or supply headless arguments. Review storage before launch.
+[START_KAGGLE.py](START_KAGGLE.py) and the [one-cell notebook](Kaggle_Web_Launcher.ipynb) use the same launcher. They fetch the configured repository’s `main` branch, install dependencies and start the lab. Use `LAB_REPO_URL` to select a different trusted repository. The default connection uses the local Jupyter bridge. When updating the Secrets reader, update both the notebook cell and the repository it fetches. The startup log shows the checkout revision and warns if the new reader is missing.
 
 ```bash
 python run.py --headless --config configs/default.yaml --dataset /kaggle/input/your-images
@@ -47,7 +47,11 @@ Local inputs must be inside `data.input_root` or the scratch data directory. You
 
 ## Automatic MEGA Cloud Storage (Kaggle Secrets)
 
-No login screen or OAuth flow is used. Enable `MEGA_EMAIL` and `MEGA_PASSWORD` (and optionally `MEGA` / `MEGA_FOLDER`) in Kaggle Secrets. On startup the lab scans those secrets automatically, connects to MEGA, displays live **Used / Total / Free storage**, scans saved `project-*` folders, and restores the newest verified model checkpoint + calibration JSON so training always resumes instead of starting from scratch.
+The configured notebook labels are `" MEGA_PASSWORD"`, `"KAGGLE_KEY"`, `"KAGGLE_USERNAME"` and `"MEGA_EMAIL"`. The quotes show the label boundaries. The password label begins with one space, which the reader preserves when calling Kaggle. The lab also accepts `MEGA_PASSWORD` without the space as a fallback. Both spellings supply the same MEGA login field. The folder labels `MEGA` and `MEGA_FOLDER` are optional. You can use `KAGGLE_API_TOKEN` for an access token. Keep values in Kaggle Secrets.
+
+The lab checks for changes at startup and about every 30 seconds during the session, including while training. Rate limiting increases the wait to two minutes. **Refresh Kaggle Secrets** requests a fresh scan including alternate spellings. Per-label results distinguish missing or disabled secrets, access denial, a service timeout and an earlier value retained through a temporary failure. A successful lookup is separate from **MEGA Connected** and **Kaggle API verified**.
+
+If the service cannot be reached, check the notebook connection and whether Kaggle attached the secrets to the running session. If the session lacks Secrets access after enabling the labels, restart it after saving any work. Once connected, the lab displays storage usage and can discover saved projects and restore verified checkpoints.
 
 MEGA uses a **rolling 10-model retention policy** (`storage.mega_keep_versions: 10`) alongside **permanent logs, metrics, and graphs**:
 - `models/vXXXX_step-YYYYYYYYY.pt` — keeps the **latest 10** versioned training checkpoints and automatically deletes older `.pt` files after each verified upload

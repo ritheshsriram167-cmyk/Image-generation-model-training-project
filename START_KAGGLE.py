@@ -92,6 +92,10 @@ def _notebook_secret_reader(channel, process):
                         response["state"] = "denied"
                     elif code == 429:
                         response["state"] = "rate_limited"
+                    elif code in (400, 422):
+                        response["state"] = "invalid"
+                    elif isinstance(code, int) and code >= 500:
+                        response["state"] = "service_error"
                     elif code == 404 or type(exc).__name__ == "NotFoundError" or any(
                         phrase in msg for phrase in ("no user secrets exist", "no user secret exists",
                                                     "secret not found", "does not exist", "not attached")
@@ -201,6 +205,12 @@ def print_full_status(
     mg = status.get("mega") or {}
     st_q = mg.get("storage") or {}
     kg = status.get("kaggle_guard") or {}
+    labels = (kg.get("secret_diag") or {}).get("labels") or {}
+    if labels:
+        print("[SECRETS] " + " · ".join(
+            f"{key} {labels.get(key, 'pending')}"
+            for key in ("MEGA_EMAIL", "MEGA_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY")
+        ), flush=True)
     sess = status.get("session") or {}
     cpu_iso = status.get("cpu_isolation") or {}
     gpu = status.get("gpu")
@@ -345,7 +355,7 @@ def launch_lab() -> None:
             cleaned = _scrub(text, state.get("token", ""))
             tail.append(cleaned)
             if "MEGA connected" in text or "MEGA auto-connect" in text or "MEGA project scan" in text or "MEGA synced" in text or "Auto-recovered project" in text or "Kaggle API verified" in text or "[KAGGLE-GUARD]" in text:
-                print(text, flush=True)
+                print(cleaned, flush=True)
             if "Select GPU" in text:
                 state["error"] = "Select GPU T4 x2 and restart."
             elif "Another controller" in text:
@@ -419,6 +429,8 @@ def launch_lab() -> None:
                     installed = requirements
 
                 cfg_file, port = build_runtime_config(folder)
+                if not (folder / "src/control/secret_reader.py").is_file():
+                    print("[SECRETS] This checkout has the old reader. Update the project's main branch to enable notebook lookups.", flush=True)
                 base = f"http://127.0.0.1:{port}/api/"
                 show("Starting backend on CPU 0 (zero Cloudflare)…", done=0, total=0)
 

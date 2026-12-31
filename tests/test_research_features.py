@@ -748,10 +748,14 @@ def test_secret_scanner_ttl_cache_prevents_status_rpc_storm(tmp_path, monkeypatc
     for k in ("MEGA_EMAIL", "MEGA_PASSWORD", "KAGGLE_API_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY"):
         monkeypatch.delenv(k, raising=False)
     try:
-        guard = KaggleGuard(tmp_path, use_kaggle_secrets=True)
+        guard = KaggleGuard(tmp_path, use_kaggle_secrets=False)
         guard.public_status()
+        assert calls["n"] == 0, "Even the first dashboard request must be network-free"
+        ss.refresh_live_secrets(force=False)
         first_calls = calls["n"]
         assert first_calls > 0
+        ss.refresh_live_secrets(force=False)
+        assert calls["n"] == first_calls, "A fresh scan must satisfy duplicate reads"
         for _ in range(10):
             guard.public_status()
         assert calls["n"] == first_calls, "Repeated status polls must NOT spam Kaggle Secrets RPCs!"

@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from src.config import read_json, write_json
-from src.control.secrets_scanner import scan_kaggle_secrets, scan_mega_secrets, scrub_secrets, secret_diagnostics
+from src.control.secrets_scanner import mask_email, scan_kaggle_secrets, scan_mega_secrets, scrub_secrets, secret_diagnostics
 
 DEFAULT_MAX_AUTO_RESUMES = 10
 
@@ -56,11 +56,8 @@ class KaggleGuard:
         self._last_beacon: dict[str, Any] | None = read_json(self.handoff_path, None)
         self._last_notify_status: str | None = None
         self._resume_triggered = False
-        self._cached_status_sources: dict[str, Any] = {}
-        self._cached_kernel_slug = ""
-        self._cached_api_configured = False
-        self._cached_notify_configured = False
-        self._cached_status_at = 0.0
+        self._api_credentials = None
+        self._verifying = False
 
     def _http(self) -> httpx.Client:
         return self._http_client if self._http_client is not None else httpx.Client(timeout=20.0)
@@ -72,25 +69,13 @@ class KaggleGuard:
         """Scan all enabled Kaggle secrets and verify official KaggleApi authentication."""
         with self._op_lock:
             kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets and not from_env, force_refresh=True)
-            mg = scan_mega_secrets(_use_kaggle=False)
             with self._lock:
-                self._cached_status_sources = {**mg["sources"], **kg["sources"]}
+                self._api_credentials = (kg["username"], kg["key"], kg["api_token"])
                 self._api_verified = False
-                self._cached_api_configured = bool(kg["configured"])
-                self._cached_kernel_slug = str(kg["kernel_slug"])
-                self._cached_notify_configured = bool(kg["notify"])
-                self._cached_status_at = time.monotonic()
-            if kg["api_token"]:
-                os.environ["KAGGLE_API_TOKEN"] = kg["api_token"]
-            if kg["username"]:
-                os.environ["KAGGLE_USERNAME"] = kg["username"]
-            if kg["key"]:
-                os.environ["KAGGLE_KEY"] = kg["key"]
+                self._verifying = kg["configured"]
+                self._api_error = None
+                self._api_username = ""
             if not kg["configured"]:
-                with self._lock:
-                    self._api_verified = False
-                    self._api_username = ""
-                    self._api_error = "Enable KAGGLE_API_TOKEN or (KAGGLE_USERNAME + KAGGLE_KEY) in Kaggle Secrets for API handoff."
                 return self.public_status()
             try:
                 from kaggle.api.kaggle_api_extended import KaggleApi
@@ -115,6 +100,9 @@ class KaggleGuard:
                     self._api_verified = False
                     self._api_username = kg["username"]
                     self._api_error = err_txt
+            finally:
+                with self._lock:
+                    self._verifying = False
             return self.public_status()
 
     def build_handoff_message(
@@ -173,7 +161,7 @@ class KaggleGuard:
             "session_elapsed_s": elapsed_s,
             "session_remaining_s": int(remaining_s) if remaining_s is not None else None,
             "secrets_detected": found_secret_names,
-            "kaggle_api_verified": self._api_verified,
+            "kaggle_api_verified": self.public_status()["api_verified"],
             "message": "\n".join(summary_lines),
         }
 
@@ -290,12 +278,6 @@ class KaggleGuard:
             if not kg["configured"]:
                 return {"triggered": False, "reason": "Kaggle API secret missing."}
             try:
-                if kg["api_token"]:
-                    os.environ["KAGGLE_API_TOKEN"] = kg["api_token"]
-                if kg["username"]:
-                    os.environ["KAGGLE_USERNAME"] = kg["username"]
-                if kg["key"]:
-                    os.environ["KAGGLE_KEY"] = kg["key"]
                 from kaggle.api.kaggle_api_extended import KaggleApi
                 api = KaggleApi()
                 api.authenticate()
@@ -326,34 +308,29 @@ class KaggleGuard:
                 return {"triggered": False, "reason": msg}
 
     def public_status(self) -> dict[str, Any]:
+        # Reading status must not start a secrets request or wait for API verification.
+        kg = scan_kaggle_secrets(_use_kaggle=False)
+        mg = scan_mega_secrets(_use_kaggle=False)
+        all_sources = {**mg["sources"], **kg["sources"]}
+        diag = secret_diagnostics()
         with self._lock:
-            now = time.monotonic()
-            ttl = 30.0
-            if not self._cached_status_sources or (now - self._cached_status_at) >= ttl:
-                kg = scan_kaggle_secrets(_use_kaggle=False)
-                mg = scan_mega_secrets(_use_kaggle=False)
-                self._cached_status_sources = {**mg["sources"], **kg["sources"]}
-                self._cached_api_configured = bool(kg["configured"])
-                self._cached_kernel_slug = str(kg["kernel_slug"])
-                self._cached_notify_configured = bool(kg["notify"])
-                self._cached_status_at = now
-            all_sources = dict(self._cached_status_sources)
-            found_names = [v["matched_name"] or k for k, v in all_sources.items() if v["found"]]
+            current = self._api_credentials == (kg["username"], kg["key"], kg["api_token"])
             return {
-                "api_configured": self._cached_api_configured,
-                "api_verified": self._api_verified,
-                "username": self._api_username,
-                "kernel_slug": self._cached_kernel_slug,
+                "api_configured": kg["configured"],
+                "api_verified": current and self._api_verified,
+                "verifying": current and self._verifying,
+                "username": mask_email(self._api_username) if current else "",
+                "kernel_slug": kg["kernel_slug"],
                 "auto_resume_enabled": bool(
-                    self._cached_kernel_slug and os.getenv("LAB_AUTO_RESUME_ON_SHUTDOWN", "0").strip().lower() in ("1", "true", "yes")
+                    kg["kernel_slug"] and os.getenv("LAB_AUTO_RESUME_ON_SHUTDOWN", "0").strip().lower() in ("1", "true", "yes")
                 ),
                 "max_auto_resumes": self.max_auto_resumes,
                 "resume_triggered": self._resume_triggered,
-                "found_secret_names": found_names,
+                "found_secret_names": list(dict.fromkeys(v["matched_name"] for v in all_sources.values() if v["found"])),
                 "secrets": all_sources,
-                "secret_diag": secret_diagnostics(),
-                "notify_configured": self._cached_notify_configured,
+                "secret_diag": diag,
+                "notify_configured": bool(kg["notify"]),
                 "last_notify_status": self._last_notify_status,
                 "last_beacon": self._last_beacon,
-                "error": self._api_error,
+                "error": self._api_error if current else None,
             }

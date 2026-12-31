@@ -164,7 +164,7 @@ class Controller:
         self._watchdog_stop = threading.Event()
         self._secret_thread = None
         self._secret_wake = threading.Event()
-        self._secret_request = threading.Event()
+        self._secret_jobs = {}
         self._watchdog_thread: threading.Thread | None = None
         self._last_stall_hb: float | None = None
         self._watchdog_restart_train = False
@@ -348,48 +348,101 @@ class Controller:
             self._bootstrap_thread = threading.Thread(target=self._network_bootstrap_worker, daemon=True, name="net-bootstrap")
             self._bootstrap_thread.start()
 
+    def request_secret_refresh(self) -> None:
+        """Coalesce manual refreshes with the notebook's background scanner."""
+        from src.control.secrets_scanner import secret_diagnostics
+        cooldown = secret_diagnostics()["retry_in"]
+        if cooldown:
+            raise RuntimeError(f"Kaggle rate limit. Retrying automatically in {cooldown} seconds.")
+        if self._closing or not self._secret_thread or not self._secret_thread.is_alive():
+            raise RuntimeError("Secret scanner is still starting. Please retry in a moment.")
+        self._secret_wake.set()
+
+    def _refresh_account(self, provider):
+        # Network authentication and project discovery never hold up the scanner.
+        if self._closing:
+            return
+        try:
+            if provider == "mega":
+                result = self.mega.auto_connect(from_env=True)
+                if result.get("connected"):
+                    self.log("MEGA connected after refreshing credentials.")
+                    if not self._closing and not self.is_busy():
+                        self.scan_and_import_mega_projects()
+                else:
+                    self.log("MEGA is disconnected. Check the credential status in Projects.")
+            else:
+                result = self.kaggle_guard.scan_and_verify_api(from_env=True)
+                self.log("Kaggle API verified." if result.get("api_verified")
+                         else "Kaggle API verification pending. Check the session panel.")
+        except (Exception, SystemExit):
+            self.log("Account refresh could not finish. Check the connection status in Projects.")
+
     def _watch_secrets(self) -> None:
-        from src.control.secrets_scanner import refresh_live_secrets, scan_kaggle_secrets, scan_mega_secrets
-        retry_mega = retry_api = 0.0
+        from src.control.secrets_scanner import refresh_live_secrets, secret_diagnostics
+        pending = set()
+        retry = {"mega": 0.0, "api": 0.0}
         cycle = 0
-        while not self._watchdog_stop.wait(30):
+        delay = secret_diagnostics()["retry_in"] or 30
+        while not self._watchdog_stop.is_set():
+            manual = self._secret_wake.wait(delay)
+            self._secret_wake.clear()
+            if self._closing:
+                return
             try:
                 cycle += 1
-                changed = refresh_live_secrets(full=cycle == 1 or cycle % 10 == 0)
+                started = time.monotonic()
+                changed = refresh_live_secrets(full=manual or cycle % 10 == 1, stop=self._watchdog_stop)
                 if self._closing:
                     return
+                diag = secret_diagnostics()
+                delay = diag["retry_in"] or max(1, 30 - (time.monotonic() - started))
+                if any(k.startswith("MEGA") for k in changed):
+                    pending.add("mega")
+                if changed.intersection({"KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"}):
+                    pending.add("api")
+                mg = self.mega.public_status()
+                kg = self.kaggle_guard.public_status()
                 now = time.monotonic()
-                mega = scan_mega_secrets(_use_kaggle=False)
-                if any(k.startswith("MEGA") for k in changed) or (
-                    mega["configured"] and not self.mega.is_connected() and now >= retry_mega
+                for name, configured, connected in (
+                    ("mega", mg["configured"], mg["connected"]),
+                    ("api", kg["api_configured"], kg["api_verified"]),
                 ):
-                    retry_mega = now + 300
-                    result = self.mega.auto_connect(from_env=True)
-                    self.log("MEGA connected after secret refresh." if result.get("connected")
-                             else "MEGA connection pending. Check the Secrets panel.")
-                if self._closing:
-                    return
-                kg = scan_kaggle_secrets(_use_kaggle=False)
-                if changed.intersection({"KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"}) or (
-                    kg["configured"] and not self.kaggle_guard.public_status()["api_verified"] and now >= retry_api
-                ):
-                    retry_api = now + 300
-                    result = self.kaggle_guard.scan_and_verify_api(from_env=True)
-                    self.log("Kaggle API verified after secret refresh." if result.get("api_verified")
-                             else "Kaggle API verification pending. Check the Secrets panel.")
-            except (Exception, SystemExit):
+                    if configured and not connected and (manual or now >= retry[name]):
+                        pending.add(name)
+                    if (mg["connecting"] if name == "mega" else kg["verifying"]):
+                        continue
+                    job = self._secret_jobs.get(name)
+                    if name not in pending or (job and job.is_alive()):
+                        continue
+                    if self._closing:
+                        return
+                    job = threading.Thread(target=self._refresh_account, args=(name,),
+                                           name=name + "-auth", daemon=True)
+                    self._secret_jobs[name] = job
+                    job.start()
+                    pending.discard(name)
+                    retry[name] = now + 300
+            except Exception:
                 self.log("Secret refresh interrupted. Retrying in the background.")
 
     def _network_bootstrap_worker(self) -> None:
         if self._closing or self.c.get("offline_benchmark"):
             return
         if self._kaggle:
+            from src.control.secrets_scanner import refresh_live_secrets
+            try:
+                refresh_live_secrets(stop=self._watchdog_stop)
+            except Exception:
+                self.log("Initial secret check interrupted. Background checks will continue.")
             with self._lock:
+                if self._closing:
+                    return
                 if self._secret_thread is None:
                     self._secret_thread = threading.Thread(target=self._watch_secrets, daemon=True, name="secret-refresh")
                     self._secret_thread.start()
         try:
-            mg_st = self.mega.auto_connect(from_env=True) if self._kaggle else self.mega.auto_connect()
+            mg_st = self.mega.auto_connect()
             if mg_st.get("connected"):
                 st_info = mg_st.get("storage") or {}
                 self.log(
@@ -410,8 +463,7 @@ class Controller:
         if self._closing:
             return
         try:
-            kg_st = (self.kaggle_guard.scan_and_verify_api(from_env=True) if self._kaggle
-                     else self.kaggle_guard.scan_and_verify_api())
+            kg_st = self.kaggle_guard.scan_and_verify_api()
             if kg_st.get("api_verified"):
                 self.log(f"Kaggle API verified for user '{kg_st.get('username') or 'authenticated'}'.")
         except Exception as exc:
@@ -655,6 +707,8 @@ class Controller:
             self._watchdog_thread.join(timeout=5)
         if self._secret_thread:
             self._secret_thread.join(timeout=2)
+        for job in list(self._secret_jobs.values()):
+            job.join(timeout=2)
         if self._bootstrap_thread and self._bootstrap_thread.is_alive():
             self._bootstrap_thread.join(timeout=10)
         for bk in self._backup_managers.values():
