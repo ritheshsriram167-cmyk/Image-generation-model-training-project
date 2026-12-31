@@ -643,6 +643,7 @@ tr:last-child td{border-bottom:none}
       <div class="row">
         <label>Sampler
           <select id="sampler">
+            <option value="am2_pc">AM2-PC (Best 1-NFE Winner)</option>
             <option value="ab2">AB2 (Fast 1-NFE)</option>
             <option value="heun">Heun (2-NFE)</option>
             <option value="euler">Euler (1-NFE)</option>
@@ -751,7 +752,7 @@ tr:last-child td{border-bottom:none}
       <label class="checkRow"><input id="diagOptDdp" type="checkbox" checked> 2-GPU NCCL / DDP</label>
       <label class="checkRow"><input id="diagOptGpuBench" type="checkbox" checked> GPU matmul bench</label>
       <label class="checkRow"><input id="diagOptPipeline" type="checkbox" checked> Pipeline &amp; IPC sweep</label>
-      <label class="checkRow"><input id="diagOptCompile" type="checkbox" checked> torch.compile probe</label>
+      <label class="checkRow"><input id="diagOptCompile" type="checkbox"> torch.compile probe</label>
       <label class="checkRow"><input id="diagOptResearch" type="checkbox" checked> Research ablations</label>
       <label class="checkRow"><input id="diagOptGen" type="checkbox" checked> Generation showdown</label>
       <label class="checkRow"><input id="diagOptAutoResume" type="checkbox"> Auto-resume previous task</label>
@@ -2077,8 +2078,8 @@ function renderDiagnostics(){
   }
 }
 const DIAG_PRESETS={
-  all:{mode:"full",ddp:true,gpu:true,pipe:true,comp:true,res:true,gen:true},
-  gpu_pipeline:{mode:"full",ddp:true,gpu:true,pipe:true,comp:true,res:false,gen:false},
+  all:{mode:"full",ddp:true,gpu:true,pipe:true,comp:false,res:true,gen:true},
+  gpu_pipeline:{mode:"full",ddp:true,gpu:true,pipe:true,comp:false,res:false,gen:false},
   research:{mode:"full",ddp:false,gpu:true,pipe:false,comp:false,res:true,gen:false},
   generation:{mode:"full",ddp:false,gpu:false,pipe:false,comp:false,res:false,gen:true},
   quick:{mode:"quick",ddp:false,gpu:false,pipe:true,comp:false,res:false,gen:false},

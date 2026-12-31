@@ -358,8 +358,8 @@ def validate_config(c: dict) -> None:
     positive(d.get("min_per_source", 0), "min_per_source", zero=True)
     positive(d.get("min_sharpness", 0.0), "min_sharpness", zero=True, integer=False)
     positive(c["score"].get("prompt_accuracy_images", 100), "prompt_accuracy_images")
-    if c["sample"].get("sampler", "euler") not in ("euler", "heun", "ab2"):
-        raise ValueError("sample.sampler must be euler, heun, or ab2")
+    if c["sample"].get("sampler", "euler") not in ("euler", "heun", "ab2", "am2_pc"):
+        raise ValueError("sample.sampler must be euler, heun, ab2, or am2_pc")
     if not (0.0 <= float(c["sample"].get("rescale_cfg", 0.0)) <= 1.0):
         raise ValueError("sample.rescale_cfg must be in [0, 1]")
     if c["sample"].get("preview_decoder", "sd") not in ("sd", "taesd"):

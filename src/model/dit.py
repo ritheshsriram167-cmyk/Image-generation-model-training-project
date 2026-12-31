@@ -30,6 +30,9 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim)) if elementwise_affine else None
 
     def forward(self, x: Tensor) -> Tensor:
+        if hasattr(F, "rms_norm"):
+            w = self.weight.to(x.dtype) if self.weight is not None else None
+            return F.rms_norm(x, (x.shape[-1],), w, eps=self.eps)
         with torch.autocast(device_type=x.device.type, enabled=False):
             xf = x.float()
             normed = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)

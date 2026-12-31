@@ -1,4 +1,4 @@
-"""Deterministic Euler / Heun / AB2 samplers (t=1 noise -> t=0 data) with K1 single-pass
+"""Deterministic Euler / Heun / AB2 / AM2-PC samplers (t=1 noise -> t=0 data) with K1 single-pass
 CFG bypass, Rescale-CFG, limited-interval CFG, autoguidance, best-of-N, and TAESD/SD-VAE decode."""
 import base64
 import io
@@ -204,6 +204,57 @@ def ab2_sample(
 
 
 @torch.no_grad()
+def am2_pc_sample(
+    net,
+    noise: Tensor,
+    hidden_empty: Tensor,
+    mask_empty: Tensor,
+    hidden_text: Tensor,
+    mask_text: Tensor,
+    steps: int = 16,
+    guidance: float = 4.0,
+    *,
+    guidance_interval: tuple[float, float] = (0.0, 1.0),
+    rescale_cfg: float = 0.0,
+    guide_net=None,
+    autoguidance_weight: float = 0.0,
+    time_shift: float = 0.0,
+) -> Tensor:
+    """1-NFE/step predictor-corrector (AB2 predict + zero-extra-NFE trapezoidal AM2 reuse)."""
+    if type(steps) is not int or steps < 1:
+        raise ValueError("steps must be a positive integer >= 1")
+    x = noise.float()
+    hidden, mask = _pad_pair(hidden_empty, mask_empty, hidden_text, mask_text)
+    grid = list(_time_grid(steps, time_shift))
+    v_prev: Tensor | None = None
+    x_prev_anchor: Tensor | None = None
+    prev_dt: float | None = None
+    prev_guided: bool | None = None
+    for idx, (t_val, _t_next, dt) in enumerate(grid):
+        guided = guidance_interval[0] <= t_val <= guidance_interval[1]
+        v_cur = _predict_velocity(
+            net, x, t_val, hidden, mask, hidden_empty, mask_empty, hidden_text, mask_text,
+            guidance=guidance, guidance_interval=guidance_interval, rescale_cfg=rescale_cfg,
+            guide_net=guide_net, autoguidance_weight=autoguidance_weight,
+        )
+        if x_prev_anchor is not None and v_prev is not None and prev_dt is not None and prev_guided == guided:
+            x = x_prev_anchor - 0.5 * (v_prev + v_cur) * prev_dt
+        x_prev_anchor = x
+        if v_prev is None or prev_dt is None or prev_guided != guided:
+            x = x - v_cur * dt
+        else:
+            ratio = dt / (2.0 * max(prev_dt, 1e-8))
+            x = x - ((1.0 + ratio) * v_cur - ratio * v_prev) * dt
+        v_prev = v_cur
+        prev_dt, prev_guided = dt, guided
+        if idx + 1 == len(grid):
+            break
+    if not torch.isfinite(x).all():
+        raise ValueError("Non-finite sample encountered. Lower guidance or check checkpoint health.")
+    return x
+
+
+@torch.no_grad()
 def sample_latents(
     net,
     noise: Tensor,
@@ -225,6 +276,8 @@ def sample_latents(
         fn = heun_sample
     elif sampler == "ab2":
         fn = ab2_sample
+    elif sampler == "am2_pc":
+        fn = am2_pc_sample
     elif sampler == "euler":
         fn = euler_sample
     else:

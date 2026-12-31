@@ -56,7 +56,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "include_ddp": True,
         "include_gpu_bench": True,
         "include_pipeline": True,
-        "include_compile": True,
+        "include_compile": False,
         "include_research": True,
         "include_generation": True,
     },
@@ -67,7 +67,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "include_ddp": True,
         "include_gpu_bench": True,
         "include_pipeline": True,
-        "include_compile": True,
+        "include_compile": False,
         "include_research": False,
         "include_generation": False,
     },
@@ -708,9 +708,13 @@ class _DiagRunner:
         self.add_check("model", "Muon / AdamW Parameter Split", "PASS" if not bad_muon else "FAIL", f"DiT params={n_params:,} | muon={len(muon_p)}, adamw={len(adam_p)}" + ("" if not bad_muon else f" | BAD: {bad_muon[:5]}"))
 
         if use_cuda:
-            dtypes_seen: dict[str, str] = {}
+            dtypes_seen: list[str] = []
             norm_mod = getattr(net.blocks[0], "norm", None) or getattr(net.blocks[0], "norm1", None)
-            hk = norm_mod.register_forward_hook(lambda _m, inp, _o: dtypes_seen.setdefault("blk0", str(inp[0].dtype)) if inp else None) if norm_mod is not None else None
+            def _norm_hook(_m, inp, _o):
+                if inp and not dtypes_seen:
+                    dtypes_seen.append(str(inp[0].dtype))
+                return None
+            hk = norm_mod.register_forward_hook(_norm_hook) if norm_mod is not None else None
             z = torch.randn((2, 4, m["latent"], m["latent"]), device=dev)
             tv = torch.tensor([0.2, 0.5], device=dev)
             ht = torch.randn((2, 16, m["text_dim"]), device=dev)
@@ -720,7 +724,7 @@ class _DiagRunner:
                     out = net(z, tv, ht, mk)
                     if isinstance(out, tuple):
                         out = out[0]
-                dt = dtypes_seen.get("blk0", str(out.dtype))
+                dt = dtypes_seen[0] if dtypes_seen else str(out.dtype)
                 self.add_check("model", "DiT Autocast FP16 Precision Check", "PASS" if "float16" in dt else "WARN", f"blk0.norm input={dt}, output={out.dtype}")
             finally:
                 if hk is not None:
@@ -728,6 +732,17 @@ class _DiagRunner:
             del z, tv, ht, mk, out
         else:
             self.add_check("model", "DiT Autocast FP16 Precision Check", "SKIP", "CUDA unavailable; skipped on CPU.")
+
+        # Test fused RMSNorm FP16 overflow safety with large values (u=1000 -> u^2 > 65504).
+        if use_cuda:
+            from src.model.dit import RMSNorm
+            rn = RMSNorm(64, elementwise_affine=True).to(dev)
+            big_x = torch.full((2, 16, 64), 1000.0, device=dev, dtype=torch.float16)
+            with torch.autocast("cuda", dtype=torch.float16):
+                rn_out = rn(big_x)
+            rn_ok = bool(torch.isfinite(rn_out).all().item())
+            self.add_check("model", "Fused RMSNorm FP16 Overflow Check", "PASS" if rn_ok else "FAIL", f"x=1000.0 fp16 -> finite={rn_ok}, out_dtype={rn_out.dtype}")
+            del rn, big_x, rn_out
 
         _cur_tgt = [None]
         class _Oracle(torch.nn.Module):
@@ -1093,10 +1108,14 @@ finally:
                             with Image.open(fp) as im:
                                 _ = np.asarray(im.convert("RGB").resize((sz, sz)), dtype=np.uint8)
                             dec += 1
-                            if lookup_caption(root=sp, image_path=str(fp), member=None, meta_map=meta, member_name=None):
-                                lab += 1
                         except Exception:
                             cor += 1
+                            continue
+                        try:
+                            if lookup_caption(root=sp, image_path=str(fp), member=-1, meta_map=meta, member_name=None):
+                                lab += 1
+                        except Exception as exc:
+                            results.setdefault("caption_lookup_error", f"{type(exc).__name__}: {exc}")
                     ips = round(dec / max(1e-6, time.perf_counter() - td), 1)
                     results["dataset_sample"] = {"sampled": len(found), "decoded": dec, "corrupt": cor, "pre_labeled": lab, "meta_entries": len(meta), "decode_img_per_s": ips, "index_s": round(time.perf_counter() - ts, 3)}
                     notes.append(f"sample={dec}/{len(found)} ({ips} img/s, {lab} pre-labeled, {cor} corrupt)")

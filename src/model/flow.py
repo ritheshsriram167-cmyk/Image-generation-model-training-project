@@ -698,7 +698,14 @@ def flow_losses(
             raise ValueError(f"Unknown flow loss: {lt}")
 
         if direction_weight > 0.0:
-            direction = (1.0 - F.cosine_similarity(pred, target, dim=1, eps=1e-6)).mean()
+            # Compute cosine direction loss in FP32 with clamped norms so zero-init predictions
+            # and FP16 autocast never produce NaN/Inf gradients (fixing E1 overflow storm).
+            p_f = pred.float()
+            t_f = target.float()
+            p_norm = p_f.pow(2).sum(dim=1, keepdim=True).clamp_min(1e-8).sqrt()
+            t_norm = t_f.pow(2).sum(dim=1, keepdim=True).clamp_min(1e-8).sqrt()
+            cos = ((p_f * t_f).sum(dim=1, keepdim=True) / (p_norm * t_norm)).clamp(-1.0, 1.0)
+            direction = (1.0 - cos).mean()
         else:
             direction = torch.zeros((), device=z.device, dtype=torch.float32)
 

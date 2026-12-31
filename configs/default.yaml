@@ -141,7 +141,7 @@ train:
 sample:
   steps: 16
   guidance: 4.0
-  sampler: ab2              # euler | heun | ab2 (1 NFE/step Adams-Bashforth 2)
+  sampler: am2_pc           # am2_pc (best T4 winner: 1-NFE PC) | ab2 | heun | euler
   guidance_interval: [0.0, 1.0]  # limited-interval CFG: e.g. [0.2, 0.8] (t=1 noise, t=0 data)
   rescale_cfg: 0.5          # Rescale-CFG phi (0 disables; 0.5-0.7 stabilizes CFG >= 1.8)
   autoguidance_weight: 0.0  # 0 disables; test 1.5 to 3.0 with early checkpoint

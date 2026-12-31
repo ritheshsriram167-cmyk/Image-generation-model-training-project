@@ -134,7 +134,7 @@ class GenerateBody(BaseModel):
     steps: int = Field(default=16, ge=1, le=100)
     cfg: float = Field(default=4.0, ge=0.0, le=20.0, allow_inf_nan=False)
     seed: int = Field(default=42, ge=0, le=2**53 - 1)
-    sampler: Literal["euler", "heun", "ab2"] | None = None
+    sampler: Literal["euler", "heun", "ab2", "am2_pc"] | None = None
     guidance_interval: list[float] | None = None
     rescale_cfg: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     preview_decoder: Literal["sd", "taesd"] | None = None

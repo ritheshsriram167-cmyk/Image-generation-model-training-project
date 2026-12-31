@@ -3424,7 +3424,7 @@ class Controller:
             "default_cycles": self.c["train"].get("cycles"),
             "default_steps": int(self.c["sample"]["steps"]),
             "default_guidance": float(self.c["sample"]["guidance"]),
-            "default_sampler": self.c["sample"].get("sampler", "ab2"),
+            "default_sampler": self.c["sample"].get("sampler", "am2_pc"),
             "default_rescale_cfg": float(self.c["sample"].get("rescale_cfg", 0.0)),
             "default_preview_decoder": str(self.c["sample"].get("preview_decoder", "sd")),
             "default_autoguidance_weight": float(self.c["sample"].get("autoguidance_weight", 0.0)),

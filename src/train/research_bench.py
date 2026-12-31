@@ -38,7 +38,7 @@ from src.config import load_config, read_json
 from src.metrics import compute_cqi, compute_latent_cqi
 from src.model.dit import build_dit, count_parameters
 from src.model.flow import L6Balance, SCHFRCalibration, flow_losses, shift_time
-from src.model.sample import _pad_pair, _predict_velocity, _time_grid, decode_latents, sample_latents
+from src.model.sample import _pad_pair, _predict_velocity, _time_grid, am2_pc_sample, decode_latents, sample_latents
 from src.train.optim import CPUAdamW, EMAUpdater, build_optimizer
 from src.train.schedule import lr_at_step
 
@@ -93,59 +93,7 @@ def _empty_cache(dev: torch.device) -> None:
 # Extra prototype flow-matching ODE samplers for head-to-head comparison
 # ---------------------------------------------------------------------------
 
-@torch.no_grad()
-def am2_pc_sample(
-    net,
-    noise: Tensor,
-    hidden_empty: Tensor,
-    mask_empty: Tensor,
-    hidden_text: Tensor,
-    mask_text: Tensor,
-    steps: int = 16,
-    guidance: float = 4.0,
-    *,
-    guidance_interval: tuple[float, float] = (0.0, 1.0),
-    rescale_cfg: float = 0.0,
-    guide_net=None,
-    autoguidance_weight: float = 0.0,
-    time_shift: float = 0.0,
-) -> Tensor:
-    """1-NFE/step predictor-corrector (AB2 predict + trapezoidal AM2 reuse correction)."""
-    if type(steps) is not int or steps < 1:
-        raise ValueError("steps must be >= 1")
-    x = noise.float()
-    hidden, mask = _pad_pair(hidden_empty, mask_empty, hidden_text, mask_text)
-    grid = list(_time_grid(steps, time_shift))
-    v_prev: Tensor | None = None
-    x_prev_anchor: Tensor | None = None
-    prev_dt: float | None = None
-    prev_guided: bool | None = None
-
-    for idx, (t_val, _t_next, dt) in enumerate(grid):
-        guided = guidance_interval[0] <= t_val <= guidance_interval[1]
-        v_cur = _predict_velocity(
-            net, x, t_val, hidden, mask, hidden_empty, mask_empty, hidden_text, mask_text,
-            guidance=guidance, guidance_interval=guidance_interval, rescale_cfg=rescale_cfg,
-            guide_net=guide_net, autoguidance_weight=autoguidance_weight,
-        )
-        # Correct prior step using newly evaluated v_cur at ZERO extra NFE (UniPC-style reuse).
-        if x_prev_anchor is not None and v_prev is not None and prev_dt is not None and prev_guided == guided:
-            x = x_prev_anchor - 0.5 * (v_prev + v_cur) * prev_dt
-        x_prev_anchor = x
-        # Predictor step to next grid node.
-        if v_prev is None or prev_dt is None or prev_guided != guided:
-            x = x - v_cur * dt
-        else:
-            r = dt / (2.0 * max(prev_dt, 1e-8))
-            x = x - ((1.0 + r) * v_cur - r * v_prev) * dt
-        v_prev = v_cur
-        prev_dt = dt
-        prev_guided = guided
-        if idx + 1 == len(grid):
-            break
-    if not torch.isfinite(x).all():
-        raise ValueError("Non-finite AM2-PC sample.")
-    return x
+# am2_pc_sample is promoted into src.model.sample and imported above.
 
 
 @torch.no_grad()
@@ -458,7 +406,9 @@ def run_loss_showdown(
             gc.collect()
             _empty_cache(dev)
 
-    ok_rows = [r for r in rows if r.get("status") == "PASS"]
+    ok_rows = [r for r in rows if r.get("status") == "PASS" and int(r.get("overflow_skips", 0)) < steps and r.get("val_drop_pct", 0.0) > 0.0]
+    if not ok_rows:
+        ok_rows = [r for r in rows if r.get("status") == "PASS"]
     best_quality = max(ok_rows, key=lambda r: (r["lcqi_end"], r["val_drop_pct"]))["name"] if ok_rows else None
     best_speed = max(ok_rows, key=lambda r: r["img_per_s"])["name"] if ok_rows else None
     return {
@@ -530,28 +480,30 @@ def run_arch_showdown(
             val0, _ = _eval_val_metrics(net, v_batch, dev, amp)
             step_ms_list = []
             overflows = 0
-            for si in range(steps):
-                z, h, mask = [x.to(dev) for x in t_batches[si]]
-                if amp:
-                    h = h.to(torch.float16)
-                t_v = torch.empty((cur_bs,), device=dev).uniform_(0.1, 0.85)
-                opt.zero_grad(set_to_none=True)
-                _sync(dev)
-                t0 = time.perf_counter()
-                with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
-                    loss, _ = flow_losses(net, z, h, mask, loss_type="l3_dual_space", t=t_v, self_correct=False)
-                scaler.scale(loss).backward()
-                scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-                old_sc = float(scaler.get_scale()) if amp else 1.0
-                scaler.step(opt)
-                scaler.update()
-                if amp and float(scaler.get_scale()) < old_sc:
-                    overflows += 1
-                _sync(dev)
-                if si >= 1:
-                    step_ms_list.append((time.perf_counter() - t0) * 1000.0)
-            h0.remove()
+            try:
+                for si in range(steps):
+                    z, h, mask = [x.to(dev) for x in t_batches[si]]
+                    if amp:
+                        h = h.to(torch.float16)
+                    t_v = torch.empty((cur_bs,), device=dev).uniform_(0.1, 0.85)
+                    opt.zero_grad(set_to_none=True)
+                    _sync(dev)
+                    t0 = time.perf_counter()
+                    with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
+                        loss, _ = flow_losses(net, z, h, mask, loss_type="l3_dual_space", t=t_v, self_correct=False)
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                    old_sc = float(scaler.get_scale()) if amp else 1.0
+                    scaler.step(opt)
+                    scaler.update()
+                    if amp and float(scaler.get_scale()) < old_sc:
+                        overflows += 1
+                    _sync(dev)
+                    if si >= 1:
+                        step_ms_list.append((time.perf_counter() - t0) * 1000.0)
+            finally:
+                h0.remove()
             val1, _ = _eval_val_metrics(net, v_batch, dev, amp)
             med_ms = sorted(step_ms_list)[len(step_ms_list) // 2] if step_ms_list else 0.0
             rows.append({
@@ -638,8 +590,8 @@ def run_opt_and_memory_showdown(
         try:
             net = build_dit(m, repa=False).to(dev)
             net.load_state_dict(base_sd)
-            if cand["grad_ckpt"] and hasattr(net, "set_grad_checkpointing"):
-                net.set_grad_checkpointing(True)
+            if cand["grad_ckpt"]:
+                net.grad_checkpointing = True
             if cand["kind"] == "cpu_adamw":
                 opt = CPUAdamW(net.parameters(), lr=cand["lr"], weight_decay=0.01, betas=(0.9, 0.999), foreach=True)
             elif cand["kind"] == "nadam":
