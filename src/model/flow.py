@@ -98,11 +98,28 @@ def _get_gauss_kernel(c: int, sigma: float, device: torch.device) -> tuple[Tenso
     return kernel, radius
 
 
+def _autocast_state(device_type: str) -> tuple[bool, torch.dtype | None]:
+    """Capture caller autocast state across PyTorch 2.x versions."""
+    try:
+        enabled = bool(torch.is_autocast_enabled(device_type))
+    except TypeError:
+        enabled = bool(torch.is_autocast_enabled()) if device_type == "cuda" else False
+    if not enabled:
+        return False, None
+    try:
+        dtype = torch.get_autocast_dtype(device_type)
+    except (AttributeError, TypeError):
+        dtype = torch.get_autocast_gpu_dtype() if device_type == "cuda" else None
+    return True, dtype
+
+
 def _gaussian_blur_2d(x: Tensor, sigma: float) -> Tensor:
     if sigma <= 0.15 or min(x.shape[-2:]) < 3:
-        return x
+        return x.float()
     kernel, radius = _get_gauss_kernel(x.size(1), sigma, x.device)
-    return F.conv2d(F.pad(x.float(), (radius, radius, radius, radius), mode="reflect"), kernel, groups=x.size(1))
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        xf = x.float()
+        return F.conv2d(F.pad(xf, (radius, radius, radius, radius), mode="reflect"), kernel, groups=xf.size(1))
 
 
 def _get_sobel_kernel(c: int, device: torch.device) -> Tensor:
@@ -121,31 +138,32 @@ def _get_sobel_kernel(c: int, device: torch.device) -> Tensor:
 
 
 def _latent_sobel_pyramid(pred: Tensor, target: Tensor, scales: int = 3) -> Tensor:
-    """Multi-scale cached depthwise Sobel + Charbonnier edge pyramid in latent space (zero per-step alloc)."""
-    p = pred.float()
-    tgt = target.float()
-    c = p.size(1)
-    kernel = _get_sobel_kernel(c, p.device)
-    total = torch.zeros((), device=p.device, dtype=torch.float32)
-    w_sum = 0.0
-    for s in range(scales):
-        if min(p.shape[-2:]) < 2:
-            break
-        w = 1.0 / (2.0 ** s)
-        l1 = pseudo_charbonnier(p - tgt, delta=0.35).mean()
-        b = p.size(0)
-        stacked = torch.cat([p, tgt], dim=0)
-        sp = F.pad(stacked, (1, 1, 1, 1), mode="reflect")
-        g_all = F.conv2d(sp, kernel, groups=c)
-        edge = (g_all[:b] - g_all[b:]).abs().mean() * 2.0
-        total = total + w * (0.50 * l1 + 0.50 * edge)
-        w_sum += w
-        if min(p.shape[-2:]) >= 8 and s + 1 < scales:
-            p = F.avg_pool2d(p, 2)
-            tgt = F.avg_pool2d(tgt, 2)
-        else:
-            break
-    return total / max(w_sum, 1e-6)
+    """Multi-scale cached depthwise Sobel + Charbonnier edge pyramid in latent space (zero per-step alloc, FP32)."""
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        p = pred.float()
+        tgt = target.float()
+        c = p.size(1)
+        kernel = _get_sobel_kernel(c, p.device)
+        total = torch.zeros((), device=p.device, dtype=torch.float32)
+        w_sum = 0.0
+        for s in range(scales):
+            if min(p.shape[-2:]) < 2:
+                break
+            w = 1.0 / (2.0 ** s)
+            l1 = pseudo_charbonnier(p - tgt, delta=0.35).mean()
+            b = p.size(0)
+            stacked = torch.cat([p, tgt], dim=0)
+            sp = F.pad(stacked, (1, 1, 1, 1), mode="reflect")
+            g_all = F.conv2d(sp, kernel, groups=c)
+            edge = (g_all[:b] - g_all[b:]).abs().mean() * 2.0
+            total = total + w * (0.50 * l1 + 0.50 * edge)
+            w_sum += w
+            if min(p.shape[-2:]) >= 8 and s + 1 < scales:
+                p = F.avg_pool2d(p, 2)
+                tgt = F.avg_pool2d(tgt, 2)
+            else:
+                break
+        return total / max(w_sum, 1e-6)
 
 
 def _get_laplacian_kernel(c: int, device: torch.device) -> Tensor:
@@ -160,27 +178,28 @@ def _get_laplacian_kernel(c: int, device: torch.device) -> Tensor:
 
 
 def _latent_laplacian_loss(pred: Tensor, target: Tensor, scales: int = 2) -> Tensor:
-    """Isotropic 8-neighbor 2nd-order Laplacian curvature loss (cached kernel)."""
-    p = pred.float()
-    tgt = target.float()
-    c = p.size(1)
-    kernel = _get_laplacian_kernel(c, p.device)
-    total = torch.zeros((), device=p.device, dtype=torch.float32)
-    w_sum = 0.0
-    for s in range(scales):
-        if min(p.shape[-2:]) < 2:
-            break
-        w = 1.0 / (2.0 ** s)
-        b = p.size(0)
-        both = F.conv2d(F.pad(torch.cat([p, tgt], dim=0), (1, 1, 1, 1), mode="reflect"), kernel, groups=c)
-        total = total + w * pseudo_charbonnier(both[:b] - both[b:], delta=0.25).mean()
-        w_sum += w
-        if min(p.shape[-2:]) >= 8 and s + 1 < scales:
-            p = F.avg_pool2d(p, 2)
-            tgt = F.avg_pool2d(tgt, 2)
-        else:
-            break
-    return total / max(w_sum, 1e-6)
+    """Isotropic 8-neighbor 2nd-order Laplacian curvature loss (cached kernel, FP32)."""
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        p = pred.float()
+        tgt = target.float()
+        c = p.size(1)
+        kernel = _get_laplacian_kernel(c, p.device)
+        total = torch.zeros((), device=p.device, dtype=torch.float32)
+        w_sum = 0.0
+        for s in range(scales):
+            if min(p.shape[-2:]) < 2:
+                break
+            w = 1.0 / (2.0 ** s)
+            b = p.size(0)
+            both = F.conv2d(F.pad(torch.cat([p, tgt], dim=0), (1, 1, 1, 1), mode="reflect"), kernel, groups=c)
+            total = total + w * pseudo_charbonnier(both[:b] - both[b:], delta=0.25).mean()
+            w_sum += w
+            if min(p.shape[-2:]) >= 8 and s + 1 < scales:
+                p = F.avg_pool2d(p, 2)
+                tgt = F.avg_pool2d(tgt, 2)
+            else:
+                break
+        return total / max(w_sum, 1e-6)
 
 
 def _get_fft_grid(hp: int, wp: int, device: torch.device) -> tuple[Tensor, Tensor]:
@@ -202,28 +221,29 @@ def _get_fft_grid(hp: int, wp: int, device: torch.device) -> tuple[Tensor, Tenso
 
 def _latent_progressive_fft_loss(pred: Tensor, target: Tensor, progress: float = 1.0) -> Tensor:
     """Reflect-padded Parseval-weighted progressive 2D complex FFT loss (cached grid, FP32)."""
-    p = pred.float()
-    tgt = target.float()
-    h, w = p.shape[-2], p.shape[-1]
-    pad = min(8, max(0, min(h, w) - 1))
-    if pad > 0:
-        p = F.pad(p, (pad, pad, pad, pad), mode="reflect")
-        tgt = F.pad(tgt, (pad, pad, pad, pad), mode="reflect")
-    hp, wp = p.shape[-2], p.shape[-1]
-    fp = torch.fft.rfft2(p, norm="ortho")
-    ft = torch.fft.rfft2(tgt, norm="ortho")
-    dr = fp.real - ft.real
-    di = fp.imag - ft.imag
-    eps = 1e-4
-    mag = (torch.sqrt(dr * dr + di * di + eps * eps) - eps).clamp_min(0.0)
-    err = torch.log1p(mag)
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        p = pred.float()
+        tgt = target.float()
+        h, w = p.shape[-2], p.shape[-1]
+        pad = min(8, max(0, min(h, w) - 1))
+        if pad > 0:
+            p = F.pad(p, (pad, pad, pad, pad), mode="reflect")
+            tgt = F.pad(tgt, (pad, pad, pad, pad), mode="reflect")
+        hp, wp = p.shape[-2], p.shape[-1]
+        fp = torch.fft.rfft2(p, norm="ortho")
+        ft = torch.fft.rfft2(tgt, norm="ortho")
+        dr = fp.real - ft.real
+        di = fp.imag - ft.imag
+        eps = 1e-4
+        mag = (torch.sqrt(dr * dr + di * di + eps * eps) - eps).clamp_min(0.0)
+        err = torch.log1p(mag)
 
-    mult, r_grid = _get_fft_grid(hp, wp, p.device)
-    frac = min(1.0, max(0.0, float(progress) / 0.80))
-    r_cut = 0.20 + (1.08 - 0.20) * frac
-    mask = torch.sigmoid((r_cut - r_grid) / 0.10) * mult
-    denom = float(p.size(0) * p.size(1)) * mask.sum().clamp_min(1.0)
-    return (err * mask[None, None, :, :]).sum() / denom
+        mult, r_grid = _get_fft_grid(hp, wp, p.device)
+        frac = min(1.0, max(0.0, float(progress) / 0.80))
+        r_cut = 0.20 + (1.08 - 0.20) * frac
+        mask = torch.sigmoid((r_cut - r_grid) / 0.10) * mult
+        denom = float(p.size(0) * p.size(1)) * mask.sum().clamp_min(1.0)
+        return (err * mask[None, None, :, :]).sum() / denom
 
 
 def _latent_ssim_err(pred: Tensor, target: Tensor) -> Tensor:
@@ -426,95 +446,105 @@ def flow_losses(
         pred = net(x_t, t, hidden, mask)
         proj = None
 
+    amp_on, amp_dtype = _autocast_state(z.device.type)
     pred = pred.float()
-    err = pred - target
-    mse = (err * err).mean()
+    # Keep all loss math (conv2d Sobel/Laplacian/blur, FFT, 2-pass SSIM, lerp) strictly in FP32
+    # so CUDA FP16 autocast never causes Half/Float mismatches or destroys numerical precision.
+    with torch.autocast(device_type=z.device.type, enabled=False):
+        err = pred - target
+        mse = (err * err).mean()
 
-    lt = str(loss_type or "mse").lower()
-    if lt == "l3_dual_space":
-        # Exact dual-space hybrid from 02_kaggle-t4-research-center:
-        # s = 1 - t (0 noise -> 1 data), x1_hat = x_t - t * pred, g_c = s^2 / (t^2 + 0.10^2)
-        s = 1.0 - t
-        # x1_hat - z = -t * (pred - target), with an even penalty.
-        g_c = (s * s) / (t * t + 0.01)
-        l_v = pseudo_charbonnier(err, delta=0.5).mean(dim=(1, 2, 3))
-        l_x1 = pseudo_charbonnier(t_view * err, delta=0.35).mean(dim=(1, 2, 3))
-        per_sample = 0.70 * l_v + 0.55 * g_c * l_x1
-        if min_snr_gamma > 0.0:
-            per_sample = per_sample * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
-        base_loss = per_sample.mean()
-    elif lt == "l6_norm_adaptive":
-        ell = pseudo_charbonnier(err, delta=0.5).mean(dim=(1, 2, 3))
-        balance = l6_balance if l6_balance is not None else L6Balance(ell.device)
-        weight, offset = balance.weights(ell.detach(), t.detach())
-        damped = weight * ell + offset
-        if min_snr_gamma > 0.0:
-            damped = damped * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
-        base_loss = damped.mean()
-    elif lt == "sc_hfr_latent":
-        # Pillar A: Clean latent reconstruction z_hat = x_t - t * pred (error = -t * err).
-        s = 1.0 - t
-        g_c = (s * s) / (t * t + 0.01)
-        z_hat = (x_t - t_view * pred).float()
-        alpha = min(1.0, max(0.0, float(curriculum_alpha)))
-        z_target = z if alpha >= 0.995 else torch.lerp(_gaussian_blur_2d(z, 1.0 * (1.0 - alpha)), z, alpha)
-        l_v = pseudo_charbonnier(err, delta=0.5).mean(dim=(1, 2, 3))
-        l_z = pseudo_charbonnier(z_hat - z_target, delta=0.35).mean(dim=(1, 2, 3))
-        per_sample = 0.65 * l_v + 0.50 * g_c * l_z
-        if min_snr_gamma > 0.0:
-            per_sample = per_sample * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
-        if schfr_cal is not None:
-            cal_w = schfr_cal.weights((0.5 * l_v + 0.5 * l_z).detach(), t.detach())
-            core_loss = (per_sample * cal_w).mean()
-        else:
-            core_loss = per_sample.mean()
-        # Pillar C: Hierarchical multi-scale edge pyramid + 2nd-order Laplacian + progressive FFT + SSIM.
-        loss_edge = _latent_sobel_pyramid(z_hat, z_target, scales=3)
-        loss_lap = _latent_laplacian_loss(z_hat, z_target, scales=2)
-        loss_fft = _latent_progressive_fft_loss(z_hat, z_target, progress=progress)
-        loss_ssim = _latent_ssim_err(z_hat, z_target)
-        # Gate structural high-frequency penalties softly at near-pure noise batches (zero GPU->CPU sync!).
-        s_gate = (s.mean() / 0.40).clamp(0.0, 1.0).square()
-        base_loss = core_loss + (0.20 * loss_edge + 0.12 * loss_lap + 0.06 * loss_fft + 0.10 * loss_ssim) * (0.25 + 0.75 * s_gate)
-        # Pillar E: Optional reflective self-correction error-residual pass (cures exposure bias).
-        if self_correct and z.size(0) >= 1:
-            k = min(z.size(0), 2)
-            pick = torch.randperm(z.size(0), device=z.device, generator=rng)[:k]
-            own_guess = z_hat[pick].detach()
-            # Keep feedback bounded relative to true latent norm to prevent diverging residuals.
-            z_std = z[pick].detach().std(dim=(1, 2, 3), keepdim=True).clamp_min(0.5)
-            own_guess = own_guess.clamp(-4.0 * z_std, 4.0 * z_std)
-            eps2 = torch.randn(own_guess.shape, device=z.device, dtype=torch.float32, generator=rng)
-            t2 = 0.15 + 0.45 * torch.rand(k, device=z.device, dtype=torch.float32, generator=rng)
-            t2_v = t2[:, None, None, None]
-            x_fb = (1.0 - t2_v) * own_guess + t2_v * eps2
-            target_net = sc_net if sc_net is not None else net
-            pred_fb = target_net(x_fb, t2, hidden[pick], mask[pick]).float()
-            z_corr = x_fb - t2_v * pred_fb
-            l_sc = 0.65 * pseudo_charbonnier(z_corr - z_target[pick], delta=0.35).mean() + 0.35 * _latent_sobel_pyramid(z_corr, z_target[pick], scales=2)
-            base_loss = base_loss + 0.20 * l_sc
-    elif lt == "mse":
-        if min_snr_gamma > 0.0:
-            per_sample = err.square().mean(dim=(1, 2, 3)) * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
+        lt = str(loss_type or "mse").lower()
+        if lt == "l3_dual_space":
+            # Exact dual-space hybrid from 02_kaggle-t4-research-center:
+            # s = 1 - t (0 noise -> 1 data), x1_hat = x_t - t * pred, g_c = s^2 / (t^2 + 0.10^2)
+            s = 1.0 - t
+            # x1_hat - z = -t * (pred - target), with an even penalty.
+            g_c = (s * s) / (t * t + 0.01)
+            l_v = pseudo_charbonnier(err, delta=0.5).mean(dim=(1, 2, 3))
+            l_x1 = pseudo_charbonnier(t_view * err, delta=0.35).mean(dim=(1, 2, 3))
+            per_sample = 0.70 * l_v + 0.55 * g_c * l_x1
+            if min_snr_gamma > 0.0:
+                per_sample = per_sample * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
             base_loss = per_sample.mean()
+        elif lt == "l6_norm_adaptive":
+            ell = pseudo_charbonnier(err, delta=0.5).mean(dim=(1, 2, 3))
+            balance = l6_balance if l6_balance is not None else L6Balance(ell.device)
+            weight, offset = balance.weights(ell.detach(), t.detach())
+            damped = weight * ell + offset
+            if min_snr_gamma > 0.0:
+                damped = damped * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
+            base_loss = damped.mean()
+        elif lt == "sc_hfr_latent":
+            # Pillar A: Clean latent reconstruction z_hat = x_t - t * pred (error = -t * err).
+            s = 1.0 - t
+            g_c = (s * s) / (t * t + 0.01)
+            z_hat = (x_t - t_view * pred).float()
+            alpha = min(1.0, max(0.0, float(curriculum_alpha)))
+            if alpha >= 0.995:
+                z_target = z
+            else:
+                z_blur = _gaussian_blur_2d(z, 1.0 * (1.0 - alpha)).float()
+                z_target = torch.lerp(z_blur, z, alpha)
+            l_v = pseudo_charbonnier(err, delta=0.5).mean(dim=(1, 2, 3))
+            l_z = pseudo_charbonnier(z_hat - z_target, delta=0.35).mean(dim=(1, 2, 3))
+            per_sample = 0.65 * l_v + 0.50 * g_c * l_z
+            if min_snr_gamma > 0.0:
+                per_sample = per_sample * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
+            if schfr_cal is not None:
+                cal_w = schfr_cal.weights((0.5 * l_v + 0.5 * l_z).detach(), t.detach())
+                core_loss = (per_sample * cal_w).mean()
+            else:
+                core_loss = per_sample.mean()
+            # Pillar C: Hierarchical multi-scale edge pyramid + 2nd-order Laplacian + progressive FFT + SSIM.
+            loss_edge = _latent_sobel_pyramid(z_hat, z_target, scales=3)
+            loss_lap = _latent_laplacian_loss(z_hat, z_target, scales=2)
+            loss_fft = _latent_progressive_fft_loss(z_hat, z_target, progress=progress)
+            loss_ssim = _latent_ssim_err(z_hat, z_target)
+            # Gate structural high-frequency penalties softly at near-pure noise batches (zero GPU->CPU sync!).
+            s_gate = (s.mean() / 0.40).clamp(0.0, 1.0).square()
+            base_loss = core_loss + (0.20 * loss_edge + 0.12 * loss_lap + 0.06 * loss_fft + 0.10 * loss_ssim) * (0.25 + 0.75 * s_gate)
+            # Pillar E: Optional reflective self-correction error-residual pass (cures exposure bias).
+            if self_correct and z.size(0) >= 1:
+                k = min(z.size(0), 2)
+                pick = torch.randperm(z.size(0), device=z.device, generator=rng)[:k]
+                own_guess = z_hat[pick].detach()
+                # Keep feedback bounded relative to true latent norm to prevent diverging residuals.
+                z_std = z[pick].detach().std(dim=(1, 2, 3), keepdim=True).clamp_min(0.5)
+                own_guess = own_guess.clamp(-4.0 * z_std, 4.0 * z_std)
+                eps2 = torch.randn(own_guess.shape, device=z.device, dtype=torch.float32, generator=rng)
+                t2 = 0.15 + 0.45 * torch.rand(k, device=z.device, dtype=torch.float32, generator=rng)
+                t2_v = t2[:, None, None, None]
+                x_fb = (1.0 - t2_v) * own_guess + t2_v * eps2
+                target_net = sc_net if sc_net is not None else net
+                with torch.autocast(device_type=z.device.type, dtype=amp_dtype, enabled=amp_on):
+                    pred_fb = target_net(x_fb, t2, hidden[pick], mask[pick])
+                pred_fb = pred_fb.float()
+                z_corr = x_fb - t2_v * pred_fb
+                l_sc = 0.65 * pseudo_charbonnier(z_corr - z_target[pick], delta=0.35).mean() + 0.35 * _latent_sobel_pyramid(z_corr, z_target[pick], scales=2)
+                base_loss = base_loss + 0.20 * l_sc
+        elif lt == "mse":
+            if min_snr_gamma > 0.0:
+                per_sample = err.square().mean(dim=(1, 2, 3)) * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
+                base_loss = per_sample.mean()
+            else:
+                base_loss = mse
         else:
-            base_loss = mse
-    else:
-        raise ValueError(f"Unknown flow loss: {lt}")
+            raise ValueError(f"Unknown flow loss: {lt}")
 
-    if direction_weight > 0.0:
-        direction = (1.0 - F.cosine_similarity(pred, target, dim=1, eps=1e-6)).mean()
-    else:
-        direction = torch.zeros((), device=z.device, dtype=torch.float32)
+        if direction_weight > 0.0:
+            direction = (1.0 - F.cosine_similarity(pred, target, dim=1, eps=1e-6)).mean()
+        else:
+            direction = torch.zeros((), device=z.device, dtype=torch.float32)
 
-    if use_repa and repa_weight > 0 and (proj is None or dino_feats is None or proj.shape != dino_feats.shape):
-        raise ValueError("REPA requires aligned projector and DINO patch features of the same shape")
-    if use_repa and repa_weight > 0:
-        align = -F.cosine_similarity(proj.float(), dino_feats.float(), dim=-1, eps=1e-6).mean()
-        total = base_loss + float(direction_weight) * direction + float(repa_weight) * align
-    else:
-        align = torch.zeros((), device=z.device, dtype=torch.float32)
-        total = base_loss + float(direction_weight) * direction
+        if use_repa and repa_weight > 0 and (proj is None or dino_feats is None or proj.shape != dino_feats.shape):
+            raise ValueError("REPA requires aligned projector and DINO patch features of the same shape")
+        if use_repa and repa_weight > 0:
+            align = -F.cosine_similarity(proj.float(), dino_feats.float(), dim=-1, eps=1e-6).mean()
+            total = base_loss + float(direction_weight) * direction + float(repa_weight) * align
+        else:
+            align = torch.zeros((), device=z.device, dtype=torch.float32)
+            total = base_loss + float(direction_weight) * direction
     return total, {"mse": mse, "base": base_loss, "direction": direction, "align": align}
 
 

@@ -607,6 +607,5 @@ def setup_runtime(c: dict) -> dict:
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
-    os.environ.setdefault("NCCL_ASYNC_ERROR_HANDLING", "1")
     c["runtime"] = {"scratch": str(scratch), "input_root": str(resolve_input_root(c)), "output_dir": str(resolve_output_dir(c))}
     return c

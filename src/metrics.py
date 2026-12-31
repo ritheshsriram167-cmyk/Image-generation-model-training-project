@@ -86,53 +86,56 @@ def ssim_2pass_components(
     dt = t - mt
 
     def _blur(x: Tensor) -> Tensor:
-        return F.conv2d(F.pad(x, (pad, pad, pad, pad), mode="reflect"), w, groups=c)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return F.conv2d(F.pad(x.float(), (pad, pad, pad, pad), mode="reflect"), w, groups=c)
 
-    mu_p = _blur(p)
-    mu_t = _blur(t)
-    delta_p = mu_p - mp
-    delta_t = mu_t - mt
-    var_p = (_blur(dp * dp) - delta_p * delta_p).clamp_min(0.0)
-    var_t = (_blur(dt * dt) - delta_t * delta_t).clamp_min(0.0)
-    diff_sq = (_blur((dp - dt) * (dp - dt)) - (delta_p - delta_t) * (delta_p - delta_t)).clamp_min(0.0)
+    with torch.autocast(device_type=p.device.type, enabled=False):
+        mu_p = _blur(p)
+        mu_t = _blur(t)
+        delta_p = mu_p - mp
+        delta_t = mu_t - mt
+        var_p = (_blur(dp * dp) - delta_p * delta_p).clamp_min(0.0)
+        var_t = (_blur(dt * dt) - delta_t * delta_t).clamp_min(0.0)
+        diff_sq = (_blur((dp - dt) * (dp - dt)) - (delta_p - delta_t) * (delta_p - delta_t)).clamp_min(0.0)
 
-    lum_den = mu_p * mu_p + mu_t * mu_t + c1
-    lum_err = ((mu_p - mu_t) * (mu_p - mu_t)) / lum_den
-    lum_sim = (2.0 * mu_p * mu_t + c1) / lum_den
-    cs_den = var_p + var_t + c2
-    cs_err = diff_sq / cs_den
-    err = (lum_err + lum_sim * cs_err).mean(dim=(1, 2, 3))
-    score = (1.0 - (lum_err + lum_sim * cs_err)).clamp(0.0, 1.0).mean(dim=(1, 2, 3))
+        lum_den = mu_p * mu_p + mu_t * mu_t + c1
+        lum_err = ((mu_p - mu_t) * (mu_p - mu_t)) / lum_den
+        lum_sim = (2.0 * mu_p * mu_t + c1) / lum_den
+        cs_den = var_p + var_t + c2
+        cs_err = diff_sq / cs_den
+        err = (lum_err + lum_sim * cs_err).mean(dim=(1, 2, 3))
+        score = (1.0 - (lum_err + lum_sim * cs_err)).clamp(0.0, 1.0).mean(dim=(1, 2, 3))
     return score, err
 
 
 def reflect16_fft_loss(pred: Tensor, target: Tensor, *, r_cut: float = 0.85, eps: float = 1e-4) -> Tensor:
-    """Exact-zero complex progressive FFT loss with reflect padding and Hermitian weights."""
-    p = pred.float()
-    t = target.float()
-    h, w = p.shape[-2], p.shape[-1]
-    pad = min(16, max(0, min(h, w) - 1))
-    if pad > 0:
-        p = F.pad(p, (pad, pad, pad, pad), mode="reflect")
-        t = F.pad(t, (pad, pad, pad, pad), mode="reflect")
-    hp, wp = p.shape[-2], p.shape[-1]
-    fp = torch.fft.rfft2(p, norm="ortho")
-    ft = torch.fft.rfft2(t, norm="ortho")
-    diff = fp - ft
-    mag = torch.sqrt((diff.real.pow(2) + diff.imag.pow(2) + eps * eps)).sub(eps).clamp_min(0.0)
-    err = torch.log1p(mag)
+    """Exact-zero complex progressive FFT loss with reflect padding and Hermitian weights (FP32)."""
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        p = pred.float()
+        t = target.float()
+        h, w = p.shape[-2], p.shape[-1]
+        pad = min(16, max(0, min(h, w) - 1))
+        if pad > 0:
+            p = F.pad(p, (pad, pad, pad, pad), mode="reflect")
+            t = F.pad(t, (pad, pad, pad, pad), mode="reflect")
+        hp, wp = p.shape[-2], p.shape[-1]
+        fp = torch.fft.rfft2(p, norm="ortho")
+        ft = torch.fft.rfft2(t, norm="ortho")
+        diff = fp - ft
+        mag = torch.sqrt((diff.real.pow(2) + diff.imag.pow(2) + eps * eps)).sub(eps).clamp_min(0.0)
+        err = torch.log1p(mag)
 
-    wf = wp // 2 + 1
-    mult = torch.full((hp, wf), 2.0, device=p.device, dtype=torch.float32)
-    mult[:, 0] = 1.0
-    if wp % 2 == 0:
-        mult[:, -1] = 1.0
-    fy = torch.fft.fftfreq(hp, device=p.device, dtype=torch.float32).view(hp, 1) * 2.0
-    fx = torch.fft.rfftfreq(wp, device=p.device, dtype=torch.float32).view(1, wf) * 2.0
-    rad = torch.sqrt(fy * fy + fx * fx)
-    cutoff = torch.sigmoid((r_cut - rad) / 0.08)
-    weights = (mult * cutoff).view(1, 1, hp, wf)
-    return ((err * weights).sum() / (weights.sum() * p.shape[0] * p.shape[1]).clamp_min(1e-8))
+        wf = wp // 2 + 1
+        mult = torch.full((hp, wf), 2.0, device=p.device, dtype=torch.float32)
+        mult[:, 0] = 1.0
+        if wp % 2 == 0:
+            mult[:, -1] = 1.0
+        fy = torch.fft.fftfreq(hp, device=p.device, dtype=torch.float32).view(hp, 1) * 2.0
+        fx = torch.fft.rfftfreq(wp, device=p.device, dtype=torch.float32).view(1, wf) * 2.0
+        rad = torch.sqrt(fy * fy + fx * fx)
+        cutoff = torch.sigmoid((r_cut - rad) / 0.08)
+        weights = (mult * cutoff).view(1, 1, hp, wf)
+        return ((err * weights).sum() / (weights.sum() * p.shape[0] * p.shape[1]).clamp_min(1e-8))
 
 
 def _sobel_grads(x: Tensor) -> tuple[Tensor, Tensor]:

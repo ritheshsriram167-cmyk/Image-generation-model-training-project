@@ -248,6 +248,7 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
             def probe_loss():
                 return flow_losses(
                     net, z, h, mask, dino_feats=dino, l6_balance=probe_l6, schfr_cal=probe_cal,
+                    curriculum_alpha=0.5 if is_schfr else 1.0,
                     self_correct=is_schfr,
                     loss_type=t.get("loss_type", "mse"), time_shift=t.get("time_shift", 0.0),
                     min_snr_gamma=t.get("min_snr_gamma", 0.0), direction_weight=t.get("direction_loss_weight", 0.0),

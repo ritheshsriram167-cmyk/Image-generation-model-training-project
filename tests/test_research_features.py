@@ -1413,3 +1413,72 @@ def test_manual_kaggle_secrets_restrictions_validation_rate_limit_and_ui(tmp_pat
         assert "console.log" not in html
     finally:
         ss.reset_secret_cache()
+
+
+def test_sc_hfr_latent_disables_autocast_for_loss_math_and_lerp(monkeypatch):
+    import torch.nn.functional as F
+    from src.model import flow as flow_mod
+
+    # Simulate CUDA FP16 autocast behavior on CPU: if F.conv2d is called while autocast
+    # is active outside the DiT forward pass, return Half (float16) to reproduce
+    # Kaggle's exact torch.lerp crash.
+    real_conv2d = F.conv2d
+    in_net = {"active": False}
+    loss_conv_calls = []
+    net_conv_calls = []
+
+    def fake_autocast_conv2d(inp, weight, *args, **kwargs):
+        out = real_conv2d(inp, weight, *args, **kwargs)
+        active = bool(torch.is_autocast_enabled("cpu"))
+        if in_net["active"]:
+            net_conv_calls.append((active, out.dtype))
+            return out
+        loss_conv_calls.append((active, out.dtype))
+        return out.half() if active else out
+
+    monkeypatch.setattr(F, "conv2d", fake_autocast_conv2d)
+
+    saw_net_autocast = []
+    net = build_dit({"width": 32, "depth": 1, "heads": 2, "patch": 2, "text_dim": 16, "latent": 8,
+                     "adaln_single": True, "fused_qkv": True, "registers": 2, "pad_text_mult": 8})
+    orig_fwd = net.forward
+
+    def spy_fwd(*args, **kwargs):
+        saw_net_autocast.append(bool(torch.is_autocast_enabled("cpu")))
+        in_net["active"] = True
+        try:
+            return orig_fwd(*args, **kwargs)
+        finally:
+            in_net["active"] = False
+
+    monkeypatch.setattr(net, "forward", spy_fwd)
+
+    z = torch.randn(2, 4, 8, 8, dtype=torch.float32)
+    h = torch.randn(2, 6, 16, dtype=torch.float32)
+    m = torch.ones(2, 6, dtype=torch.bool)
+    cal = SCHFRCalibration(z.device)
+
+    for alpha in (0.0, 0.5, 1.0):
+        loss_conv_calls.clear()
+        net_conv_calls.clear()
+        saw_net_autocast.clear()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss, parts = flow_mod.flow_losses(
+                net, z, h, m, loss_type="sc_hfr_latent", min_snr_gamma=5.0, time_shift=2.0,
+                schfr_cal=cal, curriculum_alpha=alpha, progress=0.0, self_correct=True,
+                direction_weight=0.1,
+            )
+        assert torch.isfinite(loss) and loss.dtype == torch.float32 and torch.isfinite(parts["mse"])
+        assert loss_conv_calls and all(not active and dt == torch.float32 for active, dt in loss_conv_calls), f"loss conv2d ran in autocast: {loss_conv_calls}"
+        assert net_conv_calls and all(active for active, _dt in net_conv_calls), f"DiT patch_embed lost autocast: {net_conv_calls}"
+        assert saw_net_autocast == [True, True], f"DiT forward & self-correction should retain caller autocast: {saw_net_autocast}"
+        loss.backward()
+        net.zero_grad(set_to_none=True)
+
+    # Also verify direct metrics calls disable autocast.
+    loss_conv_calls.clear()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        sc, er = ssim_2pass_components(torch.rand(2, 4, 8, 8), torch.rand(2, 4, 8, 8), k=5, sigma=1.0)
+        ff = reflect16_fft_loss(torch.rand(2, 4, 8, 8), torch.rand(2, 4, 8, 8))
+    assert sc.dtype == torch.float32 and er.dtype == torch.float32 and ff.dtype == torch.float32
+    assert loss_conv_calls and all(not active and dt == torch.float32 for active, dt in loss_conv_calls)
