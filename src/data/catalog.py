@@ -147,7 +147,7 @@ def _iter_entries(path: Path, pool, skipped, subtrees):
             stack.extend(children)
             if pool is not None:
                 for next_dir in reversed(stack):
-                    if len(ahead) >= 8:
+                    if len(ahead) >= 24:
                         break
                     if next_dir not in ahead and next_dir not in subtrees:
                         ahead[next_dir] = pool.submit(_list_directory, next_dir)
@@ -268,7 +268,7 @@ def inventory_local(
         if str(parent) in subtrees:
             yield from _cached_tree(subtrees[str(parent)], path)
             return
-    window = min(512, max(64, n * 8))
+    window = min(1024, max(128, n * 16))
     # Listing for preparation already has its own parallel image readers.
     owned = executor is None and fingerprint_files and n > 1
     context = ThreadPoolExecutor(n, initializer=pin_scan_thread) if owned else nullcontext(executor)

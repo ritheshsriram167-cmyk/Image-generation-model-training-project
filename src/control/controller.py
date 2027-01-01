@@ -1695,7 +1695,11 @@ class Controller:
                                verified_inventory=self.c.get("inventory"))
             coord_thread = threading.Thread(target=self._capture_error,args=(coord_err,listing),daemon=True)
             self._coord_thread = coord_thread
-            recovering = (data_dir/"coordinator.json").exists() or (data_dir/"binding.json").exists()
+            prev_coord = read_json(data_dir / "coordinator.json", {}) or {}
+            recovering = bool(
+                (prev_coord.get("complete") and not prev_coord.get("failed"))
+                or any((data_dir / "units/expected").glob("*.json"))
+            )
             coord_thread.start()
             # An old completion marker must not end a worker before repair requeues its unit.
             if recovering:

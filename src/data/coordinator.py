@@ -18,7 +18,7 @@ from PIL import Image
 from src.config import image_wh, run_id, check_disk, digest, pin_scan_thread, read_json, write_json
 from src.data.catalog import (allowed_roots, catalog_images, hash_stream, hf_dataset, inventory_local, inventory_versions,
                               resolve_scan_workers, sampled_rows, validate_source)
-from src.data.labels import clean_external_caption, index_folder_captions, index_zip_captions, lookup_caption
+from src.data.labels import SidecarDirCache, clean_external_caption, index_folder_captions, index_zip_captions, lookup_caption
 from src.data.shards import release_incomplete_claims, unit_dirs, write_work_unit
 
 _zip_local = threading.local()
@@ -129,7 +129,8 @@ def inspect_candidate(candidate: tuple, settings: dict, archives: _ScanZipReader
     source_id, src_license, path, member, is_hf_temp = candidate[:5]
     in_memory: bytes | None = candidate[5] if len(candidate) > 5 else None
     catalog_sha = candidate[6] if len(candidate) > 6 else None
-    ext_caption: str | None = candidate[7] if len(candidate) > 7 else None
+    ext_caption_or_spec = candidate[7] if len(candidate) > 7 else None
+    ext_caption: str | None = ext_caption_or_spec if isinstance(ext_caption_or_spec, str) else None
     max_bytes = int(settings["max_file_mb"]) * 2**20
 
     def reject(reason):
@@ -180,6 +181,13 @@ def inspect_candidate(candidate: tuple, settings: dict, archives: _ScanZipReader
             Image.DecompressionBombError, struct.error, NotImplementedError):
         return reject("unreadable")
 
+    if ext_caption is None and isinstance(ext_caption_or_spec, tuple) and len(ext_caption_or_spec) == 5:
+        froot, froot_str, fmap, use_folder_labels, sidecar_cache = ext_caption_or_spec
+        ext_caption = lookup_caption(
+            root=froot, image_path=path, member=-1, meta_map=fmap,
+            use_folder_labels=use_folder_labels, sidecar_cache=sidecar_cache,
+            root_resolved=froot_str,
+        )
     rec = {
         "ok": True,
         "id": sha[:20] + "-" + digest([path, member], 8),
@@ -203,12 +211,13 @@ def _stream_candidates(
     run_dir: Path,
     subset: dict | None,
     inventory: dict | None = None,
+    sidecar_cache: SidecarDirCache | None = None,
 ) -> Iterator[tuple]:
     use_folder_labels = bool(c["data"].get("use_folder_labels", True))
-    folder_meta_cache: dict[str, tuple[Path | None, dict[str, str]]] = {}
+    folder_meta_cache: dict[str, tuple[Path | None, str | None, dict[str, str]]] = {}
     zip_meta_cache: OrderedDict[str, tuple[dict[str, str], list[str]]] = OrderedDict()
 
-    def _local_ext_caption(source_id: str, root: Path | None, file_path: str, member: int) -> str | None:
+    def _local_ext_caption(source_id: str, root: Path | None, file_path: str, member: int):
         if member >= 0:
             if file_path not in zip_meta_cache:
                 try:
@@ -226,10 +235,11 @@ def _stream_candidates(
                                   member_name=mname, use_folder_labels=use_folder_labels)
         if source_id not in folder_meta_cache:
             froot = root if (root is not None and root.is_dir()) else None
-            folder_meta_cache[source_id] = (froot, index_folder_captions(froot) if froot else {})
-        froot, fmap = folder_meta_cache[source_id]
-        return lookup_caption(root=froot, image_path=file_path, member=-1, meta_map=fmap,
-                              use_folder_labels=use_folder_labels)
+            froot_str = str(froot.resolve()) if froot is not None else None
+            folder_meta_cache[source_id] = (froot, froot_str, index_folder_captions(froot) if froot else {})
+        froot, froot_str, fmap = folder_meta_cache[source_id]
+        # Defer sidecar/metadata lookup to the parallel worker pool so the producer never stalls on FUSE RPCs.
+        return (froot, froot_str, fmap, use_folder_labels, sidecar_cache)
 
     def _hf_candidate(source_id: str, idx: int, raw: bytes) -> tuple[str, bool, bytes]:
         raw_dir = run_dir / "hf_raw" / digest(source_id, 12)
@@ -421,12 +431,13 @@ def coordinate(
     width, height = image_wh(c)
     unit_size = max(1, pixel_budget // max(256**2, width * height))
     gpus = max(1, gpu_count)
-    # Warm-start the first 2*gpus units at <=128 images so GPUs begin immediately instead of idling.
-    warm_unit_size = min(unit_size, max(16, 128 * 256**2 // max(256**2, width * height)))
+    # Warm-start the first 2*gpus units at <=64 images (2 full batches of 32) so GPUs start immediately without tiny tails.
+    warm_unit_size = min(unit_size, max(64, 128 * 256**2 // max(256**2, width * height)))
     warm_units_limit = gpus * 2
     # Scanning/header/SHA-256 is mostly FUSE I/O wait with GIL released; use large concurrent batches.
     workers = resolve_scan_workers(c)
-    max_in_flight = min(512, max(128, workers * 8))
+    max_in_flight = min(768, max(256, workers * 12))
+    sidecar_cache = SidecarDirCache()
     # Recount cleanly from the stream on resume while skipping re-emission of already-emitted hashes.
     # This guarantees zero duplicate units, zero double-counted rejections, and never negative rejected counts.
     seen_hashes: set[str] = set()
@@ -442,7 +453,7 @@ def coordinate(
     try:
         with closing(_ScanZipReader()) as archives, ThreadPoolExecutor(workers, initializer=pin_scan_thread) as pool:
             in_flight: deque = deque()
-            stream = _stream_candidates(c, dataset_ids, run_dir, subset, inventory)
+            stream = _stream_candidates(c, dataset_ids, run_dir, subset, inventory, sidecar_cache=sidecar_cache)
             try:
                 exhausted = False
                 while not exhausted or in_flight:
@@ -538,4 +549,5 @@ def coordinate(
         write_json(summary_path, {"complete": True, "failed": True, "error": f"{type(exc).__name__}: {exc}"})
         raise
     finally:
+        sidecar_cache.clear()
         clear_zip_cache()

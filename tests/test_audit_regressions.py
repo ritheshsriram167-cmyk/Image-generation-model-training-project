@@ -218,3 +218,69 @@ def test_worker_stale_pre_pairs_does_not_shrink_cap_bs(tmp_path: Path):
     assert cap.pre_sizes.count(4) >= 2
     assert cap.batch_size == 3
     assert max(cap.seen_sizes) == 3
+
+
+def test_sidecar_dir_cache_single_flight_and_fast_rel(tmp_path: Path, monkeypatch):
+    """SidecarDirCache must scan each folder once under concurrency and lookup_caption skips Path.resolve()."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from src.data import labels as lmod
+
+    cls_dir = tmp_path / "red_car"
+    cls_dir.mkdir(parents=True)
+    img0 = cls_dir / "a.jpg"
+    img1 = cls_dir / "b.jpg"
+    img0.write_bytes(b"jpg0")
+    img1.write_bytes(b"jpg1")
+    (cls_dir / "a.TXT").write_text("a shiny red car", encoding="utf-8")
+
+    scandir_calls = {"n": 0}
+    real_scandir = os.scandir
+    def _count_scandir(p):
+        if Path(p) == cls_dir:
+            scandir_calls["n"] += 1
+        return real_scandir(p)
+    monkeypatch.setattr(os, "scandir", _count_scandir)
+
+    cache = lmod.SidecarDirCache()
+    with ThreadPoolExecutor(8) as pool:
+        futs = [pool.submit(cache.lookup, str(img0 if i % 2 == 0 else img1)) for i in range(16)]
+        vals = [f.result() for f in futs]
+    assert scandir_calls["n"] == 1
+    assert vals[0] == "a shiny red car"
+    assert vals[1] is None
+
+    # Verify root_resolved prefix path avoids Path.resolve() syscalls.
+    def _boom_resolve(self, *a, **kw):
+        raise AssertionError("Path.resolve() should not be called on fast prefix match")
+    monkeypatch.setattr(Path, "resolve", _boom_resolve)
+    root_resolved = os.path.abspath(str(tmp_path))
+    cap = lmod.lookup_caption(
+        root=tmp_path, image_path=str(img1), member=-1, meta_map={},
+        use_folder_labels=True, sidecar_cache=cache, root_resolved=root_resolved,
+    )
+    assert cap == "red car"
+    cache.clear()
+
+
+def test_decode_and_crop_skip_caption_image_and_jpeg_draft(tmp_path: Path):
+    """Skipping caption thumbnail returns cap_im=None while JPEG draft keeps exact target size."""
+    import numpy as np
+    from PIL import Image
+    from src.data.worker import decode_and_crop
+
+    jpg = tmp_path / "big.jpg"
+    arr = np.random.default_rng(7).integers(0, 255, (1000, 1600, 3), dtype=np.uint8)
+    Image.fromarray(arr).save(jpg, format="JPEG", quality=92)
+    item = {"id": "big1", "path": str(jpg), "member": -1}
+
+    no_cap = decode_and_crop(item, 360, 768, 32, image_width=640, need_caption_image=False)
+    assert no_cap["ok"] is True
+    assert no_cap["cap_im"] is None
+    assert no_cap["vae_arr"].shape == (360, 640, 3)
+
+    with_cap = decode_and_crop(item, 360, 768, 32, image_width=640, need_caption_image=True)
+    assert with_cap["ok"] is True
+    assert with_cap["cap_im"] is not None
+    assert max(with_cap["cap_im"].size) <= 768
+    assert with_cap["vae_arr"].shape == (360, 640, 3)

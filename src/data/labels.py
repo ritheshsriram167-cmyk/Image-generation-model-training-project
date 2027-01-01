@@ -4,8 +4,11 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import re
+import threading
 import zipfile
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -226,6 +229,97 @@ def index_zip_captions(zf: zipfile.ZipFile) -> dict[str, str]:
     return out
 
 
+class SidecarDirCache:
+    """Thread-safe per-directory cache of .txt sidecars built with one os.scandir per folder.
+
+    Eliminates per-image negative FUSE stat() calls on huge flat datasets like COCO train2014.
+    """
+
+    def __init__(self, max_dirs: int = 4096):
+        self._max_dirs = max(1, int(max_dirs))
+        self._lock = threading.Lock()
+        self._dirs: OrderedDict[str, dict[str, str]] = OrderedDict()
+        self._inflight: dict[str, threading.Event] = {}
+
+    def lookup(self, image_path: str) -> str | None:
+        parent, name = os.path.split(image_path)
+        if not parent or not name:
+            return None
+        stem_lower = os.path.splitext(name)[0].lower()
+        while True:
+            with self._lock:
+                table = self._dirs.get(parent)
+                if table is not None:
+                    self._dirs.move_to_end(parent)
+                    break
+                ev = self._inflight.get(parent)
+                if ev is None:
+                    ev = threading.Event()
+                    self._inflight[parent] = ev
+                    owner = True
+                    break
+                owner = False
+            ev.wait()
+        if table is None and owner:
+            scanned: dict[str, str] = {}
+            try:
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        try:
+                            en = entry.name
+                            if en.lower().endswith(".txt") and entry.is_file(follow_symlinks=False):
+                                scanned[os.path.splitext(en)[0].lower()] = en
+                        except OSError:
+                            continue
+            except OSError:
+                scanned = {}
+            with self._lock:
+                self._dirs[parent] = scanned
+                self._dirs.move_to_end(parent)
+                while len(self._dirs) > self._max_dirs:
+                    self._dirs.popitem(last=False)
+                done_ev = self._inflight.pop(parent, None)
+            if done_ev is not None:
+                done_ev.set()
+            table = scanned
+        exact = table.get(stem_lower)
+        if not exact:
+            return None
+        txt = Path(parent) / exact
+        try:
+            if txt.stat().st_size > MAX_SIDECAR_BYTES:
+                return None
+            return clean_external_caption(txt.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            return None
+
+    def clear(self) -> None:
+        with self._lock:
+            self._dirs.clear()
+            for ev in self._inflight.values():
+                ev.set()
+            self._inflight.clear()
+
+
+def _fast_rel(image_path: str, root: Path | None, root_resolved: str | None) -> str | None:
+    """Compute path relative to root via string prefix first (0 syscalls on FUSE), falling back to resolve()."""
+    if root is None:
+        return None
+    if root_resolved:
+        prefix = root_resolved if root_resolved.endswith(os.sep) else (root_resolved + os.sep)
+        if image_path.startswith(prefix):
+            rel = image_path[len(prefix):]
+            if ".." not in rel.split(os.sep):
+                return rel
+    try:
+        if not root.is_dir():
+            return None
+        base = Path(root_resolved) if root_resolved else root.resolve()
+        return str(Path(image_path).resolve().relative_to(base))
+    except (ValueError, OSError):
+        return None
+
+
 def read_sidecar_caption(image_path: str) -> str | None:
     p = Path(image_path)
     txt = p.with_suffix(".txt")
@@ -237,17 +331,15 @@ def read_sidecar_caption(image_path: str) -> str | None:
         return None
 
 
-def folder_label_for(root: Path | None, image_path: str) -> str | None:
+def folder_label_for(root: Path | None, image_path: str, *, root_resolved: str | None = None) -> str | None:
     """Use ImageFolder parent subdir name as a fallback short label when nested inside root."""
-    if root is None or not root.is_dir():
+    rel_str = _fast_rel(image_path, root, root_resolved)
+    if not rel_str:
         return None
-    try:
-        rel = Path(image_path).resolve().relative_to(root.resolve())
-    except ValueError:
+    parts = Path(rel_str).parts
+    if len(parts) < 2:
         return None
-    if len(rel.parts) < 2:
-        return None
-    parent = rel.parts[-2].strip()
+    parent = parts[-2].strip()
     if not parent or parent.lower() in _GENERIC_DIRS or re.fullmatch(r"\d+", parent):
         return None
     label = re.sub(r"[_-]+", " ", parent).strip()
@@ -262,6 +354,8 @@ def lookup_caption(
     meta_map: dict[str, str],
     member_name: str | None = None,
     use_folder_labels: bool = True,
+    sidecar_cache: SidecarDirCache | None = None,
+    root_resolved: str | None = None,
 ) -> str | None:
     """Resolve an external caption/label by priority: sidecar .txt -> metadata/COCO -> ImageFolder label."""
     if member >= 0 and member_name:
@@ -278,21 +372,18 @@ def lookup_caption(
             if parent and parent.lower() not in _GENERIC_DIRS and not re.fullmatch(r"\d+", parent):
                 return clean_external_caption(re.sub(r"[_-]+", " ", parent))
         return None
-    if (cap := read_sidecar_caption(image_path)) is not None:
+    cap = sidecar_cache.lookup(image_path) if sidecar_cache is not None else read_sidecar_caption(image_path)
+    if cap is not None:
         return cap
     if meta_map:
-        if root is not None:
-            try:
-                rel = _norm_rel(str(Path(image_path).resolve().relative_to(root.resolve())))
-                if (cap := meta_map.get(rel)) is not None:
-                    return cap
-            except ValueError:
-                pass
-        base = Path(image_path).name.lower()
+        rel_str = _fast_rel(image_path, root, root_resolved)
+        if rel_str and (cap := meta_map.get(_norm_rel(rel_str))) is not None:
+            return cap
+        base = os.path.basename(image_path).lower()
         if (cap := meta_map.get(base)) is not None:
             return cap
     if use_folder_labels:
-        return folder_label_for(root, image_path)
+        return folder_label_for(root, image_path, root_resolved=root_resolved)
     return None
 
 

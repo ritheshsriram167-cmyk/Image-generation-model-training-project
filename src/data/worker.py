@@ -127,7 +127,7 @@ def _encode_png(im: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb: int, *, image_width: int | None = None, preserve_embedded_text: bool = False) -> dict:
+def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb: int, *, image_width: int | None = None, preserve_embedded_text: bool = False, need_caption_image: bool = True) -> dict:
     """Decode once and use the same center crop for the caption and training sizes.
     PNG encoding is deferred to the writer thread and performed ONLY for kept val/review images."""
     data, err = read_raw_bytes(item["path"], int(item.get("member", -1)), int(max_file_mb) * 2**20)
@@ -138,7 +138,14 @@ def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb:
     if err is not None or data is None:
         return {"ok": False, "reason": err or "unreadable", "item": item}
     try:
+        dest = (image_width or image_size, image_size)
         with Image.open(io.BytesIO(data)) as im:
+            if im.format == "JPEG" and not preserve_embedded_text:
+                draft_side = max(dest[0], dest[1], caption_size if need_caption_image else 0)
+                try:
+                    im.draft("RGB", (draft_side, draft_side))
+                except (OSError, ValueError, SyntaxError):
+                    pass
             im.load()
             embedded_caption = None
             if preserve_embedded_text:
@@ -151,15 +158,16 @@ def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb:
             rgb = to_rgb_white(im)
             w, h = rgb.size
             # The caption and VAE must describe the same region of the frame.
-            dest = (image_width or image_size, image_size)
             scale = min(w / dest[0], h / dest[1])
             cw, ch = min(w, max(1, round(dest[0] * scale))), min(h, max(1, round(dest[1] * scale)))
             left, top = (w - cw) // 2, (h - ch) // 2
             crop = rgb.crop((left, top, left + cw, top + ch))
-            cap_im = crop.copy()
-            cap_im.thumbnail((caption_size, caption_size), Image.Resampling.LANCZOS)
+            cap_im = None
+            if need_caption_image:
+                cap_im = crop.copy()
+                cap_im.thumbnail((caption_size, caption_size), Image.Resampling.LANCZOS)
+                cap_im.info.clear()
             vae_im = crop.resize(dest, Image.Resampling.LANCZOS) if crop.size != dest else crop
-            cap_im.info.clear()
             vae_im.info.clear()
             arr = np.asarray(vae_im, dtype=np.uint8).copy()
             out = {
@@ -327,7 +335,7 @@ class RealVAE:
         if self.device.type != "cuda":
             return 8
         total_gb = torch.cuda.get_device_properties(self.device).total_memory / 2**30
-        baseline = 24 if total_gb >= 12 else 12
+        baseline = 48 if total_gb >= 12 else 16
         return max(1, baseline * 256**2 // max(256**2, math.prod(image_wh(c))))
 
     def to_device(self, device: torch.device) -> None:
@@ -491,18 +499,26 @@ def process_unit(
     coord_meta = read_json(run_dir / "coordinator.json", {}) or {}
     total_est = int(coord_meta.get("accepted") or len(items))
     # Higher safety margin so heavy filtering cannot leave verify_run() short of validation/pair PNGs.
-    png_prob = 1.0 if total_est <= 1000 else min(1.0, max(0.15, val_frac * 3.0, 500.0 / max(1, total_est)))
+    png_prob = 1.0 if total_est <= 1000 else min(1.0, max(0.06, val_frac * 2.5, 500.0 / max(1, total_est)))
     cap_bs = max(1, getattr(captioner, "batch_size", 8)) if captioner is not None else 8
     vae_bs = max(1, getattr(vae, "batch_size", 8))
-    chunk_sz = max(cap_bs, vae_bs, 8)
-    per_batch = chunk_sz * (4 * cap_sz**2 + 3 * img_width * img_sz)
+    min_chunk = 8 if c.get("tiny") else (64 if captioner is None and cap_mode == "external_only" else 32)
+    chunk_sz = max(cap_bs, vae_bs, min_chunk)
+    per_batch = chunk_sz * ((3 * img_width * img_sz) if cap_mode == "external_only" else (4 * cap_sz**2 + 3 * img_width * img_sz))
     prefetch_batches = min(max(1, int(c["data"].get("prefetch_batches", 6))),
                            max(1, (512 << 20) // max(1, per_batch)))
+
+    from src.data.labels import clean_external_caption
+
+    def _item_has_ext_cap(it: dict) -> bool:
+        if cap_mode == "florence":
+            return False
+        cand = clean_external_caption(it.get("caption"))
+        return bool(cand and external_caption_ok(cand))
 
     def _entry_ext_cap(entry: dict) -> str | None:
         if cap_mode == "florence":
             return None
-        from src.data.labels import clean_external_caption
         cand = clean_external_caption(entry["item"].get("caption") or entry.get("embedded_caption"))
         return cand if (cand and external_caption_ok(cand)) else None
 
@@ -515,7 +531,14 @@ def process_unit(
         return captioner
 
     def _submit_batch(slice_items: list[dict]) -> list:
-        return [decode_pool.submit(decode_and_crop, it, img_sz, cap_sz, max_mb, image_width=img_width, preserve_embedded_text=preserve_emb) for it in slice_items]
+        return [
+            decode_pool.submit(
+                decode_and_crop, it, img_sz, cap_sz, max_mb,
+                image_width=img_width, preserve_embedded_text=preserve_emb,
+                need_caption_image=(cap_mode != "external_only" and not (cap_mode == "auto" and _item_has_ext_cap(it))),
+            )
+            for it in slice_items
+        ]
 
     def _partition_loaded(loaded_batch: list[dict]) -> list[dict]:
         nonlocal processed, rejected_count
@@ -745,7 +768,7 @@ def process_unit(
 
                     # Adaptive length-sorted, deduplicated T5 encoding for the single medium label per image.
                     med_texts = [med for _, med, _ in valid_entries]
-                    t5_bs = getattr(text_enc, "safe_batch", max(16, cap_bs * 2))
+                    t5_bs = getattr(text_enc, "safe_batch", max(64, chunk_sz))
                     report("text_encoding",before,decoded=processed,captioned=processed,latents=processed)
                     unique = list(dict.fromkeys(med_texts))
                     if c["text"].get("length_buckets"):
@@ -969,10 +992,10 @@ def run_worker(
             _write_heartbeat(run_dir,worker_id,"",3,4,"loading_dino")
             dino = RealDINOv2(c, device)
         gpus = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
-        # Keep enough loader/encoder threads per GPU to overlap FUSE reads & PNG zlib writes on Kaggle T4 x2.
+        # High reader concurrency overlaps FUSE network reads & PNG zlib writes on Kaggle T4 x2.
         cores = max(1, cpu_count() // gpus)
-        num_loaders = min(16, max(4, cores * 2))
-        num_encoders = min(8, max(2, cores))
+        num_loaders = min(32, max(12, cores * 8))
+        num_encoders = min(8, max(2, cores * 2))
         if device.type == "cuda":
             torch.set_num_threads(min(torch.get_num_threads(), max(1, cores // 2)))
     # Persist VAE scaling_factor once so DDP rank 1 never needs to load SD-VAE during normal training.
