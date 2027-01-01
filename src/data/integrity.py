@@ -8,7 +8,7 @@ import torch
 from PIL import Image
 from safetensors import safe_open
 
-from src.config import cpu_count, digest, patch_grid, read_json, run_id, write_json
+from src.config import image_wh, latent_hw, cpu_count, digest, patch_grid, read_json, run_id, write_json
 
 
 def checksum(path):
@@ -35,7 +35,7 @@ def _check_embedding(c, f, tier, n, *, check_values=True):
 
 def tensors_ok(c, path, n):
     with safe_open(str(path), framework="pt", device="cpu") as f:
-        side = c["model"]["latent"]
+        side, width = latent_hw(c["model"])
         latent = ["mean","logvar"] + (["flip_mean","flip_logvar"] if c["data"]["flips"] else [])
         want_dino = bool(c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0)
         dino_keys = ["dino_patch", "dino_cls"] if want_dino else []
@@ -44,7 +44,7 @@ def tensors_ok(c, path, n):
             raise ValueError("Invalid shard keys")
         for k in latent:
             x = f.get_tensor(k)
-            if x.shape != (n,4,side,side) or x.dtype != torch.float16 or not _finite(x):
+            if x.shape != (n,4,side,width) or x.dtype != torch.float16 or not _finite(x):
                 raise ValueError(f"Invalid {k}")
         if want_dino:
             dino_dim = int(c.get("dino", {}).get("dim", 768))
@@ -169,7 +169,7 @@ def seal(root, m, hashes, c):
             raise ValueError("Missing validation image")
         images[name] = checksum(p)
         with Image.open(p) as im:
-            if im.size != (c["data"]["image_size"],)*2:
+            if im.size != image_wh(c):
                 raise ValueError("Invalid validation image shape")
             im.verify()
     doc = dict(m, schema=2, checksums=hashes, validation_hashes=images)

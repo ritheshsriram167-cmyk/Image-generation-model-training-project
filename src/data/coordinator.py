@@ -15,7 +15,7 @@ from typing import Iterator
 
 from PIL import Image
 
-from src.config import run_id, check_disk, digest, pin_scan_thread, read_json, write_json
+from src.config import image_wh, run_id, check_disk, digest, pin_scan_thread, read_json, write_json
 from src.data.catalog import (allowed_roots, catalog_images, hash_stream, hf_dataset, inventory_local, inventory_versions,
                               resolve_scan_workers, sampled_rows, validate_source)
 from src.data.labels import clean_external_caption, index_folder_captions, index_zip_captions, lookup_caption
@@ -418,10 +418,11 @@ def coordinate(
     datasets.clear()
     emitted_hashes, unit_seq, _prev_reasons, _prev_accepted, sources_info = _load_existing_state(run_dir)
     pixel_budget = int(c["data"]["work_unit_images"]) * 256**2
-    unit_size = max(1, pixel_budget // max(256, c["data"]["image_size"])**2)
+    width, height = image_wh(c)
+    unit_size = max(1, pixel_budget // max(256**2, width * height))
     gpus = max(1, gpu_count)
     # Warm-start the first 2*gpus units at <=128 images so GPUs begin immediately instead of idling.
-    warm_unit_size = min(unit_size, max(16, 128 * 256**2 // max(256, c["data"]["image_size"])**2))
+    warm_unit_size = min(unit_size, max(16, 128 * 256**2 // max(256**2, width * height)))
     warm_units_limit = gpus * 2
     # Scanning/header/SHA-256 is mostly FUSE I/O wait with GIL released; use large concurrent batches.
     workers = resolve_scan_workers(c)

@@ -6,6 +6,7 @@ import io
 import torch
 from PIL import Image
 from torch import Tensor
+from src.config import latent_hw
 from src.model.flow import shift_time
 
 
@@ -354,7 +355,7 @@ def generate_images(
     r_cfg = float(s_cfg.get("rescale_cfg", 0.5) if rescale_cfg is None else rescale_cfg)
     ag_w = float(s_cfg.get("autoguidance_weight", 0.0) if autoguidance_weight is None else autoguidance_weight)
     batch = len(prompts)
-    size = int(c["model"]["latent"])
+    shape = latent_hw(c["model"])
 
     if hasattr(text_enc, "encode_padded"):
         h_all, m_all = text_enc.encode_padded([""] * batch + prompts)
@@ -375,7 +376,7 @@ def generate_images(
     candidates: list[list[Image.Image]] = []
     for k in range(n_cand):
         gen = torch.Generator(device=dev).manual_seed(int(seed) + k * 9973)
-        noise = torch.randn((1 if shared_noise else batch, 4, size, size), device=dev, dtype=torch.float32, generator=gen)
+        noise = torch.randn((1 if shared_noise else batch, 4, *shape), device=dev, dtype=torch.float32, generator=gen)
         if shared_noise:
             noise = noise.expand(batch, -1, -1, -1).contiguous()
         with torch.autocast("cuda", enabled=(dev.type == "cuda"), dtype=torch.float16):

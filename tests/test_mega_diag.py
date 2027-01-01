@@ -247,6 +247,7 @@ def test_mega_login_fetches_nodes_once_and_supports_mfa_and_csid(tmp_path, monke
         ("connect_error", "us0_salt", "connect"),
         ("http_503", "us0_salt", "http"),
         ("http_403", "us0_salt", "http"),
+        ("http_402", "us_auth", "anti_bot_challenge"),
         ("html_body", "us0_salt", "bad_response"),
         ("empty_array", "us0_salt", "bad_response"),
         ("missing_v2_salt", "us0_salt", "bad_response"),
@@ -273,6 +274,10 @@ def test_mega_manual_classified_errors_and_steps(tmp_path, monkeypatch, case, ex
             return httpx.Response(503, text="service unavailable")
         if case == "http_403":
             return httpx.Response(403, text="<html>forbidden</html>")
+        if case == "http_402":
+            if b'"a": "us"' in req.content or b'"a":"us"' in req.content:
+                return httpx.Response(402, text="")
+            return None
         if case == "html_body":
             return httpx.Response(200, headers={"content-type": "text/html"}, content=b"<html>blocked</html>")
         if case == "empty_array":
@@ -287,7 +292,7 @@ def test_mega_manual_classified_errors_and_steps(tmp_path, monkeypatch, case, ex
         short_tsid=(case == "short_tsid"),
         fail_uq=(case == "uq_fail"),
         salt_override=({"v": 2} if case == "missing_v2_salt" else (-9 if case == "us0_enoent" else None)),
-        custom_handler=(_fail_handler if case in ("connect_timeout", "read_timeout", "connect_error", "http_503", "http_403", "html_body", "empty_array") else None),
+        custom_handler=(_fail_handler if case in ("connect_timeout", "read_timeout", "connect_error", "http_503", "http_403", "http_402", "html_body", "empty_array") else None),
     )
     ms = MegaSync(tmp_path / case, http_client=fake_http, use_kaggle_secrets=False)
     res = ms.manual_connect(dummy_email, dummy_pw)

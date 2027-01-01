@@ -18,7 +18,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset
 
-from src.config import record_timing, resolve_scratch, check_disk, cpu_count, worker_cpu_count, digest, patch_grid, read_json, write_json, validate_config, objective_tags
+from src.config import latent_hw, record_timing, resolve_scratch, check_disk, cpu_count, worker_cpu_count, digest, patch_grid, read_json, write_json, validate_config, objective_tags
 from src.train.schedule import Event, events, lr_at_step, periodic_events, trim_history
 from src.data.shards import ShardStore
 from src.data.worker import RealTextEncoder, RealVAE
@@ -211,7 +211,7 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
     best = None
     best_tps = 0.0
     m = c["model"]
-    tokens = patch_grid(m["latent"], m["patch"]) ** 2
+    tokens = math.prod(patch_grid(n, m["patch"]) for n in latent_hw(m))
     first = min(16, ceiling, max(1, 4096 // tokens))
     first = 1 << (first.bit_length() - 1)
     candidates = [n for n in (1, 2, 4, 8, 16, 32, 48, 64, 80, 96, 128, 160, 192) if first <= n < ceiling]
@@ -235,7 +235,7 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
                     if c["train"].get("dual_ema", False):
                         ema_buf2 = copy.deepcopy(net).eval().requires_grad_(False)
                 opt = _build_optimizer(net, c["train"], 1e-4, True)
-            z = torch.randn((candidate, 4, m["latent"], m["latent"]), device=device, dtype=torch.float32)
+            z = torch.randn((candidate, 4, *latent_hw(m)), device=device, dtype=torch.float32)
             h = torch.randn((candidate, seq_len, m["text_dim"]), device=device, dtype=torch.float16)
             mask = torch.ones((candidate, seq_len), device=device, dtype=torch.bool)
             t = c["train"]
@@ -387,7 +387,7 @@ def _make_loader(data_run_dir: Path, manifest: dict, c: dict, rank: int, world: 
     if num_workers and os.name == "posix" and Path("/dev/shm").is_dir():
         req_workers = num_workers
         m = c["model"]
-        row_bytes = 16 * m["latent"] ** 2 + (2 * m["text_dim"] + 1) * c["text"]["max_tokens"]
+        row_bytes = 16 * math.prod(latent_hw(m)) + (2 * m["text_dim"] + 1) * c["text"]["max_tokens"]
         if c["train"].get("repa_weight", 0) > 0:
             dino = c["dino"]
             row_bytes += 2 * patch_grid(m["latent"], m["patch"]) ** 2 * dino["dim"]

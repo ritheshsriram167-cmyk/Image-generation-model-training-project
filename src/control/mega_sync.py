@@ -156,6 +156,14 @@ def _classify_exception(exc: Exception, *, step: str) -> MegaError:
         )
     if isinstance(exc, httpx.HTTPStatusError):
         st = exc.response.status_code if exc.response is not None else None
+        if st == 402:
+            return MegaError(
+                "MEGA blocked this login with HTTP 402 (anti-bot challenge — not a billing issue).",
+                step=step,
+                http_status=402,
+                kind="anti_bot_challenge",
+                hint="MEGA requires its anti-bot verification on this login (common from shared cloud IPs like Kaggle). Sign in directly on mega.nz in your browser or use an official MEGA client / alternate storage (such as Hugging Face Hub or Kaggle Output). This app does not solve or bypass anti-bot challenges.",
+            )
         if st == 429:
             hint = "MEGA or proxy returned HTTP 429 rate limit; wait 1-5 minutes before retrying."
         elif st == 403:

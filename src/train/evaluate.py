@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 from PIL import Image
 
-from src.config import read_json, write_json
+from src.config import image_wh, latent_hw, read_json, write_json
 from src.data.shards import ShardStore
 from src.metrics import compute_cqi, compute_latent_cqi
 from src.model.dino import RealDINOv2, TinyDINOv2, laplacian_variance
@@ -18,8 +18,8 @@ from src.model.sample import decode_latents, generate_images, image_to_data_url,
 
 
 def _sample_batch(c, maximum):
-    side = max(256, c["data"]["image_size"])
-    return max(1, maximum * 256**2 // side**2)
+    w, h = image_wh(c)
+    return max(1, maximum * 256**2 // max(256**2, w * h))
 
 
 def _polynomial_kid(x: torch.Tensor, y: torch.Tensor) -> float:
@@ -224,9 +224,9 @@ class Evaluator:
         guidance: float,
     ) -> list[Image.Image]:
         batch = h_text.shape[0]
-        size = int(self.c["model"]["latent"])
+        shape = latent_hw(self.c["model"])
         gen = torch.Generator(device=self.device).manual_seed(int(seed))
-        noise = torch.randn((batch, 4, size, size), device=self.device, dtype=torch.float32, generator=gen)
+        noise = torch.randn((batch, 4, *shape), device=self.device, dtype=torch.float32, generator=gen)
         s_cfg = self.c.get("sample", {})
         with torch.autocast("cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
             z = sample_latents(

@@ -1,6 +1,6 @@
 data:
   sources: []
-  image_size: 256
+  image_size: 360          # New NN4 projects use 640 x 360 at this setting.
   caption_image_size: 768
   min_short_side: 256
   max_aspect_ratio: 2.0
@@ -64,12 +64,17 @@ dino:
   cache_features: false
   copy_threshold: 0.92
 model:
+  architecture: nn4_umem
+  landscape_360: true
+  mem_slots: 24
+  conv_ch: 96
+  mlp_ratio: 2.5
   patch: 2
-  width: 384
-  depth: 12
-  heads: 6
+  width: 768
+  depth: 20
+  heads: 12
   text_dim: 512
-  latent: 32
+  latent: 45
   swiglu: true
   rmsnorm: true
   rope_2d: true
@@ -86,8 +91,8 @@ model:
   repa_dim: 768
 train:
   seed: 42
-  cycles: 1000              # full passes over training images, or "max" (null uses total_steps)
-  eval_every_cycles: 25     # aim for ~1 quality check per 2,000 steps
+  cycles: 150               # full passes over training images, or "max" (null uses total_steps)
+  eval_every_cycles: 5      # validate every five complete passes
   patience: 6               # "max" only: checks without gain before halving LR (twice max)
   show_results_after_training: true
   results_every_cycles: 0   # full prompt report at completion only, or set a cycle interval
@@ -113,6 +118,7 @@ train:
   perceptual_weight: 0.0    # reserved, must remain zero
   perceptual_start_frac: 0.9
   caption_dropout: 0.1
+  caption_delta_weight: 0.05  # NN4 only, in-batch paired training
   ema_decay: 0.9999
   ema_decay_fast: 0.999
   ema_update_every: 1       # Zero-Sync EMA interval K (use 8 with d^K for large CPU EMA)
@@ -126,7 +132,7 @@ train:
   score_every: 5000
   kid_every: 25000
   keep_checkpoints: 3
-  grad_checkpointing: false
+  grad_checkpointing: true
   compile: false
   group_shard_reads: true
   kid_reserve_seconds: 0  # optional minimum time before session cutoff

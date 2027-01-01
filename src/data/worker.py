@@ -1,6 +1,7 @@
 """GPU worker: persistent CPU decode/preprocess pool, Florence-2, SD-VAE (encode+decode), T5 FP32->FP16."""
 import gc
 import io
+import math
 import os
 import struct
 import threading
@@ -16,7 +17,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 
-from src.config import check_disk, cpu_count, read_json, write_json
+from src.config import image_wh, check_disk, cpu_count, read_json, write_json
 from src.data.coordinator import clear_zip_cache, read_raw_bytes
 from src.data.shards import claim_work_unit, mark_unit_done, pack_embeddings, save_empty_embedding, save_shard
 from src.model.dino import RealDINOv2, TinyDINOv2, laplacian_variance
@@ -126,7 +127,7 @@ def _encode_png(im: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb: int, *, preserve_embedded_text: bool = False) -> dict:
+def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb: int, *, image_width: int | None = None, preserve_embedded_text: bool = False) -> dict:
     """Decode once and use the same center crop for the caption and training sizes.
     PNG encoding is deferred to the writer thread and performed ONLY for kept val/review images."""
     data, err = read_raw_bytes(item["path"], int(item.get("member", -1)), int(max_file_mb) * 2**20)
@@ -149,13 +150,15 @@ def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb:
                 pass
             rgb = to_rgb_white(im)
             w, h = rgb.size
-            side = min(w, h)
-            left = (w - side) // 2
-            top = (h - side) // 2
-            square = rgb.crop((left, top, left + side, top + side))
-            cap_side = min(caption_size, side)
-            cap_im = square.resize((cap_side, cap_side), Image.Resampling.LANCZOS) if side != cap_side else square.copy()
-            vae_im = square.resize((image_size, image_size), Image.Resampling.LANCZOS) if side != image_size else square.copy()
+            # The caption and VAE must describe the same region of the frame.
+            dest = (image_width or image_size, image_size)
+            scale = min(w / dest[0], h / dest[1])
+            cw, ch = min(w, max(1, round(dest[0] * scale))), min(h, max(1, round(dest[1] * scale)))
+            left, top = (w - cw) // 2, (h - ch) // 2
+            crop = rgb.crop((left, top, left + cw, top + ch))
+            cap_im = crop.copy()
+            cap_im.thumbnail((caption_size, caption_size), Image.Resampling.LANCZOS)
+            vae_im = crop.resize(dest, Image.Resampling.LANCZOS) if crop.size != dest else crop
             cap_im.info.clear()
             vae_im.info.clear()
             arr = np.asarray(vae_im, dtype=np.uint8).copy()
@@ -325,7 +328,7 @@ class RealVAE:
             return 8
         total_gb = torch.cuda.get_device_properties(self.device).total_memory / 2**30
         baseline = 24 if total_gb >= 12 else 12
-        return max(1, baseline * 256**2 // max(256, c["data"]["image_size"])**2)
+        return max(1, baseline * 256**2 // max(256**2, math.prod(image_wh(c))))
 
     def to_device(self, device: torch.device) -> None:
         self.device = device
@@ -476,7 +479,7 @@ def process_unit(
         write_json(run_dir / "scaling_factor.json", {"scaling_factor": float(vae.config.scaling_factor)})
     unit_id = unit["unit_id"]
     items = unit["items"]
-    img_sz = int(c["data"]["image_size"])
+    img_width, img_sz = image_wh(c)
     cap_sz = int(c["data"]["caption_image_size"])
     max_mb = int(c["data"]["max_file_mb"])
     flips = bool(c["data"]["flips"])
@@ -492,7 +495,7 @@ def process_unit(
     cap_bs = max(1, getattr(captioner, "batch_size", 8)) if captioner is not None else 8
     vae_bs = max(1, getattr(vae, "batch_size", 8))
     chunk_sz = max(cap_bs, vae_bs, 8)
-    per_batch = chunk_sz * (4 * cap_sz**2 + 3 * img_sz**2)
+    per_batch = chunk_sz * (4 * cap_sz**2 + 3 * img_width * img_sz)
     prefetch_batches = min(max(1, int(c["data"].get("prefetch_batches", 6))),
                            max(1, (512 << 20) // max(1, per_batch)))
 
@@ -512,7 +515,7 @@ def process_unit(
         return captioner
 
     def _submit_batch(slice_items: list[dict]) -> list:
-        return [decode_pool.submit(decode_and_crop, it, img_sz, cap_sz, max_mb, preserve_embedded_text=preserve_emb) for it in slice_items]
+        return [decode_pool.submit(decode_and_crop, it, img_sz, cap_sz, max_mb, image_width=img_width, preserve_embedded_text=preserve_emb) for it in slice_items]
 
     def _partition_loaded(loaded_batch: list[dict]) -> list[dict]:
         nonlocal processed, rejected_count

@@ -421,7 +421,13 @@ class Controller:
                     ("api", kg["api_configured"], kg["api_verified"]),
                 ):
                     if configured and not connected and (manual or now >= retry[name]):
-                        pending.add(name)
+                        # Do not repeatedly retry MEGA login after an HTTP 402 anti-bot block unless user manually triggers refresh.
+                        mega_402 = (name == "mega") and any(
+                            r.get("http_status") == 402 and not r.get("ok")
+                            for r in (mg.get("login_diag") or [])
+                        )
+                        if not mega_402 or manual:
+                            pending.add(name)
                     if (mg["connecting"] if name == "mega" else kg["verifying"]):
                         continue
                     job = self._secret_jobs.get(name)

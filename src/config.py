@@ -18,6 +18,27 @@ DEFAULT_CONFIG = ROOT / "configs/default.yaml"
 TRAINING_SIZES = (128, 192, 256, 320, 360, 384, 480, 512)
 
 
+def latent_hw(model: dict) -> tuple[int, int]:
+    height = int(model["latent"])
+    wide = height == 45 and model.get("landscape_360", False)
+    return height, 80 if wide else height
+
+
+def image_wh(c: dict) -> tuple[int, int]:
+    height, width = latent_hw(c["model"])
+    return width * 8, height * 8
+
+
+def legacy_model(model: dict) -> dict:
+    """Original square DiT recipe, including the exact historical checkpoint keys."""
+    m = dict(model)
+    if m.get("architecture") == "nn4_umem":
+        for k in ("architecture", "landscape_360", "conv_ch", "mem_slots", "mlp_ratio"):
+            m.pop(k, None)
+        m.update(width=384, depth=12, heads=6)
+    return m
+
+
 def patch_grid(latent: int, patch: int) -> int:
     return (latent + patch - 1) // patch
 
@@ -264,6 +285,8 @@ def apply_tiny_profile(c: dict) -> dict:
     c["caption"].update(batch_size=8, max_new_tokens=24, num_beams=1)
     c["vae"].update(batch_size=8)
     c["text"].update(max_tokens=24)
+    c["model"] = legacy_model(c["model"])
+    c["train"].update(grad_checkpointing=False, caption_delta_weight=0.0)
     c["model"].update(patch=2, width=32, depth=2, heads=4, text_dim=32, latent=4)
     c["score"].update(val_images=8, kid_images=8, prompt_accuracy_images=8)
     c.setdefault("dino", {}).update(dim=32, image_size=32, batch_size=8)
@@ -425,6 +448,16 @@ def validate_config(c: dict) -> None:
     if (not isinstance(prompts, list) or not prompts or any(not isinstance(p, str) or not p.strip() for p in prompts)
             or type(d["near_bits"]) is not int or not 0 <= d["near_bits"] <= 3):
         raise ValueError("Need score prompts and near_bits between 0 and 3")
+    if m.get("architecture", "t4_dit_v2") not in ("t4_dit_v2", "nn4_umem"):
+        raise ValueError("Unsupported model architecture")
+    if m.get("architecture") == "nn4_umem":
+        if m.get("repa") or t.get("repa_weight", 0) > 0:
+            raise ValueError("NN4 does not have a REPA projection head")
+        for field in ("conv_ch", "mem_slots"):
+            positive(m[field], "model." + field)
+        positive(m["mlp_ratio"], "model.mlp_ratio", integer=False)
+    if not 0 <= float(t.get("caption_delta_weight", 0)) <= 1:
+        raise ValueError("caption_delta_weight must be between 0 and 1")
     if d["image_size"] != m["latent"] * 8:
         raise ValueError("data.image_size must equal model.latent * 8")
     if m["patch"] > m["latent"] or m["width"] % m["heads"] != 0 or m["width"] % 4 != 0:
@@ -508,6 +541,8 @@ def run_id(c: dict, dataset_ids: list[str], subset: dict | None = None) -> str:
                  if c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0 else None),
         "tiny": bool(c.get("tiny")),
     }
+    if image_wh(c)[0] != c["data"]["image_size"]:
+        payload["image_width"] = image_wh(c)[0]
     payload["label_mode"] = "medium"
     return digest(payload, 16)
 
@@ -518,6 +553,8 @@ def objective_tags(t: dict) -> dict:
         tags["time_shift_rule"] = "sd3-alpha-v1"
     if t.get("min_snr_gamma", 0.0) not in (0.0, 5.0):
         tags["snr_rule"] = "uniform-flow-cap-v2"
+    if t.get("caption_delta_weight", 0):
+        tags["caption_delta_weight"] = float(t["caption_delta_weight"])
     tags["schfr_rule"] = "latent-hierarchical-sc-v1"
     return tags
 

@@ -504,8 +504,16 @@ class DiT(nn.Module):
         return vel
 
 
-def build_dit(m: dict, *, repa: bool = False) -> DiT:
+def build_dit(m: dict, *, repa: bool = False) -> nn.Module:
     """Instantiate DiT from config['model'] preserving backward compatibility with legacy configs."""
+    if m.get("architecture") == "nn4_umem":
+        from src.model.architectures import UMemDiT
+        if repa or m.get("repa"):
+            raise ValueError("NN4 does not have a REPA projection head")
+        return UMemDiT(**{k: m[k] for k in (
+            "width", "depth", "heads", "patch", "text_dim", "latent",
+            "registers", "mem_slots", "conv_ch", "mlp_ratio", "pad_text_mult"
+        ) if k in m})
     return DiT(
         m["width"],
         m["depth"],
