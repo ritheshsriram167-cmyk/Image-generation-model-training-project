@@ -7,8 +7,8 @@ data:
   work_unit_images: 1000
   prefetch_batches: 6       # decoded batches queued ahead per GPU worker
   scan_workers: auto        # auto uses 12x CPU cores (min 16, max 64) to hide FUSE I/O latency
-  use_folder_labels: true   # ImageFolder subdir names serve as fallback short labels when uncaptioned
-  preserve_embedded_text: false  # opt-in: read PNG/EXIF/XMP caption text before clearing metadata
+  use_folder_labels: false  # Disabled by default so folder names never overwrite per-image labels
+  preserve_embedded_text: false  # Disabled by default so old embedded labels are stripped before relabeling
   subset_balance: uniform_union  # uniform_union | balanced (preserves small datasets in multi-source runs)
   per_source_cap: null      # optional max images drawn from any single source
   min_per_source: 0         # optional minimum images per source when available
@@ -29,12 +29,12 @@ data:
   min_free_gb: 2.0
   revision: 1
 caption:
-  mode: auto                # auto (use external captions/labels, skip Florence-2 when present) | florence | external_only | hybrid
+  mode: florence            # florence (fresh per-image labeling, strips all old labels) | auto | external_only | hybrid
   model: florence-community/Florence-2-base
-  task: "<CAPTION>"
+  task: "<DETAILED_CAPTION>"
   label_mode: medium        # single medium label per image (short & long removed)
   max_new_tokens: 96
-  num_beams: 1
+  num_beams: 3
   batch_size: auto
 text:
   model: google-t5/t5-small

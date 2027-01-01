@@ -213,11 +213,16 @@ def _stream_candidates(
     inventory: dict | None = None,
     sidecar_cache: SidecarDirCache | None = None,
 ) -> Iterator[tuple]:
-    use_folder_labels = bool(c["data"].get("use_folder_labels", True))
+    cap_mode = str(c["caption"].get("mode", "florence")).lower()
+    strip_old_labels = cap_mode == "florence"
+    use_folder_labels = False if strip_old_labels else bool(c["data"].get("use_folder_labels", False))
     folder_meta_cache: dict[str, tuple[Path | None, str | None, dict[str, str]]] = {}
     zip_meta_cache: OrderedDict[str, tuple[dict[str, str], list[str]]] = OrderedDict()
 
     def _local_ext_caption(source_id: str, root: Path | None, file_path: str, member: int):
+        # Fresh Florence-2 relabeling ignores all old sidecar, metadata, COCO, object-label, and folder names.
+        if strip_old_labels:
+            return None
         if member >= 0:
             if file_path not in zip_meta_cache:
                 try:
@@ -261,7 +266,7 @@ def _stream_candidates(
                 ds, real_lic, cap_col = hf_cache[source_id]
                 row_obj = ds[member]
                 val = row_obj[c["data"]["hf_column"]] or {}
-                ext_cap = clean_external_caption(row_obj.get(cap_col)) if cap_col else None
+                ext_cap = None if (strip_old_labels or not cap_col) else clean_external_caption(row_obj.get(cap_col))
                 if val.get("bytes") is not None:
                     staged, is_temp, mem = _hf_candidate(source_id, member, val["bytes"])
                     yield source_id, real_lic, staged, -1, is_temp, mem, None, ext_cap
@@ -282,7 +287,7 @@ def _stream_candidates(
             col = c["data"]["hf_column"]
             for idx, row in enumerate(ds):
                 val = row[col] or {}
-                ext_cap = clean_external_caption(row.get(cap_col)) if cap_col else None
+                ext_cap = None if (strip_old_labels or not cap_col) else clean_external_caption(row.get(cap_col))
                 if val.get("bytes") is not None:
                     staged, is_temp, mem = _hf_candidate(name, idx, val["bytes"])
                     yield name, src_lic, staged, -1, is_temp, mem, None, ext_cap

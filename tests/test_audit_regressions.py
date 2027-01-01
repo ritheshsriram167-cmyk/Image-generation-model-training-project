@@ -322,3 +322,124 @@ def test_run_worker_reuses_lazy_captioner_across_units(tmp_path: Path, monkeypat
     res = wmod.run_worker(c, data_dir)
     assert res["units"] >= 2 and res["kept"] == 10
     assert loads["n"] == 1
+
+
+def test_fresh_florence_strips_old_sidecar_metadata_folder_and_embedded_labels(tmp_path: Path):
+    """Default config must strip all old sidecar, JSONL, COCO, folder, and embedded labels and re-label freshly."""
+    import numpy as np
+    from PIL import Image, PngImagePlugin
+    from src.config import load_config, read_json
+    from src.data.coordinator import coordinate
+    from src.data.verify import verify_run
+    from src.data.worker import run_worker
+
+    ds = tmp_path / "inputs" / "relabel_ds"
+    sub = ds / "wrong_folder_class"
+    sub.mkdir(parents=True)
+
+    # 1. Wrong .txt sidecar
+    Image.fromarray(np.full((48, 48, 3), [220, 20, 20], dtype=np.uint8)).save(ds / "a.png")
+    (ds / "a.txt").write_text("WRONG_OLD_SIDECAR", encoding="utf-8")
+
+    # 2. Wrong metadata.jsonl
+    Image.fromarray(np.full((48, 48, 3), [20, 220, 20], dtype=np.uint8)).save(ds / "b.png")
+    (ds / "metadata.jsonl").write_text(json.dumps({"file_name": "b.png", "caption": "WRONG_OLD_JSONL"}) + "\n", encoding="utf-8")
+
+    # 3. Wrong embedded PNG metadata label
+    info = PngImagePlugin.PngInfo()
+    info.add_text("caption", "WRONG_EMBEDDED_OBJECT")
+    Image.fromarray(np.full((48, 48, 3), [20, 20, 220], dtype=np.uint8)).save(ds / "c.png", pnginfo=info)
+
+    # 4. Wrong folder class name
+    Image.fromarray(np.full((48, 48, 3), [230, 210, 30], dtype=np.uint8)).save(sub / "d.png")
+
+    c_full = load_config(tiny=False)
+    assert c_full["caption"]["mode"] == "florence"
+    assert c_full["caption"]["task"] == "<DETAILED_CAPTION>"
+    assert c_full["caption"]["num_beams"] == 3
+    assert c_full["data"]["use_folder_labels"] is False
+    assert c_full["data"]["preserve_embedded_text"] is False
+
+    c = load_config(tiny=True, overrides={
+        "storage": {"scratch_dir": str(tmp_path / "scratch"), "backup": "none"},
+        "data": {"input_root": str(tmp_path / "inputs")},
+    })
+    assert c["caption"]["mode"] == "florence"
+    assert c["caption"]["task"] == "<DETAILED_CAPTION>"
+    assert c["data"]["use_folder_labels"] is False
+    assert c["data"]["preserve_embedded_text"] is False
+
+    data_dir = tmp_path / "scratch" / "run_fresh"
+    coordinate(c, [str(ds)], data_dir)
+    for uf in (data_dir / "units" / "pending").glob("*.json"):
+        unit = read_json(uf, {})
+        for it in unit.get("items", []):
+            for k in ("caption", "captions", "medium", "short", "long", "label", "labels", "text", "embedded_caption"):
+                assert k not in it
+        raw_u = uf.read_text(encoding="utf-8")
+        for bad in ("WRONG_OLD_SIDECAR", "WRONG_OLD_JSONL", "WRONG_EMBEDDED_OBJECT"):
+            assert bad not in raw_u
+
+    res = run_worker(c, data_dir)
+    assert res["kept"] == 4
+    verify_run(c, data_dir)
+    for mf in (data_dir / "shards").glob("*.meta.json"):
+        rows = read_json(mf, [])
+        for r in rows:
+            if r.get("kept"):
+                assert r["label_source"] == "florence_fresh"
+                for bad in ("WRONG_OLD_SIDECAR", "WRONG_OLD_JSONL", "WRONG_EMBEDDED_OBJECT", "wrong folder class"):
+                    assert bad not in r["caption"] and bad not in r["medium"]
+    pairs = read_json(data_dir / "pairs" / "pairs.json", [])
+    assert len(pairs) == 4
+    for _id, med, _src in pairs:
+        for bad in ("WRONG_OLD_SIDECAR", "WRONG_OLD_JSONL", "WRONG_EMBEDDED_OBJECT", "wrong folder class"):
+            assert bad not in med
+
+
+def test_real_captioner_post_process_left_padding_and_private_keys(monkeypatch):
+    """RealCaptioner strips private _* keys before generate() and uses post_process_generation cleanly."""
+    from types import SimpleNamespace
+    from PIL import Image
+    from src.data.worker import RealCaptioner, normalize_caption
+
+    seen = {}
+    class _FakeTok:
+        padding_side = "right"
+        pad_token = None
+        eos_token = "</s>"
+    class _FakeProc:
+        tokenizer = _FakeTok()
+        def __call__(self, text, images, padding, return_tensors):
+            return {"input_ids": torch.ones((len(images), 3), dtype=torch.long),
+                    "attention_mask": torch.ones((len(images), 3), dtype=torch.long),
+                    "pixel_values": torch.zeros((len(images), 3, 8, 8), dtype=torch.float32)}
+        def batch_decode(self, ids, skip_special_tokens=False):
+            seen["skip_special"] = skip_special_tokens
+            return ["<s><DETAILED_CAPTION>A red bicycle beside a brick wall.</s>"] * ids.shape[0]
+        def post_process_generation(self, text, task, image_size):
+            seen["post_task"] = task
+            seen["post_size"] = image_size
+            return {task: "A red bicycle beside a brick wall."}
+    class _FakeNet:
+        def generate(self, **kw):
+            seen["gen_keys"] = sorted(kw.keys())
+            return torch.ones((2, 4), dtype=torch.long)
+
+    rc = object.__new__(RealCaptioner)
+    rc.device = torch.device("cpu")
+    rc.task = "<DETAILED_CAPTION>"
+    rc.max_new_tokens = 64
+    rc.processor = _FakeProc()
+    rc.processor.tokenizer.padding_side = "left"
+    rc.net = _FakeNet()
+    imgs = [Image.new("RGB", (64, 48), "red"), Image.new("RGB", (64, 48), "blue")]
+    inp = rc.preprocess(imgs)
+    assert "_task" in inp and "_image_sizes" in inp
+    out = rc.caption_inputs(inp, num_beams=3)
+    assert all(not k.startswith("_") for k in seen["gen_keys"])
+    assert seen["skip_special"] is False
+    assert seen["post_task"] == "<DETAILED_CAPTION>"
+    assert seen["post_size"] == (64, 48)
+    assert out == ["A red bicycle beside a brick wall."] * 2
+    assert normalize_caption("<od><loc_12>A cat on a mat<poly>") == "A cat on a mat"

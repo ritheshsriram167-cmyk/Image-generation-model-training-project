@@ -25,15 +25,19 @@ from src.tiny import TinyCaptioner, TinyTextEncoder, TinyVAE
 import re
 
 
+_OLD_LABEL_KEYS = ("caption", "captions", "medium", "short", "long", "label", "labels", "text", "prompt", "description", "title", "embedded_caption")
+
+
 def normalize_caption(text: str) -> str:
-    text = re.sub(r"<(?:/?s|pad|loc_\d+|[^<>]*CAPTION)>", "", text)
+    text = re.sub(r"<(?:/?s|pad|unk|bos|eos|loc_\d+|poly|quad|od|ocr|[^<>]*(?:CAPTION|GROUNDING|SEGMENTATION|DETECTION|REGION))>", "", text, flags=re.I)
     text = " ".join(text.split())
-    return re.sub(
+    text = re.sub(
         r"^(?:the|this)\s+(?:image|picture|photo|photograph)\s+(?:shows|depicts|features|captures)\s+",
         "",
         text,
         flags=re.I,
     ).strip()
+    return text
 
 
 _ABBREV_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|St|vs|etc|e\.g|i\.e|U\.S|U\.K)\.$", re.I)
@@ -207,6 +211,12 @@ class RealCaptioner:
             self.processor = AutoProcessor.from_pretrained(name, revision=revision, use_fast=True)
         except Exception:
             self.processor = AutoProcessor.from_pretrained(name, revision=revision)
+        tok = getattr(self.processor, "tokenizer", None)
+        if tok is not None:
+            # Batched seq2seq generation requires left padding so prompt context aligns across the batch.
+            tok.padding_side = "left"
+            if getattr(tok, "pad_token", None) is None and getattr(tok, "eos_token", None) is not None:
+                tok.pad_token = tok.eos_token
         net = None
         for attn in ("sdpa", "eager"):
             for dtype_kw in ({"dtype": torch.float16}, {"torch_dtype": torch.float16}):
@@ -229,14 +239,18 @@ class RealCaptioner:
         if self.device.type != "cuda":
             return 8
         total_gb = torch.cuda.get_device_properties(self.device).total_memory / 2**30
-        if total_gb >= 20:
-            return 48
-        return 32 if total_gb >= 12 else 16
+        base = 48 if total_gb >= 20 else (32 if total_gb >= 12 else 16)
+        beams = max(1, int(c["caption"].get("num_beams", 1)))
+        return max(1, base // beams)
 
     def preprocess(self, images: list[Image.Image], *, task: str | None = None) -> dict:
-        inputs = self.processor(text=[task or self.task] * len(images), images=images, padding=True, return_tensors="pt")
+        active_task = task or self.task
+        inputs = self.processor(text=[active_task] * len(images), images=images, padding=True, return_tensors="pt")
         pin = self.device.type == "cuda"
-        out = {}
+        out: dict[str, Any] = {
+            "_task": active_task,
+            "_image_sizes": [tuple(im.size) for im in images],
+        }
         for k, v in inputs.items():
             if torch.is_tensor(v):
                 t = v.to(torch.float16) if v.is_floating_point() else v
@@ -252,10 +266,13 @@ class RealCaptioner:
 
     @torch.inference_mode()
     def caption_inputs(self, inputs: dict, *, num_beams: int = 1, no_repeat_ngram_size: int = 4) -> list[str]:
+        active_task = str(inputs.get("_task") or self.task)
+        img_sizes = inputs.get("_image_sizes") or []
         moved = {
             k: (v.to(self.device, dtype=torch.float16 if v.is_floating_point() else v.dtype, non_blocking=True)
                 if torch.is_tensor(v) else v)
             for k, v in inputs.items()
+            if not str(k).startswith("_")
         }
         out = self.net.generate(
             **moved,
@@ -265,7 +282,26 @@ class RealCaptioner:
             no_repeat_ngram_size=no_repeat_ngram_size,
             use_cache=True,
         )
-        return self.processor.batch_decode(out.cpu(), skip_special_tokens=True)
+        out_cpu = out.cpu()
+        post_fn = getattr(self.processor, "post_process_generation", None)
+        if callable(post_fn):
+            raw_texts = self.processor.batch_decode(out_cpu, skip_special_tokens=False)
+            parsed_out: list[str] = []
+            for idx, txt in enumerate(raw_texts):
+                size = img_sizes[idx] if idx < len(img_sizes) else (1, 1)
+                try:
+                    parsed = post_fn(txt, task=active_task, image_size=size)
+                    if isinstance(parsed, dict):
+                        val = parsed.get(active_task)
+                        if val is None:
+                            val = next((v for v in parsed.values() if isinstance(v, str)), "")
+                        parsed_out.append(val if isinstance(val, str) else str(val))
+                    else:
+                        parsed_out.append(parsed if isinstance(parsed, str) else str(parsed))
+                except Exception:
+                    parsed_out.append(txt)
+            return parsed_out
+        return self.processor.batch_decode(out_cpu, skip_special_tokens=True)
 
     @torch.inference_mode()
     def caption_batch(self, images: list[Image.Image], *, num_beams: int = 1, no_repeat_ngram_size: int = 4,
@@ -499,8 +535,8 @@ def process_unit(
     max_mb = int(c["data"]["max_file_mb"])
     flips = bool(c["data"]["flips"])
     beams = int(c["caption"]["num_beams"])
-    cap_mode = str(c["caption"].get("mode", "auto")).lower()
-    preserve_emb = bool(c["data"].get("preserve_embedded_text", False))
+    cap_mode = str(c["caption"].get("mode", "florence")).lower()
+    preserve_emb = False if cap_mode == "florence" else bool(c["data"].get("preserve_embedded_text", False))
     split_seed = int(c["data"].get("split_seed", 42))
     val_frac = float(c["data"].get("val_fraction", 0.02))
     coord_meta = read_json(run_dir / "coordinator.json", {}) or {}
@@ -856,7 +892,7 @@ def process_unit(
                             hv = int.from_bytes(_hl.sha256(f"{split_seed}:{entry['item']['sha256']}".encode("utf8")).digest()[:4], "big") / (2**32)
                             if hv <= png_prob:
                                 kept_png_jobs.append((img_id, entry["vae_arr"]))
-                        meta_rows.append({
+                        meta_row = {
                             "id": img_id,
                             "sha256": entry["item"]["sha256"],
                             "source": entry["item"]["source"],
@@ -866,10 +902,14 @@ def process_unit(
                             "sharpness": entry.get("sharpness", 0.0),
                             "caption": med,
                             "medium": med,
+                            "label_source": "external" if used_external else "florence_fresh",
                             "flip_ok": f_ok,
                             "kept": True,
                             "row": kept_count,
-                        })
+                        }
+                        if cap_mode == "florence" and any(entry["item"].get(k) for k in _OLD_LABEL_KEYS):
+                            meta_row["replaced_old_label"] = True
+                        meta_rows.append(meta_row)
                         kept_count += 1
 
                 report("encoding",processed,decoded=processed,captioned=processed,latents=processed)
@@ -975,7 +1015,7 @@ def run_worker(
 
     _write_heartbeat(run_dir, worker_id, "", 0, 0, "initializing")
     want_dino = bool(c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0)
-    cap_mode = str(c["caption"].get("mode", "auto")).lower()
+    cap_mode = str(c["caption"].get("mode", "florence")).lower()
     dino = None
     captioner = None
     gpus = 1
