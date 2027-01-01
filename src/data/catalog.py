@@ -646,6 +646,35 @@ def _sample_indices(total, count, seed):
     return picked
 
 
+def _percent_quotas(sources: list[dict], percent: int, minimum: int, cap: int | None) -> int:
+    """Round source quotas together so fractions do not silently shrink the selection."""
+    limits = [min(r["images"], cap) if cap else r["images"] for r in sources]
+    floors = [min(n, max(1, minimum)) for n in limits]
+    raw = [min(limit * 100, r["images"] * percent) for limit, r in zip(limits, sources)]
+    target = max(sum(floors), sum(raw) // 100)
+    counts = [max(low, amount // 100) for low, amount in zip(floors, raw)]
+    gap = target - sum(counts)
+    if gap > 0:
+        # Largest remainders first. Source IDs were sorted before this step.
+        for i in sorted(range(len(raw)), key=lambda j: raw[j] - counts[j] * 100, reverse=True):
+            if counts[i] < limits[i]:
+                counts[i] += 1
+                gap -= 1
+                if not gap:
+                    break
+    elif gap < 0:
+        # A tiny dataset needs at least one slot. Take the surplus from larger ones.
+        for i in sorted(range(len(raw)), key=lambda j: counts[j] - floors[j], reverse=True):
+            take = min(-gap, counts[i] - floors[i])
+            counts[i] -= take
+            gap += take
+            if not gap:
+                break
+    for r, count in zip(sources, counts):
+        r["selected"] = count
+    return sum(counts)
+
+
 def _source_indices(sources: list[dict], seed: int, complement: bool) -> list[int]:
     """Store only the smaller side of a selection and replay it from saved quotas."""
     result = []
@@ -766,11 +795,7 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | N
     if mode == "percent" and 1 <= value <= 100:
         count = total * value // 100
         if by_source:
-            for source in sources:
-                n = source["images"]
-                cap = min(n, int(cap_val)) if cap_val else n
-                source["selected"] = min(cap, max(1, min_val, n * value // 100))
-            count = sum(r["selected"] for r in sources)
+            count = _percent_quotas(sources, value, min_val, cap_val)
     elif mode == "count" and 1 <= value <= total:
         count = value
     elif mode == "all":

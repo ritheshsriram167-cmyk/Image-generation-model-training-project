@@ -273,7 +273,7 @@ def _latent_ssim_err(pred: Tensor, target: Tensor, *, per_sample: bool = False) 
 class SCHFRCalibration:
     """Causal 16-bin adaptive timestep error & curriculum calibration state for SC-HFR latent.
 
-    Saved inside checkpoints and exported separately to MEGA `calibration/` JSON so every
+    Saved inside checkpoints and exported separately to Hugging Face Hub `calibration/` JSON so every
     restart calibrates timestep importance and curriculum state instead of starting cold.
     """
 

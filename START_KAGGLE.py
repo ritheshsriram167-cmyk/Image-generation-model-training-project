@@ -7,7 +7,7 @@
 DATASET_PATH = "/kaggle/input/datasets/starktony45/image-dataset/train2014"
 
 PROFILE = "full"
-# full    = T4-DiT-v2 · SC-HFR Latent · WSD · AM2-PC · Medium Label Only · 10-min MEGA Sync (3h Guard)
+# full    = NN4 U-MemDiT ~200M, SC-HFR, 1x backward, WSD, AM2-PC
 # lean    = CPU AdamW + CPU EMA + gradient checkpointing (lower VRAM)
 # smoke   = Quick 50-step check
 # overfit = Small learning test (16 imgs, CFG=1.0, zero dropout/flips)
@@ -61,7 +61,7 @@ def _scrub(text: str, token: str = "") -> str:
 
 
 # Exact attached labels, in the same order as Kaggle's generated code snippet.
-SECRET_LABELS = ("KAGGLE_KEY", "KAGGLE_USERNAME", "MEGA_EMAIL", "MEGA_PASSWORD")
+SECRET_LABELS = ("KAGGLE_KEY", "KAGGLE_USERNAME", "HF_TOKEN")
 
 
 def _lookup_error(exc):
@@ -100,7 +100,7 @@ def _read_once(client, key):
         try:
             raw = client.get_secret(key)
             if isinstance(raw, str) and raw.strip() and "\x00" not in raw:
-                result = (raw if key == "MEGA_PASSWORD" else raw.strip(), "found")
+                result = (raw.strip(), "found")
             else:
                 result = ("", "invalid")
         except Exception as exc:
@@ -133,7 +133,7 @@ def _startup_secrets():
         if key not in values:
             fallback = os.getenv(key, "")
             if fallback.strip():
-                values[key] = fallback if key == "MEGA_PASSWORD" else fallback.strip()
+                values[key] = fallback.strip()
                 state = "env"
         states[key] = state
         result = {
@@ -144,7 +144,7 @@ def _startup_secrets():
         }[state]
         print(f"[SECRETS] {key}  {result}", flush=True)
     if all(state == "found" for state in states.values()):
-        print("[SECRETS] ✓ All four labels are readable. Account login is checked separately.", flush=True)
+        print("[SECRETS] ✓ All three labels are readable. Account connections are checked once.", flush=True)
     if blocked == "rate_limited":
         print("[SECRETS] No automatic retries. Wait for Kaggle's limit to clear before rerunning.", flush=True)
     elif blocked == "timeout":
@@ -248,8 +248,8 @@ def print_full_status(
     counts = prep.get("counts") or {}
     perf = status.get("perf") or {}
     res = status.get("results") or {}
-    mg = status.get("mega") or {}
-    st_q = mg.get("storage") or {}
+    hf = status.get("hf") or {}
+    st_q = hf.get("storage") or {}
     kg = status.get("kaggle_guard") or {}
     sess = status.get("session") or {}
     cpu_iso = status.get("cpu_isolation") or {}
@@ -274,9 +274,9 @@ def print_full_status(
         flush=True,
     )
     print(
-        f"MEGA: {'CONNECTED' if mg.get('connected') else 'DISCONNECTED'} | "
+        f"HF Hub: {'CONNECTED' if hf.get('connected') else 'DISCONNECTED'} | "
         f"Free: {st_q.get('free_label', 'N/A')} / {st_q.get('total_label', 'N/A')} | "
-        f"Keep last: {mg.get('keep_versions', 10)} models | Latest: {mg.get('latest_version') or 'v0000'} | "
+        f"Keep last: {hf.get('keep_versions', 10)} models | Latest: {hf.get('latest_version') or 'v0000'} | "
         f"Kaggle API: {'VERIFIED' if kg.get('api_verified') else 'pending'}",
         flush=True,
     )
@@ -327,8 +327,8 @@ def _idle_for_update(status, datasets):
         return False
     if any(d.get("state") == "scanning" for d in datasets):
         return False
-    mega = status.get("mega") or {}
-    if mega.get("sync_busy") or mega.get("connecting") or (status.get("kaggle_guard") or {}).get("verifying"):
+    hf = status.get("hf") or {}
+    if hf.get("sync_busy") or hf.get("connecting") or (status.get("kaggle_guard") or {}).get("verifying"):
         return False
     if (status.get("queue") or {}).get("pending"):
         return False
@@ -372,7 +372,7 @@ def launch_lab() -> None:
             raise ValueError("Invalid DATASET_PATH. Copy your dataset folder path from Kaggle.")
 
     flags = [val for name in paths for val in ("--dataset", name)]
-    show("Checking the four Kaggle Secrets once…")
+    show("Checking Kaggle Secrets once…")
     credentials = _startup_secrets()
     root = Path("/kaggle/temp")
     root.mkdir(exist_ok=True)
@@ -397,7 +397,7 @@ def launch_lab() -> None:
         lab_env.pop("KAGGLE_TOKEN", None)
     lab_env.update(credentials)
     for key in (*SECRET_LABELS, "KAGGLE_API_TOKEN", "KAGGLE_TOKEN",
-                "MEGA", "MEGA_CREDENTIALS", "HF_TOKEN", "NTFY_TOPIC", "DISCORD_WEBHOOK_URL",
+                "HF_REPO_ID", "NTFY_TOPIC", "DISCORD_WEBHOOK_URL",
                 "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "WEBHOOK_URL", "LAB_WEBHOOK_URL"):
         env.pop(key, None)
     git_lock = threading.Lock()
@@ -430,7 +430,7 @@ def launch_lab() -> None:
                 print(text, flush=True)
             cleaned = _scrub(text, state.get("token", ""))
             tail.append(cleaned)
-            if "MEGA connected" in text or "MEGA auto-connect" in text or "MEGA project scan" in text or "MEGA synced" in text or "Auto-recovered project" in text or "Kaggle API verified" in text or "[KAGGLE-GUARD]" in text:
+            if "Hugging Face Hub connected" in text or "HF Hub one-time" in text or "HF Hub scanned" in text or "HF Hub synced" in text or "Auto-recovered project" in text or "Kaggle API verified" in text or "[KAGGLE-GUARD]" in text:
                 print(cleaned, flush=True)
             if "Select GPU" in text:
                 state["error"] = "Select GPU T4 x2 and restart."
@@ -457,7 +457,7 @@ def launch_lab() -> None:
     stop = threading.Event()
 
     def _on_sigterm(*_):
-        print("[SHUTDOWN] SIGTERM received; triggering graceful checkpoint + MEGA flush…", flush=True)
+        print("[SHUTDOWN] SIGTERM received; triggering graceful checkpoint + HF Hub flush…", flush=True)
         stop.set()
         raise KeyboardInterrupt()
 
@@ -648,9 +648,9 @@ def launch_lab() -> None:
                         )
                         next_status_print = started_at + (int((now - started_at) // STATUS_PRINT_SECONDS) + 1) * STATUS_PRINT_SECONDS
                     if now >= next_checkpoint_report:
-                        mega = status.get("mega") or {}
+                        hf = status.get("hf") or {}
                         print(f"[10 MIN] Checkpoint {status.get('checkpoint') or 'pending'} · "
-                              f"Latest MEGA version {mega.get('latest_version') or 'none'} · "
+                              f"Latest HF Hub version {hf.get('latest_version') or 'none'} · "
                               f"Step {status.get('step', 0):,}", flush=True)
                         next_checkpoint_report = started_at + (int((now - started_at) // 600) + 1) * 600
 

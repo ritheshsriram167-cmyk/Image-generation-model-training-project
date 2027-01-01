@@ -1,0 +1,234 @@
+"""Tests for private Hugging Face Hub cloud storage, rolling retention, strict one-time secret scan & manual token UI."""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.config import load_config
+from src.control import hf_sync as hf_mod
+from src.control import secrets_scanner as ss
+from src.control.hf_sync import HfSync
+from src.server.api import create_app
+
+
+class _FakeHttpError(RuntimeError):
+    def __init__(self, msg: str, status_code: int):
+        super().__init__(msg)
+        self.response = SimpleNamespace(status_code=status_code)
+
+
+class _FakeHfApi:
+    """In-memory mock matching the `huggingface_hub.HfApi` calls used by `HfHubClient`."""
+
+    def __init__(self, valid_token: str, username: str = "demo-user", *, fail_whoami_status: int | None = None, fail_create_status: int | None = None):
+        self.valid_token = valid_token
+        self.username = username
+        self.fail_whoami_status = fail_whoami_status
+        self.fail_create_status = fail_create_status
+        self.repos: dict[str, dict[str, bytes]] = {}
+        self.calls: list[tuple[str, str]] = []
+
+    def _check_tok(self, token: str):
+        if token != self.valid_token:
+            raise _FakeHttpError("401 Unauthorized: invalid token", 401)
+
+    def whoami(self, *, token: str):
+        self.calls.append(("whoami", token))
+        if self.fail_whoami_status is not None:
+            raise _FakeHttpError(f"HTTP {self.fail_whoami_status}", self.fail_whoami_status)
+        self._check_tok(token)
+        return {"name": self.username, "type": "user"}
+
+    def create_repo(self, *, repo_id: str, repo_type: str, private: bool, exist_ok: bool, token: str):
+        self.calls.append(("create_repo", repo_id))
+        if self.fail_create_status is not None:
+            raise _FakeHttpError(f"HTTP {self.fail_create_status}", self.fail_create_status)
+        self._check_tok(token)
+        assert repo_type == "model" and private is True
+        self.repos.setdefault(repo_id, {})
+
+    def repo_info(self, *, repo_id: str, repo_type: str, files_metadata: bool, token: str):
+        self._check_tok(token)
+        files = self.repos.get(repo_id, {})
+        siblings = [SimpleNamespace(rfilename=p, size=len(b)) for p, b in files.items()]
+        return SimpleNamespace(private=True, siblings=siblings, usedStorage=sum(len(b) for b in files.values()))
+
+    def list_repo_tree(self, *, repo_id: str, repo_type: str, path_in_repo: str | None, recursive: bool, token: str):
+        self._check_tok(token)
+        files = self.repos.get(repo_id, {})
+        prefix = (path_in_repo.strip("/") + "/") if path_in_repo else ""
+        out = []
+        for idx, (path, data) in enumerate(sorted(files.items())):
+            if prefix and not path.startswith(prefix):
+                continue
+            out.append(SimpleNamespace(path=path, size=len(data), last_commit=None))
+        return out
+
+    def upload_file(self, *, path_or_fileobj: str, path_in_repo: str, repo_id: str, repo_type: str, commit_message: str, token: str):
+        self._check_tok(token)
+        self.repos.setdefault(repo_id, {})[path_in_repo] = Path(path_or_fileobj).read_bytes()
+
+    def delete_file(self, *, path_in_repo: str, repo_id: str, repo_type: str, commit_message: str, token: str):
+        self._check_tok(token)
+        self.repos.setdefault(repo_id, {}).pop(path_in_repo, None)
+
+    def make_downloader(self):
+        def _dl(*, repo_id: str, filename: str, repo_type: str, local_dir: str, token: str) -> str:
+            self._check_tok(token)
+            data = self.repos[repo_id][filename]
+            out = Path(local_dir) / filename
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+            return str(out)
+        return _dl
+
+
+def test_hf_strict_one_time_scan_never_repeats_when_missing(monkeypatch):
+    import sys
+    ss.reset_secret_cache()
+    for k in ("HF_TOKEN", "HF_REPO_ID", "HUGGINGFACE_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+
+    lookups = {"hf": 0}
+
+    class _CountingSecretsClient:
+        def get_secret(self, name: str):
+            if "HF" in name.upper():
+                lookups["hf"] += 1
+            raise KeyError(name)
+
+    monkeypatch.setitem(sys.modules, "kaggle_secrets", SimpleNamespace(UserSecretsClient=_CountingSecretsClient))
+    ss.refresh_live_secrets(full=True, force=True, include_hf=True)
+    assert ss.secret_diagnostics()["hf_scan_done"] is True
+    first_count = lookups["hf"]
+    assert first_count >= 1
+
+    # Subsequent calls MUST NOT re-scan HF_TOKEN / HF_REPO_ID ever again in this session!
+    ss.refresh_live_secrets(full=True, force=True, include_hf=True)
+    ss.scan_hf_secrets(_use_kaggle=True, force_refresh=True)
+    assert lookups["hf"] == first_count
+    ss.reset_secret_cache()
+
+
+def test_hf_sync_upload_rolling_ten_retention_restore_and_raw_block(tmp_path, monkeypatch):
+    ss.reset_secret_cache()
+    tok = "hf_DummyWriteToken_123456789"
+    fake = _FakeHfApi(tok, username="studio-dev")
+    hs = HfSync(tmp_path / "sync", api=fake, downloader=fake.make_downloader(), use_kaggle_secrets=False, keep_versions=10)
+
+    # Connect manually (session-only memory)
+    st = hs.manual_connect(tok, repo_id="studio-dev/my-lab-private")
+    assert st["connected"] is True
+    assert st["repo_id"] == "studio-dev/my-lab-private"
+    assert st["manual_active"] is True
+    assert st["storage"]["total_bytes"] == 100 * 1024**3
+    assert tok not in json.dumps(st)
+
+    # Upload 12 checkpoints -> keep ONLY newest 10 in models/; keep ALL specs/calibration permanently.
+    pid = "cars-360-aaa111"
+    for v in range(1, 13):
+        ckpt = tmp_path / f"step-{v * 100:09d}.pt"
+        ckpt.write_bytes(f"weights-v{v}".encode("utf-8"))
+        hs.upload_model_version(
+            pid, ckpt, version=v, step=v * 100,
+            specs={"loss": 1.0 / v, "cqi": 40.0 + v},
+            calibration={"step": v * 100, "updates": v},
+            project_meta={"name": "Cars 360", "image_size": 360},
+            keep_versions=10,
+        )
+
+    repo_files = fake.repos["studio-dev/my-lab-private"]
+    model_files = sorted(p for p in repo_files if p.startswith(f"project-{pid}/models/"))
+    spec_files = sorted(p for p in repo_files if p.startswith(f"project-{pid}/specs/v"))
+    assert len(model_files) == 10
+    assert f"project-{pid}/models/v0001_step-000000100.pt" not in repo_files
+    assert f"project-{pid}/models/v0002_step-000000200.pt" not in repo_files
+    assert f"project-{pid}/models/v0012_step-000001200.pt" in repo_files
+    assert len(spec_files) == 12
+
+    # Metrics bundle archives logs & generated graph PNGs permanently.
+    tdir = tmp_path / "train"
+    (tdir / "eval").mkdir(parents=True)
+    (tdir / "stats.json").write_text('{"step": 1200}', encoding="utf-8")
+    log_p = tmp_path / "lab.log"
+    log_p.write_text(f"train ok token={tok}\n", encoding="utf-8")
+    graph_p = tmp_path / "loss_curve.png"
+    graph_p.write_bytes(b"\x89PNG\r\n\x1a\nchart")
+    bundle = hs.upload_metrics_bundle(pid, tag="v0012", train_dir=tdir, log_path=log_p, graph_paths=[graph_p])
+    assert bundle["logs"] == ["train_v0012.log"]
+    assert bundle["graphs"] == ["v0012_loss_curve.png"]
+    assert tok.encode() not in repo_files[f"project-{pid}/logs/train_v0012.log"]
+
+    # Raw dataset image strictly rejected.
+    raw_img = tmp_path / "val_images" / "photo.png"
+    raw_img.parent.mkdir(parents=True)
+    raw_img.write_bytes(b"\x89PNG")
+    with pytest.raises(ValueError):
+        hs.upload_model_version(pid, raw_img, version=13, step=1300)
+
+    # Restore newest valid checkpoint + calibration JSON.
+    restored = hs.restore_latest_version(pid, tmp_path / "restored", calibration_dest=tmp_path / "cal.json")
+    assert restored is not None and restored["version"] == 12 and restored["calibration_restored"] is True
+    assert (tmp_path / "restored" / "last.pt").read_bytes() == b"weights-v12"
+    assert json.loads((tmp_path / "cal.json").read_text(encoding="utf-8"))["updates"] == 12
+
+    # Scan remote projects discovers project cleanly.
+    discovered = hs.scan_remote_projects()
+    assert len(discovered) == 1 and discovered[0]["id"] == pid and discovered[0]["latest_version"] == 12
+
+
+def test_hf_api_endpoints_diagnostics_security_and_no_mega_ui(tmp_path, monkeypatch):
+    from src.control import controller as ctrl_mod
+    ss.reset_secret_cache()
+    tok = "hf_ValidEndpointToken_999"
+    bad_tok = "hf_WrongEndpointToken_000"
+    fake = _FakeHfApi(tok, username="api-user")
+    monkeypatch.setattr(ctrl_mod, "HfSync", lambda *a, **kw: HfSync(*a, api=fake, downloader=fake.make_downloader(), **kw))
+    for k in ("HF_TOKEN", "HF_REPO_ID"):
+        monkeypatch.delenv(k, raising=False)
+
+    c = load_config(tiny=True, overrides={"storage": {"scratch_dir": str(tmp_path), "backup": "none"}})
+    with TestClient(create_app(c, "tok-hf-ui")) as client:
+        # Unauth rejected
+        assert client.post("/api/hf/manual-connect", json={"token": tok}).status_code == 401
+        client.get("/?token=tok-hf-ui")
+
+        # Cross-origin rejected
+        assert client.post("/api/hf/manual-connect", json={"token": tok}, headers={"Origin": "https://evil.example"}).status_code == 403
+
+        # Wrong token surfaces scrubbed 401 diag and is not masked on /api/status
+        bad = client.post("/api/hf/manual-connect", json={"token": bad_tok})
+        assert bad.status_code == 200
+        bd = bad.json()
+        assert bd["connected"] is False and bd["failed_step"] == "whoami"
+        assert bad_tok not in json.dumps(bd)
+        st_after = client.get("/api/status").json()["hf"]
+        assert st_after["manual_last_error"] == bd["error"]
+        assert st_after["error"] == bd["error"]
+
+        # Valid token connects, reports 100 GiB tier, never echoes token
+        ok = client.post("/api/hf/manual-connect", json={"token": tok, "repo_id": "api-user/lab-test"})
+        assert ok.status_code == 200
+        od = ok.json()
+        assert od["connected"] is True and od["repo_id"] == "api-user/lab-test"
+        assert od["manual_active"] is True
+        assert tok not in json.dumps(od)
+
+        # Clear wipes token from memory
+        cl = client.post("/api/hf/manual-clear", json={}).json()
+        assert cl["connected"] is False and cl["manual_active"] is False
+
+        # Old MEGA routes are gone
+        assert client.get("/api/mega/status").status_code == 404
+
+    html = (Path(__file__).resolve().parents[1] / "web/index.html").read_text(encoding="utf-8")
+    assert "mega" not in html.lower()
+    assert "console.log" not in html
+    for marker in ('id="hfManualForm"', 'id="hfManualToken"', 'id="hfDiagWrap"', 'id="hfDiagLog"', 'action("hf/manual-connect"'):
+        assert marker in html

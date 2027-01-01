@@ -78,7 +78,7 @@ def config(args):
 def environment():
     env = os.environ.copy()
     for key in list(env):
-        if key.startswith(("KAGGLE_", "MEGA_", "LAB_", "GOOGLE_", "AWS_")) or key in (
+        if key.startswith(("KAGGLE_", "HF_", "LAB_", "GOOGLE_", "AWS_")) or key in (
                 "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "TRANSFORMERS_CACHE", "PYTHONPATH", "RANK", "WORLD_SIZE",
                 "LOCAL_RANK", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_ASSETS_CACHE"):
             env.pop(key, None)

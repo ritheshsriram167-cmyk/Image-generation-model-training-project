@@ -36,7 +36,7 @@ import torch
 from PIL import Image, ImageDraw
 from torch import Tensor
 
-from src.config import load_config, read_json
+from src.config import legacy_model, load_config, read_json
 from src.metrics import compute_cqi, compute_latent_cqi
 from src.model.dit import build_dit, count_parameters
 from src.model.flow import flow_losses, shift_time
@@ -286,7 +286,7 @@ def run_arch_showdown(
 ) -> dict[str, Any]:
     use_cuda = dev.type == "cuda"
     amp = use_cuda
-    base_m = copy.deepcopy(cfg["model"] if use_cuda else load_config(tiny=True)["model"])
+    base_m = copy.deepcopy(legacy_model(cfg["model"]) if use_cuda else load_config(tiny=True)["model"])
     bs = (16 if mode == "quick" else 32) if use_cuda else 4
     steps = (4 if mode == "quick" else 8) if use_cuda else 4
     base_seq = 80 if use_cuda else 16
@@ -410,7 +410,7 @@ def run_opt_and_memory_showdown(
 ) -> dict[str, Any]:
     use_cuda = dev.type == "cuda"
     amp = use_cuda
-    m = copy.deepcopy(cfg["model"] if use_cuda else load_config(tiny=True)["model"])
+    m = copy.deepcopy(legacy_model(cfg["model"]) if use_cuda else load_config(tiny=True)["model"])
     seq_len = 80 if use_cuda else 16
     bs = (16 if mode == "quick" else 32) if use_cuda else 4
     steps = (4 if mode == "quick" else 8) if use_cuda else 5
@@ -579,7 +579,7 @@ def run_generation_showdown(
 ) -> dict[str, Any]:
     use_cuda = dev.type == "cuda"
     amp = use_cuda
-    m = copy.deepcopy(cfg["model"] if use_cuda else load_config(tiny=True)["model"])
+    m = copy.deepcopy(legacy_model(cfg["model"]) if use_cuda else load_config(tiny=True)["model"])
     repa = bool(m.get("repa") or float(cfg["train"].get("repa_weight", 0.0)) > 0.0)
     net = _reference_dit(m, repa=repa).to(dev).eval()
     ckpt_used = "fresh_seeded_dit"

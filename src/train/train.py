@@ -10,6 +10,7 @@ import traceback
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import timedelta
+import pickle
 from pathlib import Path
 from typing import Any, Callable
 
@@ -195,6 +196,26 @@ def _grad_norm_and_clip(net, grad_clip: float | None) -> torch.Tensor:
         return torch.stack(list(torch._foreach_norm(grads, 2.0))).norm(2)
     norms = [g.float().norm(2) for g in grads]
     return torch.stack(norms).norm(2)
+
+
+def _resume_batch(train_dir: Path, manifest_hash: str, world: int, accum: int) -> int | None:
+    """Reuse the training checkpoint batch when the local batch cache is missing."""
+    from src.train.checkpoint import list_checkpoints
+    candidates = list_checkpoints(train_dir) or [train_dir / "checkpoints" / "last.pt"]
+    path = candidates[0]
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        # Read metadata without materializing optimizer and EMA tensors on each rank.
+        state = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+        topology = (state.get("scheduler") or {}).get("topology") or {}
+        bs = topology.get("batch")
+        if (state.get("manifest_hash") == manifest_hash and topology.get("world") == world
+                and topology.get("accum") == accum and type(bs) is int and 1 <= bs <= 192):
+            return bs
+    except (OSError, RuntimeError, ValueError, EOFError, TypeError, AttributeError, pickle.UnpicklingError):
+        pass  # Full checkpoint validation still runs before any training update.
+    return None
 
 
 def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: int | None = None) -> int:
@@ -516,15 +537,21 @@ def train_loop(
         "image_size": int(c["data"]["image_size"]),
         "gpu_name": gpu_name,
     }
+    if m.get("architecture") == "nn4_umem":
+        batch_key["manifest_hash"] = manifest["manifest_hash"]
     if (isinstance(choice, dict) and t["batch_per_gpu"] == "auto"
             and all(choice.get(k) == v for k, v in batch_key.items())
             and type(choice.get("batch")) is int and choice["batch"] > 0):
         batch_size = choice["batch"]
     else:
         limit = max(1, rows_per_cycle // (world * accum)) if t.get("cycles") is not None else None
-        batch_size = choose_batch_size(c, dev, world=world, limit=limit)
+        saved = (_resume_batch(train_dir, manifest["manifest_hash"], world, accum)
+                 if t["batch_per_gpu"] == "auto" and m.get("architecture") == "nn4_umem" else None)
+        batch_size = saved or choose_batch_size(c, dev, world=world, limit=limit)
     if oom_batch_file.is_file():
-        saved_bs = read_json(oom_batch_file, {}).get("batch_per_gpu")
+        oom_state = read_json(oom_batch_file, {})
+        saved_bs = (oom_state.get("batch_per_gpu")
+                    if oom_state.get("manifest_hash", manifest["manifest_hash"]) == manifest["manifest_hash"] else None)
         if isinstance(saved_bs, int) and 1 <= saved_bs < batch_size:
             batch_size = saved_bs
             if main:
@@ -977,7 +1004,7 @@ def train_loop(
                             raise RuntimeError(f"CUDA OOM on rank {rank} at minimum batch_per_gpu=1; enable grad_checkpointing or optimizer_cpu.")
                         # Do NOT enter an NCCL collective after an asymmetric single-rank backward failure.
                         # Persist the smaller batch and exit so controller restarts DDP cleanly on all ranks.
-                        write_json(oom_batch_file, {"batch_per_gpu": new_bs, "rank": rank, "pending_restart": True})
+                        write_json(oom_batch_file, {"manifest_hash": manifest["manifest_hash"], "batch_per_gpu": new_bs, "rank": rank, "pending_restart": True})
                         raise RuntimeError(f"CUDA OOM on rank {rank}; saved reduced batch_per_gpu={new_bs} for DDP restart.")
                     if oom_shrinks > 3 or batch_size <= 1:
                         raise RuntimeError("CUDA OOM persisted after shrinking batch_per_gpu 3 times.")
@@ -986,7 +1013,7 @@ def train_loop(
                     steps_per_cycle = math.ceil(rows_per_cycle/effective)
                     if total_cycles is not None:
                         total_steps = step + math.ceil((total_cycles*rows_per_cycle-trained_images)/effective)
-                    write_json(oom_batch_file, {"batch_per_gpu":batch_size,"pending_restart":False})
+                    write_json(oom_batch_file, {"manifest_hash": manifest["manifest_hash"], "batch_per_gpu":batch_size,"pending_restart":False})
                     if main:
                         print(f"Live OOM recovered: shrank batch_per_gpu to {batch_size} ({oom_shrinks}/3)", flush=True)
                     _shutdown_loader(loader)

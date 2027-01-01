@@ -142,11 +142,9 @@ class TrainStartBody(TrainingOptions):
     add_cycles: int | None = Field(default=None, ge=1)
 
 
-class ManualMegaConnectBody(BaseModel):
-    email: str = Field(min_length=3, max_length=254)
-    password: str = Field(min_length=1, max_length=1024)
-    folder_name: str | None = Field(default=None, max_length=100)
-    mfa: str | None = Field(default=None, max_length=16)
+class ManualHfConnectBody(BaseModel):
+    token: str = Field(min_length=8, max_length=512)
+    repo_id: str | None = Field(default=None, max_length=192)
 
 
 class ManualSecretBody(BaseModel):
@@ -231,7 +229,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         exempt_paths = (
             "/api/prepare/stop", "/api/train/stop",
             "/api/diagnostics/stop", "/api/diagnostics/end-stage",
-            "/api/mega/manual-connect", "/api/mega/manual-clear",
+            "/api/hf/manual-connect", "/api/hf/manual-clear",
             "/api/secrets/manual", "/api/secrets/manual/delete", "/api/secrets/manual/clear",
         )
         allow_on_error = ("/api/diagnostics/start",)
@@ -283,7 +281,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.get("/")
     async def home(request: Request):
-        request.state.remember_lab = (await asyncio.to_thread(ctrl.mega.is_connected))
+        request.state.remember_lab = (await asyncio.to_thread(ctrl.hf.is_connected))
         return FileResponse(ROOT / "web/index.html")
 
     @app.get("/api/ping")
@@ -306,7 +304,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             "ok": not bool(startup_error),
             "uptime_s": round(time.monotonic() - server_started_at, 1),
             "busy": busy,
-            "mega_connected": ctrl.mega.is_connected(),
+            "hf_connected": ctrl.hf.is_connected(),
             "stage": ctrl.state.get().get("stage", "not_started"),
             "error": startup_error,
             "server": "v2-stable",
@@ -574,36 +572,24 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         return FileResponse(path, media_type="application/octet-stream", filename=path.name,
                             headers={"X-Content-Type-Options": "nosniff"})
 
-    @app.get("/api/mega/status")
-    async def mega_status():
-        info = await asyncio.to_thread(ctrl.mega.public_status)
+    @app.get("/api/hf/status")
+    async def hf_status():
+        info = await asyncio.to_thread(ctrl.hf.public_status)
         active = ctrl.projects.get_active()
         versions = await asyncio.to_thread(ctrl.projects.list_versions, active["id"]) if active else []
         info["version_count"] = len(versions)
         info["latest_version"] = versions[0]["label"] if versions else None
         return info
 
-    @app.post("/api/mega/connect")
-    async def mega_connect(request: Request):
-        from src.control.secrets_scanner import STARTUP_ONLY
-        if ctrl._kaggle and not STARTUP_ONLY:
-            try:
-                ctrl.request_secret_refresh()
-            except RuntimeError as exc:
-                raise HTTPException(409, str(exc)) from exc
-            info = ctrl.mega.public_status()
-            request.state.remember_lab = bool(info.get("connected"))
-            return {**info, "refresh_pending": True}
-        info = await asyncio.to_thread(ctrl.mega.auto_connect)
-        try:
-            await asyncio.to_thread(ctrl.kaggle_guard.scan_and_verify_api)
-        except Exception as exc:
-            ctrl.log(f"Kaggle secret re-verify skipped: {scrub(str(exc))}")
+    @app.post("/api/hf/connect")
+    async def hf_connect(request: Request):
+        # Strictly one-time Kaggle secret scan: never re-scans HF_TOKEN after startup check.
+        info = await asyncio.to_thread(ctrl.hf.auto_connect, from_env=False)
         if info.get("connected"):
             try:
-                await asyncio.to_thread(ctrl.scan_and_import_mega_projects)
+                await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
             except Exception as exc:
-                ctrl.log(f"MEGA scan after connect skipped: {scrub(str(exc))}")
+                ctrl.log(f"HF Hub scan after connect skipped: {scrub(str(exc))}")
         request.state.remember_lab = bool(info.get("connected"))
         return info
 
@@ -619,40 +605,37 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         if ohost != rhost and not (ohost in loopback and rhost in loopback):
             raise HTTPException(403, "Cross-origin credential submission rejected.")
 
-    @app.post("/api/mega/manual-connect")
-    async def mega_manual_connect(body: ManualMegaConnectBody, request: Request):
+    @app.post("/api/hf/manual-connect")
+    async def hf_manual_connect(body: ManualHfConnectBody, request: Request):
         _check_same_origin(request)
-        from src.control.mega_sync import MegaRateLimitError
+        from src.control.hf_sync import HfRateLimitError
         try:
-            info = await asyncio.to_thread(
-                ctrl.mega.manual_connect, body.email, body.password, folder_name=body.folder_name, mfa=body.mfa,
-            )
-        except MegaRateLimitError as exc:
-            ctrl.log(f"MEGA manual connect rate-limited: {scrub(str(exc))}")
+            info = await asyncio.to_thread(ctrl.hf.manual_connect, body.token, repo_id=body.repo_id)
+        except HfRateLimitError as exc:
+            ctrl.log(f"HF Hub manual connect rate-limited: {scrub(str(exc))}")
             raise HTTPException(429, str(exc)) from exc
         except ValueError as exc:
-            ctrl.log(f"MEGA manual connect validation failed: {scrub(str(exc))}")
+            ctrl.log(f"HF Hub manual connect validation failed: {scrub(str(exc))}")
             raise HTTPException(400, str(exc)) from exc
         if info.get("connected"):
-            ctrl.log("MEGA connected via session-only manual credentials (memory only).")
+            ctrl.log(f"HF Hub connected via session-only manual token ({info.get('repo_id') or 'private repo'}).")
             try:
-                await asyncio.to_thread(ctrl.scan_and_import_mega_projects)
+                await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
             except Exception as exc:
-                ctrl.log(f"MEGA scan after manual connect skipped: {scrub(str(exc))}")
+                ctrl.log(f"HF Hub scan after manual connect skipped: {scrub(str(exc))}")
         else:
-            step = info.get("failed_step") or info.get("manual_last_step") or "login"
-            code = info.get("error_code")
+            step = info.get("failed_step") or info.get("manual_last_step") or "connect"
             kind = info.get("manual_last_kind") or ""
-            tag = f"step={step}" + (f", kind={kind}" if kind else "") + (f", code={code}" if code is not None else "")
-            ctrl.log(f"MEGA manual connect failed ({tag}): {scrub(str(info.get('error') or 'Unknown failure'))}")
+            tag = f"step={step}" + (f", kind={kind}" if kind else "")
+            ctrl.log(f"HF Hub manual connect failed ({tag}): {scrub(str(info.get('error') or 'Unknown failure'))}")
         request.state.remember_lab = bool(info.get("connected"))
         return info
 
-    @app.post("/api/mega/manual-clear")
-    async def mega_manual_clear(request: Request):
+    @app.post("/api/hf/manual-clear")
+    async def hf_manual_clear(request: Request):
         _check_same_origin(request)
-        info = await asyncio.to_thread(ctrl.mega.clear_manual_credentials)
-        ctrl.log("Manual MEGA credentials cleared from session memory.")
+        info = await asyncio.to_thread(ctrl.hf.clear_manual_credentials)
+        ctrl.log("Manual HF Hub token cleared from session memory.")
         return info
 
     @app.get("/api/secrets/manual")
@@ -669,8 +652,8 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         from src.control.secrets_scanner import (
             ManualSecretRateLimitError,
             list_manual_secrets,
+            scan_hf_secrets,
             scan_kaggle_secrets,
-            scan_mega_secrets,
             set_manual_secret,
         )
         try:
@@ -681,15 +664,15 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
         ctrl.log("Manual secret saved in session memory (value masked).")
         canon = meta.get("canonical_key")
-        mega_info = ctrl.mega.public_status()
-        if canon in ("MEGA_EMAIL", "MEGA_PASSWORD", "MEGA", "MEGA_FOLDER") and not mega_info.get("manual_active"):
-            if scan_mega_secrets(_use_kaggle=False)["configured"]:
-                mega_info = await asyncio.to_thread(ctrl.mega.auto_connect, from_env=True)
-                if mega_info.get("connected"):
+        hf_info = ctrl.hf.public_status()
+        if canon in ("HF_TOKEN", "HF_REPO_ID") and not hf_info.get("manual_active"):
+            if scan_hf_secrets(_use_kaggle=False)["configured"]:
+                hf_info = await asyncio.to_thread(ctrl.hf.auto_connect, from_env=True)
+                if hf_info.get("connected"):
                     try:
-                        await asyncio.to_thread(ctrl.scan_and_import_mega_projects)
+                        await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
                     except Exception as exc:
-                        ctrl.log(f"MEGA scan after manual secret skipped: {scrub(str(exc))}")
+                        ctrl.log(f"HF Hub scan after manual secret skipped: {scrub(str(exc))}")
         kaggle_info = ctrl.kaggle_guard.public_status()
         if canon in ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"):
             if scan_kaggle_secrets(_use_kaggle=False)["configured"]:
@@ -700,7 +683,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             "canonical_key": canon,
             "is_known": meta["is_known"],
             "manual_secrets": list_manual_secrets(),
-            "mega": mega_info,
+            "hf": hf_info,
             "kaggle_guard": kaggle_info,
         }
 
@@ -714,9 +697,9 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
         ctrl.log("Manual secret removed from session memory.")
         canon = res.get("canonical_key")
-        mega_info = ctrl.mega.public_status()
-        if res["removed"] and canon in ("MEGA_EMAIL", "MEGA_PASSWORD", "MEGA", "MEGA_FOLDER") and not mega_info.get("manual_active"):
-            mega_info = await asyncio.to_thread(ctrl.mega.auto_connect, from_env=True)
+        hf_info = ctrl.hf.public_status()
+        if res["removed"] and canon in ("HF_TOKEN", "HF_REPO_ID") and not hf_info.get("manual_active"):
+            hf_info = await asyncio.to_thread(ctrl.hf.auto_connect, from_env=True)
         kaggle_info = ctrl.kaggle_guard.public_status()
         if res["removed"] and canon in ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"):
             kaggle_info = await asyncio.to_thread(ctrl.kaggle_guard.scan_and_verify_api, from_env=True)
@@ -725,7 +708,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             "removed": res["removed"],
             "name": res["name"],
             "manual_secrets": list_manual_secrets(),
-            "mega": mega_info,
+            "hf": hf_info,
             "kaggle_guard": kaggle_info,
         }
 
@@ -735,37 +718,37 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         from src.control.secrets_scanner import clear_manual_secrets, list_manual_secrets
         cleared = clear_manual_secrets()
         ctrl.log("All manual secrets cleared from session memory.")
-        mega_info = ctrl.mega.public_status()
-        if cleared and not mega_info.get("manual_active"):
-            mega_info = await asyncio.to_thread(ctrl.mega.auto_connect, from_env=True)
+        hf_info = ctrl.hf.public_status()
+        if cleared and not hf_info.get("manual_active"):
+            hf_info = await asyncio.to_thread(ctrl.hf.auto_connect, from_env=True)
         kaggle_info = await asyncio.to_thread(ctrl.kaggle_guard.scan_and_verify_api, from_env=True) if cleared else ctrl.kaggle_guard.public_status()
         return {
             "ok": True,
             "cleared": cleared,
             "manual_secrets": list_manual_secrets(),
-            "mega": mega_info,
+            "hf": hf_info,
             "kaggle_guard": kaggle_info,
         }
 
-    @app.post("/api/mega/scan")
-    async def mega_scan():
+    @app.post("/api/hf/scan")
+    async def hf_scan():
         try:
-            projects = await asyncio.to_thread(ctrl.scan_and_import_mega_projects)
+            projects = await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
             return {"projects": projects, "count": len(projects)}
         except Exception as exc:
             raise HTTPException(409, scrub(str(exc))) from exc
 
-    @app.post("/api/mega/sync")
-    async def mega_sync(project_id: str | None = None):
+    @app.post("/api/hf/sync")
+    async def hf_sync(project_id: str | None = None):
         try:
-            return await asyncio.to_thread(ctrl.sync_project_mega, project_id)
+            return await asyncio.to_thread(ctrl.sync_project_hf, project_id)
         except (ValueError, FileNotFoundError, RuntimeError) as exc:
             raise HTTPException(409, scrub(str(exc))) from exc
 
-    @app.post("/api/mega/restore")
-    async def mega_restore(project_id: str | None = None):
+    @app.post("/api/hf/restore")
+    async def hf_restore(project_id: str | None = None):
         try:
-            res = await asyncio.to_thread(ctrl.restore_project_mega, project_id)
+            res = await asyncio.to_thread(ctrl.restore_project_hf, project_id)
             return {"restored": res}
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, scrub(str(exc))) from exc

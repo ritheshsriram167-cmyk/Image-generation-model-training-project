@@ -185,10 +185,10 @@ def test_train_run_id_covers_topology_and_worker_env_scrubs_secrets(monkeypatch)
         c2["train"][key] = val
         assert train_run_id(c2, "data-abc") != base_id, f"train_run_id must change when {key} changes"
 
-    for k in ("MEGA_MAIL", "MEGA_PASSWORD", "KAGGLE_KEY", "NTFY_TOPIC", "DISCORD_WEBHOOK_URL", "WEBHOOK_URL"):
+    for k in ("HF_TOKEN", "HF_REPO_ID", "KAGGLE_KEY", "NTFY_TOPIC", "DISCORD_WEBHOOK_URL", "WEBHOOK_URL"):
         monkeypatch.setenv(k, "dummy-secret-value")
     env = worker_env(world=2)
-    for k in ("MEGA_MAIL", "MEGA_PASSWORD", "KAGGLE_KEY", "NTFY_TOPIC", "DISCORD_WEBHOOK_URL", "WEBHOOK_URL"):
+    for k in ("HF_TOKEN", "HF_REPO_ID", "KAGGLE_KEY", "NTFY_TOPIC", "DISCORD_WEBHOOK_URL", "WEBHOOK_URL"):
         assert k not in env
     assert int(env["OPENBLAS_NUM_THREADS"]) >= 1
     assert int(env["NUMEXPR_NUM_THREADS"]) >= 1
@@ -344,7 +344,7 @@ def test_eval_watchdog_settings_null_roundtrip_and_readonly_datasets_get(tmp_pat
         ctrl._active_kind = None
 
 
-def test_mega_pending_marker_error_kind_chain_and_e0_isolation(tmp_path):
+def test_hf_pending_marker_error_kind_chain_and_e0_isolation(tmp_path):
     from src.control.secret_reader import error_kind
     from src.train.checkpoint import write_checkpoint
     from experiments import EXPERIMENTS
@@ -355,18 +355,18 @@ def test_mega_pending_marker_error_kind_chain_and_e0_isolation(tmp_path):
     outer.__cause__ = inner
     assert error_kind(outer) == "rate_limited"
 
-    # write_checkpoint must NOT unlink a checkpoint held inside mega_pending.json.
+    # write_checkpoint must NOT unlink a checkpoint held inside hf_pending.json.
     c = load_config(tiny=True, overrides={"storage": {"scratch_dir": str(tmp_path / "ckpt")}, "train": {"keep_checkpoints": 1}})
     td = tmp_path / "train"
     ckpt_dir = td / "checkpoints"
     ckpt_dir.mkdir(parents=True)
     held = ckpt_dir / "step-000000001.pt"
     torch.save({"step": 1, "model": {}}, held)
-    (td / "mega_pending.json").write_text(json.dumps({"paths": [str(held)]}), encoding="utf-8")
+    (td / "hf_pending.json").write_text(json.dumps({"paths": [str(held)]}), encoding="utf-8")
     snap = {"step": 2, "data_pos": 2, "model": {"w": torch.zeros(1)}, "ema": {"w": torch.zeros(1)},
             "optimizer": {}, "scaler": {}, "rng": {}, "manifest_hash": "abc", "scheduler": {}}
     write_checkpoint(c, td, snap)
-    assert held.is_file(), "Held checkpoint in mega_pending.json must not be pruned!"
+    assert held.is_file(), "Held checkpoint in hf_pending.json must not be pruned!"
 
     # E0 baseline is isolated from default.yaml research settings.
     e0 = EXPERIMENTS["E0"]["overrides"]

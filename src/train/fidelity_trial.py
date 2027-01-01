@@ -473,6 +473,9 @@ def run_fidelity(runner):
     cases = _cases(opts.fidelity_160)
     cfg = {k:dict(runner.cfg[k]) for k in ("data","model","caption","text","vae")}
     cfg["data"].pop("sources",None)
+    # This historical small-model control is independent of the production preset.
+    from src.config import legacy_model
+    cfg["model"] = legacy_model(cfg["model"])
     cfg["model"].update(rope_2d=True, repa=False)
     sched_s = 600 if int(opts.fidelity_minutes) == 0 else max(300, int(opts.fidelity_minutes)*60)
     cfg.update(seed=opts.trial_seed, sizes=sizes, cases=cases, every=opts.fidelity_every, max_cycles=MAX_CYCLES, protocol=FIDELITY_PROTOCOL,

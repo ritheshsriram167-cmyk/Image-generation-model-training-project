@@ -6,7 +6,7 @@ On one or two T4s, open **Test → Fixed SC-HFR · Time to 90%**. The [fidelity 
 
 See the [training research review](docs/RESEARCH_CHANGES.md) for scheduling and checkpoint compatibility and the [schedule forecast script](research_schedule.py) for a training time estimate.
 
-The lab trains a text-conditioned diffusion transformer from scratch. The default is 256 × 256. Each project uses a fixed square size of 128, 192, 256, 320, 360, 384, 480 or 512 pixels per side. The pipeline uses frozen Florence-2 captions, T5-small embeddings, SD-VAE latents, SigLIP prompt scores and Inception KID. Use the dashboard or the same controller in headless mode. The tiny CPU profile uses stand-ins.
+The lab trains a text-conditioned diffusion transformer from scratch. New projects default to NN4 U-MemDiT (about 200.5M parameters), 640 × 360 pixels and 150 passes over the training split. Other selectable sizes are square. Existing projects retain their saved model and frame geometry. See the [NN4 training guide](docs/NN4_TRAINING.md) for the selection rules, update budget and experimental caption pairing. The pipeline uses frozen Florence-2 captions, T5-small embeddings, SD-VAE latents, SigLIP prompt scores and Inception KID. Use the dashboard or the same controller in headless mode. The tiny CPU profile uses stand-ins.
 
 If you previously prepared three caption tiers with `dual_florence_pass: true`, prepare the dataset again to replace potentially mixed caption levels. New preparations use a separate cache key for this mode.
 

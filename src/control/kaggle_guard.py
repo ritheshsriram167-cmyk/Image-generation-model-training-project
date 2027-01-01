@@ -4,8 +4,8 @@ Strictly follows Kaggle platform policies:
 - Uses official `kaggle_secrets.UserSecretsClient` and official `KaggleApi` only.
 - NEVER spoofs activity, bypasses idle limits, or defeats platform controls.
 - Tracks exact remaining time against the 3-hour session cutoff, flushes a verified
-  checkpoint + specs + calibration JSON to MEGA before cutoff, emits structured handoff
-  messages (console, MEGA `specs/session_handoff_*.json`, and optional push notifications),
+  checkpoint + specs + calibration JSON to Hugging Face Hub before cutoff, emits structured handoff
+  messages (console, HF Hub `specs/session_handoff_*.json`, and optional push notifications),
   and optionally triggers the next clean session via `kaggle kernels push` ONLY when
   `KAGGLE_KERNEL_SLUG` is explicitly configured and under a bounded retry ceiling.
 """
@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from src.config import read_json, write_json
-from src.control.secrets_scanner import mask_email, scan_kaggle_secrets, scan_mega_secrets, scoped_kaggle_api_env, scrub_secrets, secret_diagnostics
+from src.control.secrets_scanner import mask_email, scan_hf_secrets, scan_kaggle_secrets, scoped_kaggle_api_env, scrub_secrets, secret_diagnostics
 
 DEFAULT_MAX_AUTO_RESUMES = 10
 
@@ -112,17 +112,17 @@ class KaggleGuard:
         *,
         project: dict[str, Any] | None = None,
         latest_version: dict[str, Any] | None = None,
-        mega_status: dict[str, Any] | None = None,
+        hf_status: dict[str, Any] | None = None,
         session_info: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
         note: str = "",
     ) -> dict[str, Any]:
-        """Build a secret-free structured handoff message for Kaggle logs, MEGA, and notifications."""
+        """Build a secret-free structured handoff message for Kaggle logs, HF Hub, and notifications."""
         kg = scan_kaggle_secrets(_use_kaggle=self._use_kaggle_secrets)
-        mg = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets)
-        all_sources = {**mg["sources"], **kg["sources"]}
+        hf = scan_hf_secrets(_use_kaggle=False)
+        all_sources = {**hf["sources"], **kg["sources"]}
         found_secret_names = [v["matched_name"] or k for k, v in all_sources.items() if v["found"]]
-        storage = (mega_status or {}).get("storage") or {}
+        storage = (hf_status or {}).get("storage") or {}
         elapsed_s = int((session_info or {}).get("elapsed_s") or 0)
         remaining_s = (session_info or {}).get("remaining_s")
         ver_label = (latest_version or {}).get("label") or (
@@ -134,7 +134,7 @@ class KaggleGuard:
         summary_lines = [
             f"[KAGGLE-GUARD] Event={event} | Project={proj_name} ({proj_id or 'none'})",
             f"Version={ver_label} step={step:,} | Loss={(metrics or {}).get('loss')} | CQI={(metrics or {}).get('cqi')} | L-CQI={(metrics or {}).get('l_cqi')}",
-            f"MEGA={'CONNECTED' if (mega_status or {}).get('connected') else 'DISCONNECTED'} | "
+            f"HF_HUB={'CONNECTED' if (hf_status or {}).get('connected') else 'DISCONNECTED'} | "
             f"Free={storage.get('free_label', 'N/A')} / {storage.get('total_label', 'N/A')}",
             f"Session elapsed={elapsed_s // 60}m | remaining={(str(int(remaining_s) // 60) + 'm') if remaining_s is not None else 'unlimited'}",
             f"Secrets detected ({len(found_secret_names)}): {', '.join(found_secret_names) or 'none'}",
@@ -155,10 +155,10 @@ class KaggleGuard:
                 for k in ("loss", "val", "clip", "clip_top1_pct", "kid", "cqi", "l_cqi", "prompt_top1_pct")
                 if (metrics or {}).get(k) is not None
             },
-            "mega_connected": bool((mega_status or {}).get("connected")),
-            "mega_folder": (mega_status or {}).get("folder_name") or mg["folder_name"],
-            "mega_storage_free": storage.get("free_label"),
-            "mega_storage_total": storage.get("total_label"),
+            "hf_connected": bool((hf_status or {}).get("connected")),
+            "hf_repo_id": (hf_status or {}).get("repo_id") or hf["repo_id"],
+            "hf_storage_free": storage.get("free_label"),
+            "hf_storage_total": storage.get("total_label"),
             "session_elapsed_s": elapsed_s,
             "session_remaining_s": int(remaining_s) if remaining_s is not None else None,
             "secrets_detected": found_secret_names,
@@ -219,7 +219,7 @@ class KaggleGuard:
         self,
         event: str,
         *,
-        mega_sync=None,
+        hf_sync=None,
         project: dict[str, Any] | None = None,
         latest_version: dict[str, Any] | None = None,
         session_info: dict[str, Any] | None = None,
@@ -227,13 +227,13 @@ class KaggleGuard:
         note: str = "",
         notify_remote: bool = True,
     ) -> dict[str, Any]:
-        """Persist, log, optionally upload to MEGA, and push a precision status/handoff beacon."""
-        mega_st = mega_sync.public_status() if mega_sync is not None else None
+        """Persist, log, optionally upload to Hugging Face Hub, and push a precision status/handoff beacon."""
+        hf_st = hf_sync.public_status() if hf_sync is not None else None
         beacon = self.build_handoff_message(
             event,
             project=project,
             latest_version=latest_version,
-            mega_status=mega_st,
+            hf_status=hf_st,
             session_info=session_info,
             metrics=metrics,
             note=note,
@@ -243,19 +243,19 @@ class KaggleGuard:
             self._last_beacon = beacon
         print(beacon["message"], flush=True)
 
-        if mega_sync is not None and mega_sync.is_connected():
+        if hf_sync is not None and hf_sync.is_connected():
             try:
-                mega_sync.upload_session_handoff((project or {}).get("id"), beacon)
-                beacon["mega_logged"] = True
+                hf_sync.upload_session_handoff((project or {}).get("id"), beacon)
+                beacon["hf_logged"] = True
             except Exception as exc:
-                beacon["mega_logged"] = False
-                beacon["mega_log_error"] = scrub_secrets(str(exc))
+                beacon["hf_logged"] = False
+                beacon["hf_log_error"] = scrub_secrets(str(exc))
 
         if notify_remote:
             channels = self._deliver_notifications(beacon)
             beacon["notified_channels"] = channels
             with self._lock:
-                self._last_notify_status = f"Sent via {', '.join(channels)}" if channels else "Console & MEGA only"
+                self._last_notify_status = f"Sent via {', '.join(channels)}" if channels else "Console & HF Hub only"
         return beacon
 
     def trigger_official_kernel_resume(self, *, resume_count: int = 0, reason: str = "3h session limit") -> dict[str, Any]:
@@ -312,8 +312,8 @@ class KaggleGuard:
     def public_status(self) -> dict[str, Any]:
         # Reading status must not start a secrets request or wait for API verification.
         kg = scan_kaggle_secrets(_use_kaggle=False)
-        mg = scan_mega_secrets(_use_kaggle=False)
-        all_sources = {**mg["sources"], **kg["sources"]}
+        hf = scan_hf_secrets(_use_kaggle=False)
+        all_sources = {**hf["sources"], **kg["sources"]}
         diag = secret_diagnostics()
         with self._lock:
             current = self._api_credentials == (kg["username"], kg["key"], kg["api_token"])

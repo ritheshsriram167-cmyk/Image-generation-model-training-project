@@ -131,13 +131,13 @@ def worker_env(base_env: dict[str, str] | None = None, *, world: int = 1) -> dic
     """Build subprocess environment declaring the core split, clamping BLAS/OMP threads, and scrubbing secrets."""
     env = dict(os.environ if base_env is None else base_env)
     # Always strip account/notification secret aliases from GPU/data worker subprocesses.
-    secret_prefixes = ("MEGA", "KAGGLE_API", "KAGGLE_TOKEN", "KAGGLE_USER", "KAGGLE_KEY", "KAGGLE_KERNEL",
+    secret_prefixes = ("HF_TOKEN", "HF_REPO", "HUGGINGFACE_", "HUGGING_FACE_", "KAGGLE_API", "KAGGLE_TOKEN", "KAGGLE_USER", "KAGGLE_KEY", "KAGGLE_KERNEL",
                        "NTFY_", "DISCORD_WEBHOOK", "TELEGRAM_", "WEBHOOK_URL", "LAB_WEBHOOK_URL")
     for key in list(env.keys()):
         norm = key.strip().upper()
-        if norm in ("MEGA_EMAIL", "MEGA_MAIL", "MEGA_PASSWORD", "MEGA_PASS", "MEGA_PWD", "MEGA_USER", "MEGA_USERNAME",
-                    "MEGA_FOLDER", "MEGA", "MEGA_CREDENTIALS", "KAGGLE_API_TOKEN", "KAGGLE_TOKEN", "KAGGLE_USERNAME",
-                    "KAGGLE_KEY", "KAGGLE KEY", "MEGA MAIL", "MEGA PASSWORD", "KAGGLE_KERNEL_SLUG",
+        if norm in ("HF_TOKEN", "HF_REPO_ID", "HF_REPO", "HF_API_TOKEN", "HUGGINGFACE_TOKEN", "HUGGING_FACE_HUB_TOKEN",
+                    "HUGGINGFACE_REPO_ID", "KAGGLE_API_TOKEN", "KAGGLE_TOKEN", "KAGGLE_USERNAME",
+                    "KAGGLE_KEY", "KAGGLE KEY", "KAGGLE_KERNEL_SLUG",
                     "LAB_AUTO_RESUME_KERNEL", "LAB_NOTEBOOK_SECRET_FD", "LAB_NOTEBOOK_SECRET_PROTOCOL",
                     "NTFY_TOPIC", "DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
                     "WEBHOOK_URL", "LAB_WEBHOOK_URL") or (
@@ -442,7 +442,7 @@ def validate_config(c: dict) -> None:
         raise ValueError("Invalid LR schedule")
     for k in ("spool_gb", "upload_timeout", "max_pending"):
         positive(c["storage"].get(k, 1), k, integer=(k != "spool_gb"))
-    positive(c["storage"].get("mega_keep_versions", 10), "mega_keep_versions")
+    positive(c["storage"].get("hf_keep_versions", 10), "hf_keep_versions")
     positive(c["storage"].get("backup_minutes",0), "backup_minutes", zero=True, integer=False)
     prompts = c["score"]["prompts"]
     if (not isinstance(prompts, list) or not prompts or any(not isinstance(p, str) or not p.strip() for p in prompts)
@@ -468,8 +468,8 @@ def validate_config(c: dict) -> None:
         raise ValueError("Check data image size and work_unit_images")
     if t["total_steps"] < 1 or t["grad_accum"] < 1 or t["lr"] <= 0 or t["final_lr"] <= 0:
         raise ValueError("Check train step count, grad_accum, lr, and final_lr")
-    if c["storage"]["backup"] not in ("auto", "hf", "kaggle", "working", "mega", "none"):
-        raise ValueError("storage.backup must be one of auto, hf, kaggle, working, mega, none")
+    if c["storage"]["backup"] not in ("auto", "hf", "kaggle", "working", "none"):
+        raise ValueError("storage.backup must be one of auto, hf, kaggle, working, none")
     if not (0 <= t["caption_dropout"] <= 1 and 0 <= t["ema_decay"] <= 1):
         raise ValueError("Probabilities and ema_decay must be in [0, 1]")
 
@@ -636,7 +636,7 @@ def session_budget(c: dict) -> dict:
     def p95(phase):
         values = sorted(read_json(resolve_scratch(c)/f"{phase}_times.json", []))
         return values[math.ceil(.95*len(values))-1] if values else 0.
-    # Prior observations only ever increase the operator's reserve (include MEGA uploads on Kaggle too).
+    # Prior observations only ever increase the operator's reserve (include HF Hub uploads on Kaggle too).
     needs_upload = c["storage"]["backup"] != "none" or is_kaggle()
     recovery = p95("save") + (2 * p95("upload") if needs_upload else 0.0)
     reserve = max(float(session["stop_margin_minutes"]) * 60, 1.25 * recovery)

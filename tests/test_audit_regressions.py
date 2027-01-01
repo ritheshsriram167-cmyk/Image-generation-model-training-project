@@ -17,13 +17,13 @@ def test_scrub_diag_pwd_escaped_json_wss_and_basic(monkeypatch):
     raw = (
         r'cwd is /kaggle/working/project/file.py | {\"token\": \"my_secret_123\"} | '
         r'Basic dXNlcjpwYXNz | wss://host.example/ws?api_key=k999&sig=s888 | '
-        r'eos_token=2 | model@ckpt.pt | kaggle_key=KG123 | mega_pass=MP456'
+        r'eos_token=2 | model@ckpt.pt | kaggle_key=KG123 | hf_token=HF456'
     )
     out = scrub_diag(raw)
     assert "/kaggle/working/project/file.py" in out
     assert "eos_token=2" in out
     assert "[EMAIL]" in out  # .pt is a valid ccTLD, so email scrubber replaces model@ckpt.pt
-    for secret in ("my_secret_123", "dXNlcjpwYXNz", "k999", "s888", "KG123", "MP456", "wss://"):
+    for secret in ("my_secret_123", "dXNlcjpwYXNz", "k999", "s888", "KG123", "HF456", "wss://"):
         assert secret not in out, f"Leaked {secret} in {out}"
 
 
@@ -56,8 +56,8 @@ def test_labels_excludes_ambiguous_basenames():
     assert meta["unique.jpg"] == "a red car"
 
 
-def test_mega_policy_blocks_symlinks(tmp_path: Path):
-    from src.control.mega_sync import _validate_upload_path
+def test_hf_policy_blocks_symlinks(tmp_path: Path):
+    from src.control.hf_sync import _validate_upload_path
 
     real_file = tmp_path / "shards" / "unit-000001.safetensors"
     real_file.parent.mkdir(parents=True)
@@ -76,16 +76,15 @@ def test_worker_env_strips_secret_aliases_and_fd():
 
     env = worker_env({
         "PATH": "/bin",
-        "MEGA MAIL": "a@b.com",
-        "MEGA PASSWORD": "pw",
-        "MEGA_USER": "u",
-        "MEGA_USERNAME": "u2",
+        "HF_TOKEN": "hf_dummy",
+        "HF_REPO_ID": "alice/repo",
+        "HUGGINGFACE_TOKEN": "hf_dummy2",
         "KAGGLE KEY": "k",
         "LAB_NOTEBOOK_SECRET_FD": "7",
         "LAB_NOTEBOOK_SECRET_PROTOCOL": "2",
     })
     for key in (
-        "MEGA MAIL", "MEGA PASSWORD", "MEGA_USER", "MEGA_USERNAME",
+        "HF_TOKEN", "HF_REPO_ID", "HUGGINGFACE_TOKEN",
         "KAGGLE KEY", "LAB_NOTEBOOK_SECRET_FD", "LAB_NOTEBOOK_SECRET_PROTOCOL",
     ):
         assert key not in env

@@ -92,7 +92,7 @@ input,textarea,select{width:100%;background:var(--field);color:var(--text);borde
 #list .ds strong{display:block;margin-top:4px;font-weight:650;color:var(--blue);font-size:12.5px}
 #reason,#error,#counts{margin:4px 0 12px;overflow-wrap:anywhere;font-size:13.5px}
 #error{color:var(--bad);font-weight:600}
-#error:empty,#counts:empty,#modelAlert:empty,#megaMsg:empty,#projMsg:empty,#kaggleMsg:empty,#settingsMsg:empty,#evalMsg:empty,#diagMsg:empty{display:none}
+#error:empty,#counts:empty,#modelAlert:empty,#hfMsg:empty,#projMsg:empty,#kaggleMsg:empty,#settingsMsg:empty,#evalMsg:empty,#diagMsg:empty{display:none}
 #settingsMsg,#evalMsg,#diagMsg{margin-top:8px;font-size:13px;font-weight:600;color:var(--blue-deep)}
 #diagLogs,#diagSmi,#diagHighlights{max-height:290px;overflow:auto;font:12px/1.65 ui-monospace,Consolas,monospace;color:var(--text);white-space:pre-wrap;background:var(--field);border:1px solid var(--line);border-radius:8px;padding:12px;word-break:break-word}
 #diagLogs{height:290px}
@@ -174,11 +174,11 @@ tr:last-child td{border-bottom:none}
 .checkRow{display:flex;align-items:center;gap:8px;margin:6px 0 12px}
 .checkRow input[type=checkbox]{width:auto;margin:0}
 #msg{color:var(--dim);margin-top:10px;font-size:13px}
-#megaMsg,#projMsg,#kaggleMsg{margin-top:8px;font-size:13px;font-weight:600;color:var(--blue-deep)}
-#megaMsg.err{color:#932935}
-#megaMsg.ok{color:#0f6c4f}
-#megaDiagWrap{margin-top:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#f7fbff}
-#megaDiagLog{margin:6px 0 0;padding:8px 10px;border-radius:8px;border:1px solid #d5e6f8;background:#fff;color:#0b2545;font:11.5px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto}
+#hfMsg,#projMsg,#kaggleMsg{margin-top:8px;font-size:13px;font-weight:600;color:var(--blue-deep)}
+#hfMsg.err{color:#932935}
+#hfMsg.ok{color:#0f6c4f}
+#hfDiagWrap{margin-top:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#f7fbff}
+#hfDiagLog{margin:6px 0 0;padding:8px 10px;border-radius:8px;border:1px solid #d5e6f8;background:#fff;color:#0b2545;font:11.5px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto}
 .projCard{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px;border-radius:12px;border:1px solid var(--line);background:#f7fbff}
 .projCard.active{border-color:var(--blue);background:#eaf4ff;box-shadow:0 8px 22px #2a6fb824}
 .codeBox{font:12px/1.5 ui-monospace,Consolas,monospace;background:#eef5ff;border:1px solid var(--line);border-radius:7px;padding:7px 10px;word-break:break-all;margin:6px 0 10px}
@@ -208,12 +208,12 @@ tr:last-child td{border-bottom:none}
   <nav>
     <button class="on" data-p="train"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Training</button>
     <button data-p="data"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>Datasets</button>
-    <button data-p="projects"><svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects &amp; MEGA</button>
+    <button data-p="projects"><svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects &amp; HF Hub</button>
     <button data-p="models"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>Models</button>
     <button data-p="test" disabled><svg viewBox="0 0 24 24"><path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 17v4M17 19h4"/></svg>Test Model</button>
     <button data-p="sysTest" id="sysTestNav"><svg viewBox="0 0 24 24"><path d="M9 3h6M10 3v5l-5.5 9.5A2 2 0 0 0 6.2 20h11.6a2 2 0 0 0 1.7-2.5L14 8V3M7 15h10"/></svg>Test</button>
   </nav>
-  <div class="sideFoot"><span class="badge" id="connBadge" style="margin:0 0 8px;display:inline-flex">● Connecting…</span><br><span id="coreSplitFoot">CPU core split: detecting…</span><br><span id="activeArch">NN4 U-MemDiT</span> · SC-HFR<br>Medium Label Only · Fixed Size<br>Auto MEGA Secrets Sync</div>
+  <div class="sideFoot"><span class="badge" id="connBadge" style="margin:0 0 8px;display:inline-flex">● Connecting…</span><br><span id="coreSplitFoot">CPU core split: detecting…</span><br><span id="activeArch">NN4 U-MemDiT</span> · SC-HFR<br>Medium Label Only · Fixed Size<br>Private HF Hub · 1-Time Scan</div>
 </aside>
 
 <main>
@@ -234,12 +234,12 @@ tr:last-child td{border-bottom:none}
   <div class="banner" id="activeProjectBanner">
     <div>
       <strong id="bannerProjTitle">Persistent Model: Default Run</strong>
-      <span id="bannerProjDesc">Create or auto-restore a project in Projects &amp; MEGA to keep training one single model with versioned MEGA cloud backup.</span>
+      <span id="bannerProjDesc">Create or auto-restore a project in Projects &amp; HF Hub to keep training one single model with versioned private Hugging Face Hub backup.</span>
     </div>
     <div>
       <span class="badge blue" id="bannerVersion">v0000</span>
       <span class="badge" id="bannerSessionGuard">3h Guard</span>
-      <button class="btn ghost sm" id="bannerMegaBtn">Projects &amp; MEGA</button>
+      <button class="btn ghost sm" id="bannerHfBtn">Projects &amp; HF Hub</button>
     </div>
   </div>
   <p id="reason" role="status">Select a dataset to begin.</p>
@@ -269,17 +269,17 @@ tr:last-child td{border-bottom:none}
     <small id="pairedTraining"></small>
   </div>
 
-  <div class="card compact modelFile" id="megaMiniCard">
+  <div class="card compact modelFile" id="hfMiniCard">
     <div style="min-width:260px;flex:1">
-      <small>MEGA Cloud Storage (Kaggle Secrets · Rolling Last 10 Models · Permanent Logs, Metrics &amp; Graphs)</small>
-      <strong id="megaMiniStatus">Scanning Kaggle Secrets for MEGA…</strong>
-      <div class="quotaBar" id="megaMiniBar"><i></i></div>
-      <p id="megaMiniMeta">Rolling last 10 .pt models (older auto-deleted). Logs, specs, calibration &amp; graph PNGs are kept permanently; raw dataset images are strictly blocked.</p>
+      <small>Hugging Face Hub Private Repo (100 GiB Free · Rolling Last 10 Models · Permanent Logs, Metrics &amp; Graphs)</small>
+      <strong id="hfMiniStatus">Checking Hugging Face token (one-time scan)…</strong>
+      <div class="quotaBar" id="hfMiniBar"><i></i></div>
+      <p id="hfMiniMeta">Rolling last 10 .pt models (older auto-deleted). Logs, specs, calibration &amp; graph PNGs are kept permanently; raw dataset images are strictly blocked.</p>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <button class="btn ghost sm" id="megaReconnectTop">Reconnect</button>
-      <button class="btn ghost sm" id="megaSyncTop" disabled>Sync Now</button>
-      <button class="btn ghost sm" id="megaRestoreTop" disabled>Restore Latest</button>
+      <button class="btn ghost sm" id="hfReconnectTop">Reconnect</button>
+      <button class="btn ghost sm" id="hfSyncTop" disabled>Sync Now</button>
+      <button class="btn ghost sm" id="hfRestoreTop" disabled>Restore Latest</button>
     </div>
   </div>
 
@@ -341,7 +341,7 @@ tr:last-child td{border-bottom:none}
       <label>Caption dropout<input id="optCapDrop" type="number" step="0.05" min="0" max="1"></label>
       <label>EMA decay<input id="optEmaDecay" type="number" step="0.0001" min="0" max="1"></label>
       <label>Checkpoint (min)<input id="optCkptMin" type="number" step="1" min="1"></label>
-      <label>MEGA keep models<input id="optMegaKeep" type="number" step="1" min="1" max="100"></label>
+      <label>HF Hub keep models<input id="optHfKeep" type="number" step="1" min="1" max="100"></label>
       <label>Post-test val imgs<input id="optValImgs" type="number" step="1" min="1" max="500"></label>
       <label>Post-test prompt imgs<input id="optPromptImgs" type="number" step="1" min="1" max="500"></label>
       <label>Post-test KID imgs<input id="optKidImgs" type="number" step="1" min="2" max="500"></label>
@@ -460,15 +460,15 @@ tr:last-child td{border-bottom:none}
   </div>
 </section>
 
-<!-- =================== TAB 3: PROJECTS & MEGA =================== -->
+<!-- =================== TAB 3: PROJECTS & HF HUB =================== -->
 <section id="projects">
   <div class="top">
-    <div><h2>Projects &amp; MEGA Storage</h2><span class="badge blue">Single-Model Persistent Memory · Zero Login UI</span></div>
+    <div><h2>Projects &amp; Hugging Face Hub</h2><span class="badge blue">100 GiB Free Private Repo · One-Time Secret Scan</span></div>
   </div>
   <div class="banner">
     <div>
       <strong>One project always trains the SAME model again and again</strong>
-      <span>MEGA keeps a rolling window of the <strong>latest 10 model checkpoints</strong> (<code>models/v0001…</code>; older <code>.pt</code> weights auto-delete). <strong>Logs (<code>logs/</code>), metrics &amp; specs (<code>specs/</code>), graph PNGs (<code>graphs/</code>), calibration (<code>calibration/</code>), and final exports (<code>final/</code>) are stored permanently.</strong> Raw training images and datasets are strictly blocked. Restarts scan MEGA, load the newest valid model + calibration, and resume — never from scratch.</span>
+      <span>Your private Hugging Face Hub repository keeps a rolling window of the <strong>latest 10 model checkpoints</strong> (<code>models/v0001…</code>; older <code>.pt</code> weights auto-delete). <strong>Logs (<code>logs/</code>), metrics &amp; specs (<code>specs/</code>), graph PNGs (<code>graphs/</code>), calibration (<code>calibration/</code>), and final exports (<code>final/</code>) are stored permanently.</strong> Raw training images and datasets are strictly blocked. Restarts load the newest valid model + calibration — never from scratch.</span>
     </div>
   </div>
   <div class="grid two">
@@ -493,66 +493,57 @@ tr:last-child td{border-bottom:none}
       </div>
       <button class="btn" id="createProj">Create &amp; activate project</button>
       <p id="projMsg" role="status"></p>
-      <h3 style="margin:18px 0 10px">Saved Projects (Local + MEGA)</h3>
+      <h3 style="margin:18px 0 10px">Saved Projects (Local + HF Hub)</h3>
       <div class="grid" id="projectList" style="margin-bottom:0"></div>
     </div>
 
     <div class="card">
       <div class="sectionTitle">
-        <h3>MEGA Cloud Storage (Auto via Kaggle Secrets)</h3>
-        <span class="badge" id="megaBadge">Checking secrets…</span>
+        <h3>Hugging Face Hub Private Storage (1-Time Scan + Manual)</h3>
+        <span class="badge" id="hfBadge">Checking once…</span>
       </div>
-      <p id="megaSummaryText" style="font-size:13px;color:var(--dim);margin-bottom:8px">
-        Uses <code>MEGA_EMAIL</code> and <code>MEGA_PASSWORD</code> from Kaggle Secrets automatically. If Secrets is rate limited, use the session-only manual fallback below.
+      <p id="hfSummaryText" style="font-size:13px;color:var(--dim);margin-bottom:8px">
+        Checks <code>HF_TOKEN</code> from Kaggle Secrets <strong>once at startup</strong>. If missing, automatic scanning stops permanently for this session — enter your write-scoped token manually below.
       </p>
       <div class="card" style="padding:12px;margin-bottom:10px;background:#f4f9ff;box-shadow:none">
-        <small style="margin-bottom:2px">Live MEGA Account Storage</small>
-        <strong id="megaQuotaTitle" style="font-size:16px">Checking storage…</strong>
-        <div class="quotaBar" id="megaQuotaBar"><i></i></div>
-        <span id="megaQuotaSub" style="font-size:12px;color:var(--dim)">Used / Total / Free space appears once connected.</span>
+        <small style="margin-bottom:2px">Private Repository Storage (100 GiB Free Tier)</small>
+        <strong id="hfQuotaTitle" style="font-size:16px">Checking storage…</strong>
+        <div class="quotaBar" id="hfQuotaBar"><i></i></div>
+        <span id="hfQuotaSub" style="font-size:12px;color:var(--dim)">Used / 100 GiB tier / Free space appears once connected.</span>
       </div>
-      <div class="codeBox" id="megaFolderDisplay">Folder: /ImageTrainingLab/</div>
-      <small>Retention: Keep latest <b id="megaKeepLabel">10</b> .pt models in <code>models/</code> (older auto-deleted). Permanent: <code>logs/</code>, <code>specs/</code>, <code>graphs/</code>, <code>calibration/</code>, <code>final/</code>. ZERO raw dataset images uploaded.</small>
-      <div class="secretGrid" id="megaSecretChips"></div>
+      <div class="codeBox" id="hfRepoDisplay">Repo: &lt;user&gt;/image-training-lab (private)</div>
+      <small>Retention: Keep latest <b id="hfKeepLabel">10</b> .pt models in <code>models/</code> (older auto-deleted). Permanent: <code>logs/</code>, <code>specs/</code>, <code>graphs/</code>, <code>calibration/</code>, <code>final/</code>. ZERO raw dataset images uploaded.</small>
+      <div class="secretGrid" id="hfSecretChips"></div>
       <small id="secretPollStatus" role="status" hidden></small>
       <div class="controls">
-        <button class="btn" id="megaReconnectBtn">Reconnect via Secrets</button>
-        <button class="btn ghost sm" id="megaScanBtn" disabled>Scan MEGA Projects</button>
-        <button class="btn ghost sm" id="megaSyncBtn" disabled>Upload Latest + Specs</button>
-        <button class="btn ghost sm" id="megaRestoreBtn" disabled>Recover Latest + Calibrate</button>
+        <button class="btn" id="hfReconnectBtn">Connect using cache</button>
+        <button class="btn ghost sm" id="hfScanBtn" disabled>Scan HF Projects</button>
+        <button class="btn ghost sm" id="hfSyncBtn" disabled>Upload Latest + Specs</button>
+        <button class="btn ghost sm" id="hfRestoreBtn" disabled>Recover Latest + Calibrate</button>
       </div>
-      <details id="megaManualBox" style="margin-top:12px;padding:11px 12px;border:1px solid var(--line);border-radius:10px;background:#f4f9ff">
-        <summary style="cursor:pointer;color:var(--blue);font-weight:700;font-size:13px">Manual MEGA sign-in (session-only fallback when Secrets is rate limited)</summary>
-        <form id="megaManualForm" autocomplete="off" style="margin-top:10px">
-          <div class="row">
-            <label for="megaManualEmail">MEGA Email (masked)
-              <input id="megaManualEmail" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="Masked email input" required>
-            </label>
-            <label for="megaManualPassword">MEGA Password (masked)
-              <input id="megaManualPassword" type="password" autocomplete="new-password" spellcheck="false" placeholder="Masked password input" required>
-            </label>
-          </div>
-          <label for="megaManualMfa" style="margin-bottom:8px">Optional 2FA / MFA Code (6 digits — only if MEGA reports error -26)
-            <input id="megaManualMfa" type="password" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" maxlength="12" placeholder="Leave blank unless 2FA is enabled">
+      <details id="hfManualBox" open style="margin-top:12px;padding:11px 12px;border:1px solid var(--line);border-radius:10px;background:#f4f9ff">
+        <summary style="cursor:pointer;color:var(--blue);font-weight:700;font-size:13px">Manual Hugging Face Token (session-only memory)</summary>
+        <form id="hfManualForm" autocomplete="off" style="margin-top:10px">
+          <label for="hfManualToken" style="margin-bottom:8px">Hugging Face Token (Write scope, masked)
+            <input id="hfManualToken" type="password" autocomplete="new-password" spellcheck="false" placeholder="hf_..." required>
           </label>
-          <div class="checkRow" style="margin:0 0 8px">
-            <input id="megaManualShowEmail" type="checkbox">
-            <label for="megaManualShowEmail" style="margin:0">Show email while typing (password &amp; 2FA stay masked)</label>
-          </div>
+          <label for="hfManualRepo" style="margin-bottom:8px">Optional Private Repo ID (defaults to your-user/image-training-lab)
+            <input id="hfManualRepo" type="text" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="192" placeholder="owner/image-training-lab">
+          </label>
           <div class="controls" style="margin:6px 0">
-            <button class="btn sm" id="megaManualConnectBtn" type="submit">Connect manually (memory only)</button>
-            <button class="btn danger sm" id="megaManualClearBtn" type="button" hidden>Clear manual session</button>
+            <button class="btn sm" id="hfManualConnectBtn" type="submit">Connect manually (memory only)</button>
+            <button class="btn danger sm" id="hfManualClearBtn" type="button" hidden>Clear manual token</button>
           </div>
           <small style="margin:4px 0 0;color:var(--dim)">Held in server memory for this session only — never written to Kaggle Secrets, files, logs, or Git. Cleared on Clear or restart.</small>
         </form>
       </details>
-      <p id="megaMsg" role="status"></p>
-      <div id="megaDiagWrap" hidden>
+      <p id="hfMsg" role="status"></p>
+      <div id="hfDiagWrap" hidden>
         <div class="sectionTitle" style="margin-bottom:4px">
-          <small id="megaDiagSummary" style="margin:0;font-weight:700;color:var(--blue-deep)">MEGA Connection Diagnostics</small>
-          <button class="btn ghost sm" id="megaDiagCopyBtn" type="button" style="padding:3px 9px;font-size:11.5px">Copy diagnostic log</button>
+          <small id="hfDiagSummary" style="margin:0;font-weight:700;color:var(--blue-deep)">HF Hub Connection Diagnostics</small>
+          <button class="btn ghost sm" id="hfDiagCopyBtn" type="button" style="padding:3px 9px;font-size:11.5px">Copy diagnostic log</button>
         </div>
-        <pre id="megaDiagLog" aria-live="polite"></pre>
+        <pre id="hfDiagLog" aria-live="polite"></pre>
       </div>
     </div>
   </div>
@@ -565,7 +556,7 @@ tr:last-child td{border-bottom:none}
     <div class="grid stats" style="margin-bottom:10px">
       <div class="card stat" style="padding:12px;box-shadow:none"><small>Session Remaining (3h guard)</small><b id="kgRemaining">–</b><div class="sub" id="kgElapsed">Elapsed: –</div></div>
       <div class="card stat" style="padding:12px;box-shadow:none"><small>Kaggle API Auth</small><b id="kgUser">–</b><div class="sub" id="kgResumeMode">Checking kernel slug…</div></div>
-      <div class="card stat" style="padding:12px;box-shadow:none"><small>Last Handoff Beacon</small><b id="kgBeaconEvent">–</b><div class="sub" id="kgNotifyState">Console &amp; MEGA logs</div></div>
+      <div class="card stat" style="padding:12px;box-shadow:none"><small>Last Handoff Beacon</small><b id="kgBeaconEvent">–</b><div class="sub" id="kgNotifyState">Console &amp; HF Hub logs</div></div>
     </div>
     <small>Detected Secret Names (values are never shown or logged)</small>
     <div class="secretGrid" id="kaggleSecretChips"></div>
@@ -585,10 +576,7 @@ tr:last-child td{border-bottom:none}
               <option value="KAGGLE_API_TOKEN"></option>
               <option value="KAGGLE_KERNEL_SLUG"></option>
               <option value="HF_TOKEN"></option>
-              <option value="MEGA_EMAIL"></option>
-              <option value="MEGA_PASSWORD"></option>
-              <option value="MEGA"></option>
-              <option value="MEGA_FOLDER"></option>
+              <option value="HF_REPO_ID"></option>
               <option value="NTFY_TOPIC"></option>
               <option value="DISCORD_WEBHOOK_URL"></option>
               <option value="TELEGRAM_BOT_TOKEN"></option>
@@ -614,12 +602,12 @@ tr:last-child td{border-bottom:none}
 
   <div class="card">
     <div class="sectionTitle">
-      <h3>MEGA Model Retention (Last 10 Models · Permanent Logs/Specs/Graphs)</h3>
+      <h3>HF Hub Model Retention (Last 10 Models · Permanent Logs/Specs/Graphs)</h3>
       <span class="badge" id="verCount">0 versions</span>
     </div>
     <div class="tableWrap">
       <table>
-        <thead><tr><th>Version</th><th>Step</th><th>File</th><th>Size</th><th>Specs &amp; Accuracy</th><th>MEGA Status</th><th>Download</th></tr></thead>
+        <thead><tr><th>Version</th><th>Step</th><th>File</th><th>Size</th><th>Specs &amp; Accuracy</th><th>HF Hub Status</th><th>Download</th></tr></thead>
         <tbody id="versionRows"><tr><td colspan="7" style="color:var(--dim)">No versions saved yet for this project.</td></tr></tbody>
       </table>
     </div>
@@ -642,7 +630,7 @@ tr:last-child td{border-bottom:none}
   <h3 style="margin:18px 0 10px">Project Recovery Checkpoints (.pt · Versioned)</h3>
   <div class="tableWrap">
     <table>
-      <thead><tr><th>Version</th><th>Step</th><th>Size</th><th>SHA-256</th><th>MEGA Backup</th><th>Action</th></tr></thead>
+      <thead><tr><th>Version</th><th>Step</th><th>Size</th><th>SHA-256</th><th>HF Hub Backup</th><th>Action</th></tr></thead>
       <tbody id="modelCkptRows"><tr><td colspan="6" style="color:var(--dim)">Create a project and train to record downloadable versions.</td></tr></tbody>
     </table>
   </div>
@@ -1002,7 +990,7 @@ const labels={
 const phaseName=k=>labels[k]||k;
 let catalogBusy=false,catalogLoaded=false,scanTimer,previewBusy=false,pollTimer,repeatPoll=false,failures=0,authExpired=false,lastLatencyMs=null,sourceError="",actionLabel="",catalogEpoch=0;
 const testNav=document.querySelector('nav [data-p="test"]');
-let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",manualSecretKey="",megaDiagKey="",diagKey="",diagRunsKey="",diagChartKey="",diagPreset="fidelity",diagSelectedRun="",diagData=null,diagBusy=false,diagLastRunId="",settingsLoaded=false,chartsDirty=true;
+let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",manualSecretKey="",hfDiagKey="",diagKey="",diagRunsKey="",diagChartKey="",diagPreset="fidelity",diagSelectedRun="",diagData=null,diagBusy=false,diagLastRunId="",settingsLoaded=false,chartsDirty=true;
 const sizeLabel=(n,wide=s.landscape_360)=>((n===360&&wide)?640:n)+" × "+n;
 const exportSize=m=>(m.image_width||m.image_size)+" × "+m.image_size;
 const sizeControls=[$("trainSize"),$("prepSize")];
@@ -1077,9 +1065,11 @@ function selection(){
   const total=rows.reduce((n,d)=>n+d.images,0),size=rows.reduce((n,d)=>n+d.bytes,0);
   const mode=$("selectionMode").value,value=mode==="all"?100:+$("amount").value;
   const perSource=mode==="percent"&&rows.length>1;
-  const count=mode==="count"?value:perSource?
-    rows.reduce((k,r)=>k+Math.min(r.images,s.per_source_cap||r.images,Math.max(1,s.min_per_source||0,Math.floor(r.images*value/100))),0):
-    Math.floor(total*value/100);
+  const cap=r=>Math.min(r.images,s.per_source_cap||r.images);
+  const count=mode==="count"?value:perSource?Math.max(
+    rows.reduce((k,r)=>k+Math.min(cap(r),Math.max(1,s.min_per_source||0)),0),
+    Math.floor(rows.reduce((k,r)=>k+Math.min(cap(r)*100,r.images*value),0)/100)
+  ):Math.floor(total*value/100);
   const min=Math.max(2,(s.overfit||0)+1);
   const valid=ready&&Number.isSafeInteger(value)&&value>0&&count>=min&&count<=total&&(mode!=="percent"||value<=100);
   const versions=Object.fromEntries(rows.map(r=>[r.id,r.version]));
@@ -1213,108 +1203,101 @@ function draw(id,data,a){
 let requestedSecretCheck=null;
 function renderSecretChips(containerId,secretsObj,keys){
   const el=$(containerId);if(!el)return;
-  const diag=s.kaggle_guard?.secret_diag||s.mega?.secret_diag||{};
+  const diag=s.kaggle_guard?.secret_diag||s.hf?.secret_diag||{};
   const nodes=keys.map(k=>{
     const info=secretsObj?.[k]||{},state=diag.labels?.[k];
     const cached=diag.cached_names?.includes(k);
-    const optional=!["MEGA_EMAIL","MEGA_PASSWORD","KAGGLE_USERNAME","KAGGLE_KEY"].includes(k);
+    const optional=!["HF_TOKEN","KAGGLE_USERNAME","KAGGLE_KEY"].includes(k);
     const source=info.source==="manual"?"manual (memory)":info.source==="env"?"environment":info.source==="notebook"?"notebook":"Kaggle";
     let text=info.found?(cached?"cached":source):({
       missing:optional?"optional":"not attached",denied:"access denied",invalid:"empty or invalid",
       rate_limited:"rate limited",timeout:"timed out",no_session:"no session",
       offline:"offline",service_error:"lookup failed",unavailable:"unavailable"
-    })[state]||(diag.startup_only?"not requested":s.kaggle?"checking":"not set");
+    })[state]||(diag.hf_scan_done&&k==="HF_TOKEN"?"1-time scan done (missing)":diag.startup_only?"not requested":s.kaggle?"checking":"not set");
     if(info.found&&info.matched_name&&info.matched_name!==k)text+=" via "+JSON.stringify(info.matched_name);
     return node("span",(info.found?"✓ ":"")+k+" · "+text,"secretChip"+(info.found&&!cached?" ok":""));
   });
   el.replaceChildren(...nodes);
 }
-function renderProjectsAndMega(busy){
-  const active=s.project,mg=s.mega||{},kg=s.kaggle_guard||{},vers=s.versions||[],plist=s.projects?.projects||[];
-  const st=mg.storage||{},sess=s.session||{};
+function renderProjectsAndHf(busy){
+  const active=s.project,hf=s.hf||{},kg=s.kaggle_guard||{},vers=s.versions||[],plist=s.projects?.projects||[];
+  const st=hf.storage||{},sess=s.session||{};
   $("sideProjName").textContent=active?active.name:"No project selected";
-  $("sideProjMeta").textContent=active?sizeLabel(active.image_size)+" · "+(mg.latest_version||"v0000")+(mg.connected?" · MEGA ON":" · Local"):"Click to create project";
+  $("sideProjMeta").textContent=active?sizeLabel(active.image_size)+" · "+(hf.latest_version||"v0000")+(hf.connected?" · HF ON":" · Local"):"Click to create project";
   $("bannerProjTitle").textContent=active?"Persistent Model: "+active.name:"Persistent Model: No Project Active";
   $("bannerProjDesc").textContent=active
-    ?"Always trains the SAME model (fixed "+sizeLabel(active.image_size)+" px · "+(s.checkpoint_minutes||10)+"-min MEGA sync: weights, specs & calibration only)."
-    :"Create a project or scan MEGA so every session resumes the exact same model.";
-  $("bannerVersion").textContent=mg.latest_version||"v0000";
+    ?"Always trains the SAME model (fixed "+sizeLabel(active.image_size)+" px · "+(s.checkpoint_minutes||10)+"-min HF Hub sync: weights, specs & calibration only)."
+    :"Create a project or scan HF Hub so every session resumes the exact same model.";
+  $("bannerVersion").textContent=hf.latest_version||"v0000";
   $("bannerSessionGuard").textContent=sess.remaining_s!=null?"3h Guard: "+fmtDur(sess.remaining_s):"3h Guard: active";
   $("bannerSessionGuard").className="badge "+(sess.ending?"bad":(sess.remaining_s!=null&&sess.remaining_s<1200)?"warn":"ok");
 
-  const diag=kg.secret_diag||mg.secret_diag||{};
+  const diag=kg.secret_diag||hf.secret_diag||{};
   if(requestedSecretCheck!==null&&(diag.last_poll>requestedSecretCheck.previous||Date.now()>requestedSecretCheck.until))requestedSecretCheck=null;
-  const manualFail=!mg.connected&&!!mg.manual_last_error&&mg.last_attempt_source==="manual";
-  const checking=!connected||!s.mega||(s.kaggle&&!diag.last_poll&&!mg.configured&&!mg.manual_active&&!manualFail);
-  const megaIssue=diag.failed_names?.some(k=>k==="MEGA_EMAIL"||k==="MEGA_PASSWORD");
-  const manualTag=(mg.manual_active||mg.auth_source==="manual_secrets")&&mg.connected?" · Manual (memory)":"";
-  const megaLabel=checking?"Checking secrets…":mg.connected?"Connected"+(mg.email?" · "+mg.email:"")+manualTag:
-    mg.connecting?"Signing in…":manualFail?"Manual login failed":mg.configured?(mg.error?"Login failed":"Credentials detected"):
-    megaIssue?"Lookup incomplete":"Credentials missing";
-  $("megaBadge").textContent=megaLabel;
-  $("megaBadge").className="badge "+(checking?"":mg.connected?"ok":(manualFail||!mg.configured)?"bad":"warn");
+  const manualFail=!hf.connected&&!!hf.manual_last_error&&hf.last_attempt_source==="manual";
+  const checking=!connected||!s.hf||(s.kaggle&&!diag.hf_scan_done&&!diag.last_poll&&!hf.configured&&!hf.manual_active&&!manualFail);
+  const manualTag=(hf.manual_active||hf.auth_source==="manual_secrets")&&hf.connected?" · Manual (memory)":"";
+  const hfLabel=checking?"Checking once…":hf.connected?"Connected"+(hf.account?" · "+hf.account:"")+manualTag:
+    hf.connecting?"Connecting…":manualFail?"Manual token failed":hf.configured?(hf.error?"Connection failed":"Token detected"):
+    diag.hf_scan_done?"Not found (scan off)":"Token missing";
+  $("hfBadge").textContent=hfLabel;
+  $("hfBadge").className="badge "+(checking?"":hf.connected?"ok":(manualFail||!hf.configured)?"bad":"warn");
 
   const usedPct=Number.isFinite(st.used_pct)?Math.max(0,Math.min(100,st.used_pct)):0;
   const barCls="quotaBar"+(usedPct>=90?" bad":usedPct>=75?" warn":"");
-  const quotaText=mg.connected&&st.total_label?`${st.used_label} used / ${st.total_label} total · ${st.free_label} free (${usedPct.toFixed(1)}%)`:"";
-  $("megaQuotaTitle").textContent=mg.connected?(st.free_label?st.free_label+" free":"Connected"):megaLabel;
-  $("megaQuotaSub").textContent=mg.connected?(quotaText||"Storage quota fetched."):(mg.manual_last_error&&mg.last_attempt_source==="manual"?mg.manual_last_error:(mg.error||megaLabel));
-  $("megaQuotaBar").className=barCls;
-  $("megaQuotaBar").firstChild.style.width=(mg.connected?usedPct:0)+"%";
-  $("megaMiniBar").className=barCls;
-  $("megaMiniBar").firstChild.style.width=(mg.connected?usedPct:0)+"%";
+  const quotaText=hf.connected&&st.total_label?`${st.used_label} used / ${st.total_label} tier · ${st.free_label} free (${usedPct.toFixed(1)}%)`:"";
+  $("hfQuotaTitle").textContent=hf.connected?(st.free_label?st.free_label+" free":"Connected"):hfLabel;
+  $("hfQuotaSub").textContent=hf.connected?(quotaText||"Private repo ready."):(hf.manual_last_error&&hf.last_attempt_source==="manual"?hf.manual_last_error:(hf.error||hfLabel));
+  $("hfQuotaBar").className=barCls;
+  $("hfQuotaBar").firstChild.style.width=(hf.connected?usedPct:0)+"%";
+  $("hfMiniBar").className=barCls;
+  $("hfMiniBar").firstChild.style.width=(hf.connected?usedPct:0)+"%";
 
-  $("megaMiniStatus").textContent=checking?megaLabel:mg.connected
-    ?"MEGA Connected · "+(st.free_label||"–")+" free of "+(st.total_label||"–")+" · keep last "+(mg.keep_versions||10)+" models"
-    :(mg.manual_last_error&&mg.last_attempt_source==="manual"?"Manual MEGA login failed: "+mg.manual_last_error:(mg.error||megaLabel));
-  $("megaMiniMeta").textContent=mg.last_upload_at
-    ?"Last uploaded: "+new Date(mg.last_upload_at*1000).toLocaleString()+" · "+(mg.last_upload_label||"")+" (permanent logs/specs/graphs · zero raw images)"
-    :"Rolling last "+(mg.keep_versions||10)+" .pt models (older auto-deleted). Logs, specs, calibration & graph PNGs stored permanently; raw datasets blocked.";
-  if($("megaKeepLabel"))$("megaKeepLabel").textContent=String(mg.keep_versions||10);
-  const folderPath="/"+(mg.folder_name||"ImageTrainingLab")+"/"+(active?"project-"+active.id+"/":"");
-  $("megaFolderDisplay").textContent="Remote Folder: "+folderPath+"  {models/ (last "+(mg.keep_versions||10)+") · logs/ · specs/ · graphs/ · calibration/ · final/}";
-  const diagRows=Array.isArray(mg.login_diag)?mg.login_diag:[];
-  const hasDiag=diagRows.length>0||!!mg.manual_last_error;
-  $("megaDiagWrap").hidden=!hasDiag;
-  if(manualFail)$("megaManualBox").open=true;
-  const nextMegaDiagKey=JSON.stringify([mg.last_attempt_at,mg.last_attempt_source,mg.last_attempt_ok,mg.manual_last_error,diagRows]);
-  if(hasDiag&&nextMegaDiagKey!==megaDiagKey){
-    megaDiagKey=nextMegaDiagKey;
-    const when=mg.last_attempt_at?new Date(mg.last_attempt_at*1000).toLocaleTimeString():"";
-    const src=mg.last_attempt_source||"login";
-    const outcome=mg.last_attempt_ok===true?"OK":mg.last_attempt_ok===false?"FAILED":"INFO";
-    $("megaDiagSummary").textContent="MEGA Connection Diagnostics · "+src+" · "+outcome+(when?" · "+when:"");
+  $("hfMiniStatus").textContent=checking?hfLabel:hf.connected
+    ?"HF Hub Connected · "+(st.free_label||"–")+" free of "+(st.total_label||"100 GiB")+" · keep last "+(hf.keep_versions||10)+" models"
+    :(hf.manual_last_error&&hf.last_attempt_source==="manual"?"Manual HF login failed: "+hf.manual_last_error:(hf.error||hfLabel));
+  $("hfMiniMeta").textContent=hf.last_upload_at
+    ?"Last uploaded: "+new Date(hf.last_upload_at*1000).toLocaleString()+" · "+(hf.last_upload_label||"")+" (permanent logs/specs/graphs · zero raw images)"
+    :"Rolling last "+(hf.keep_versions||10)+" .pt models (older auto-deleted). Logs, specs, calibration & graph PNGs stored permanently; raw datasets blocked.";
+  if($("hfKeepLabel"))$("hfKeepLabel").textContent=String(hf.keep_versions||10);
+  const repoLabel=hf.repo_id||"<user>/image-training-lab";
+  $("hfRepoDisplay").textContent="Private Repo: "+repoLabel+"/"+(active?"project-"+active.id+"/":"")+"  {models/ (last "+(hf.keep_versions||10)+") · logs/ · specs/ · graphs/ · calibration/ · final/}";
+  const diagRows=Array.isArray(hf.login_diag)?hf.login_diag:[];
+  const hasDiag=diagRows.length>0||!!hf.manual_last_error;
+  $("hfDiagWrap").hidden=!hasDiag;
+  if(manualFail||!hf.connected)$("hfManualBox").open=true;
+  const nextHfDiagKey=JSON.stringify([hf.last_attempt_at,hf.last_attempt_source,hf.last_attempt_ok,hf.manual_last_error,diagRows]);
+  if(hasDiag&&nextHfDiagKey!==hfDiagKey){
+    hfDiagKey=nextHfDiagKey;
+    const when=hf.last_attempt_at?new Date(hf.last_attempt_at*1000).toLocaleTimeString():"";
+    const src=hf.last_attempt_source||"connect";
+    const outcome=hf.last_attempt_ok===true?"OK":hf.last_attempt_ok===false?"FAILED":"INFO";
+    $("hfDiagSummary").textContent="HF Hub Connection Diagnostics · "+src+" · "+outcome+(when?" · "+when:"");
     const lines=[];
-    if(mg.manual_last_error)lines.push("Last manual error: "+mg.manual_last_error);
+    if(hf.manual_last_error)lines.push("Last manual error: "+hf.manual_last_error);
     for(const r of diagRows){
       const tags=[r.ok?"PASS":"FAIL",r.step,(r.ms||0)+"ms"];
       if(r.http_status!=null)tags.push("HTTP "+r.http_status);
-      if(r.code!=null)tags.push("MEGA "+r.code);
       if(r.kind)tags.push(r.kind);
       lines.push("["+tags.join(" | ")+"]"+(r.detail?" "+r.detail:""));
       if(r.hint)lines.push("    Hint: "+r.hint);
     }
-    $("megaDiagLog").textContent=lines.join("\n")||"No trace captured yet.";
+    $("hfDiagLog").textContent=lines.join("\n")||"No trace captured yet.";
   }
 
-  renderSecretChips("megaSecretChips",mg.secrets,["MEGA_EMAIL","MEGA_PASSWORD","MEGA","MEGA_FOLDER"]);
-  const refreshBusy=diag.scanning||requestedSecretCheck!==null;
+  renderSecretChips("hfSecretChips",hf.secrets,["HF_TOKEN","HF_REPO_ID"]);
   $("secretPollStatus").hidden=!s.kaggle;
-  $("secretPollStatus").textContent=diag.startup_only?
-    "Checked once at launch · Reconnect uses cached credentials. Rerun the launcher to read changed secrets.":[
-    refreshBusy?"Checking Kaggle Secrets…":diag.last_poll?"Last checked "+new Date(diag.last_poll*1000).toLocaleTimeString():"Waiting for the first check…",
-    diag.cached_names?.length?"Using saved credentials during a lookup failure":"",
-    diag.retry_in?"Kaggle rate limit · retry in "+diag.retry_in+" s":"Automatic checks every 30 seconds"
-  ].filter(Boolean).join(" · ");
-  $("megaReconnectBtn").disabled=$("megaReconnectTop").disabled=s.kaggle&&!diag.startup_only?
-    pending||!connected||refreshBusy||diag.retry_in>0||s.resuming||s.recovery_failed:busy;
-  $("megaReconnectBtn").textContent=diag.startup_only?"Reconnect using cache":s.kaggle?(refreshBusy?"Checking…":"Refresh Kaggle Secrets"):"Reconnect";
-  $("megaScanBtn").disabled=busy||!mg.connected;
-  $("megaManualConnectBtn").disabled=pending||!connected||!!mg.connecting;
-  $("megaManualClearBtn").hidden=!mg.manual_active;
-  $("megaManualClearBtn").disabled=pending||!connected;
-  for(const b of [$("megaSyncBtn"),$("megaSyncTop"),$("megaRestoreBtn"),$("megaRestoreTop")]){
-    b.disabled=busy||!mg.connected||!active;
+  $("secretPollStatus").textContent=diag.hf_scan_done
+    ?"One-time startup secret scan complete · automatic HF_TOKEN scanning is permanently disabled for this session."
+    :"One-time startup check pending · will never poll repeatedly.";
+  $("hfReconnectBtn").disabled=$("hfReconnectTop").disabled=pending||!connected||!!hf.connecting||!hf.configured;
+  $("hfReconnectBtn").textContent=hf.configured?"Reconnect":"No token cached";
+  $("hfScanBtn").disabled=busy||!hf.connected;
+  $("hfManualConnectBtn").disabled=pending||!connected||!!hf.connecting;
+  $("hfManualClearBtn").hidden=!hf.manual_active;
+  $("hfManualClearBtn").disabled=pending||!connected;
+  for(const b of [$("hfSyncBtn"),$("hfSyncTop"),$("hfRestoreBtn"),$("hfRestoreTop")]){
+    b.disabled=busy||!hf.connected||!active;
   }
 
   // Kaggle 3h session guard card
@@ -1330,8 +1313,8 @@ function renderProjectsAndMega(busy){
   $("kgUser").textContent=kg.username||(kg.api_configured?"Configured":"–");
   $("kgResumeMode").textContent=kg.auto_resume_enabled?"Auto-push: "+kg.kernel_slug:"Optional: set KAGGLE_KERNEL_SLUG";
   $("kgBeaconEvent").textContent=kg.last_beacon?.event||"Pending";
-  $("kgNotifyState").textContent=kg.last_notify_status||(kg.notify_configured?"Push channel configured":"Console & MEGA logs");
-  renderSecretChips("kaggleSecretChips",kg.secrets,["MEGA_EMAIL","MEGA_PASSWORD","MEGA","KAGGLE_USERNAME","KAGGLE_KEY","KAGGLE_API_TOKEN","KAGGLE_KERNEL_SLUG","HF_TOKEN","NTFY_TOPIC","DISCORD_WEBHOOK_URL","TELEGRAM_BOT_TOKEN"]);
+  $("kgNotifyState").textContent=kg.last_notify_status||(kg.notify_configured?"Push channel configured":"Console & HF Hub logs");
+  renderSecretChips("kaggleSecretChips",kg.secrets,["HF_TOKEN","HF_REPO_ID","KAGGLE_USERNAME","KAGGLE_KEY","KAGGLE_API_TOKEN","KAGGLE_KERNEL_SLUG","NTFY_TOPIC","DISCORD_WEBHOOK_URL","TELEGRAM_BOT_TOKEN"]);
   const manualEntries=Array.isArray(diag.manual_entries)?diag.manual_entries:[];
   $("secretManualSaveBtn").disabled=pending||!connected;
   $("secretManualClearAllBtn").hidden=!manualEntries.length;
@@ -1370,7 +1353,7 @@ function renderProjectsAndMega(busy){
   if(nextProjKey!==projKey){
     projKey=nextProjKey;
     if(!plist.length){
-      $("projectList").replaceChildren(node("p","No projects yet. Create a project above or click 'Scan MEGA Projects' to recover saved models.","resolutionHint"));
+      $("projectList").replaceChildren(node("p","No projects yet. Create a project above or click 'Scan HF Projects' to recover saved models.","resolutionHint"));
     }else{
       $("projectList").replaceChildren(...plist.map(p=>{
         const card=document.createElement("div");
@@ -1388,12 +1371,12 @@ function renderProjectsAndMega(busy){
   }
 
   $("verCount").textContent=vers.length+" version"+(vers.length===1?"":"s")+" recorded";
-  const nextVerKey=JSON.stringify([active?.id,vers.map(v=>[v.version,v.step,v.mega_file_id,v.size_bytes,v.available])]);
+  const nextVerKey=JSON.stringify([active?.id,vers.map(v=>[v.version,v.step,v.hf_file_id,v.size_bytes,v.available])]);
   const versionLink=(v,style)=>{
-    if(!v.available)return node("span",v.mega_file_id?"MEGA only":"No local copy","sub");
+    if(!v.available)return node("span",v.hf_file_id?"HF Hub only":"No local copy","sub");
     const dl=node("a","Download .pt",style);
     dl.href="/api/projects/"+encodeURIComponent(active.id)+"/checkpoints/"+encodeURIComponent(v.filename)+"/download";
-    dl.download=v.mega_filename||v.filename;
+    dl.download=v.hf_filename||v.filename;
     return dl;
   };
   if(nextVerKey!==verKey){
@@ -1407,18 +1390,18 @@ function renderProjectsAndMega(busy){
       $("versionRows").replaceChildren(...vers.map(v=>{
         const tr=document.createElement("tr");
         const met=Object.entries(v.metrics||{}).filter(([,val])=>val!=null&&val!=="").map(([k,val])=>k+"="+val).join(" · ")||"–";
-        const dBadge=node("span",v.mega_file_id?"Synced to MEGA":v.available?"Local only":"Expired","badge "+(v.mega_file_id?"ok":"warn"));
+        const dBadge=node("span",v.hf_file_id?"Synced to HF Hub":v.available?"Local only":"Expired","badge "+(v.hf_file_id?"ok":"warn"));
         const dl=versionLink(v,"btn ghost sm");
         const tdS=document.createElement("td");tdS.append(dBadge);
         const tdD=document.createElement("td");tdD.append(dl);
-        tr.append(node("td",v.label),node("td",fmt(v.step)),node("td",v.mega_filename||v.filename),node("td",bytes(v.size_bytes)),node("td",met),tdS,tdD);
+        tr.append(node("td",v.label),node("td",fmt(v.step)),node("td",v.hf_filename||v.filename),node("td",bytes(v.size_bytes)),node("td",met),tdS,tdD);
         return tr;
       }));
       $("modelCkptRows").replaceChildren(...vers.map(v=>{
         const tr=document.createElement("tr");
         const dl=versionLink(v,"btn sm");
         const tdD=document.createElement("td");tdD.append(dl);
-        const tdB=document.createElement("td");tdB.append(node("span",v.mega_file_id?"Preserved in MEGA":v.available?"Local only":"Expired","badge "+(v.mega_file_id?"ok":"warn")));
+        const tdB=document.createElement("td");tdB.append(node("span",v.hf_file_id?"Preserved in HF Hub":v.available?"Local only":"Expired","badge "+(v.hf_file_id?"ok":"warn")));
         tr.append(node("td",v.label),node("td",fmt(v.step)),node("td",bytes(v.size_bytes)),node("td",(v.sha256||"").slice(0,12)||"–"),tdB,tdD);
         return tr;
       }));
@@ -1436,7 +1419,7 @@ function renderModels(busy){
     s.export_error?"Training finished. Export needs attention.":ready?"Your final model is ready to download.":
     complete?"Training finished. Export the final model to download it.":s.running?"Training in progress. Versioned checkpoints update automatically below.":
     files.length?"Exported models are ready to download below.":"Complete a training run or download a versioned checkpoint below.";
-  $("modelNote").textContent=s.kaggle?"Exported models live in Kaggle Output and upload to MEGA final/ with specs & calibration when connected.":"Download exported .safetensors or versioned .pt checkpoints directly.";
+  $("modelNote").textContent=s.kaggle?"Exported models live in Kaggle Output and upload to private Hugging Face Hub final/ with specs & calibration when connected.":"Download exported .safetensors or versioned .pt checkpoints directly.";
   $("modelAlert").textContent=s.export_error||($("models").classList.contains("on")?notice:"");
   $("exportAgain").hidden=!complete||!!ready;
   $("exportAgain").disabled=busy;
@@ -1462,7 +1445,7 @@ function renderModels(busy){
 }
 function render(){
   const p=s.prep,busy=!!s.job||s.busy||pending||generating||!connected,same=renderSelection(busy);
-  renderSize(busy);renderProjectsAndMega(busy);renderModels(busy);renderDiagnostics();
+  renderSize(busy);renderProjectsAndHf(busy);renderModels(busy);renderDiagnostics();
   $("backupPanel").hidden=!connected||s.kaggle||s.backup?.backend==="none";
   const resized=selectedSize!=null&&selectedSize!==s.image_size&&!lockedSize();
   const ready=same&&!resized&&p.stage==="ready";
@@ -1740,7 +1723,7 @@ async function poll(){
   }
   finally{
     polling=false;
-    const active=s.busy||pending||initial||catalogBusy||s.diagnostics?.running||requestedSecretCheck!==null||s.mega?.secret_diag?.scanning||datasets.some(r=>r.state==="scanning");
+    const active=s.busy||pending||initial||catalogBusy||s.diagnostics?.running||requestedSecretCheck!==null||s.hf?.secret_diag?.scanning||datasets.some(r=>r.state==="scanning");
     const jitter=Math.round(Math.random()*300);
     const delay=repeatPoll?0:failures?Math.min(8000,1500*2**Math.min(failures-1,3))+jitter:document.hidden?8000:active?1800:5500;
     repeatPoll=false;
@@ -1777,7 +1760,7 @@ $("confirm").onclick=()=>{const {mode,value,versions}=selection();return action(
 $("rerollRandom").onclick=()=>{const {mode,value,versions}=selection();if(mode==="all")return;return action("datasets/confirm",{datasets:[...selected],mode,value,versions,random_seed:true})};
 $("goTrain").onclick=()=>show("train");
 $("openModels").onclick=()=>show("models");
-$("bannerMegaBtn").onclick=$("sideProj").onclick=()=>show("projects");
+$("bannerHfBtn").onclick=$("sideProj").onclick=()=>show("projects");
 $("exportAgain").onclick=()=>action("models/export");
 function startJob(train){
   if(!s.plan||!selection().same)return;
@@ -1826,7 +1809,7 @@ $("add").onclick=async()=>{
 };
 $("newds").onkeydown=e=>{if(e.key==="Enter")$("add").click()};
 
-// Projects, MEGA Cloud Storage & Kaggle Guard handlers
+// Projects, Hugging Face Hub Storage & Kaggle Guard handlers
 $("createProj").onclick=async()=>{
   const name=$("projName").value.trim();
   if(!name){$("projMsg").textContent="Enter a project name.";return}
@@ -1834,91 +1817,83 @@ $("createProj").onclick=async()=>{
   if(res){$("projName").value="";$("projMsg").textContent="Created & activated project '"+res.name+"' (fixed "+sizeLabel(res.image_size,res.arch_preset==="nn4_umem")+" px)."}
   else $("projMsg").textContent=notice;
 };
-async function triggerMegaReconnect(){
-  const previous=s.mega?.secret_diag?.last_poll||0;
-  $("megaMsg").textContent=s.mega?.secret_diag?.startup_only?"Connecting using cached credentials…":"Scanning Kaggle Secrets and connecting to MEGA…";
-  const res=await action("mega/connect",{});
-  if(res?.refresh_pending){
-    requestedSecretCheck={previous,until:Date.now()+30000};
-    $("megaMsg").textContent="";
-    render();
-    return;
-  }
+async function triggerHfReconnect(){
+  $("hfMsg").className="";
+  $("hfMsg").textContent="Connecting to Hugging Face Hub using cached/manual token…";
+  const res=await action("hf/connect",{});
   if(res?.connected){
     const free=res.storage?.free_label||"";
     const total=res.storage?.total_label||"";
-    $("megaMsg").textContent="MEGA connected!"+(total?" Storage: "+free+" free of "+total+".":"");
+    $("hfMsg").className="ok";
+    $("hfMsg").textContent="HF Hub connected!"+(total?" Storage: "+free+" free of "+total+".":"");
   }else{
-    $("megaMsg").textContent=res?.error?"":notice||"MEGA connection pending.";
+    $("hfMsg").className="err";
+    $("hfMsg").textContent=res?.error||notice||"Add HF_TOKEN manually below to connect.";
   }
 }
-async function triggerMegaScan(){
-  $("megaMsg").textContent="Scanning MEGA folder for saved models & specs…";
-  const res=await action("mega/scan",{});
-  $("megaMsg").textContent=res?"Found & synced "+res.count+" project(s) from MEGA.":notice;
+async function triggerHfScan(){
+  $("hfMsg").className="";
+  $("hfMsg").textContent="Scanning private HF Hub repo for saved models & specs…";
+  const res=await action("hf/scan",{});
+  $("hfMsg").textContent=res?"Found & synced "+res.count+" project(s) from HF Hub.":notice;
 }
 async function triggerSync(){
-  $("megaMsg").textContent="Uploading latest checkpoint + specs + calibration to MEGA…";
-  const res=await action("mega/sync",{});
-  $("megaMsg").textContent=res?"Uploaded "+res.label+" (step "+fmt(res.step)+") + specs + calibration to MEGA.":notice;
+  $("hfMsg").className="";
+  $("hfMsg").textContent="Uploading latest checkpoint + specs + calibration to HF Hub…";
+  const res=await action("hf/sync",{});
+  $("hfMsg").textContent=res?"Uploaded "+res.label+" (step "+fmt(res.step)+") + specs + calibration to HF Hub.":notice;
 }
 async function triggerRestore(){
-  $("megaMsg").textContent="Scanning MEGA for highest valid model + calibration…";
-  const res=await action("mega/restore",{});
-  $("megaMsg").textContent=res?.restored?"Restored "+res.restored.name+" (step "+fmt(res.restored.step)+(res.restored.calibration_restored?", calibrated":"")+").":(res?"No MEGA versions found yet.":notice);
+  $("hfMsg").className="";
+  $("hfMsg").textContent="Scanning HF Hub for highest valid model + calibration…";
+  const res=await action("hf/restore",{});
+  $("hfMsg").textContent=res?.restored?"Restored "+res.restored.name+" (step "+fmt(res.restored.step)+(res.restored.calibration_restored?", calibrated":"")+").":(res?"No HF Hub versions found yet.":notice);
 }
-$("megaReconnectBtn").onclick=$("megaReconnectTop").onclick=triggerMegaReconnect;
-$("megaScanBtn").onclick=triggerMegaScan;
-$("megaSyncBtn").onclick=$("megaSyncTop").onclick=triggerSync;
-$("megaRestoreBtn").onclick=$("megaRestoreTop").onclick=triggerRestore;
-$("megaManualShowEmail").onchange=()=>{$("megaManualEmail").type=$("megaManualShowEmail").checked?"email":"password"};
-$("megaManualForm").onsubmit=async e=>{
+$("hfReconnectBtn").onclick=$("hfReconnectTop").onclick=triggerHfReconnect;
+$("hfScanBtn").onclick=triggerHfScan;
+$("hfSyncBtn").onclick=$("hfSyncTop").onclick=triggerSync;
+$("hfRestoreBtn").onclick=$("hfRestoreTop").onclick=triggerRestore;
+$("hfManualForm").onsubmit=async e=>{
   e.preventDefault();
-  if(pending){$("megaMsg").className="err";$("megaMsg").textContent="Another request is in progress — wait a moment and retry.";return}
-  const email=$("megaManualEmail").value.trim();
-  const password=$("megaManualPassword").value;
-  const mfa=$("megaManualMfa").value.trim();
-  if(!email||!password){$("megaMsg").className="err";$("megaMsg").textContent="Enter both MEGA email and password.";return}
-  $("megaMsg").className="";
-  $("megaMsg").textContent="Connecting to MEGA using session-only memory…";
-  // Clear password and 2FA code from the DOM right away so they never linger in browser form state.
-  $("megaManualPassword").value="";
-  $("megaManualMfa").value="";
-  const res=mfa?await action("mega/manual-connect",{email,password,mfa}):await action("mega/manual-connect",{email,password});
+  if(pending){$("hfMsg").className="err";$("hfMsg").textContent="Another request is in progress — wait a moment and retry.";return}
+  const token=$("hfManualToken").value.trim();
+  const repo_id=$("hfManualRepo").value.trim();
+  if(!token){$("hfMsg").className="err";$("hfMsg").textContent="Enter a Hugging Face token (Write scope).";return}
+  $("hfMsg").className="";
+  $("hfMsg").textContent="Connecting to Hugging Face Hub using session-only memory…";
+  // Clear token from the DOM right away so it never lingers in browser form state.
+  $("hfManualToken").value="";
+  const res=repo_id?await action("hf/manual-connect",{token,repo_id}):await action("hf/manual-connect",{token});
   if(res?.connected){
-    $("megaManualEmail").value="";
-    $("megaManualEmail").type="password";
-    $("megaManualShowEmail").checked=false;
     const free=res.storage?.free_label||"";
     const total=res.storage?.total_label||"";
-    $("megaMsg").className="ok";
-    $("megaMsg").textContent="MEGA connected (session-only memory)!"+(total?" Storage: "+free+" free of "+total+".":"");
+    $("hfMsg").className="ok";
+    $("hfMsg").textContent="HF Hub connected ("+(res.repo_id||"private repo")+", memory only)!"+(total?" Storage: "+free+" free of "+total+".":"");
   }else{
-    $("megaMsg").className="err";
+    $("hfMsg").className="err";
     const step=res?.failed_step||res?.manual_last_step;
     const prefix=step?"["+step+"] ":"";
-    $("megaMsg").textContent=prefix+(res?.error||notice||"Manual MEGA sign-in failed. See diagnostics below.");
-    $("megaManualBox").open=true;
+    $("hfMsg").textContent=prefix+(res?.error||notice||"Manual HF Hub connection failed. See diagnostics below.");
+    $("hfManualBox").open=true;
   }
 };
-$("megaManualClearBtn").onclick=async()=>{
-  $("megaMsg").className="";
-  $("megaMsg").textContent="Clearing manual MEGA session…";
-  const res=await action("mega/manual-clear",{});
-  $("megaManualEmail").value="";
-  $("megaManualPassword").value="";
-  $("megaManualMfa").value="";
-  $("megaMsg").textContent=res?"Manual MEGA credentials cleared from server memory.":notice;
+$("hfManualClearBtn").onclick=async()=>{
+  $("hfMsg").className="";
+  $("hfMsg").textContent="Clearing manual HF Hub token…";
+  const res=await action("hf/manual-clear",{});
+  $("hfManualToken").value="";
+  $("hfManualRepo").value="";
+  $("hfMsg").textContent=res?"Manual HF Hub token cleared from server memory.":notice;
 };
-$("megaDiagCopyBtn").onclick=async()=>{
-  const text=($("megaDiagSummary").textContent+"\n"+$("megaDiagLog").textContent).trim();
+$("hfDiagCopyBtn").onclick=async()=>{
+  const text=($("hfDiagSummary").textContent+"\n"+$("hfDiagLog").textContent).trim();
   if(!text)return;
   try{
     if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text)}
     else{const ta=document.createElement("textarea");ta.value=text;ta.style.position="fixed";ta.style.opacity="0";document.body.append(ta);ta.select();document.execCommand("copy");ta.remove()}
-    $("megaDiagCopyBtn").textContent="Copied!";
-    setTimeout(()=>{$("megaDiagCopyBtn").textContent="Copy diagnostic log"},1500);
-  }catch(_e){$("megaDiagCopyBtn").textContent="Select & copy manually";setTimeout(()=>{$("megaDiagCopyBtn").textContent="Copy diagnostic log"},2000)}
+    $("hfDiagCopyBtn").textContent="Copied!";
+    setTimeout(()=>{$("hfDiagCopyBtn").textContent="Copy diagnostic log"},1500);
+  }catch(_e){$("hfDiagCopyBtn").textContent="Select & copy manually";setTimeout(()=>{$("hfDiagCopyBtn").textContent="Copy diagnostic log"},2000)}
 };
 $("secretManualForm").onsubmit=async e=>{
   e.preventDefault();
@@ -1965,7 +1940,7 @@ function fillSettingsForm(st){
   if(tr.checkpoint_minutes!=null)$("optCkptMin").value=String(tr.checkpoint_minutes);
   $("optDualEma").checked=!!tr.dual_ema;
   $("optShowResults").checked=tr.show_results_after_training!==false;
-  if(sto.mega_keep_versions!=null)$("optMegaKeep").value=String(sto.mega_keep_versions);
+  if(sto.hf_keep_versions!=null)$("optHfKeep").value=String(sto.hf_keep_versions);
   if(sc.val_images!=null)$("optValImgs").value=String(sc.val_images);
   if(sc.prompt_accuracy_images!=null)$("optPromptImgs").value=String(sc.prompt_accuracy_images);
   if(sc.kid_images!=null)$("optKidImgs").value=String(sc.kid_images);
@@ -2009,14 +1984,14 @@ function readSettingsForm(){
       guidance:Number($("optSampleCfg").value),
     },
     storage:{
-      mega_keep_versions:Number($("optMegaKeep").value),
+      hf_keep_versions:Number($("optHfKeep").value),
     },
   };
 }
 $("saveSettingsBtn").onclick=async()=>{
   $("settingsMsg").textContent="Saving hyperparameters…";
   const res=await action("settings",readSettingsForm());
-  if(res){fillSettingsForm(res);$("settingsMsg").textContent="Saved! lr="+res.train.lr+", schedule="+res.train.lr_schedule+", MEGA keep last "+res.storage.mega_keep_versions+" models."}
+  if(res){fillSettingsForm(res);$("settingsMsg").textContent="Saved! lr="+res.train.lr+", schedule="+res.train.lr_schedule+", HF Hub keep last "+res.storage.hf_keep_versions+" models."}
   else $("settingsMsg").textContent=notice;
 };
 $("resetDefaultsBtn").onclick=async()=>{
@@ -2038,12 +2013,12 @@ $("runEvalBtn").onclick=async()=>{
     prompt_images:Number($("optPromptImgs").value)||undefined,
     kid_images:Number($("optKidImgs").value),
   });
-  $("evalMsg").textContent=res?"Post-training evaluation running (updates checks, graphs & MEGA archive automatically).":notice;
+  $("evalMsg").textContent=res?"Post-training evaluation running (updates checks, graphs & HF Hub archive automatically).":notice;
 };
 $("kgHandoffBtn").onclick=async()=>{
   $("kaggleMsg").textContent="Sending precision status beacon…";
   const res=await action("kaggle/handoff",{});
-  $("kaggleMsg").textContent=res?"Beacon sent ("+res.event+")"+(res.notified_channels?.length?" via "+res.notified_channels.join(", "):" to console & MEGA")+".":notice;
+  $("kaggleMsg").textContent=res?"Beacon sent ("+res.event+")"+(res.notified_channels?.length?" via "+res.notified_channels.join(", "):" to console & HF Hub")+".":notice;
 };
 
 // Test Model display (native pixel size default + fit/upscale toggle)

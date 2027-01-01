@@ -7,7 +7,7 @@ import socket
 import threading
 import time
 
-CORE = ("MEGA_EMAIL", "MEGA_PASSWORD", "KAGGLE_USERNAME", "KAGGLE_KEY")
+CORE = ("HF_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY")
 TEMPORARY = {"offline", "timeout", "rate_limited", "service_error", "unavailable"}
 ERRORS = TEMPORARY | {"denied", "no_session", "missing", "invalid"}
 _CHANNEL = None
@@ -65,8 +65,7 @@ def error_kind(exc):
 def clean(key, raw):
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
         return ""
-    # Space can be a real part of a password. Only normalize label spellings.
-    return raw if key == "MEGA_PASSWORD" else raw.strip()
+    return raw.strip()
 
 
 # A timed-out lookup may still run inside Kaggle's SDK. Isolate it from unrelated

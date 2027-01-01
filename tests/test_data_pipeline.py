@@ -8,7 +8,7 @@ import pytest
 from PIL import Image
 
 from src.config import load_config, read_json
-from src.data.catalog import make_plan, scan_source
+from src.data.catalog import make_plan, sampled_rows, scan_source
 from src.data.coordinator import coordinate
 from src.data.shards import ShardStore, claim_work_unit, release_incomplete_claims
 from src.data.verify import verify_run
@@ -114,7 +114,17 @@ def test_seeded_subset_selector_across_folder_and_zip(tmp_path):
     })
     rows = [scan_source(c, str(f1)), scan_source(c, str(zp))]
     assert rows[0]["images"] == 9 and rows[1]["images"] == 91
-    assert make_plan(c, rows, "percent", 10)["count"] == 10
+    small = make_plan(c, rows, "percent", 10)
+    assert small["count"] == 10
+    assert [r["selected"] for r in small["sources"]] == [1, 9]
+    for pct in (10, 20, 50, 90, 100):
+        plan = make_plan(c, rows, "percent", pct, seed=123)
+        selected = list(sampled_rows(c, plan))
+        assert len(selected) == pct
+        assert selected == list(sampled_rows(c, make_plan(c, rows[::-1], "percent", pct, seed=123)))
+        for source in plan["sources"]:
+            assert sum(row[0] == source["id"] for row in selected) == source["selected"]
+
     assert make_plan(c, rows, "percent", 20)["count"] == 20
     assert make_plan(c, rows, "percent", 50)["count"] == 50
     assert make_plan(c, rows, "count", 10)["count"] == 10

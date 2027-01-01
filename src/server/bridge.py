@@ -1081,7 +1081,7 @@ def create_bridge_app(bridge: KaggleJupyterBridge | None = None, *, initial_url:
             hdrs["Content-Length"] = str(len(first_raw))
             return Response(content=first_raw, status_code=status_code, media_type=resp_ct, headers=hdrs)
 
-        slow = any(k in path for k in ("generate", "download", "confirm", "mega", "secrets", "gdrive", "eval", "results", "diagnostics", "prepare/start", "train/start"))
+        slow = any(k in path for k in ("generate", "download", "confirm", "hf", "secrets", "gdrive", "eval", "results", "diagnostics", "prepare/start", "train/start"))
         timeout_s = 120.0 if slow else (15.0 if path == "ping" else 35.0)
         try:
             status_code, resp_ct, resp_cd, raw = await br.request(

@@ -39,6 +39,7 @@ import numpy as np
 
 from src.train.diagnostic_pool import BW_MODES
 from src.config import (
+    latent_hw,
     ROOT,
     core_plan,
     is_kaggle,
@@ -119,7 +120,7 @@ PRESETS: dict[str, dict[str, Any]] = {
     },
     "quick": {
         "label": "Quick Health Check",
-        "desc": "Fast sanity check: versions, RAM, /dev/shm, disk, nvidia-smi, Muon split, SC-HFR oracle, calibration snapshot, paths, DataLoader IPC, MEGA/secrets status & log scan.",
+        "desc": "Fast sanity check: versions, RAM, /dev/shm, disk, nvidia-smi, Muon split, SC-HFR oracle, calibration snapshot, paths, DataLoader IPC, HF Hub/secrets status & log scan.",
         "mode": "quick",
         "include_ddp": False,
         "include_gpu_bench": False,
@@ -185,7 +186,7 @@ def scrub_diag(text: str, extra: tuple[str, ...] = (), *, max_len: int = 4096) -
         s,
     )
     s = re.sub(
-        r"(?i)(?<!eos_)(?<!bos_)(?<!pad_)(?<!unk_)(token|api[_-]?key|access[_-]?key|kaggle[_-]?key|mega[_-]?pass|password|passwd|pwd|secret|\bsid)(\\?[\"']?\s*[:=]\s*)(\\[\"'](?:(?!\\?[\"']).)+\\[\"']|\"[^\"]+\"|'[^']+'|[^\s,;\"'}]+)",
+        r"(?i)(?<!eos_)(?<!bos_)(?<!pad_)(?<!unk_)(token|api[_-]?key|access[_-]?key|kaggle[_-]?key|hf[_-]?token|password|passwd|pwd|secret|\bsid)(\\?[\"']?\s*[:=]\s*)(\\[\"'](?:(?!\\?[\"']).)+\\[\"']|\"[^\"]+\"|'[^']+'|[^\s,;\"'}]+)",
         r"\1\2[REDACTED]",
         s,
     )
@@ -211,7 +212,7 @@ def _sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
     if isinstance(st, dict):
         out["storage"] = {
             k: st.get(k)
-            for k in ("backup", "mega_keep_versions", "mega_archive_logs", "mega_archive_graphs")
+            for k in ("backup", "hf_keep_versions", "hf_archive_logs", "hf_archive_graphs")
             if k in st
         }
     out["tiny"] = bool(cfg.get("tiny"))
@@ -900,7 +901,7 @@ class _DiagRunner:
         muon_p, adam_p = _split_muon_params(net)
         muon_ids = {id(p) for p in muon_p}
         bad_muon = [n for n, p in net.named_parameters() if id(p) in muon_ids and any(tok in n.lower() for tok in ("adaln", "modulate", "final_mod", "norm", "embed", "reg_tokens", "table"))]
-        self.add_check("model", "Muon / AdamW Parameter Split", "PASS" if not bad_muon else "FAIL", f"DiT params={n_params:,} | muon={len(muon_p)}, adamw={len(adam_p)}" + ("" if not bad_muon else f" | BAD: {bad_muon[:5]}"))
+        self.add_check("model", "Muon / AdamW Parameter Split", "PASS" if not bad_muon else "FAIL", f"{type(net).__name__} params={n_params:,} | muon={len(muon_p)}, adamw={len(adam_p)}" + ("" if not bad_muon else f" | BAD: {bad_muon[:5]}"))
 
         if use_cuda:
             dtypes_seen: list[str] = []
@@ -910,7 +911,7 @@ class _DiagRunner:
                     dtypes_seen.append(str(inp[0].dtype))
                 return None
             hk = norm_mod.register_forward_hook(_norm_hook) if norm_mod is not None else None
-            z = torch.randn((2, 4, m["latent"], m["latent"]), device=dev)
+            z = torch.randn((2, 4, *latent_hw(m)), device=dev)
             tv = torch.tensor([0.2, 0.5], device=dev)
             ht = torch.randn((2, 16, m["text_dim"]), device=dev)
             mk = torch.ones((2, 16), device=dev, dtype=torch.bool)
@@ -996,7 +997,7 @@ class _DiagRunner:
             "from src.model.dit import build_dit\nfrom src.model.flow import flow_losses\n"
             f"m = {m!r}\ndev = torch.device('cuda', 0)\nnet = build_dit(m, repa=False).to(dev)\n"
             "cnet = torch.compile(net, dynamic=True)\n"
-            f"z = torch.randn((8, 4, m['latent'], m['latent']), device=dev)\n"
+            f"z = torch.randn((8, 4, *{latent_hw(m)!r}), device=dev)\n"
             f"h = torch.randn((8, {seq_len}, m['text_dim']), device=dev, dtype=torch.float16)\n"
             f"mask = torch.ones((8, {seq_len}), device=dev, dtype=torch.bool)\n"
             "tv = torch.empty((8,), device=dev).uniform_(0.15, 0.60)\n"
@@ -1082,6 +1083,8 @@ class _DiagRunner:
         seq_len = int(self.cfg["text"]["max_tokens"])
         loss_type = str(self.cfg["train"].get("loss_type", "sc_hfr_latent"))
         bs = 16 if self.options.mode == "quick" else 32
+        if m.get("architecture") == "nn4_umem":
+            bs = 2 if self.options.mode == "quick" else 4
         script = f"""
 import json, os, time, torch, torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -1124,11 +1127,11 @@ try:
 
     m = {m!r}
     net = build_dit(m, repa=False).to(dev)
+    net.grad_checkpointing = {bool(self.cfg["train"].get("grad_checkpointing"))!r}
     wrapped = DDP(net, device_ids=[r], output_device=r, broadcast_buffers=False)
     opt = torch.optim.AdamW(wrapped.parameters(), lr=1e-4, fused=True)
     scaler = torch.amp.GradScaler('cuda', init_scale=1024.0, enabled=True)
     cal = SCHFRCalibration(device=dev, distributed=True)
-    from src.model.flow import compute_sc_loss
     bs, seq, lt = {bs}, {seq_len}, {loss_type!r}
 
     def _run_accum(use_no_sync):
@@ -1142,7 +1145,7 @@ try:
             for micro in range(2):
                 ctx = wrapped.no_sync() if (use_no_sync and micro == 0) else torch.enable_grad()
                 with ctx:
-                    z = torch.randn((bs, 4, m['latent'], m['latent']), device=dev)
+                    z = torch.randn((bs, 4, *{latent_hw(m)!r}), device=dev)
                     h = torch.randn((bs, seq, m['text_dim']), device=dev, dtype=torch.float16)
                     mask = torch.ones((bs, seq), device=dev, dtype=torch.bool)
                     tv = torch.empty((bs,), device=dev).uniform_(0.15, 0.60)
@@ -1150,15 +1153,9 @@ try:
                     with torch.autocast('cuda', dtype=torch.float16):
                         loss, parts = flow_losses(wrapped, z, h, mask, loss_type=lt, t=tv,
                             schfr_cal=cal if lt == 'sc_hfr_latent' else None, curriculum_alpha=0.5,
-                            self_correct=do_sc, defer_reduce=True, defer_self_correct=do_sc)
-                    sc_b = parts.get('sc_batch')
-                    if do_sc and sc_b is not None:
-                        with wrapped.no_sync():
-                            scaler.scale(loss / 2.0).backward()
-                        sc_l = (0.20 / 2.0) * compute_sc_loss(wrapped, sc_b[0], sc_b[1], sc_b[2], sc_b[3], sc_b[4], amp_on=sc_b[6], amp_dtype=sc_b[7], target_sobel_cache=sc_b[5])
-                        scaler.scale(sc_l).backward()
-                    else:
-                        scaler.scale(loss / 2.0).backward()
+                            self_correct=do_sc, defer_reduce=True, sc_net=net,
+                            caption_delta_weight={float(self.cfg["train"].get("caption_delta_weight", 0.0))!r})
+                    scaler.scale(loss / 2.0).backward()
             scaler.unscale_(opt)
             gn = torch.nn.utils.clip_grad_norm_(wrapped.parameters(), 1.0)
             old_sc = float(scaler.get_scale())
@@ -1272,7 +1269,7 @@ finally:
             paths_info["train_dir"] = {
                 "checkpoints": [{"name": p.name, "size_mib": round(p.stat().st_size / 2**20, 1)} for p in sorted(cdir.glob("*.pt"))] if cdir.is_dir() else [],
                 "has_calibration_state": (train_dir / "calibration_state.json").is_file(),
-                "has_mega_pending": (train_dir / "mega_pending.json").is_file(),
+                "has_hf_pending": (train_dir / "hf_pending.json").is_file(),
             }
         ds_ids = [d for d in dict.fromkeys([
             *(src.get("id", "") for src in (plan.get("sources") or []) if isinstance(src, dict)),
@@ -1485,18 +1482,18 @@ finally:
         t0 = time.perf_counter()
         info = dict(self.context.get("integrations") or {})
         self.telemetry["integrations"] = info
-        mg = info.get("mega") or {}
+        hf = info.get("hf") or {}
         kg = info.get("kaggle_guard") or {}
         cat = info.get("catalog") or {}
         parts = [
-            f"MEGA={'CONNECTED' if mg.get('connected') else 'disconnected'}" + (f" ({mg.get('free_label')} free)" if mg.get("free_label") else ""),
+            f"HF_HUB={'CONNECTED' if hf.get('connected') else 'disconnected'}" + (f" ({hf.get('free_label')} free)" if hf.get("free_label") else ""),
             f"KaggleAPI={'VERIFIED' if kg.get('api_verified') else ('configured' if kg.get('api_configured') else 'missing')}",
             f"Catalog ready={cat.get('ready', 0)} scanning={cat.get('scanning', 0)} failed={cat.get('failed', 0)}",
         ]
         if kg.get("rate_limit_retry_in"):
             parts.append(f"rate_limit={kg['rate_limit_retry_in']}s")
         st = "WARN" if (kg.get("rate_limit_retry_in") or cat.get("failed", 0) > 0) else "PASS"
-        self.add_check("integrations", "MEGA, Kaggle Secrets & Catalog Status", st, " | ".join(parts), elapsed_s=time.perf_counter() - t0, data=info)
+        self.add_check("integrations", "HF Hub, Kaggle Secrets & Catalog Status", st, " | ".join(parts), elapsed_s=time.perf_counter() - t0, data=info)
 
     def _collect_server_logs(self) -> None:
         t0 = time.perf_counter()
@@ -1610,7 +1607,7 @@ finally:
             ("pipeline", "Data Pipeline & Worker Sweep", self._check_data_pipeline),
             ("research", "SC-HFR architecture and optimizer benchmarks", self._check_research_showdowns),
             ("generation", "Image Generation Speed & Quality", self._check_generation_showdown),
-            ("integrations", "MEGA & Kaggle Secrets Status", self._check_integrations),
+            ("integrations", "HF Hub & Kaggle Secrets Status", self._check_integrations),
             ("logs", "Server Log Tail & Error Scan", self._collect_server_logs),
         ]
         if self.options.preset == "fidelity":

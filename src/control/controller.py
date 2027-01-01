@@ -22,7 +22,7 @@ import yaml
 from src.config import image_wh, legacy_model, DEFAULT_CONFIG, ROOT, TRAINING_SIZES, core_plan, load_config, read_json, resolve_scratch, run_id, train_run_id, validate_config, with_image_size, worker_cpu_count, worker_env, write_json
 from src.control.backup import BackupManager, scrub
 from src.control.kaggle_guard import KaggleGuard
-from src.control.mega_sync import MegaSync
+from src.control.hf_sync import HfSync
 from src.control.models import export_final, list_exported_models, model_info, model_path
 from src.control.monitor import HardwareMonitor
 from src.control.projects import ALLOWED_IMAGE_SIZES, ProjectStore
@@ -148,15 +148,15 @@ class Controller:
         self._data_backup: BackupManager | None = None
         self._train_backup: BackupManager | None = None
         self.projects = ProjectStore(self.scratch)
-        self.mega = MegaSync(
+        self.hf = HfSync(
             self.scratch,
             use_kaggle_secrets=False,
-            keep_versions=int(c["storage"].get("mega_keep_versions", 10)),
+            keep_versions=int(c["storage"].get("hf_keep_versions", 10)),
         )
         self.kaggle_guard = KaggleGuard(self.scratch, use_kaggle_secrets=False)
-        self._mega_pool = ThreadPoolExecutor(1, thread_name_prefix="mega-sync")
-        self._mega_sync_lock = threading.Lock()
-        self._mega_queued = 0
+        self._hf_pool = ThreadPoolExecutor(1, thread_name_prefix="hf-sync")
+        self._hf_sync_lock = threading.Lock()
+        self._hf_queued = 0
         self._handoff_done = False
         self._last_beacon_at = 0.0
         self._presets: list[str] = list(c["data"].get("sources", []))
@@ -210,18 +210,18 @@ class Controller:
             "sample": {k: self.c["sample"].get(k) for k in ADJUSTABLE_SAMPLE_KEYS if k in self.c["sample"]},
             "score": {k: self.c["score"].get(k) for k in ADJUSTABLE_SCORE_KEYS if k in self.c["score"]},
             "storage": {
-                "mega_keep_versions": int(self.c["storage"].get("mega_keep_versions", 10)),
-                "mega_archive_logs": bool(self.c["storage"].get("mega_archive_logs", True)),
-                "mega_archive_graphs": bool(self.c["storage"].get("mega_archive_graphs", True)),
+                "hf_keep_versions": int(self.c["storage"].get("hf_keep_versions", 10)),
+                "hf_archive_logs": bool(self.c["storage"].get("hf_archive_logs", True)),
+                "hf_archive_graphs": bool(self.c["storage"].get("hf_archive_graphs", True)),
             },
             "large_dataset_defaults": {
                 "train": {k: d_cfg["train"].get(k) for k in ADJUSTABLE_TRAIN_KEYS if k in d_cfg["train"]},
                 "sample": {k: d_cfg["sample"].get(k) for k in ADJUSTABLE_SAMPLE_KEYS if k in d_cfg["sample"]},
                 "score": {k: d_cfg["score"].get(k) for k in ADJUSTABLE_SCORE_KEYS if k in d_cfg["score"]},
                 "storage": {
-                    "mega_keep_versions": int(d_cfg["storage"].get("mega_keep_versions", 10)),
-                    "mega_archive_logs": bool(d_cfg["storage"].get("mega_archive_logs", True)),
-                    "mega_archive_graphs": bool(d_cfg["storage"].get("mega_archive_graphs", True)),
+                    "hf_keep_versions": int(d_cfg["storage"].get("hf_keep_versions", 10)),
+                    "hf_archive_logs": bool(d_cfg["storage"].get("hf_archive_logs", True)),
+                    "hf_archive_graphs": bool(d_cfg["storage"].get("hf_archive_graphs", True)),
                 },
             },
         }
@@ -251,9 +251,9 @@ class Controller:
                 for k in ADJUSTABLE_SCORE_KEYS:
                     if k in d_cfg["score"]:
                         cand["score"][k] = copy.deepcopy(d_cfg["score"][k])
-                cand["storage"]["mega_keep_versions"] = int(d_cfg["storage"].get("mega_keep_versions", 10))
-                cand["storage"]["mega_archive_logs"] = bool(d_cfg["storage"].get("mega_archive_logs", True))
-                cand["storage"]["mega_archive_graphs"] = bool(d_cfg["storage"].get("mega_archive_graphs", True))
+                cand["storage"]["hf_keep_versions"] = int(d_cfg["storage"].get("hf_keep_versions", 10))
+                cand["storage"]["hf_archive_logs"] = bool(d_cfg["storage"].get("hf_archive_logs", True))
+                cand["storage"]["hf_archive_graphs"] = bool(d_cfg["storage"].get("hf_archive_graphs", True))
             if train:
                 for k, v in train.items():
                     if k in ADJUSTABLE_TRAIN_KEYS and (v is not None or k in ("cycles", "grad_clip")):
@@ -267,9 +267,9 @@ class Controller:
                     if k in ADJUSTABLE_SCORE_KEYS and v is not None:
                         cand["score"][k] = v
             if storage:
-                if storage.get("mega_keep_versions") is not None:
-                    cand["storage"]["mega_keep_versions"] = int(storage["mega_keep_versions"])
-                for bk in ("mega_archive_logs", "mega_archive_graphs"):
+                if storage.get("hf_keep_versions") is not None:
+                    cand["storage"]["hf_keep_versions"] = int(storage["hf_keep_versions"])
+                for bk in ("hf_archive_logs", "hf_archive_graphs"):
                     if storage.get(bk) is not None:
                         cand["storage"][bk] = bool(storage[bk])
             validate_config(cand)
@@ -277,16 +277,16 @@ class Controller:
             self.c["sample"] = cand["sample"]
             self.c["score"] = cand["score"]
             self.c["storage"] = cand["storage"]
-            self.mega.set_keep_versions(int(cand["storage"].get("mega_keep_versions", 10)))
+            self.hf.set_keep_versions(int(cand["storage"].get("hf_keep_versions", 10)))
             opts = self._training_options(self.c["train"])
             self.state.update(
                 training_options=opts,
                 sample_options={k: self.c["sample"].get(k) for k in ADJUSTABLE_SAMPLE_KEYS if k in self.c["sample"]},
                 score_options={k: self.c["score"].get(k) for k in ADJUSTABLE_SCORE_KEYS if k in self.c["score"]},
                 storage_options={
-                    "mega_keep_versions": int(self.c["storage"].get("mega_keep_versions", 10)),
-                    "mega_archive_logs": bool(self.c["storage"].get("mega_archive_logs", True)),
-                    "mega_archive_graphs": bool(self.c["storage"].get("mega_archive_graphs", True)),
+                    "hf_keep_versions": int(self.c["storage"].get("hf_keep_versions", 10)),
+                    "hf_archive_logs": bool(self.c["storage"].get("hf_archive_logs", True)),
+                    "hf_archive_graphs": bool(self.c["storage"].get("hf_archive_graphs", True)),
                 },
             )
             active = self.projects.get_active()
@@ -294,7 +294,7 @@ class Controller:
                 self.projects.update_project(active["id"], **opts)
             self.log(
                 f"Settings updated (lr={self.c['train']['lr']}, schedule={self.c['train']['lr_schedule']}, "
-                f"loss={self.c['train']['loss_type']}, mega_keep={self.c['storage']['mega_keep_versions']})."
+                f"loss={self.c['train']['loss_type']}, hf_keep={self.c['storage']['hf_keep_versions']})."
             )
             return self.get_settings()
 
@@ -311,10 +311,10 @@ class Controller:
             self.c["score"].update({k: v for k, v in saved["score_options"].items() if k in ADJUSTABLE_SCORE_KEYS and v is not None})
         if isinstance(saved.get("storage_options"), dict):
             so = saved["storage_options"]
-            if so.get("mega_keep_versions") is not None:
-                self.c["storage"]["mega_keep_versions"] = int(so["mega_keep_versions"])
-                self.mega.set_keep_versions(int(so["mega_keep_versions"]))
-            for bk in ("mega_archive_logs", "mega_archive_graphs"):
+            if so.get("hf_keep_versions") is not None:
+                self.c["storage"]["hf_keep_versions"] = int(so["hf_keep_versions"])
+                self.hf.set_keep_versions(int(so["hf_keep_versions"]))
+            for bk in ("hf_archive_logs", "hf_archive_graphs"):
                 if so.get(bk) is not None:
                     self.c["storage"][bk] = bool(so[bk])
         if self.c.get("requested_cycles") is not None:
@@ -360,7 +360,7 @@ class Controller:
         return self.budget["stop"] is not None and time.monotonic() >= self.budget["stop"]
 
     def start_network_bootstrap(self) -> None:
-        """Non-blocking background connect for MEGA, remote project scan, Kaggle API verify & auto-recovery."""
+        """Non-blocking background connect for Hugging Face Hub, remote project scan, Kaggle API verify & auto-recovery."""
         with self._lock:
             self._claim()
             if self._watchdog_thread is None:
@@ -386,16 +386,16 @@ class Controller:
         if self._closing:
             return
         try:
-            if provider == "mega":
-                result = self.mega.auto_connect(from_env=True)
+            if provider == "hf":
+                result = self.hf.auto_connect(from_env=True)
                 if result.get("connected"):
-                    self.log("MEGA connected after refreshing credentials.")
+                    self.log("Hugging Face Hub connected.")
                     if not self._closing and not self.is_busy():
-                        self.scan_and_import_mega_projects()
+                        self.scan_and_import_hf_projects()
                 else:
                     step = result.get("failed_step")
-                    detail = scrub(str(result.get("error") or "Check the credential status in Projects."))
-                    prefix = f"MEGA disconnected (step={step}): " if step else "MEGA is disconnected: "
+                    detail = scrub(str(result.get("error") or "Check HF Hub status in Projects."))
+                    prefix = f"Hugging Face Hub disconnected (step={step}): " if step else "Hugging Face Hub disconnected: "
                     self.log(prefix + detail)
             else:
                 result = self.kaggle_guard.scan_and_verify_api(from_env=True)
@@ -406,77 +406,28 @@ class Controller:
 
     def _watch_secrets(self) -> None:
         from src.control.secrets_scanner import refresh_live_secrets, secret_diagnostics
-        pending = set()
-        retry = {"mega": 0.0, "api": 0.0}
-        cycle = 0
-        mega_auto_blocked = False
-        mega_block_logged = False
-        delay: float | None = secret_diagnostics()["retry_in"] or 30
+        # Strict one-time rule: HF_TOKEN / HF_REPO_ID are scanned AT MOST ONCE on startup.
+        # This thread stays asleep unless the user explicitly wakes it via manual refresh/action.
         while not self._watchdog_stop.is_set():
-            manual = self._secret_wake.wait(delay)
+            woke = self._secret_wake.wait(None)
             self._secret_wake.clear()
-            if self._closing:
+            if not woke or self._closing:
                 return
             try:
-                cycle += 1
-                started = time.monotonic()
-                changed = refresh_live_secrets(full=manual or cycle % 10 == 1, stop=self._watchdog_stop)
+                changed = refresh_live_secrets(full=False, force=True, stop=self._watchdog_stop, include_hf=False)
                 if self._closing:
                     return
                 diag = secret_diagnostics()
-                if manual:
-                    mega_auto_blocked = False
-                    mega_block_logged = False
-                if any(k.startswith("MEGA") for k in changed) and not mega_auto_blocked:
-                    pending.add("mega")
                 if changed.intersection({"KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"}):
-                    pending.add("api")
-                mg = self.mega.public_status()
-                kg = self.kaggle_guard.public_status()
-                mega_402 = any(
-                    r.get("http_status") == 402 and not r.get("ok")
-                    for r in (mg.get("login_diag") or [])
-                )
-                # One-shot stop: if MEGA secrets are unavailable or MEGA blocked login (HTTP 402 / failed auto-login),
-                # never keep re-scanning or retrying MEGA in the background unless user explicitly clicks Refresh/Reconnect.
-                if not mg["connected"] and (not mg["configured"] or mg.get("auto_blocked") or mega_402):
-                    mega_auto_blocked = True
-                    pending.discard("mega")
-                    if not mega_block_logged:
-                        mega_block_logged = True
-                        why = "HTTP 402 anti-bot challenge" if mega_402 else "MEGA secrets unavailable or failed"
-                        self.log(f"MEGA auto-scan paused ({why}); will not retry automatically unless you click Refresh/Reconnect.")
-                now = time.monotonic()
-                for name, configured, connected in (
-                    ("mega", mg["configured"], mg["connected"]),
-                    ("api", kg["api_configured"], kg["api_verified"]),
-                ):
-                    if name == "mega" and mega_auto_blocked and not manual:
-                        continue
-                    if configured and not connected and (manual or now >= retry[name]):
-                        pending.add(name)
-                    if (mg["connecting"] if name == "mega" else kg["verifying"]):
-                        continue
-                    job = self._secret_jobs.get(name)
-                    if name not in pending or (job and job.is_alive()):
-                        continue
-                    if self._closing:
-                        return
-                    job = threading.Thread(target=self._refresh_account, args=(name,),
-                                           name=name + "-auth", daemon=True)
-                    self._secret_jobs[name] = job
-                    job.start()
-                    pending.discard(name)
-                    retry[name] = now + 300
-                # If MEGA auto-scan is blocked and Kaggle API isn't waiting on a retry, sleep until user wakes us.
-                api_needs_poll = bool(kg["api_configured"] and not kg["api_verified"]) or bool(diag["retry_in"])
-                if mega_auto_blocked and not api_needs_poll:
-                    delay = None
-                else:
-                    delay = diag["retry_in"] or max(1, 30 - (time.monotonic() - started))
+                    job = self._secret_jobs.get("api")
+                    if not (job and job.is_alive()) and not self._closing:
+                        job = threading.Thread(target=self._refresh_account, args=("api",), name="api-auth", daemon=True)
+                        self._secret_jobs["api"] = job
+                        job.start()
+                if diag["hf_scan_done"] and not self.hf.is_connected():
+                    self.log("HF_TOKEN one-time scan already completed; add HF_TOKEN manually in Projects & HF Hub.")
             except Exception:
-                self.log("Secret refresh interrupted. Retrying in the background.")
-                delay = 30
+                self.log("Secret refresh interrupted.")
 
     def _network_bootstrap_worker(self) -> None:
         if self._closing or self.c.get("offline_benchmark"):
@@ -484,9 +435,9 @@ class Controller:
         from src.control.secrets_scanner import STARTUP_ONLY, refresh_live_secrets
         if self._kaggle and not STARTUP_ONLY:
             try:
-                refresh_live_secrets(stop=self._watchdog_stop)
+                refresh_live_secrets(full=True, force=True, stop=self._watchdog_stop, include_hf=True)
             except Exception:
-                self.log("Initial secret check interrupted. Background checks will continue.")
+                self.log("One-time startup secret scan interrupted; automatic scanning is disabled.")
             with self._lock:
                 if self._closing:
                     return
@@ -494,26 +445,26 @@ class Controller:
                     self._secret_thread = threading.Thread(target=self._watch_secrets, daemon=True, name="secret-refresh")
                     self._secret_thread.start()
         try:
-            mg_st = self.mega.auto_connect()
-            if mg_st.get("connected"):
-                st_info = mg_st.get("storage") or {}
+            hf_st = self.hf.auto_connect()
+            if hf_st.get("connected"):
+                st_info = hf_st.get("storage") or {}
                 self.log(
-                    f"MEGA connected ({mg_st.get('email') or 'account'}) · "
+                    f"Hugging Face Hub connected ({hf_st.get('repo_id') or 'private repo'}) · "
                     f"Storage: {st_info.get('used_label', '–')} / {st_info.get('total_label', '–')} "
                     f"({st_info.get('free_label', '–')} free)."
                 )
                 try:
-                    found = self.scan_and_import_mega_projects()
+                    found = self.scan_and_import_hf_projects()
                     if found:
-                        self.log(f"MEGA scanned {len(found)} saved project(s) from /{mg_st['folder_name']}.")
+                        self.log(f"HF Hub scanned {len(found)} saved project(s) from {hf_st.get('repo_id')}.")
                 except Exception as exc:
-                    self.log(f"MEGA project scan skipped: {scrub(str(exc))}")
-            elif mg_st.get("error"):
-                step = mg_st.get("failed_step")
-                prefix = f"MEGA auto-connect pending (step={step}): " if step else "MEGA auto-connect pending: "
-                self.log(prefix + scrub(str(mg_st["error"])))
+                    self.log(f"HF Hub project scan skipped: {scrub(str(exc))}")
+            elif hf_st.get("error"):
+                step = hf_st.get("failed_step")
+                prefix = f"HF Hub one-time connect skipped (step={step}): " if step else "HF Hub one-time connect skipped: "
+                self.log(prefix + scrub(str(hf_st["error"])))
         except Exception as exc:
-            self.log(f"MEGA auto-connect skipped: {scrub(str(exc))}")
+            self.log(f"HF Hub auto-connect skipped: {scrub(str(exc))}")
         if self._closing:
             return
         try:
@@ -525,7 +476,7 @@ class Controller:
         if self._closing:
             return
         active_proj = self.projects.get_active()
-        if active_proj and not self.expired() and not self.is_busy() and self.mega.is_connected():
+        if active_proj and not self.expired() and not self.is_busy() and self.hf.is_connected():
             proj_ckpts = self.projects.model_dir(active_proj["id"]) / "checkpoints"
             local_ckpts = list_checkpoints(self.projects.model_dir(active_proj["id"]))
             local_step = 0
@@ -538,27 +489,27 @@ class Controller:
             should_restore = not has_local
             if has_local:
                 try:
-                    rem_vers = self.mega.list_versions(active_proj["id"])
+                    rem_vers = self.hf.list_versions(active_proj["id"])
                     if rem_vers and int(rem_vers[0]["step"]) > local_step:
                         should_restore = True
                         self.log(
-                            f"Newer MEGA checkpoint found for '{active_proj['name']}' "
+                            f"Newer HF Hub checkpoint found for '{active_proj['name']}' "
                             f"(remote step {rem_vers[0]['step']:,} > local step {local_step:,})."
                         )
                 except Exception:
                     pass
             if should_restore and not self._closing and not self.is_busy():
                 try:
-                    restored = self.restore_project_mega(active_proj["id"])
+                    restored = self.restore_project_hf(active_proj["id"])
                     if restored:
                         self.log(
-                            f"Auto-recovered project '{active_proj['name']}' from MEGA "
+                            f"Auto-recovered project '{active_proj['name']}' from HF Hub "
                             f"{restored.get('name')} (step {restored.get('step')}, "
                             f"calibration={'yes' if restored.get('calibration_restored') else 'no'})."
                         )
                 except Exception as exc:
-                    self.log(f"MEGA auto-recovery skipped: {scrub(str(exc))}")
-        if not self._closing and (self._kaggle or self.mega.is_connected()):
+                    self.log(f"HF Hub auto-recovery skipped: {scrub(str(exc))}")
+        if not self._closing and (self._kaggle or self.hf.is_connected()):
             try:
                 self._emit_kaggle_beacon("startup", notify_remote=False)
             except Exception:
@@ -578,7 +529,7 @@ class Controller:
                 self._try_startup_restore()
             finally:
                 self._inventory_status = None
-        # Auto-scan Kaggle secrets, connect MEGA, verify Kaggle API, discover remote projects & resume latest model.
+        # One-time startup Kaggle secret scan, connect HF Hub, verify Kaggle API, discover remote projects & resume latest model.
         self._network_bootstrap_worker()
         for field,kind in (("data_run_id","data"),("train_run_id","model")):
             key = self.state.get().get(field)
@@ -786,15 +737,15 @@ class Controller:
             if bk._future is not None and not bk._future.done():
                 raise RuntimeError("Backup worker is still active. Retaining controller lease.")
         try:
-            self._mega_pool.shutdown(wait=True, cancel_futures=False)
+            self._hf_pool.shutdown(wait=True, cancel_futures=False)
         except TypeError:
-            self._mega_pool.shutdown(wait=True)
+            self._hf_pool.shutdown(wait=True)
         if self._kaggle and not self._handoff_done and not self.c.get("offline_benchmark"):
             try:
                 self._perform_session_handoff(reason="controller shutdown")
             except Exception:
                 pass
-        self.mega.clear_manual_credentials()
+        self.hf.clear_manual_credentials()
         from src.control.secrets_scanner import clear_manual_secrets
         clear_manual_secrets()
         if self._lease.is_locked:
@@ -830,8 +781,8 @@ class Controller:
                 self._last_beacon_at = time.monotonic()
                 def _bg_beacon():
                     try:
-                        if self.mega.is_connected():
-                            self.mega.refresh_storage()
+                        if self.hf.is_connected():
+                            self.hf.refresh_storage()
                         if self._kaggle:
                             self._emit_kaggle_beacon("heartbeat", notify_remote=False)
                     except Exception:
@@ -1128,7 +1079,7 @@ class Controller:
             "real_top1_pct": res.get("real_top1_pct"),
             "real_top5_pct": res.get("real_top5_pct"),
             "sharpness_pct": res.get("sharpness_pct"),
-            "mega_keep_versions": int(self.c["storage"].get("mega_keep_versions", 10)),
+            "hf_keep_versions": int(self.c["storage"].get("hf_keep_versions", 10)),
             "subset_id": plan.get("id"),
             "subset_seed": plan.get("seed"),
             "subset_count": plan.get("count"),
@@ -1141,9 +1092,9 @@ class Controller:
         doc = read_json(train_dir / "calibration_state.json", None)
         return doc if isinstance(doc, dict) else None
 
-    def scan_and_import_mega_projects(self) -> list[dict]:
-        """Scan MEGA root folder for all saved projects and import them locally."""
-        remote_projects = self.mega.scan_remote_projects()
+    def scan_and_import_hf_projects(self) -> list[dict]:
+        """Scan Hugging Face Hub private repo for all saved projects and import them locally."""
+        remote_projects = self.hf.scan_remote_projects()
         imported = []
         active = self.projects.get_active()
         for idx_i, rp in enumerate(remote_projects):
@@ -1169,7 +1120,7 @@ class Controller:
         tag: str | None = None,
         specs: dict | None = None,
         post_checks: list[dict] | None = None,
-        upload_mega: bool = True,
+        upload_hf: bool = True,
     ) -> list[Path]:
         proj = self.projects.get_project(project_id) if project_id else None
         hist = read_json(train_dir / "eval" / "history.json", {}) or {}
@@ -1184,12 +1135,12 @@ class Controller:
             project_name=(proj or {}).get("name") or train_dir.name,
             post_checks=post_checks,
         )
-        if upload_mega and project_id and self.mega.is_connected():
-            want_logs = bool(self.c["storage"].get("mega_archive_logs", True))
-            want_graphs = bool(self.c["storage"].get("mega_archive_graphs", True))
+        if upload_hf and project_id and self.hf.is_connected():
+            want_logs = bool(self.c["storage"].get("hf_archive_logs", True))
+            want_graphs = bool(self.c["storage"].get("hf_archive_graphs", True))
             if want_logs or want_graphs:
                 try:
-                    self.mega.upload_metrics_bundle(
+                    self.hf.upload_metrics_bundle(
                         project_id,
                         tag=tag or f"step-{int(step):09d}",
                         train_dir=train_dir,
@@ -1198,7 +1149,7 @@ class Controller:
                         specs=specs or self._build_model_specs(proj, train_dir, int(step), stats),
                     )
                 except Exception as exc:
-                    self.log(f"MEGA metrics/graph archive warning: {scrub(str(exc))}")
+                    self.log(f"HF Hub metrics/graph archive warning: {scrub(str(exc))}")
         return graphs
 
     def list_graphs(self) -> list[dict]:
@@ -1234,7 +1185,7 @@ class Controller:
         return fp
 
     def _sync_checkpoint_version(self, project_id: str | None, train_dir: Path, ckpt_path: Path, step: int, stats: dict | None = None) -> dict | None:
-        with self._mega_sync_lock:
+        with self._hf_sync_lock:
             if not project_id or not ckpt_path.is_file():
                 return None
             if not stats or stats.get("step") != step:
@@ -1242,10 +1193,10 @@ class Controller:
             proj = self.projects.get_project(project_id)
             specs = self._build_model_specs(proj, train_dir, int(step), stats if stats.get("step") == step else {})
             entry = self.projects.register_version(project_id, ckpt_path, step=int(step), metrics=specs)
-            if not entry.get("mega_file_id") and self.mega.is_connected():
+            if not entry.get("hf_file_id") and self.hf.is_connected():
                 cal_doc = self._read_calibration_doc(train_dir)
                 try:
-                    uploaded = self.mega.upload_model_version(
+                    uploaded = self.hf.upload_model_version(
                         project_id,
                         ckpt_path,
                         version=int(entry["version"]),
@@ -1260,41 +1211,41 @@ class Controller:
                             "loss_type": specs.get("loss_type") or (proj or {}).get("loss_type", "sc_hfr_latent"),
                             "model_config": (proj or {}).get("model_config") or dict(self.c["model"]),
                         },
-                        keep_versions=int(self.c["storage"].get("mega_keep_versions", 10)),
+                        keep_versions=int(self.c["storage"].get("hf_keep_versions", 10)),
                     )
-                    if uploaded.get("mega_file_id"):
+                    if uploaded.get("hf_file_id"):
                         self.projects.mark_version_synced(
                             project_id,
                             int(entry["version"]),
-                            str(uploaded["mega_file_id"]),
-                            mega_folder_id=uploaded.get("mega_folder_id"),
+                            str(uploaded["hf_file_id"]),
+                            hf_repo_id=uploaded.get("hf_repo_id"),
                         )
-                        entry["mega_file_id"] = uploaded["mega_file_id"]
+                        entry["hf_file_id"] = uploaded["hf_file_id"]
                         pruned_n = len(uploaded.get("pruned_versions") or [])
                         prune_note = f", pruned {pruned_n} older model(s)" if pruned_n else ""
-                        self.log(f"MEGA synced {entry['label']} (step {step:,}, keep last {self.mega.get_keep_versions()}{prune_note}, permanent logs/specs/graphs).")
+                        self.log(f"HF Hub synced {entry['label']} (step {step:,}, keep last {self.hf.get_keep_versions()}{prune_note}, permanent logs/specs/graphs).")
                     self._generate_and_archive_metrics(
                         project_id, train_dir, int(step),
                         tag=f"{entry['label']}_step-{int(step):09d}",
                         specs=specs,
-                        upload_mega=True,
+                        upload_hf=True,
                     )
                 except Exception as exc:
-                    self.log(f"MEGA upload warning for {entry['label']}: {scrub(str(exc))}")
+                    self.log(f"HF Hub upload warning for {entry['label']}: {scrub(str(exc))}")
             return entry
 
-    def sync_project_mega(self, project_id: str | None = None) -> dict:
-        with self._mega_sync_lock:
-            return self._sync_project_mega(project_id)
+    def sync_project_hf(self, project_id: str | None = None) -> dict:
+        with self._hf_sync_lock:
+            return self._sync_project_hf(project_id)
 
-    def _sync_project_mega(self, project_id: str | None) -> dict:
+    def _sync_project_hf(self, project_id: str | None) -> dict:
         proj = self.projects.get_project(project_id) if project_id else self.projects.get_active()
         if not proj:
             raise ValueError("Create or select a project first.")
-        if not self.mega.is_connected() and not self.mega.public_status().get("auto_blocked"):
-            self.mega.auto_connect()
-        if not self.mega.is_connected():
-            raise RuntimeError(self.mega.public_status().get("error") or "MEGA is not connected. Check MEGA_EMAIL and MEGA_PASSWORD in Kaggle Secrets.")
+        if not self.hf.is_connected() and not self.hf.public_status().get("auto_blocked"):
+            self.hf.auto_connect()
+        if not self.hf.is_connected():
+            raise RuntimeError(self.hf.public_status().get("error") or "Hugging Face Hub is not connected. Add HF_TOKEN in Projects & HF Hub.")
         mdir = self.projects.model_dir(proj["id"])
         ckpts = list_checkpoints(mdir)
         ckpt = ckpts[0] if ckpts else (mdir / "checkpoints" / "last.pt")
@@ -1309,9 +1260,9 @@ class Controller:
                 step = 0
         specs = self._build_model_specs(proj, mdir, step, stats if stats.get("step") == step else {})
         entry = self.projects.register_version(proj["id"], ckpt, step=step, metrics=specs)
-        if not entry.get("mega_file_id"):
+        if not entry.get("hf_file_id"):
             cal_doc = self._read_calibration_doc(mdir)
-            uploaded = self.mega.upload_model_version(
+            uploaded = self.hf.upload_model_version(
                 proj["id"],
                 ckpt,
                 version=int(entry["version"]),
@@ -1326,49 +1277,49 @@ class Controller:
                     "loss_type": specs.get("loss_type") or proj.get("loss_type", "sc_hfr_latent"),
                     "model_config": proj.get("model_config") or dict(self.c["model"]),
                 },
-                keep_versions=int(self.c["storage"].get("mega_keep_versions", 10)),
+                keep_versions=int(self.c["storage"].get("hf_keep_versions", 10)),
             )
-            if uploaded.get("mega_file_id"):
+            if uploaded.get("hf_file_id"):
                 self.projects.mark_version_synced(
                     proj["id"],
                     int(entry["version"]),
-                    str(uploaded["mega_file_id"]),
-                    mega_folder_id=uploaded.get("mega_folder_id"),
+                    str(uploaded["hf_file_id"]),
+                    hf_repo_id=uploaded.get("hf_repo_id"),
                 )
-                entry["mega_file_id"] = uploaded["mega_file_id"]
+                entry["hf_file_id"] = uploaded["hf_file_id"]
         self._generate_and_archive_metrics(
             proj["id"], mdir, step,
             tag=f"{entry['label']}_step-{step:09d}",
             specs=specs,
-            upload_mega=True,
+            upload_hf=True,
         )
-        self.log(f"Synced project '{proj['name']}' {entry['label']} + permanent logs/specs/graphs to MEGA (rolling last {self.mega.get_keep_versions()} models).")
+        self.log(f"Synced project '{proj['name']}' {entry['label']} + permanent logs/specs/graphs to HF Hub (rolling last {self.hf.get_keep_versions()} models).")
         return entry
 
-    def restore_project_mega(self, project_id: str | None = None) -> dict | None:
+    def restore_project_hf(self, project_id: str | None = None) -> dict | None:
         with self._lock:
             if self.is_busy() or self._closing:
                 raise RuntimeError("Wait for the active job to finish before restoring a checkpoint.")
             self._confirming = True
         try:
-            with self._mega_sync_lock:
-                return self._restore_project_mega(project_id)
+            with self._hf_sync_lock:
+                return self._restore_project_hf(project_id)
         finally:
             with self._lock:
                 self._confirming = False
 
-    def _restore_project_mega(self, project_id: str | None) -> dict | None:
+    def _restore_project_hf(self, project_id: str | None) -> dict | None:
         proj = self.projects.get_project(project_id) if project_id else self.projects.get_active()
         if not proj:
             raise ValueError("Create or select a project first.")
-        if not self.mega.is_connected() and not self.mega.public_status().get("auto_blocked"):
-            self.mega.auto_connect()
-        if not self.mega.is_connected():
-            raise RuntimeError(self.mega.public_status().get("error") or "MEGA is not connected.")
+        if not self.hf.is_connected() and not self.hf.public_status().get("auto_blocked"):
+            self.hf.auto_connect()
+        if not self.hf.is_connected():
+            raise RuntimeError(self.hf.public_status().get("error") or "Hugging Face Hub is not connected.")
         mdir = self.projects.model_dir(proj["id"])
         dest = mdir / "checkpoints"
         cal_dest = mdir / "calibration_state.json"
-        restored = self.mega.restore_latest_version(proj["id"], dest, calibration_dest=cal_dest)
+        restored = self.hf.restore_latest_version(proj["id"], dest, calibration_dest=cal_dest)
         if not restored:
             return None
         local_pt = Path(restored["local_path"])
@@ -1377,10 +1328,10 @@ class Controller:
             local_pt,
             step=int(restored["step"]),
             metrics=restored.get("specs") or {},
-            mega_file_id=restored.get("mega_file_id"),
+            hf_file_id=restored.get("hf_file_id"),
             version_override=int(restored["version"]),
         )
-        self.log(f"Restored newest valid MEGA version {restored['name']} (step {restored['step']:,}) for '{proj['name']}'.")
+        self.log(f"Restored newest valid HF Hub version {restored['name']} (step {restored['step']:,}) for '{proj['name']}'.")
         return restored
 
     def _emit_kaggle_beacon(self, event: str, *, note: str = "", notify_remote: bool = True) -> dict:
@@ -1392,7 +1343,7 @@ class Controller:
         metrics = {**stats, **({k: res[k] for k in ("cqi", "l_cqi", "prompt_top1_pct") if res.get(k) is not None} if res else {})}
         return self.kaggle_guard.emit_beacon(
             event,
-            mega_sync=self.mega,
+            hf_sync=self.hf,
             project=active,
             latest_version=vers[0] if vers else None,
             session_info={
@@ -1414,11 +1365,11 @@ class Controller:
             grace = float(self.c["server"].get("shutdown_grace", 90))
             active_th.join(timeout=grace)
         active = self.projects.get_active()
-        if active and self.mega.is_connected():
+        if active and self.hf.is_connected():
             try:
-                self.sync_project_mega(active["id"])
+                self.sync_project_hf(active["id"])
             except Exception as exc:
-                self.log(f"Final MEGA sync warning during handoff: {scrub(str(exc))}")
+                self.log(f"Final HF Hub sync warning during handoff: {scrub(str(exc))}")
         prev_handoff = read_json(self.kaggle_guard.handoff_path, {}) or {}
         resume_count = int(prev_handoff.get("resume_count", 0))
         resume_result = self.kaggle_guard.trigger_official_kernel_resume(resume_count=resume_count, reason=reason)
@@ -2067,28 +2018,28 @@ class Controller:
         project_id = self.state.get().get("project_id")
         pending_lock = threading.Lock()
         pending_paths: dict[str, int] = {}
-        pending_marker = train / "mega_pending.json"
+        pending_marker = train / "hf_pending.json"
 
-        def _submit_mega_ckpt(ckpt_p: Path, step_val: int) -> None:
+        def _submit_hf_ckpt(ckpt_p: Path, step_val: int) -> None:
             if not project_id:
                 return
             p_key = str(Path(ckpt_p).resolve())
             stats_now = read_json(train / "stats.json", {}) or {}
-            self.mega.add_pending_path(ckpt_p)
+            self.hf.add_pending_path(ckpt_p)
             with pending_lock:
                 pending_paths[p_key] = pending_paths.get(p_key, 0) + 1
                 write_json(pending_marker, {"paths": sorted(pending_paths.keys())})
             with self._lock:
-                self._mega_queued += 1
+                self._hf_queued += 1
 
             def _sync_and_clear(pid=project_id, tdir=train, cp=ckpt_p, pk=p_key, sv=int(step_val), stn=stats_now):
                 try:
                     return self._sync_checkpoint_version(pid, tdir, cp, sv, stn)
                 except Exception as exc:
-                    self.log(f"MEGA checkpoint upload failed for {cp.name}: {exc}")
+                    self.log(f"HF Hub checkpoint upload failed for {cp.name}: {exc}")
                     return None
                 finally:
-                    self.mega.remove_pending_path(cp)
+                    self.hf.remove_pending_path(cp)
                     with pending_lock:
                         rem = pending_paths.get(pk, 1) - 1
                         if rem <= 0:
@@ -2100,9 +2051,9 @@ class Controller:
                         else:
                             pending_marker.unlink(missing_ok=True)
                     with self._lock:
-                        self._mega_queued = max(0, self._mega_queued - 1)
+                        self._hf_queued = max(0, self._hf_queued - 1)
 
-            self._mega_pool.submit(_sync_and_clear)
+            self._hf_pool.submit(_sync_and_clear)
 
         if self.c.get("tiny"):
             from src.train.train import train_loop
@@ -2113,10 +2064,10 @@ class Controller:
                     (cyc_mode is None and step_val == self.c["train"]["total_steps"])
                     or self._stop_event.is_set() or self.expired(),
                 )
-                _submit_mega_ckpt(Path(ckpt_p), int(step_val))
+                _submit_hf_ckpt(Path(ckpt_p), int(step_val))
             res = train_loop(self.c,data,train,force=force,session_deadline=self.budget["stop"],
                              backup_cb=_on_ckpt,
-                             is_pending_upload=lambda p: backup.is_pending(p) or self.mega.is_pending_path(p))
+                             is_pending_upload=lambda p: backup.is_pending(p) or self.hf.is_pending_path(p))
             return res
         world = torch.cuda.device_count()
         cfg = train/f"train-{self._attempt}.yaml"
@@ -2157,7 +2108,7 @@ class Controller:
                                 except (ValueError, IndexError):
                                     pass
                                 stats_now = read_json(train / "stats.json", {}) or {}
-                                _submit_mega_ckpt(last, step_num or int(stats_now.get("step", 0)))
+                                _submit_hf_ckpt(last, step_num or int(stats_now.get("step", 0)))
                 result = read_json(train/"exit_status.json",{})
                 cyc_mode = self.c["train"].get("cycles")
                 expected = int(result.get("dataset_start_step", 0)) + self.c["train"]["total_steps"]
@@ -2171,7 +2122,7 @@ class Controller:
                 if not ckpt.is_file():
                     raise RuntimeError("No final recovery point")
                 self._queue_model(backup,train,ckpt,True)
-                _submit_mega_ckpt(ckpt, int(result["step"]))
+                _submit_hf_ckpt(ckpt, int(result["step"]))
                 return result
             finally:
                 _terminate_proc(proc)
@@ -2189,17 +2140,17 @@ class Controller:
                 self._generate_and_archive_metrics(
                     pid, train_dir, step,
                     tag=f"final_step-{int(step):09d}",
-                    upload_mega=False,
+                    upload_hf=False,
                 )
             except Exception:
                 pass
-            if pid and self.mega.is_connected():
+            if pid and self.hf.is_connected():
                 try:
                     proj = self.projects.get_project(pid)
                     m_file = model_path(self.c, info["id"])
                     specs = self._build_model_specs(proj, train_dir, step)
                     cal_doc = self._read_calibration_doc(train_dir)
-                    self.mega.upload_final_model(
+                    self.hf.upload_final_model(
                         pid, m_file, model_info=info, specs=specs, calibration=cal_doc,
                         project_meta={
                             "name": (proj or {}).get("name", pid),
@@ -2210,11 +2161,11 @@ class Controller:
                         },
                     )
                     self._generate_and_archive_metrics(
-                        pid, train_dir, step, tag=f"final_step-{int(step):09d}", specs=specs, upload_mega=True,
+                        pid, train_dir, step, tag=f"final_step-{int(step):09d}", specs=specs, upload_hf=True,
                     )
-                    self.log(f"MEGA uploaded final model {info['name']} + permanent logs/metrics/graphs.")
+                    self.log(f"HF Hub uploaded final model {info['name']} + permanent logs/metrics/graphs.")
                 except Exception as exc:
-                    self.log(f"MEGA final model upload warning: {scrub(str(exc))}")
+                    self.log(f"HF Hub final model upload warning: {scrub(str(exc))}")
             self.state.update(stage="finished", completed_step=step, model_exports=saved,
                               final_model_id=info["id"], export_error=None)
             self.log(f"Final model ready: {info['name']} ({info['size_bytes']:,} bytes)")
@@ -2259,7 +2210,7 @@ class Controller:
         prompt_images: int | None = None,
         kid_images: int | None = None,
     ) -> dict:
-        """Start post-training evaluation suite + PNG graph generation + permanent MEGA archive."""
+        """Start post-training evaluation suite + PNG graph generation + permanent HF Hub archive."""
         with self._lock:
             self._claim()
             if self.is_busy():
@@ -2411,7 +2362,7 @@ class Controller:
                 project_id, train_dir, step,
                 tag=f"post_test_step-{step:09d}",
                 post_checks=checks,
-                upload_mega=bool(project_id and self.mega.is_connected()),
+                upload_hf=bool(project_id and self.hf.is_connected()),
             )
             self.state.update(eval_running=False, eval_error=None, last_eval_at=report["tested_at"])
             self.log(
@@ -3012,7 +2963,7 @@ class Controller:
                 pass
 
             # Snapshot integration statuses (booleans/masked only — ZERO secret values!).
-            mg = self.mega.public_status()
+            mg = self.hf.public_status()
             kg = self.kaggle_guard.public_status()
             sd = kg.get("secret_diag") or {}
             with self.catalog.lock:
@@ -3029,10 +2980,11 @@ class Controller:
                 "paused_job": paused_job,
                 "dataset_ids": ds_ids,
                 "integrations": {
-                    "mega": {
+                    "hf": {
                         "connected": bool(mg.get("connected")),
                         "configured": bool(mg.get("configured")),
                         "manual_active": bool(mg.get("manual_active")),
+                        "repo_id": mg.get("repo_id"),
                         "keep_versions": mg.get("keep_versions"),
                         "free_label": (mg.get("storage") or {}).get("free_label"),
                         "total_label": (mg.get("storage") or {}).get("total_label"),
@@ -3591,18 +3543,18 @@ class Controller:
                     continue
             for version in proj_versions:
                 version["available"] = local.get(version.get("filename"), -1) == version.get("size_bytes")
-        mega_pub = self.mega.public_status()
+        hf_pub = self.hf.public_status()
         with self._lock:
-            mega_queued = self._mega_queued
-        mega_pub["sync_busy"] = self._mega_sync_lock.locked() or mega_queued > 0 or mega_pub.get("pending_uploads", 0) > 0
-        mega_pub["version_count"] = len(proj_versions)
-        mega_pub["latest_version"] = proj_versions[0]["label"] if proj_versions else None
-        mega_pub["latest_step"] = proj_versions[0]["step"] if proj_versions else 0
+            hf_queued = self._hf_queued
+        hf_pub["sync_busy"] = self._hf_sync_lock.locked() or hf_queued > 0 or hf_pub.get("pending_uploads", 0) > 0
+        hf_pub["version_count"] = len(proj_versions)
+        hf_pub["latest_version"] = proj_versions[0]["label"] if proj_versions else None
+        hf_pub["latest_step"] = proj_versions[0]["step"] if proj_versions else 0
         kg_pub = self.kaggle_guard.public_status()
         return {
             "run_id": st.get("train_run_id"), "data_run_id": st.get("data_run_id"),
             "project": active_proj, "projects": proj_listing, "versions": proj_versions,
-            "mega": mega_pub, "kaggle_guard": kg_pub,
+            "hf": hf_pub, "kaggle_guard": kg_pub,
             "kaggle": self._kaggle, "models": models, "export_error": st.get("export_error"),
             "completed_step": st.get("completed_step"), "final_model_id": st.get("final_model_id"),
             "attempt": self._attempt, "stop_requested": st.get("stop_requested",False),

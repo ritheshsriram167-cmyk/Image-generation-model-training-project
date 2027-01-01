@@ -18,7 +18,7 @@ from src.train.system_test import DiagOptions, run_system_diagnostics, scrub_dia
 
 
 def test_scrub_diag_redacts_secrets_and_preserves_traceback():
-    set_manual_secret("MEGA_PASSWORD", "MyDummyManualPass!99")
+    set_manual_secret("HF_TOKEN", "MyDummyManualPass!99")
     try:
         raw = (
             "Traceback (most recent call last):\n"
@@ -45,13 +45,13 @@ def test_scrub_diag_redacts_secrets_and_preserves_traceback():
 
 def test_scrub_diag_preserves_prose_and_tail_redacts_json_secrets(monkeypatch):
     monkeypatch.setenv("FAKE_API_TOKEN", "false")
-    prose = "Enable MEGA_EMAIL and MEGA_PASSWORD in Kaggle Secrets; flag=false; inside=1"
+    prose = "Enable HF_TOKEN and KAGGLE_KEY in Kaggle Secrets; flag=false; inside=1"
     out = scrub_diag(prose)
-    assert "MEGA_PASSWORD in Kaggle Secrets" in out
+    assert "KAGGLE_KEY in Kaggle Secrets" in out
     assert "flag=false" in out
     assert "inside=1" in out
 
-    j = '{"token": "secret123", "Authorization": "Bearer mytok123", "MEGA_PASSWORD": "my secret pass"}'
+    j = '{"token": "secret123", "Authorization": "Bearer mytok123", "HF_TOKEN": "my secret pass"}'
     jo = scrub_diag(j)
     for bad in ("secret123", "mytok123", "my secret pass"):
         assert bad not in jo
@@ -69,7 +69,7 @@ def test_run_system_diagnostics_produces_clean_bundle_cpu(tmp_path: Path):
     scratch = Path(cfg["storage"]["scratch_dir"])
     scratch.mkdir(parents=True)
     (scratch / "lab.log").write_text(
-        "10:00:00  MEGA connected\n"
+        "10:00:00  Hugging Face Hub connected\n"
         "10:00:01  RuntimeError: sample boom for user@example.com token=SECRETTOKEN12345\n",
         encoding="utf-8",
     )
@@ -79,7 +79,7 @@ def test_run_system_diagnostics_produces_clean_bundle_cpu(tmp_path: Path):
         out,
         run_id="diag-test-001",
         options=DiagOptions(mode="full", include_ddp=True, include_gpu_bench=True, include_pipeline=True, include_compile=True),
-        context={"integrations": {"mega": {"connected": False}, "kaggle_guard": {"api_verified": False}, "catalog": {"ready": 0, "scanning": 0, "failed": 0}}},
+        context={"integrations": {"hf": {"connected": False}, "kaggle_guard": {"api_verified": False}, "catalog": {"ready": 0, "scanning": 0, "failed": 0}}},
     )
     expected_files = (
         "report.json",

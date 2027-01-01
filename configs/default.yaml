@@ -127,7 +127,7 @@ train:
   autoguidance_frac: 0.125  # save early autoguidance checkpoint at ~1/8 of training
   log_every: 50
   checkpoint_every: 1000
-  checkpoint_minutes: 10    # save & push new versioned weights + specs + calibration to MEGA every 10 min
+  checkpoint_minutes: 10    # save & push new versioned weights + specs + calibration to Hugging Face Hub every 10 min
   eval_every: 1000
   score_every: 5000
   kid_every: 25000
@@ -157,10 +157,10 @@ session:
   stop_margin_minutes: 15
 storage:
   scratch_dir: auto
-  backup: auto              # Outside Kaggle only; Kaggle uses MEGA Cloud Storage via Kaggle Secrets.
-  mega_keep_versions: 10    # Rolling retention: keep latest 10 .pt models on MEGA, auto-delete older weights.
-  mega_archive_logs: true   # Permanently preserve training logs, specs, metrics & graph PNGs on MEGA.
-  mega_archive_graphs: true # Only generated graph/scorecard PNGs (never raw dataset images).
+  backup: auto              # Outside Kaggle only; Kaggle uses private Hugging Face Hub (HF_TOKEN).
+  hf_keep_versions: 10      # Rolling retention: keep latest 10 .pt models on HF Hub, auto-delete older weights.
+  hf_archive_logs: true     # Permanently preserve training logs, specs, metrics & graph PNGs on HF Hub.
+  hf_archive_graphs: true   # Only generated graph/scorecard PNGs (never raw dataset images).
   backup_minutes: 0      # every checkpoint, try 30 for the experiment
   spool_gb: 8
   remote_gb: 32  # maximum submitted payload per run in this scratch, then pause

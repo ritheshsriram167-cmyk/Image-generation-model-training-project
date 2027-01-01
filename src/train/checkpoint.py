@@ -251,7 +251,7 @@ def write_checkpoint(
             del prior
         except Exception as exc:
             print(f"Preserving unrecognized checkpoint {candidate.name}: {exc}",flush=True)
-    pending_doc = read_json(train_dir / "mega_pending.json", {}) or {}
+    pending_doc = read_json(train_dir / "hf_pending.json", {}) or {}
     held_paths = {str(Path(p).resolve()) for p in (pending_doc.get("paths") or ()) if p}
     for old in current[keep:]:
         if is_pending_upload is not None and is_pending_upload(old):
@@ -442,7 +442,11 @@ def load_checkpoint(
                     raise ValueError("This checkpoint used a different training method. Keep it for inference and start a new Fixed SC-HFR project.")
                 if old and any(old.get(k) != topology[k] for k in ("world","accum","recipe")):
                     raise ValueError("Training topology or recipe changed. Start a new run.")
-                if old and old["batch"] != topology["batch"] and not (
+                # A new split starts its own schedule. A small pilot may have capped
+                # the auto batch below the best usable size for the full dataset.
+                resize = (new_dataset and c["model"].get("architecture") == "nn4_umem"
+                          and c["train"]["batch_per_gpu"] == "auto")
+                if old and old["batch"] != topology["batch"] and not resize and not (
                         topology.get("oom") and topology["batch"] < old["batch"]):
                     raise ValueError("Effective batch changed. Restore the original batch.")
                 if not old and topology["world"] > 1:

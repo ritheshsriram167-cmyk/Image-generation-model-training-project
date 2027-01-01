@@ -409,3 +409,46 @@ def test_nan_reload_with_cycles_extended_horizon_and_ema_fast(tmp_path):
     res = train_loop(c, data_dir, train_dir, _step_hook=inject)
     assert res["status"] == "finished" and res["cycle"] == 3 and injected[0] == 10
     assert read_json(train_dir / "stats.json")["lr"] > 0
+
+
+def test_nn4_production_geometry_and_weight_count():
+    from src.config import image_wh, latent_hw, legacy_model, load_config
+    from src.model.architectures import UMemDiT
+    from src.model.dit import build_dit, count_parameters
+
+    cfg = load_config()
+    assert cfg["train"]["cycles"] == 150 and cfg["train"]["grad_accum"] == 1
+    assert image_wh(cfg) == (640, 360)
+    assert latent_hw(cfg["model"]) == (45, 80)
+    with torch.device("meta"):
+        net = build_dit(cfg["model"])
+    assert isinstance(net, UMemDiT)
+    assert count_parameters(net) == 200_482_630
+    legacy = legacy_model(cfg["model"])
+    assert latent_hw(legacy) == (45, 45)
+    assert "architecture" not in legacy
+
+
+def test_paired_training_uses_shared_noise_and_one_gradient():
+    from src.model.flow import flow_losses
+
+    captured = []
+    class SingleForward(torch.nn.Module):
+        def forward(self, x, t, hidden, mask):
+            captured.append((x.detach(), t.detach()))
+            return x * weight
+
+    weight = torch.tensor(0.25, requires_grad=True)
+    hidden = torch.tensor([[[1., 0.], [0., 0.]], [[1., 0.3], [0., 0.]], [[0., 0.], [0., 0.]]])
+    mask = torch.tensor([[True, True], [True, True], [True, False]])
+    z = torch.randn(3, 4, 8, 8)
+    noise = torch.randn_like(z)
+    loss, parts = flow_losses(SingleForward(), z, hidden, mask, t=torch.tensor([0.5, 0.6, 0.7]),
+                              noise=noise, caption_delta_weight=0.05)
+    assert len(captured) == 1 and parts["paired_images"].item() == 2
+    x, t = captured[0]
+    assert t.tolist()[:2] == [0.5, 0.5]
+    torch.testing.assert_close(x[1], (z[1] + noise[0]) / 2)
+    torch.testing.assert_close(x[2], 0.3 * z[2] + 0.7 * noise[2])
+    loss.backward()
+    assert torch.isfinite(weight.grad)

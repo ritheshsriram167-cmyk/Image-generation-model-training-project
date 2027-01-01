@@ -1,4 +1,12 @@
-"""Single writer for live Kaggle credentials. Public reports contain label metadata only."""
+"""Single writer for live Kaggle credentials with strict one-time HF secret scanning.
+
+Design:
+- Zero MEGA references.
+- Hugging Face Hub (`HF_TOKEN`, optional `HF_REPO_ID`) is checked AT MOST ONCE from Kaggle Secrets
+  per session/launch. If not found on that single check, `_hf_scan_done` is latched True and
+  automatic scanning stops permanently — the user can enter `HF_TOKEN` manually (session memory only).
+- Public reports contain label metadata only, never values.
+"""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -20,35 +28,23 @@ _ENV_MISSING = object()
 class ManualSecretRateLimitError(RuntimeError):
     """Raised when too many manual secret updates occur within the rate-limit window."""
 
+
 # Ordered candidate names per logical secret (first match wins).
-MEGA_EMAIL_NAMES = (
-    "MEGA_EMAIL",
-    "MEGA_MAIL",
-    "Mega_Email",
-    "Mega_Mail",
-    "Mega_email",
-    "Mega_mail",
-    "Mega mail",
-    "MEGA MAIL",
-    "mega_email",
-    "mega_mail",
-    "MEGA_USER",
-    "MEGA_USERNAME",
+HF_TOKEN_NAMES = (
+    "HF_TOKEN",
+    "HUGGINGFACE_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "HF_API_TOKEN",
+    "Hf_Token",
+    "hf_token",
 )
-MEGA_PASSWORD_NAMES = (
-    "MEGA_PASSWORD",
-    " MEGA_PASSWORD",
-    "MEGA_PASS",
-    "Mega_Password",
-    "Mega_password",
-    "Mega password",
-    "MEGA PASSWORD",
-    "mega_password",
-    "mega_pass",
-    "MEGA_PWD",
+HF_REPO_NAMES = (
+    "HF_REPO_ID",
+    "HF_REPO",
+    "HUGGINGFACE_REPO_ID",
+    "Hf_Repo_Id",
+    "hf_repo_id",
 )
-MEGA_COMBINED_NAMES = ("MEGA", "Mega", "mega", "MEGA_CREDENTIALS")
-MEGA_FOLDER_NAMES = ("MEGA_FOLDER", "Mega_Folder", "mega_folder")
 
 KAGGLE_TOKEN_NAMES = ("KAGGLE_API_TOKEN", "Kaggle_Api_Token", "KAGGLE_TOKEN", "kaggle_api_token")
 KAGGLE_USER_NAMES = ("KAGGLE_USERNAME", "Kaggle_Username", "kaggle_username", "KAGGLE_USER")
@@ -74,7 +70,7 @@ def mask_email(email: str) -> str:
 
 
 def scrub_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
-    """Remove tokens, passwords, session IDs, emails, manual secrets, and webhook URLs from logs/errors."""
+    """Remove tokens, passwords, session IDs, manual secrets, and webhook URLs from logs/errors."""
     out = str(text or "")
     for secret in (*manual_secret_values(), *extra):
         if secret and len(secret) >= 3:
@@ -83,45 +79,40 @@ def scrub_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
     out = re.sub(r"hf_[A-Za-z0-9_-]{8,}", "[REDACTED]", out)
     out = re.sub(r"https?://(?:discord(?:app)?\.com/api/webhooks|api\.telegram\.org/bot)\S+", "[REDACTED_URL]", out)
     out = re.sub(r"(?i)(password|passwd|secret|token|authorization|api[_-]?key|sid)([:= ]+)[^\s,;\"']+", r"\1\2[REDACTED]", out)
-    out = re.sub(r"(?i)\b(csid|tsid|privk|mfa|totp|uh)([:=]+)[^\s,;\"']+", r"\1\2[REDACTED]", out)
+    out = re.sub(r"(?i)\b(mfa|totp)([:=]+)[^\s,;\"']+", r"\1\2[REDACTED]", out)
     return " ".join(out.split())[:260]
 
 
 _GROUPS = {
-    "MEGA_PASSWORD": MEGA_PASSWORD_NAMES,
+    "HF_TOKEN": HF_TOKEN_NAMES,
+    "HF_REPO_ID": HF_REPO_NAMES,
     "KAGGLE_KEY": KAGGLE_KEY_NAMES,
     "KAGGLE_USERNAME": KAGGLE_USER_NAMES,
-    "MEGA_EMAIL": MEGA_EMAIL_NAMES,
     "KAGGLE_API_TOKEN": KAGGLE_TOKEN_NAMES,
-    "MEGA": MEGA_COMBINED_NAMES,
-    "MEGA_FOLDER": MEGA_FOLDER_NAMES,
-    "HF_TOKEN": ("HF_TOKEN",),
     "KAGGLE_KERNEL_SLUG": KAGGLE_SLUG_NAMES,
     **NOTIFY_SECRET_GROUPS,
 }
-_MEGA = tuple(k for k in _GROUPS if k.startswith("MEGA"))
-_KAGGLE = tuple(k for k in _GROUPS if k not in _MEGA)
-# Only SDKs that actually use the environment need exported credentials.
+_HF = ("HF_TOKEN", "HF_REPO_ID")
+_KAGGLE = tuple(k for k in _GROUPS if k not in _HF)
 _EXPORT = ("HF_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN")
 _STATE = threading.RLock()
 _SCAN = threading.Lock()
 _ENV_LOCK = threading.RLock()
 _KAGGLE_CLIENT_CACHE = None
-_live = {}         # key -> (value, provider, matched label), never returned as public status
-_manual = {}       # canonical key -> (value, "manual", label, updated_at), session memory only
+_live = {}           # key -> (value, provider, matched label), never returned as public status
+_manual = {}         # canonical key -> (value, "manual", label, updated_at), session memory only
 _manual_custom = {}  # casefolded name -> (value, "manual", label, updated_at), session memory only
 _manual_attempts = []
-_results = {}      # key -> last lookup outcome, independent of retained credentials
-_exported = {}     # key -> (original environment value, last value written by the lab)
+_results = {}        # key -> last lookup outcome
+_exported = {}       # key -> (original environment value, last value written by the lab)
 _checked = 0.0
 _completed = 0.0
 _retry_after = 0.0
 _scanning = False
 _client_error = ""
 _relay = False
+_hf_scan_done = False
 
-# The notebook launcher already checked these labels. Keep the same results through
-# server updates. The marker contains status only, never the credential values.
 STARTUP_ONLY = "LAB_SECRET_SNAPSHOT" in os.environ
 if STARTUP_ONLY:
     try:
@@ -141,8 +132,10 @@ if STARTUP_ONLY:
                 else:
                     _state = "unavailable"
             _results[_key] = _state
+        _hf_scan_done = True
     except (ValueError, TypeError, KeyError, AttributeError):
         _results.update(dict.fromkeys(CORE, "unavailable"))
+        _hf_scan_done = True
     _value = None
 
 
@@ -181,7 +174,6 @@ def _environment(key):
 
 
 def _export(key, value):
-    """Only undo writes owned by the lab, preserving pre-existing environment settings."""
     current = os.getenv(key)
     previous, written = _exported.get(key, (current, None))
     if current != written:
@@ -199,7 +191,6 @@ def _export(key, value):
 
 
 def _normalize_manual_name(raw_name: str) -> tuple[str, str, bool]:
-    """Validate a manual secret name and map known aliases to their canonical _GROUPS key."""
     name = str(raw_name or "").strip()
     if not name or "\x00" in name or "\r" in name or "\n" in name or not _MANUAL_NAME_RE.match(name):
         raise ValueError("Enter a valid secret name (letters, numbers, _, -, ., or spaces; max 64 chars).")
@@ -250,8 +241,8 @@ def set_manual_secret(raw_name: str, raw_value: str) -> dict:
     key, label, is_known = _normalize_manual_name(raw_name)
     if not isinstance(raw_value, str) or "\x00" in raw_value or "\r" in raw_value or "\n" in raw_value:
         raise ValueError("Enter a valid single-line secret value.")
-    val = raw_value if (is_known and key == "MEGA_PASSWORD") else raw_value.strip()
-    if not val or not val.strip() or len(val) > 4096:
+    val = raw_value.strip()
+    if not val or len(val) > 4096:
         raise ValueError("Enter a valid secret value (non-empty, max 4096 chars).")
     now_mono = time.monotonic()
     now_wall = time.time()
@@ -277,7 +268,6 @@ def set_manual_secret(raw_name: str, raw_value: str) -> dict:
 
 
 def delete_manual_secret(raw_name: str) -> dict:
-    """Remove a single manual secret from session memory."""
     key, label, is_known = _normalize_manual_name(raw_name)
     with _STATE:
         if is_known:
@@ -293,7 +283,6 @@ def delete_manual_secret(raw_name: str) -> dict:
 
 
 def clear_manual_secrets() -> int:
-    """Wipe all session-only manual secrets from memory (does not alter Kaggle Secrets cache or os.environ)."""
     with _STATE:
         count = len(_manual) + len(_manual_custom)
         _manual.clear()
@@ -303,7 +292,6 @@ def clear_manual_secrets() -> int:
 
 @contextmanager
 def scoped_kaggle_api_env(kg: dict):
-    """Temporarily expose manual Kaggle API creds to KaggleApi.authenticate() only, then restore os.environ."""
     sources = kg.get("sources") or {}
     has_manual = any((sources.get(k) or {}).get("source") == "manual" for k in ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"))
     if not has_manual:
@@ -333,7 +321,7 @@ def scoped_kaggle_api_env(kg: dict):
 
 
 def reset_secret_cache():
-    global _KAGGLE_CLIENT_CACHE, _checked, _completed, _client_error, _relay, _retry_after
+    global _KAGGLE_CLIENT_CACHE, _checked, _completed, _client_error, _relay, _retry_after, _hf_scan_done
     if STARTUP_ONLY:
         return
     with _SCAN, _STATE, _ENV_LOCK:
@@ -348,10 +336,10 @@ def reset_secret_cache():
         _checked = _completed = _retry_after = 0.0
         _client_error = ""
         _relay = False
+        _hf_scan_done = False
 
 
 def _labels(key, previous, full):
-    # The first configured Kaggle label can differ from the app's internal key.
     names = [_GROUPS[key][0], key]
     if previous:
         names.append(previous)
@@ -363,10 +351,8 @@ def _labels(key, previous, full):
 
 
 def _read_batch(reader, keys, old, full):
-    """Try each primary label before spending time on variants of missing labels."""
     found, outcomes = {}, {}
     names = {k: _labels(k, old[k][2] if k in old else "", full) for k in keys}
-    # A slow optional integration must not starve the four account labels.
     for group in ([k for k in keys if k in CORE], [k for k in keys if k not in CORE]):
         for pos in range(max((len(names[k]) for k in group), default=0)):
             for key in group:
@@ -374,7 +360,6 @@ def _read_batch(reader, keys, old, full):
                     continue
                 label = names[key][pos]
                 if pos and outcomes.get(key) not in ("missing", "invalid"):
-                    # Keep the internal spelling and a previously working alias as fallbacks.
                     if label not in (key, old.get(key, ("", "", ""))[2], " " + key):
                         continue
                 value, state, source = reader.read(key, label)
@@ -382,8 +367,6 @@ def _read_batch(reader, keys, old, full):
                     found[key] = (value, source, label)
                     outcomes[key] = "found"
                 elif key not in outcomes or label == old.get(key, ("", "", ""))[2]:
-                    # An optional spelling must never turn a confirmed result for the
-                    # actual label into a different failure (e.g. invalid whitespace).
                     outcomes[key] = state
     return found, outcomes
 
@@ -407,18 +390,21 @@ def _snapshot(keys):
 
 
 def _sdk_credentials(rows):
-    # A modern access token is sometimes saved under the legacy KEY label.
-    # Pass it to the SDK as a token while preserving the original label in the UI.
-    values = {key: rows[key][0] for key in _EXPORT}
+    values = {key: rows.get(key, ("", "", ""))[0] for key in _EXPORT}
     if values["KAGGLE_KEY"].startswith("KGAT_"):
         values["KAGGLE_API_TOKEN"] = values["KAGGLE_API_TOKEN"] or values["KAGGLE_KEY"]
         values["KAGGLE_KEY"] = ""
     return values
 
 
-def refresh_live_secrets(*, full=False, force=True, stop=None):
-    """Publish one consistent snapshot. Status readers never wait for network I/O."""
-    global _KAGGLE_CLIENT_CACHE, _checked, _completed, _scanning, _relay, _retry_after
+def refresh_live_secrets(*, full=False, force=True, stop=None, include_hf=True):
+    """Run a bounded Kaggle Secrets scan.
+
+    Strict one-time rule for HF secrets: once `_hf_scan_done` is latched True (after the
+    first scan finds HF_TOKEN missing/unavailable or completes), HF_TOKEN and HF_REPO_ID are
+    NEVER scanned from Kaggle Secrets again in this session.
+    """
+    global _KAGGLE_CLIENT_CACHE, _checked, _completed, _scanning, _relay, _retry_after, _hf_scan_done
     if STARTUP_ONLY:
         return set()
     requested = time.monotonic()
@@ -432,15 +418,21 @@ def refresh_live_secrets(*, full=False, force=True, stop=None):
                 _KAGGLE_CLIENT_CACHE = None
             old = dict(_live)
             before = _snapshot(_GROUPS)
+            scan_keys = list(_GROUPS.keys())
+            if _hf_scan_done or not include_hf:
+                scan_keys = [k for k in scan_keys if k not in _HF]
+            if not scan_keys:
+                return set()
             _scanning = True
+            did_scan_hf = any(k in _HF for k in scan_keys)
         try:
             reader = Reader(_get_kaggle_client(), stop=stop)
-            found, outcomes = _read_batch(reader, _GROUPS, old, full)
+            found, outcomes = _read_batch(reader, scan_keys, old, full)
             if stop is not None and stop.is_set():
                 return set()
             with _STATE:
-                # Never authenticate a changed account using the other half of a stale pair.
-                for pair in (("MEGA_EMAIL", "MEGA_PASSWORD"), ("KAGGLE_USERNAME", "KAGGLE_KEY")):
+                pair = ("KAGGLE_USERNAME", "KAGGLE_KEY")
+                if all(k in outcomes for k in pair):
                     if (all(k in old for k in pair) and any(outcomes[k] in TEMPORARY for k in pair)
                             and any(k in found and old[k][0] != found[k][0] for k in pair)):
                         for k in pair:
@@ -451,8 +443,10 @@ def refresh_live_secrets(*, full=False, force=True, stop=None):
                         _live[key] = found[key]
                     elif state in ("missing", "invalid", "denied"):
                         _live.pop(key, None)
-                    # Transport errors keep the last working value, marked stale in the UI.
                 _results.update(outcomes)
+                if did_scan_hf:
+                    # Latch permanently after the single startup check for HF_TOKEN / HF_REPO_ID.
+                    _hf_scan_done = True
                 _relay = reader.used_notebook
                 after_live = _snapshot_live(_GROUPS)
                 with _ENV_LOCK:
@@ -465,7 +459,9 @@ def refresh_live_secrets(*, full=False, force=True, stop=None):
                 return {key for key in _GROUPS if before[key][0] != after[key][0]}
         except Exception:
             with _STATE:
-                _results.update(dict.fromkeys(_GROUPS, "service_error"))
+                _results.update(dict.fromkeys(scan_keys, "service_error"))
+                if did_scan_hf:
+                    _hf_scan_done = True
                 _checked = time.time()
                 _completed = time.monotonic()
             raise
@@ -486,18 +482,20 @@ def secret_diagnostics():
         failed = [k for k in CORE if k not in manual_keys and states.get(k) in TEMPORARY | {"denied", "invalid"}]
         kinds = {states[k] for k in failed}
         client_error = _client_error if not _relay else ""
-        if STARTUP_ONLY and "rate_limited" in kinds:
-            hint = "Kaggle rate limit reached. Wait for it to clear before rerunning the launcher."
+        if _hf_scan_done and "HF_TOKEN" not in _live and "HF_TOKEN" not in _manual and not _environment("HF_TOKEN")[0]:
+            hint = "HF_TOKEN was not found on the one-time scan; automatic scanning is permanently disabled for this session. Add HF_TOKEN manually."
+        elif STARTUP_ONLY and "rate_limited" in kinds:
+            hint = "Kaggle rate limit reached on startup scan. Automatic secret checks are off."
         elif STARTUP_ONLY and kinds:
-            hint = "Check notebook access and rerun the launcher when ready. Automatic secret checks are off."
+            hint = "Check notebook secrets and rerun the launcher when ready. Automatic secret checks are off."
         elif "rate_limited" in kinds:
-            hint = "Kaggle is limiting requests. The lab will retry automatically."
+            hint = "Kaggle is limiting secret requests. Use manual entry below."
         elif "denied" in kinds:
             hint = "Kaggle denied access. Check that the labels are attached to this notebook session."
         elif client_error:
             hint = client_error
         elif kinds & TEMPORARY:
-            hint = "Kaggle could not complete some lookups. Check notebook connectivity. Retrying automatically."
+            hint = "Kaggle could not complete some lookups. Use manual entry below."
         elif "invalid" in kinds:
             hint = "A secret is empty or invalid. Check the indicated label."
         else:
@@ -508,6 +506,7 @@ def secret_diagnostics():
             "client_ready": _KAGGLE_CLIENT_CACHE is not None or _relay,
             "last_poll": _checked,
             "startup_only": STARTUP_ONLY,
+            "hf_scan_done": _hf_scan_done,
             "retry_in": max(0, int(_retry_after - time.monotonic() + 0.999)),
             "scanning": _scanning,
             "notebook_reader": _relay,
@@ -533,7 +532,12 @@ def _resolve(keys, client, use_kaggle, force):
                 for key in keys
             }
     if use_kaggle:
-        refresh_live_secrets(full=True, force=force)
+        with _STATE:
+            want_hf = any(k in _HF for k in keys)
+            want_other = any(k not in _HF for k in keys)
+            should_scan = ((not _completed or force) if want_other else (not _hf_scan_done))
+        if should_scan:
+            refresh_live_secrets(full=True, force=force, include_hf=(want_hf and not _hf_scan_done))
     return _snapshot(keys)
 
 
@@ -552,93 +556,57 @@ def read_secret(name):
     return _snapshot((name,))[name][0]
 
 
-def _parse_combined_mega(raw: str) -> dict[str, str]:
-    """Parse optional combined MEGA secret (JSON dict, email:password, or folder name)."""
-    txt = str(raw or "").strip()
-    if not txt:
-        return {}
-    if txt.startswith("{"):
-        try:
-            obj = json.loads(txt)
-            if isinstance(obj, dict):
-                out: dict[str, str] = {}
-                for k in ("email", "mail", "user", "username", "MEGA_EMAIL", "MEGA_MAIL"):
-                    if obj.get(k):
-                        out["email"] = str(obj[k]).strip()
-                        break
-                for k in ("password", "pass", "pwd", "MEGA_PASSWORD"):
-                    if obj.get(k):
-                        out["password"] = str(obj[k])
-                        break
-                for k in ("folder", "folder_name", "MEGA_FOLDER"):
-                    if obj.get(k):
-                        out["folder"] = str(obj[k]).strip()
-                        break
-                return out
-        except ValueError:
-            return {}
-    if ":" in txt and "@" in txt.split(":", 1)[0]:
-        email, password = txt.split(":", 1)
-        if email.strip() and password.strip():
-            return {"email": email.strip(), "password": password.strip()}
-    # Treat a plain non-email string inside "MEGA" as optional root folder name.
-    if "@" not in txt and len(txt) <= 100:
-        return {"folder": txt}
-    return {}
-
-
-def _mega_info(rows):
-    rows = {k: rows[k] for k in _MEGA}
-    combined, src, label = rows["MEGA"]
-    parsed = _parse_combined_mega(combined)
-    for field, key in (("email", "MEGA_EMAIL"), ("password", "MEGA_PASSWORD"), ("folder", "MEGA_FOLDER")):
-        if not rows[key][0] and parsed.get(field):
-            rows[key] = (parsed[field], src, label)
-    folder = rows["MEGA_FOLDER"][0]
-    email, password = rows["MEGA_EMAIL"][0], rows["MEGA_PASSWORD"][0]
+def _hf_info(rows):
+    rows = {k: rows[k] for k in _HF}
+    token = rows["HF_TOKEN"][0]
+    repo_id = rows["HF_REPO_ID"][0]
     return {
-        "email": email, "password": password,
-        "folder_name": re.sub(r"[^A-Za-z0-9 _.-]", "", folder).strip() or "ImageTrainingLab",
-        "has_email": bool(email), "has_password": bool(password),
-        "has_mega_secret": bool(combined), "configured": bool(email and password),
+        "token": token,
+        "repo_id": repo_id,
+        "has_token": bool(token),
+        "configured": bool(token),
         "sources": _sources(rows),
     }
 
 
 def _kaggle_info(rows):
-    rows = {k: rows[k] for k in _KAGGLE}
-    credentials = _sdk_credentials(rows)
+    all_keys = {k: rows[k] for k in (*_KAGGLE, "HF_TOKEN")}
+    credentials = _sdk_credentials(all_keys)
     token = credentials["KAGGLE_API_TOKEN"]
     user, key = credentials["KAGGLE_USERNAME"], credentials["KAGGLE_KEY"]
+    kg_rows = {k: rows[k] for k in _KAGGLE}
     return {
         "api_token": token, "username": user, "key": key,
-        "kernel_slug": rows["KAGGLE_KERNEL_SLUG"][0], "hf_token": rows["HF_TOKEN"][0],
-        "notify": {k: rows[k][0] for k in NOTIFY_SECRET_GROUPS if rows[k][0]},
-        "configured": bool(token or (user and key)), "sources": _sources(rows),
+        "kernel_slug": kg_rows["KAGGLE_KERNEL_SLUG"][0],
+        "hf_token": credentials["HF_TOKEN"],
+        "notify": {k: kg_rows[k][0] for k in NOTIFY_SECRET_GROUPS if kg_rows[k][0]},
+        "configured": bool(token or (user and key)),
+        "sources": _sources(kg_rows),
     }
 
 
-def scan_mega_secrets(*, client=None, _use_kaggle=True, force_refresh=False):
-    return _mega_info(_resolve(_MEGA, client, _use_kaggle, force_refresh))
+def scan_hf_secrets(*, client=None, _use_kaggle=True, force_refresh=False):
+    return _hf_info(_resolve(_HF, client, _use_kaggle, force_refresh))
 
 
 def scan_kaggle_secrets(*, client=None, _use_kaggle=True, force_refresh=False):
-    return _kaggle_info(_resolve(_KAGGLE, client, _use_kaggle, force_refresh))
+    return _kaggle_info(_resolve(list(_GROUPS.keys()), client, _use_kaggle, force_refresh))
 
 
 def _report(rows, client):
-    mega, kaggle = _mega_info(rows), _kaggle_info(rows)
-    sources = {**mega["sources"], **kaggle["sources"]}
+    hf, kaggle = _hf_info(rows), _kaggle_info(rows)
+    sources = {**hf["sources"], **kaggle["sources"]}
     return {
         "kaggle_secrets_available": client is not None or secret_diagnostics()["client_ready"],
-        "mega_ready": mega["configured"], "kaggle_api_ready": kaggle["configured"],
+        "hf_ready": hf["configured"],
+        "kaggle_api_ready": kaggle["configured"],
+        "hf_scan_done": secret_diagnostics()["hf_scan_done"],
         "found_names": list(dict.fromkeys(v["matched_name"] for v in sources.values() if v["found"])),
         "secrets": sources,
     }
 
 
 def load_secrets_into_env(*, client=None, _use_kaggle=True):
-    """Compatibility helper for callers explicitly requesting environment hydration (never exports manual secrets)."""
     rows = _resolve(_GROUPS, client, _use_kaggle, True)
     with _STATE, _ENV_LOCK:
         for key, (value, src, _) in rows.items():
