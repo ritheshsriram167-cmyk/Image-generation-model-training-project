@@ -276,7 +276,7 @@ def test_force_stop_ends_only_the_requested_fidelity_stage(tmp_path, monkeypatch
                 return dict(steps=4,cqi=[89.41],minimum=89.41,ms_image=1.), [Image.new("RGB",(8,8))]
 
             stage = SimpleNamespace(cfg={"every":100,"limit_s":3600,"continue":False}, step=0,
-                                    train_count=1, elapsed=0., coarse_steps=0, skipped=0,
+                                    train_count=1, elapsed=0., skipped=0,
                                     ema=torch.nn.Identity(), initial_hash="fixture", last_loss=None,
                                     _update=update, score=score)
             _train(stage,first,tmp_path,status,None)
@@ -295,38 +295,25 @@ def test_force_stop_ends_only_the_requested_fidelity_stage(tmp_path, monkeypatch
             ctrl._diag_state["running"] = False
 
 
-def test_fidelity_comparison_requires_a_joint_hit_and_counts_prior_work():
-    from src.train.fidelity_trial import _cases, _compare
+def test_fidelity_only_uses_fixed_resolution_sc_hfr():
+    from src.train.fidelity_trial import _cases
 
-    assert [s["arm"] for s in _cases(True)] == [1]*5 + [2]*5
-    assert [(s["count"], s["height"]) for s in _cases(False)[:4]] == [(1,360),(1,480),(2,360),(2,480)]
-    a = dict(arm=1, count=2, height=360, stop="limit", best={"minimum":89.999},
-             total_cycles=20, total_train_s=2, min_steps=None)
-    b = dict(a, arm=2, stop="target", total_cycles=100, total_train_s=40, best={"minimum":90.1}, min_steps=4)
-    assert _compare([a]) == []
-    pair, = _compare([a,b])
-    assert pair["reached"] == [2] and pair["fastest"] == pair["fewest_cycles"] == 2
-    assert pair["fewest_sampler_steps"] == 2
-    a.update(stop="target", total_cycles=120, total_train_s=31, best={"minimum":90.2}, min_steps=2)
-    pair, = _compare([a,b])
-    assert pair["fastest"] == 1 and pair["fewest_cycles"] == 2
-    assert pair["fewest_sampler_steps"] == 1
+    assert [c["id"] for c in _cases(False)] == ["m1_1x360", "m1_1x480", "m1_2x360", "m1_2x480"]
+    assert _cases(True) == _cases(False) + [dict(id="m1_2x160", arm=1, count=2, height=160)]
+    assert all(s["arm"] == 1 for s in _cases(True))
+    assert load_config(tiny=True)["train"]["loss_type"] == "sc_hfr_latent"
 
 
 def test_all_presets_research_generation_showdowns_and_charts(tmp_path: Path):
     from src.train.system_test import PRESETS, options_from_preset
 
-    assert set(PRESETS) == {"all", "gpu_pipeline", "research", "generation", "quick", "prototypes", "fidelity"}
+    assert set(PRESETS) == {"all", "gpu_pipeline", "research", "generation", "quick", "fidelity", "arch_arena"}
     assert options_from_preset("fidelity").fidelity_minutes == 60
     assert options_from_preset("fidelity").fidelity_every == 100
     assert options_from_preset("fidelity", {"fidelity_every": 200}).fidelity_every == 200
     single = options_from_preset("fidelity", {"fidelity_minutes": 0, "fidelity_every": 1, "include_ddp": True})
     assert single.fidelity_minutes == 0 and single.fidelity_every == 1
     assert single.fidelity_continue and not single.include_ddp and not single.include_compile
-    trial = options_from_preset("prototypes", {"trial_minutes": 10, "trial_seed": 81,
-                                                "swap_gpus": True, "include_compile": True})
-    assert (trial.trial_minutes, trial.trial_seed, trial.swap_gpus) == (10, 81, True)
-    assert not trial.include_compile and not trial.include_ddp and not trial.include_gpu_bench
     cfg = load_config(tiny=True)
     cfg["storage"]["scratch_dir"] = str(tmp_path / "scratch")
     Path(cfg["storage"]["scratch_dir"]).mkdir(parents=True)
@@ -334,12 +321,10 @@ def test_all_presets_research_generation_showdowns_and_charts(tmp_path: Path):
     opts = options_from_preset("all", {"mode": "quick"})
     rep = run_system_diagnostics(cfg, out, run_id="diag-all-001", options=opts)
     assert rep["options"]["preset"] == "all"
-    assert rep["rankings"]["loss"]["best_quality"]
     assert rep["rankings"]["architecture"]["best_speed"]
     assert rep["rankings"]["optimizer"]["best_speed"]
     assert rep["rankings"]["generation"]["best_quality"]
     tel = rep["telemetry"]
-    assert len(tel["loss_showdown"]["rows"]) >= 4
     assert len(tel["arch_showdown"]["rows"]) >= 3
     assert len(tel["opt_showdown"]["rows"]) >= 2
     samplers_seen = {r["sampler"] for r in tel["generation_showdown"]["samplers"]}
@@ -347,12 +332,12 @@ def test_all_presets_research_generation_showdowns_and_charts(tmp_path: Path):
     # Verify charts & sample grid generated and packaged in bundle.zip
     with zipfile.ZipFile(out / "bundle.zip", "r") as zf:
         arc = set(zf.namelist())
-        for fn in ("chart_losses.png", "chart_architecture.png", "chart_optimizers.png", "chart_samplers.png", "gen_comparison_grid.png"):
+        for fn in ("chart_architecture.png", "chart_optimizers.png", "chart_samplers.png", "gen_comparison_grid.png"):
             assert f"diag-all-001/{fn}" in arc, f"Missing {fn} in bundle.zip"
     assert (out / "summary.md").is_file()
     md = (out / "summary.md").read_text(encoding="utf-8")
     assert "Winner Summary" in md
-    assert "Research Loss Showdown" in md
+    assert "Architecture Showdown" in md
     assert "Image Generation Sampler Showdown" in md
 
 
@@ -367,10 +352,10 @@ def test_diagnostics_chart_endpoint_and_presets_in_api(tmp_path: Path):
         client.cookies.set(COOKIE_NAME, token)
         home = client.get("/")
         assert home.status_code == 200
-        for p in ("all", "gpu_pipeline", "research", "generation", "quick", "prototypes", "fidelity"):
+        for p in ("all", "gpu_pipeline", "research", "generation", "quick", "fidelity", "arch_arena"):
             assert f'data-preset="{p}"' in home.text
         assert 'id="fidelityEndStage"' in home.text
-        assert client.get("/api/diagnostics").json()["fidelity_protocol"] == 2
+        assert client.get("/api/diagnostics").json()["fidelity_protocol"] == 3
         stale_request = {"run_id":"old","stage_id":"m1_1x360"}
         assert client.post("/api/diagnostics/end-stage", json=stale_request).status_code == 409
         assert client.post("/api/diagnostics/start", json={"preset":"fidelity","fidelity_every":200}).status_code == 409
@@ -378,8 +363,9 @@ def test_diagnostics_chart_endpoint_and_presets_in_api(tmp_path: Path):
         assert client.post("/api/diagnostics/start", json={"preset": "fidelity", "fidelity_minutes": 60}).status_code == 409
         assert client.post("/api/diagnostics/start", json={"preset": "fidelity", "fidelity_minutes": 61}).status_code == 422
         assert client.post("/api/diagnostics/start", json={"preset": "fidelity", "fidelity_every": 0}).status_code == 422
-        assert client.post("/api/diagnostics/start", json={"preset": "prototypes"}).status_code == 409
-        assert client.post("/api/diagnostics/start", json={"preset": "prototypes", "trial_minutes": 4}).status_code == 422
+        assert client.post("/api/diagnostics/start", json={"preset": "unsupported"}).status_code == 422
+        assert client.post("/api/projects", json={"name":"Other","loss_type":"unsupported"}).status_code == 422
+        assert "Fixed SC-HFR" in home.text
         res = client.post("/api/diagnostics/start", json={"preset": "generation", "mode": "quick"})
         assert res.status_code == 200
         deadline = time.monotonic() + 30.0

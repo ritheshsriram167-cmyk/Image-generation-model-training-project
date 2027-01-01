@@ -13,7 +13,7 @@ from src.data.shards import ShardStore
 from src.data.worker import RealTextEncoder, RealVAE
 from src.model.dino import laplacian_variance
 from src.model.dit import build_dit
-from src.model.flow import flow_loss
+from src.model.flow import flow_loss, validation_velocity_mse
 from src.model.sample import decode_latents, generate_images
 from src.tiny import TinyTextEncoder, TinyVAE
 from src.train.checkpoint import list_checkpoints
@@ -306,7 +306,7 @@ def run_diagnosis(
             total = torch.zeros((), device=dev)
             for i in range(0, len(ov_rows), bs):
                 z = z_all[i:i + bs]
-                total += len(z) * flow_loss(ov_net, z, h_all[i:i + bs], m_all[i:i + bs], rng=probe)
+                total += len(z) * validation_velocity_mse(ov_net, z, h_all[i:i + bs], m_all[i:i + bs], rng=probe)
             return (total / len(ov_rows)).item()
 
         ov_net.train()

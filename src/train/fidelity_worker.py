@@ -1,7 +1,9 @@
 """Run the single-GPU memorization experiment in an isolated process."""
 from __future__ import annotations
 
+import copy
 import hashlib
+import io
 import json
 import math
 import os
@@ -11,17 +13,90 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 
 from src.config import pin_worker_thread, read_json, write_json
-from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, build_caption_tiers
+from src.data.coordinator import read_raw_bytes
+from src.data.labels import clean_external_caption, read_sidecar_caption
+from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, normalize_caption, to_rgb_white
 from src.metrics import compute_cqi
-from src.train.fidelity_trial import check_progress
-from src.train.prototype_worker import DEVICE, Trial, _read_image
+from src.model.dit import build_dit
+from src.model.flow import SCHFRCalibration, flow_losses
+from src.model.sample import decode_latents, sample_latents
+from src.train.fidelity_trial import FIDELITY_TRAINING, check_progress
+from src.train.optim import EMAUpdater
+from src.train.schedule import lr_at_step
 from src.train.system_test import FIDELITY_PROTOCOL
 
 
+DEVICE = torch.device("cuda:0")
+
+
+def _read_image(row, source, data, *, size):
+    path, member, expected = row
+    limit = data["max_file_mb"] * 2**20
+    caption = None
+    if source is not None:
+        ds, column = source
+        example = ds[member]
+        val = example[data["hf_column"]] or {}
+        raw = val.get("bytes")
+        if raw is None and val.get("path"):
+            raw, _ = read_raw_bytes(val["path"], -1, limit)
+        if column:
+            caption = clean_external_caption(example.get(column))
+    else:
+        raw, _ = read_raw_bytes(path, member, limit)
+        if member < 0 and raw:
+            caption = read_sidecar_caption(path)
+    if not raw or len(raw) > limit:
+        return None
+    if expected and hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("Dataset changed after scanning. Refresh it before the fidelity test.")
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            if im.width * im.height > data["max_pixels"]:
+                return None
+            rgb = to_rgb_white(ImageOps.exif_transpose(im))
+            upscaled = rgb.width < size[0] or rgb.height < size[1]
+            cropped = ImageOps.fit(rgb, size, method=Image.Resampling.LANCZOS)
+            cropped.info.clear()
+            return cropped, caption, hashlib.sha256(cropped.tobytes()).hexdigest(), upscaled, rgb.size
+    except (OSError, ValueError, Image.DecompressionBombError, SyntaxError):
+        return None
+
+
+def _fit_code(vae, mean, target, offset, baseline, steps):
+    """Fit one training latent through the frozen decoder, keeping the raw mean as fallback."""
+    reference = target.float().div(127.5).sub(1)
+    code = mean.detach().clone().requires_grad_(True)
+    optimizer = torch.optim.Adam([code], lr=.05)
+    best, score = mean, baseline
+    for step in range(1, steps+1):
+        optimizer.zero_grad(set_to_none=True)
+        # RealVAE.decode uses inference mode. Only the latent needs a gradient here.
+        decoded = vae.vae.decode(code).sample[..., offset:offset+target.shape[-1]]
+        delta = decoded - reference
+        edges = delta.diff(dim=-1).abs().mean() + delta.diff(dim=-2).abs().mean()
+        loss = delta.abs().mean() + .25 * edges + .001 * (code-mean).square().mean()
+        if not torch.isfinite(loss):
+            break
+        loss.backward()
+        optimizer.step()
+        del decoded, delta, edges, loss
+        if step % 4 == 0 or step == steps:
+            out = vae.decode(code.detach())[0, :, :, offset:offset+target.shape[-1]]
+            if not torch.isfinite(out).all():
+                break
+            rgb = ((out.clamp(-1,1)+1)*127.5).round().byte()
+            candidate = compute_cqi(rgb, target[0], round_score=False)
+            if candidate > score:
+                best, score = code.detach().clone(), candidate
+    return best, score
+
+
 def _prepare(cfg, work, status):
+    started = time.monotonic()
     plan = read_json(work / "candidates.json")
     source = None
     if plan.get("hf"):
@@ -53,20 +128,17 @@ def _prepare(cfg, work, status):
             captions[i] = text
         del captioner
         torch.cuda.empty_cache()
-    tiers = [build_caption_tiers(t) for t in captions]
-    if any(not t[-1].strip() for t in tiers):
+    prompts = [normalize_caption(t) for t in captions]
+    if any(not t.strip() for t in prompts):
         raise ValueError("The source photos need usable captions.")
-    # Keep prompts distinguishable even when a directory has only a single class label.
-    tagged = tiers[0][-1].casefold() == tiers[1][-1].casefold()
-    if tagged:
-        tiers = [tuple(f"Photo {i+1}. {s}" for s in t) for i, t in enumerate(tiers)]
-    status("Encoding captions once for both methods")
+    # Shortened captions and empty prompts can assign two different photos to the same text.
+    status("Encoding captions once for every stage")
     encoder = RealTextEncoder(cfg, DEVICE)
-    h, mask = encoder.encode_padded([t[k] for k in (2,0,1) for t in tiers] + [""])
-    if torch.equal(h[0], h[1]):
-        tagged = True
-        tiers = [tuple(f"Photo {i+1}. {s}" for s in t) for i, t in enumerate(tiers)]
-        h, mask = encoder.encode_padded([t[k] for k in (2,0,1) for t in tiers] + [""])
+    h, mask = encoder.encode_padded(prompts + [""])
+    tagged = prompts[0].casefold() == prompts[1].casefold() or torch.equal(h[0], h[1])
+    if tagged:
+        prompts = [f"Photo {i+1}. {text}" for i, text in enumerate(prompts)]
+        h, mask = encoder.encode_padded(prompts + [""])
         if torch.equal(h[0], h[1]):
             raise ValueError("Both photo prompts encode identically. Try distinct captions or a new seed.")
     if not torch.isfinite(h).all():
@@ -76,7 +148,7 @@ def _prepare(cfg, work, status):
     vae = RealVAE(cfg, DEVICE)
     scale = float(vae.config.scaling_factor)
     data, info = {}, dict(source_sizes=sizes, train_hashes=hashes, tagged=tagged,
-                          prompts=[t[-1] for t in tiers], resolutions={})
+                          prompts=prompts, resolutions={})
     for key, (width, height) in cfg["sizes"].items():
         status(f"Measuring the VAE round trip at {height}p")
         images = [im if im.size == (width,height) else im.resize((width,height), Image.Resampling.LANCZOS)
@@ -88,51 +160,63 @@ def _prepare(cfg, work, status):
         # Preserve the exact requested width. The 8x VAE needs a multiple of eight.
         extra = -width % 8
         padded = np.pad(rgb, ((0,0),(0,0),(extra//2,extra-extra//2),(0,0)), mode="edge")
-        latents = {}
-        coarse_size = tuple(cfg["coarse"][key])
-        for stage, arr in (("full", padded), ("coarse", np.stack([
-                np.asarray(im.resize(coarse_size, Image.Resampling.LANCZOS)) for im in images]))):
-            mean, logvar = vae.encode(torch.from_numpy(arr))
-            if not torch.isfinite(mean).all() or not torch.isfinite(logvar).all():
-                raise FloatingPointError(f"Non-finite cached VAE features at {height}p")
-            if mean.shape[1:] != (4, arr.shape[1]//8, arr.shape[2]//8):
-                raise ValueError("The fidelity test needs the project's four-channel 8x VAE.")
-            latents[stage] = mean.to(DEVICE), (0.5*logvar.to(DEVICE).clamp(-30,20)).exp()
-        reconstructed = vae.decode(latents["full"][0])
+        mean, logvar = vae.encode(torch.from_numpy(padded))
+        if not torch.isfinite(mean).all() or not torch.isfinite(logvar).all():
+            raise FloatingPointError(f"Non-finite cached VAE features at {height}p")
+        if mean.shape[1:] != (4, height//8, padded.shape[2]//8):
+            raise ValueError("The fidelity test needs the project's four-channel 8x VAE.")
+        latents = mean.to(DEVICE)
+        reconstructed = vae.decode(latents)
         if not torch.isfinite(reconstructed).all():
             raise FloatingPointError("Non-finite VAE round trip")
         recon = ((reconstructed.clamp(-1,1)+1)*127.5).round().byte()[:,:,:,extra//2:extra//2+width]
+        raw = [compute_cqi(r,t,round_score=False) for r,t in zip(recon,target,strict=True)]
+        fitted, fallback = raw.copy(), []
+        del reconstructed, recon
+        for i, baseline in enumerate(raw):
+            status(f"Refining {height}p training latent for photo {i+1}")
+            try:
+                code, score = _fit_code(vae, latents[i:i+1], target[i:i+1],
+                                        extra//2, baseline, cfg["fit_steps"])
+                if score > baseline:
+                    latents[i:i+1].copy_(code)
+                    fitted[i] = score
+            except torch.cuda.OutOfMemoryError:
+                # A decoder backward pass can require more VRAM than training a small DiT.
+                fallback.append(i+1)
+            if i+1 in fallback:
+                torch.cuda.empty_cache()
         info["resolutions"][key] = dict(
-            vae_cqi=[compute_cqi(r,t) for r,t in zip(recon,target)],
+            vae_cqi=[round(v,2) for v in raw], fitted_cqi=[round(v,2) for v in fitted],
+            fit_oom_photos=fallback,
             upscaled=[w<width or h0<height for w,h0 in sizes],
             padded_width=padded.shape[2],
         )
-        data[key] = dict(target=target, latents=latents, offset=extra//2)
+        data[key] = dict(target=target, latents=latents*scale, offset=extra//2)
+    info["elapsed_s"] = round(time.monotonic()-started,3)
     write_json(work/"inputs.json", info)
-    return dict(vae=vae, scale=scale, h=h, mask=mask, data=data)
+    return dict(vae=vae, h=h, mask=mask, data=data)
 
 
-class FidelityStage(Trial):
-    """Use the same loss, EMA, optimizer and four-step sampling as the timed pilot."""
+class FidelityStage:
+    """Fixed-resolution SC-HFR with one or two photos and four-step scoring."""
 
     def __init__(self, cfg, cache, spec, parent):
         self.cfg = cfg
         self.seed = cfg["seed"]
-        self.arm, self.train_count = spec["arm"], spec["count"]
+        self.train_count = spec["count"]
         n = self.train_count
-        self.count = n
-        # Retain the exact long / short / medium / unconditional layout of Trial._update.
-        indices = [i*2+j for i in range(3) for j in range(n)] + [6]
+        indices = list(range(n)) + [-1]
         self.h, self.mask = cache["h"][indices], cache["mask"][indices]
         item = cache["data"][str(spec["height"])]
         self.latents, self.offset = item["latents"], item["offset"]
         self.target = item["target"][:n]
-        self.vae, self.scale = cache["vae"], cache["scale"]
+        self.vae = cache["vae"]
         self.end = cfg["schedule_seconds"]
         self.checkpointing = False
         # Identical noise for both prompts makes the second image depend on the caption.
         rng = torch.Generator(device=DEVICE).manual_seed(self.seed+1701)
-        noise = torch.randn(self.latents["full"][0][:1].shape, device=DEVICE, generator=rng)
+        noise = torch.randn(self.latents[:1].shape, device=DEVICE, generator=rng)
         self.fixed_noise = noise.expand(n,-1,-1,-1).contiguous()
         self._reset()
         self._probe()
@@ -142,6 +226,89 @@ class FidelityStage(Trial):
             self.ema.load_state_dict(parent)
         self.initial_hash = _hash_weights(self.net)
         torch.cuda.synchronize()
+
+    def _reset(self):
+        torch.manual_seed(self.seed)
+        self.net = build_dit(self.cfg["model"]).to(DEVICE).train()
+        self.net.grad_checkpointing = self.checkpointing
+        self.ema = copy.deepcopy(self.net).eval().requires_grad_(False)
+        self.average = EMAUpdater(self.net, self.ema)
+        self.opt = torch.optim.AdamW(self.net.parameters(), lr=1e-4, weight_decay=0.01, fused=True)
+        self.grad_scale = 1024.
+        self.scaler = torch.amp.GradScaler("cuda", init_scale=self.grad_scale)
+        self.cal = SCHFRCalibration(DEVICE)
+        self.step = self.skipped = 0
+        self.rng = torch.Generator(device=DEVICE)
+        self.elapsed = 0.
+        self.last_loss = None
+        self.lr = 0.
+
+    def _training_batch(self):
+        n = self.train_count
+        z = self.latents[:n]
+        # Keep training draws separate from both evaluation seeds. Regularly train at the
+        # noisy end of the path where two prompts must give different predictions.
+        self.rng.manual_seed(self.seed + 1_000_003 + self.step)
+        if self.step % self.cfg["paired_every"] == 0:
+            noise = torch.randn(z[:1].shape, device=z.device, generator=self.rng).expand_as(z)
+            draws = dict(t=z.new_full((n,), .999), noise=noise)
+        else:
+            t = self.cal.sample_timesteps(n, generator=self.rng) if self.step >= 19 else None
+            draws = dict(t=t, use_iw=t is not None)
+        return z, self.h[:n], self.mask[:n], draws
+
+    def _update(self, elapsed):
+        progress = min(1., elapsed / self.end)
+        self.lr = lr_at_step(self.cfg["schedule"], self.step+1, progress=progress)
+        self.opt.param_groups[0]["lr"] = self.lr
+        z, hidden, mask, draws = self._training_batch()
+        alpha = min(1., progress/.18)
+        self.opt.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.float16):
+            loss, _ = flow_losses(
+                self.net, z, hidden, mask, rng=self.rng,
+                loss_type="sc_hfr_latent",
+                schfr_cal=self.cal, progress=progress, curriculum_alpha=alpha,
+                self_correct=bool(self.step >= 14 and (self.step+1) % 6 == 0),
+                defer_reduce=True, **draws,
+            )
+        self.scaler.scale(loss).backward()
+        self.scaler.unscale_(self.opt)
+        torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.)
+        old_scale = self.grad_scale
+        self.scaler.step(self.opt)
+        self.scaler.update()
+        self.grad_scale = self.scaler.get_scale()
+        if self.grad_scale < old_scale:
+            self.cal.discard_pending()
+            self.skipped += 1
+            if self.skipped > 20:
+                raise FloatingPointError("Too many skipped FP16 updates")
+            return
+        self.step += 1
+        self.cal.commit(curriculum_alpha=alpha)
+        self.average(min(.999, (1+self.step)/(10+self.step)))
+        self.last_loss = loss.detach()
+
+    def _probe(self):
+        self._update(0.)
+        # Exercise the additional correction pass as well as the full resolution.
+        self.step = 17
+        self._update(self.end)
+        self.opt.zero_grad(set_to_none=True)
+        # Warm inference and the VAE outside the measured segments.
+        self._sample(0, min(2, self.train_count), 2)
+        torch.cuda.synchronize()
+
+    @torch.no_grad()
+    def _sample(self, start, stop, steps):
+        noise = self.fixed_noise[start:stop]
+        with torch.autocast("cuda", dtype=torch.float16):
+            z = sample_latents(self.ema, noise, self.h[-1:].expand(stop-start,-1,-1),
+                               self.mask[-1:].expand(stop-start,-1), self.h[start:stop], self.mask[start:stop],
+                               sampler="am2_pc", guidance=self.cfg["guidance"],
+                               rescale_cfg=self.cfg["rescale_cfg"], steps=steps)
+        return decode_latents(self.vae, z)
 
     @torch.no_grad()
     def score(self, steps=4):
@@ -201,7 +368,7 @@ def _train(stage, spec, work, status, parent_best):
             if command and stop is None:
                 stop = command["reason"]
                 stale_checks = command.get("stale_checks", stale_checks)
-            entry = dict(**timepoint, **sample, coarse_cycles=stage.coarse_steps,
+            entry = dict(**timepoint, **sample,
                          stale_checks=stale_checks, stop=stop)
             trace.write(json.dumps(dict(**spec, **entry), allow_nan=False)+"\n")
             trace.flush()
@@ -255,7 +422,7 @@ def _train(stage, spec, work, status, parent_best):
                 break
     row = dict(**spec, **timepoint, initial_hash=stage.initial_hash, milestones=milestones,
                first_per_image=first_per_image, best=best, skipped=stage.skipped,
-               coarse_cycles=stage.coarse_steps, last=entry, parent_best=parent_best,
+               last=entry, parent_best=parent_best,
                stop=stop, stale_checks=stale_checks,
                mean_cycle_ms=round(1000*stage.elapsed/stage.step,3) if stage.step else None,
                peak_gib=round(torch.cuda.max_memory_allocated()/2**30,3))
@@ -302,8 +469,10 @@ def _train(stage, spec, work, status, parent_best):
 def main():
     work = Path(sys.argv[1])
     cfg = read_json(work/"trial.json")
-    if cfg.get("protocol") != FIDELITY_PROTOCOL:
+    if cfg.get("protocol") != FIDELITY_PROTOCOL or any(k not in cfg for k in FIDELITY_TRAINING):
         raise RuntimeError("The server and fidelity worker versions differ. Restart the updated Kaggle lab.")
+    if any(spec.get("arm") != 1 for spec in cfg["cases"]):
+        raise ValueError("The fidelity plan must use Fixed SC-HFR.")
     pin_worker_thread()
     torch.set_num_threads(max(1, min(4, int(os.getenv("OMP_NUM_THREADS","1")))))
     if torch.cuda.device_count() != 1:
@@ -324,7 +493,7 @@ def main():
     parents = {}
     initial = None
     for spec in cfg["cases"]:
-        key = spec["arm"], spec["height"]
+        key = spec["height"]
         parent, parent_best = parents.pop(key, (None,None))
         status("Loading and warming up", **spec)
         stage = FidelityStage(cfg, cache, spec, parent)

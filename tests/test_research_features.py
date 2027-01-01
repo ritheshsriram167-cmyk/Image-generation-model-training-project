@@ -211,24 +211,23 @@ def test_research_losses_time_shift_min_snr_and_schfr_latent():
     z = torch.randn(2, 4, 8, 8)
     h = torch.randn(2, 6, 16)
     m = torch.ones(2, 6, dtype=torch.bool)
-    for ltype in ("mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"):
-        cal = SCHFRCalibration(z.device) if ltype == "sc_hfr_latent" else None
-        loss, parts = flow_losses(
-            net, z, h, m, loss_type=ltype, min_snr_gamma=5.0, time_shift=2.0,
-            schfr_cal=cal, curriculum_alpha=0.5, progress=0.4,
-            self_correct=(ltype == "sc_hfr_latent"),
-        )
-        assert torch.isfinite(loss) and loss.item() > 0 and "mse" in parts
-        loss.backward()
-        net.zero_grad(set_to_none=True)
-        if cal is not None:
-            cal.commit(curriculum_alpha=0.5)
-            d = cal.to_dict()
-            assert d["updates"] == 1 and len(d["bin_errors"]) == 16
-            t_draw = cal.sample_timesteps(4, shift=1.0)
-            assert t_draw.shape == (4,) and torch.isfinite(t_draw).all()
-            cal2 = SCHFRCalibration(z.device, saved=d)
-            assert cal2.updates == 1 and torch.allclose(cal2.bin_errors, cal.bin_errors, atol=1e-4)
+    cal = SCHFRCalibration(z.device)
+    loss, parts = flow_losses(
+        net, z, h, m, min_snr_gamma=5.0, time_shift=2.0,
+        schfr_cal=cal, curriculum_alpha=0.5, progress=0.4, self_correct=True,
+    )
+    assert torch.isfinite(loss) and loss.item() > 0 and "mse" in parts
+    loss.backward()
+    net.zero_grad(set_to_none=True)
+    cal.commit(curriculum_alpha=0.5)
+    d = cal.to_dict()
+    assert d["updates"] == 1 and len(d["bin_errors"]) == 16
+    t_draw = cal.sample_timesteps(4, shift=1.0)
+    assert t_draw.shape == (4,) and torch.isfinite(t_draw).all()
+    cal2 = SCHFRCalibration(z.device, saved=d)
+    assert cal2.updates == 1 and torch.allclose(cal2.bin_errors, cal.bin_errors, atol=1e-4)
+    with pytest.raises(ValueError, match="Fixed SC-HFR"):
+        flow_losses(net, z, h, m, loss_type="unsupported")
 
 
 def test_k1_cfg_bypass_ab2_rescale_and_k9_validation():

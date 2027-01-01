@@ -46,7 +46,7 @@ def _batches(c, dev, m):
     print(f"T4-DiT-v2 parameters: {count_parameters(net):,}")
     opt = torch.optim.AdamW(net.parameters(), lr=1e-4, fused=True)
     seq_len = int(c["text"]["max_tokens"])
-    loss_type = str(c["train"].get("loss_type", "l3_dual_space"))
+    loss_type = str(c["train"].get("loss_type", "sc_hfr_latent"))
     feasible = []
     for bs in (32, 64, 96, 128, 192):
         try:

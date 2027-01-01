@@ -22,10 +22,10 @@ from src.model.dit import build_dit
 
 EXPERIMENTS: dict[str, dict] = {
     "E0": {
-        "desc": "Isolated baseline (velocity MSE, hold_cosine, AdamW, classic DiT without T4-DiT-v2 research defaults)",
+        "desc": "Isolated baseline (Fixed SC-HFR, hold_cosine, AdamW, classic DiT without T4-DiT-v2 research defaults)",
         "overrides": {
             "train": {
-                "loss_type": "mse",
+                "loss_type": "sc_hfr_latent",
                 "lr_schedule": "hold_cosine",
                 "optimizer": "adamw",
                 "direction_loss_weight": 0.0,

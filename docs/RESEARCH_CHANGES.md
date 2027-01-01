@@ -1,43 +1,15 @@
 # Training research review
 
-## Verdict
+## Fixed SC-HFR
 
-Keep the latent DiT pipeline, full-precision reference decoder, seeded validation, and separate inference export. The most important corrections concern objective scaling, multi-GPU loss statistics, and how the scheduler counts successful work. L3 is the default candidate. L6 remains experimental because it adds a distributed reduction and state to each run.
+The lab uses one rectified-flow objective at a fixed project resolution. The network predicts velocity from a noisy latent and caption. Its objective combines velocity and reconstructed latent errors with multiscale edge, Laplacian, frequency and structural terms. SC-HFR gradually introduces finer detail while retaining the image dimensions. The trainer keeps the calibration state with the saved weights.
 
-This is a source review. No training, tests, diagnostics or timing measurements were run for these changes. Accuracy, convergence, T4 throughput and memory use remain unmeasured. The small pixel-space memorization experiment in the archive cannot establish a quality target for this latent model.
+The training page, project creation, recovery, benchmark jobs and fidelity worker now share this objective. The fidelity test uses four stages and an optional fifth. See the [fidelity guide](FIDELITY.md) for the exact sizes and score definitions.
 
-## Formula corrections
-
-The local references are [the master report, Profile C and formula index](<../../Full research report/MASTER_FULL_RESEARCH_REPORT.md>) and [the archived loss simulator](<../../Full research report/02_kaggle-t4-research-center/sims/sim_loss_formulas.py>). The simulator implements the project-specific L3 and L6 objectives. They are experimental.
-
-### L3 dual-space loss
-
-The trainer uses data at `t = 0`, noise at `t = 1` and target velocity `noise - z`. The simulator uses the opposite clock, so its clean fraction is `s = 1 - t`. With velocity error `e`, the clean reconstruction error is `-t e`. Its sign cancels in the even penalty.
-
-```text
-rho(d, e) = 2 d (sqrt(e² + d²) - d)
-g(t)      = (1 - t)² / (t² + 0.01)
-L3        = 0.70 mean(rho(0.5, e)) + 0.55 g(t) mean(rho(0.35, t e))
-```
-
-The clean term previously omitted the factor `2 × 0.35 = 0.70`. It was about 43% too large relative to the simulator. The velocity factor is 1. The implementation rationalizes the subtraction near zero and avoids reconstructing a second full latent. See [flow.py](../src/model/flow.py).
-
-### L6 adaptive loss
-
-The prior implementation normalized against the current local batch and used a logarithmic penalty. The revised implementation uses 16 moving averages by clean fraction and one global moving average. All start at 1. For the per-image velocity penalty `ell`, use the history from the preceding successful update.
-
-```text
-u = clamp(log(bin_mean), -0.8, 1.5)
-w = 1 / sqrt(1 + (ell / max(3 global_mean, 0.0001))²)
-w = w / (mean(w) + 0.000001)
-L6 = mean(w exp(-u) ell + u + 0.8)
-```
-
-Weights are detached from gradients. Each distributed microbatch reduces 16 sums, 16 counts and the weight sum across ranks. Accumulated sums and counts update the history once per successful optimizer step with 0.95 momentum. Empty bins keep their values. Rejected attempts and out-of-memory retries discard pending statistics. The checkpoint saves the 17 history values. A new dataset starts with fresh history. This extends the single-device simulator to gradient accumulation and distributed training.
 
 ### Sampling and validation
 
-Validation now uses the configured time shift on fixed seeded logit-normal draws. It still reports velocity MSE so different loss families share a metric. Compare validation values only at matching time shifts, datasets and seeds. The timestep distribution and shift are based on [Scaling Rectified Flow Transformers, equations 19 and 23](https://arxiv.org/html/2403.03206v1).
+Validation now uses the configured time shift on fixed seeded logit-normal draws. It reports velocity MSE for continuity with earlier validation results. Compare validation values only at matching time shifts, datasets and seeds. The timestep distribution and shift are based on [Scaling Rectified Flow Transformers, equations 19 and 23](https://arxiv.org/html/2403.03206v1).
 
 ## Scheduling and performance
 
@@ -61,6 +33,6 @@ The example assumes 10,000 training rows after splitting and 32 examples per GPU
 
 ## Compatibility
 
-L3 and L6 now have distinct recipe revisions. Earlier objective versions and changed learning-rate settings can cause an exact training resume to be rejected. Preserve existing checkpoints and use a separate run or project for the corrected recipe. A legacy L6 checkpoint lacks the history needed to reproduce the new algorithm. Existing inference exports are unchanged.
+Existing Fixed SC-HFR checkpoints retain their training recipe and resume checks. An older checkpoint trained with a different objective remains available for inference. Use a new project for Fixed SC-HFR when exact resume is incompatible. The change does not rewrite existing weights, version history or backups.
 
-The remaining empirical question is whether the revised objectives improve held-out quality per unit of training time. Compare equal data splits, resolution, effective batch, successful updates, validation seeds and decoder settings. Report throughput and memory alongside validation MSE, KID and prompt retrieval. A high CPU utilization percentage alone does not show that the GPUs received data on time.
+Compare held-out quality at matching data splits, resolution, effective batch, successful updates, validation seeds and decoder settings. Report throughput and memory alongside validation MSE, KID and prompt retrieval.

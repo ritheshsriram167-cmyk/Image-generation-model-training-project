@@ -93,6 +93,8 @@ class ProjectStore:
         model_config: dict[str, Any] | None = None,
         set_active: bool = True,
     ) -> dict[str, Any]:
+        if loss_type != "sc_hfr_latent":
+            raise ValueError("Only Fixed SC-HFR is supported for training.")
         clean = name.strip()
         if not clean or len(clean) > 80:
             raise ValueError("Project name must be 1–80 characters.")
@@ -209,6 +211,8 @@ class ProjectStore:
             if project_id not in idx["projects"]:
                 raise ValueError(f"Unknown project: {project_id}")
             rec = idx["projects"][project_id]
+            if fields.get("loss_type", "sc_hfr_latent") != "sc_hfr_latent":
+                raise ValueError("Only Fixed SC-HFR is supported for training.")
             for k, v in fields.items():
                 if k in (
                     "mega_folder_id", "model_config", "last_dataset_ids", "last_subset_id",

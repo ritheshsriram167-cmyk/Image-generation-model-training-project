@@ -1,6 +1,4 @@
-"""Rectified flow objective (t=0 data, t=1 noise) with research losses (L0 MSE, L3 dual-space hybrid,
-L6 time-bin balancing, SC-HFR latent hierarchical self-correcting flow, SNR weighting, SD3 time shift,
-velocity direction & REPA)."""
+"""Fixed SC-HFR rectified flow with t=0 at data and t=1 at noise."""
 import math
 from typing import Any
 
@@ -57,82 +55,6 @@ def inverse_shift_time(t: Tensor, shift: float) -> Tensor:
 def sd3_time_shift(t: Tensor, shift: float) -> Tensor:
     """Keep training draws away from the singular endpoints."""
     return shift_time(t, shift).clamp(1e-3, 0.999)
-
-
-class L6Balance:
-    """Causal time-bin statistics. Commit only after a successful optimizer update."""
-
-    def __init__(self, device, saved=None, *, distributed=False):
-        self.distributed = distributed
-        self.history = torch.ones(17, device=device, dtype=torch.float32)
-        self.pending = torch.zeros((2, 16), device=device, dtype=torch.float32)
-        self._w_pending = torch.zeros(2, device=device, dtype=torch.float32)
-        self._w_mean = torch.ones((), device=device, dtype=torch.float32)
-        self.restore(saved)
-
-    @torch.no_grad()
-    def restore(self, saved=None, *, w_mean: float | None = None):
-        self.pending.zero_()
-        self._w_pending.zero_()
-        if w_mean is not None and math.isfinite(float(w_mean)) and float(w_mean) > 0:
-            self._w_mean.fill_(float(w_mean))
-        else:
-            self._w_mean.fill_(1.0)
-        if saved is None:
-            self.history.fill_(1.0)
-        else:
-            self.history.copy_(saved)
-
-    def snapshot(self):
-        return self.history.detach().to("cpu", copy=True)
-
-    @torch.no_grad()
-    def weights(self, ell, t, *, shift: float = 0.0, defer_reduce: bool = False):
-        # Bin unshifted clean fraction s consistently across time_shift settings.
-        t_bin = inverse_shift_time(t, shift) if shift > 0.0 else t
-        bins = ((1.0 - t_bin) * 16).long().clamp_(0, 15)
-        u = self.history[bins].clamp_min(1e-4).log().clamp_(-0.8, 1.5)
-        w = torch.rsqrt(1.0 + (ell / (3.0 * self.history[-1]).clamp_min(1e-4)).square())
-        members = (bins[:, None] == _get_bin_arange(16, t.device)).float()
-        sums_b = (members * ell[:, None]).sum(0)
-        cnts_b = members.sum(0)
-        if defer_reduce:
-            self.pending[0].add_(sums_b)
-            self.pending[1].add_(cnts_b)
-            self._w_pending[0].add_(w.sum())
-            self._w_pending[1].add_(cnts_b.sum())
-            return w / (self._w_mean + 1e-6) * torch.exp(-u), u + 0.8
-        # Single dense reduction avoids per-bin host synchronization when called directly.
-        totals = torch.cat((sums_b, cnts_b, w.sum().view(1)))
-        if self.distributed:
-            dist.all_reduce(totals)
-        self.pending.add_(totals[:32].view(2, 16))
-        self._w_pending[0].add_(totals[-1])
-        self._w_pending[1].add_(totals[16:32].sum())
-        return w / (totals[-1] / totals[16:32].sum().clamp_min(1.0) + 1e-6) * torch.exp(-u), u + 0.8
-
-    @torch.no_grad()
-    def discard_pending(self):
-        self.pending.zero_()
-        self._w_pending.zero_()
-
-    @torch.no_grad()
-    def commit(self, *, sync: bool = False):
-        if sync and self.distributed:
-            buf = torch.cat((self.pending.reshape(-1), self._w_pending))
-            dist.all_reduce(buf)
-            self.pending.copy_(buf[:32].view(2, 16))
-            self._w_pending.copy_(buf[32:])
-        sums, counts = self.pending.unbind()
-        means = (sums / counts.clamp_min(1)).clamp_(1e-4, 1e3)
-        current = self.history[:16]
-        current.lerp_(torch.where(counts > 0, means, current), 0.05)
-        self.history[-1].lerp_((sums.sum() / counts.sum().clamp_min(1)).clamp_(1e-4, 1e3), 0.05)
-        if self._w_pending[1].item() > 0:
-            w_m = (self._w_pending[0] / self._w_pending[1].clamp_min(1.0)).clamp(0.1, 10.0)
-            self._w_mean.lerp_(w_m, 0.1)
-        self.pending.zero_()
-        self._w_pending.zero_()
 
 
 # ---------------------------------------------------------------------------
@@ -551,7 +473,6 @@ def flow_losses(
     mask: Tensor,
     *,
     dino_feats: Tensor | None = None,
-    l6_balance: L6Balance | None = None,
     schfr_cal: SCHFRCalibration | None = None,
     curriculum_alpha: float = 1.0,
     progress: float = 1.0,
@@ -563,7 +484,7 @@ def flow_losses(
     t: Tensor | None = None,
     noise: Tensor | None = None,
     rng: torch.Generator | None = None,
-    loss_type: str = "mse",
+    loss_type: str = "sc_hfr_latent",
     min_snr_gamma: float = 0.0,
     time_shift: float = 0.0,
     direction_weight: float = 0.0,
@@ -576,7 +497,8 @@ def flow_losses(
     FFT, SSIM, direction, and `l_sc` share one exact target (zero loss & grad at pred=target
     for all alpha in [0, 1] and all t in [1e-3, 0.999]).
     """
-    lt = str(loss_type or "mse").lower()
+    if loss_type != "sc_hfr_latent":
+        raise ValueError("Only Fixed SC-HFR is supported for training.")
     amp_on, amp_dtype = _autocast_state(latent.device.type)
     with torch.autocast(device_type=latent.device.type, enabled=False):
         z = latent.float()
@@ -590,15 +512,12 @@ def flow_losses(
         else:
             t = t.float().clamp(1e-3, 0.999)
         t_view = t[:, None, None, None]
-        if lt == "sc_hfr_latent":
-            alpha = min(1.0, max(0.0, float(curriculum_alpha)))
-            if alpha >= 0.995:
-                z_target = z
-            else:
-                z_blur = _gaussian_blur_2d(z, 1.0 * (1.0 - alpha)).float()
-                z_target = torch.lerp(z_blur, z, alpha)
-        else:
+        alpha = min(1.0, max(0.0, float(curriculum_alpha)))
+        if alpha >= 0.995:
             z_target = z
+        else:
+            z_blur = _gaussian_blur_2d(z, 1.0 * (1.0 - alpha)).float()
+            z_target = torch.lerp(z_blur, z, alpha)
         x_t = (1.0 - t_view) * z_target + t_view * noise
         target = noise - z_target
 
@@ -621,81 +540,55 @@ def flow_losses(
         err = pred - target
         mse = (err * err).mean()
 
-        if lt == "l3_dual_space":
-            s = 1.0 - t
-            g_c = (s * s) / (t * t + 0.01)
-            l_v = pseudo_charbonnier(err, delta=0.5).mean(dim=(1, 2, 3))
-            l_x1 = pseudo_charbonnier(t_view * err, delta=0.35).mean(dim=(1, 2, 3))
-            per_sample = 0.70 * l_v + 0.55 * g_c * l_x1
-            if min_snr_gamma > 0.0:
-                per_sample = per_sample * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
-            base_loss = per_sample.mean()
-        elif lt == "l6_norm_adaptive":
-            ell = pseudo_charbonnier(err, delta=0.5).mean(dim=(1, 2, 3))
-            balance = l6_balance if l6_balance is not None else L6Balance(ell.device)
-            weight, offset = balance.weights(ell.detach(), t.detach(), shift=time_shift, defer_reduce=defer_reduce)
-            damped = weight * ell + offset
-            if min_snr_gamma > 0.0:
-                damped = damped * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
-            base_loss = damped.mean()
-        elif lt == "sc_hfr_latent":
-            s = 1.0 - t
-            g_c = (s * s) / (t * t + 0.01)
-            z_hat = (x_t - t_view * pred).float()
-            l_v = pseudo_charbonnier(err, delta=0.5).mean(dim=(1, 2, 3))
-            l_z = pseudo_charbonnier(z_hat - z_target, delta=0.35).mean(dim=(1, 2, 3))
-            per_sample = 0.65 * l_v + 0.50 * g_c * l_z
-            if min_snr_gamma > 0.0:
-                per_sample = per_sample * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
-            if schfr_cal is not None:
-                cal_w = schfr_cal.weights((0.5 * l_v + 0.5 * l_z).detach(), t.detach(), shift=time_shift, defer_reduce=defer_reduce)
-                if use_iw:
-                    cal_w = cal_w * schfr_cal.importance_weight(t.detach(), shift=time_shift)
-                core_loss = (per_sample * cal_w).mean()
-            else:
-                core_loss = per_sample.mean()
-            # Pillar C: Per-sample multi-scale edge pyramid + Laplacian + progressive FFT + SSIM.
-            t_sobel_cache: list[Tensor] | None = [] if self_correct else None
-            loss_edge = _latent_sobel_pyramid(z_hat, z_target, scales=3, per_sample=True, target_grads=t_sobel_cache)
-            loss_lap = _latent_laplacian_loss(z_hat, z_target, scales=2, per_sample=True)
-            loss_fft = _latent_progressive_fft_loss(z_hat, z_target, progress=progress, per_sample=True)
-            loss_ssim = _latent_ssim_err(z_hat, z_target, per_sample=True)
-            # Gate structural high-frequency penalties per sample so pure-noise rows stay damped.
-            s_gate = (s / 0.40).clamp(0.0, 1.0).square()
-            struct_loss = ((0.20 * loss_edge + 0.12 * loss_lap + 0.06 * loss_fft + 0.10 * loss_ssim) * (0.25 + 0.75 * s_gate)).mean()
-            base_loss = core_loss + struct_loss
-            # Pillar E: Reflective self-correction strictly on low/mid-noise guesses (t <= 0.65).
-            if self_correct and z.size(0) >= 1:
-                eligible = (t <= 0.65).nonzero(as_tuple=False).squeeze(-1)
-                if eligible.numel() > 0:
-                    k = min(int(eligible.numel()), 2)
-                    order = torch.randperm(int(eligible.numel()), device=z.device, generator=rng)[:k]
-                    pick = eligible[order]
-                    own_guess = z_hat[pick].detach()
-                    z_std = z_target[pick].detach().std(dim=(1, 2, 3), keepdim=True).clamp_min(0.5)
-                    own_guess = own_guess.clamp(-4.0 * z_std, 4.0 * z_std)
-                    eps2 = torch.randn(own_guess.shape, device=z.device, dtype=torch.float32, generator=rng)
-                    t2 = 0.15 + 0.45 * torch.rand(k, device=z.device, dtype=torch.float32, generator=rng)
-                    t2_v = t2[:, None, None, None]
-                    x_fb = (1.0 - t2_v) * own_guess + t2_v * eps2
-                    pick_sobel = [g[pick] for g in t_sobel_cache[:2]] if (t_sobel_cache and len(t_sobel_cache) >= 1) else None
-                    if defer_self_correct:
-                        sc_batch = (x_fb, t2, hidden[pick], mask[pick], z_target[pick], pick_sobel, amp_on, amp_dtype)
-                    else:
-                        target_net = sc_net if sc_net is not None else net
-                        l_sc = compute_sc_loss(
-                            target_net, x_fb, t2, hidden[pick], mask[pick], z_target[pick],
-                            amp_on=amp_on, amp_dtype=amp_dtype, target_sobel_cache=pick_sobel,
-                        )
-                        base_loss = base_loss + 0.20 * l_sc
-        elif lt == "mse":
-            if min_snr_gamma > 0.0:
-                per_sample = err.square().mean(dim=(1, 2, 3)) * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
-                base_loss = per_sample.mean()
-            else:
-                base_loss = mse
+        s = 1.0 - t
+        g_c = (s * s) / (t * t + 0.01)
+        z_hat = (x_t - t_view * pred).float()
+        l_v = pseudo_charbonnier(err, delta=0.5).mean(dim=(1, 2, 3))
+        l_z = pseudo_charbonnier(z_hat - z_target, delta=0.35).mean(dim=(1, 2, 3))
+        per_sample = 0.65 * l_v + 0.50 * g_c * l_z
+        if min_snr_gamma > 0.0:
+            per_sample = per_sample * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
+        if schfr_cal is not None:
+            cal_w = schfr_cal.weights((0.5 * l_v + 0.5 * l_z).detach(), t.detach(), shift=time_shift, defer_reduce=defer_reduce)
+            if use_iw:
+                cal_w = cal_w * schfr_cal.importance_weight(t.detach(), shift=time_shift)
+            core_loss = (per_sample * cal_w).mean()
         else:
-            raise ValueError(f"Unknown flow loss: {lt}")
+            core_loss = per_sample.mean()
+        # Pillar C: Per-sample multi-scale edge pyramid + Laplacian + progressive FFT + SSIM.
+        t_sobel_cache: list[Tensor] | None = [] if self_correct else None
+        loss_edge = _latent_sobel_pyramid(z_hat, z_target, scales=3, per_sample=True, target_grads=t_sobel_cache)
+        loss_lap = _latent_laplacian_loss(z_hat, z_target, scales=2, per_sample=True)
+        loss_fft = _latent_progressive_fft_loss(z_hat, z_target, progress=progress, per_sample=True)
+        loss_ssim = _latent_ssim_err(z_hat, z_target, per_sample=True)
+        # Gate structural high-frequency penalties per sample so pure-noise rows stay damped.
+        s_gate = (s / 0.40).clamp(0.0, 1.0).square()
+        struct_loss = ((0.20 * loss_edge + 0.12 * loss_lap + 0.06 * loss_fft + 0.10 * loss_ssim) * (0.25 + 0.75 * s_gate)).mean()
+        base_loss = core_loss + struct_loss
+        # Pillar E: Reflective self-correction strictly on low/mid-noise guesses (t <= 0.65).
+        if self_correct and z.size(0) >= 1:
+            eligible = (t <= 0.65).nonzero(as_tuple=False).squeeze(-1)
+            if eligible.numel() > 0:
+                k = min(int(eligible.numel()), 2)
+                order = torch.randperm(int(eligible.numel()), device=z.device, generator=rng)[:k]
+                pick = eligible[order]
+                own_guess = z_hat[pick].detach()
+                z_std = z_target[pick].detach().std(dim=(1, 2, 3), keepdim=True).clamp_min(0.5)
+                own_guess = own_guess.clamp(-4.0 * z_std, 4.0 * z_std)
+                eps2 = torch.randn(own_guess.shape, device=z.device, dtype=torch.float32, generator=rng)
+                t2 = 0.15 + 0.45 * torch.rand(k, device=z.device, dtype=torch.float32, generator=rng)
+                t2_v = t2[:, None, None, None]
+                x_fb = (1.0 - t2_v) * own_guess + t2_v * eps2
+                pick_sobel = [g[pick] for g in t_sobel_cache[:2]] if (t_sobel_cache and len(t_sobel_cache) >= 1) else None
+                if defer_self_correct:
+                    sc_batch = (x_fb, t2, hidden[pick], mask[pick], z_target[pick], pick_sobel, amp_on, amp_dtype)
+                else:
+                    target_net = sc_net if sc_net is not None else net
+                    l_sc = compute_sc_loss(
+                        target_net, x_fb, t2, hidden[pick], mask[pick], z_target[pick],
+                        amp_on=amp_on, amp_dtype=amp_dtype, target_sobel_cache=pick_sobel,
+                    )
+                    base_loss = base_loss + 0.20 * l_sc
 
         if direction_weight > 0.0:
             # Compute cosine direction loss in FP32 with clamped norms so zero-init predictions
@@ -723,6 +616,23 @@ def flow_losses(
     return total, parts
 
 
+@torch.no_grad()
+def validation_velocity_mse(
+    net, latent: Tensor, hidden: Tensor, mask: Tensor, *,
+    t: Tensor | None = None, noise: Tensor | None = None, rng: torch.Generator | None = None,
+) -> Tensor:
+    """Preserve the validation metric independently of the SC-HFR training objective."""
+    z = latent.float()
+    if noise is None:
+        noise = torch.randn(z.shape, device=z.device, dtype=torch.float32, generator=rng)
+    if t is None:
+        t = sd3_time_shift(torch.randn(z.size(0), device=z.device, generator=rng).sigmoid(), 0.)
+    t = t.float().clamp(1e-3, .999)
+    fraction = t[:, None, None, None]
+    pred = net((1 - fraction) * z + fraction * noise, t, hidden, mask)
+    return (pred.float() - (noise - z)).square().mean()
+
+
 def flow_loss(
     net,
     latent: Tensor,
@@ -732,7 +642,7 @@ def flow_loss(
     t: Tensor | None = None,
     noise: Tensor | None = None,
     rng: torch.Generator | None = None,
-    loss_type: str = "mse",
+    loss_type: str = "sc_hfr_latent",
     min_snr_gamma: float = 0.0,
     time_shift: float = 0.0,
     direction_weight: float = 0.0,

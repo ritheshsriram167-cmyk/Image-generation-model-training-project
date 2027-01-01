@@ -1,8 +1,6 @@
 """Head-to-head research method, architecture, optimizer & image-generation showdown engine.
 
-Covers every paper/method implemented in this repo and catalogued in Full research report/:
-  - Losses: L0 MSE, L1 Min-SNR-5, E1 Direction, L3 Dual-Space, L6 Norm-Adaptive,
-    SC-HFR Latent (+ no-self-correct ablation & + Min-SNR combo)
+All training benchmarks use Fixed SC-HFR.
   - Architectures: Classic DiT, T4-DiT-v2 (AdaLN-Single/SwiGLU/RMSNorm/RoPE/QK-Norm/fused QKV/reg/pad8),
     T4-DiT-v2 without L_txt=80 padding, E4 without AdaLN-Single, E5 TextAdapter+LongSkip,
     Dual-Stream MMDiT, and T4-DiT-v2 B/2 VRAM probe (on >=14 GiB CUDA)
@@ -37,7 +35,7 @@ from torch import Tensor
 from src.config import load_config, read_json
 from src.metrics import compute_cqi, compute_latent_cqi
 from src.model.dit import build_dit, count_parameters
-from src.model.flow import L6Balance, SCHFRCalibration, flow_losses, shift_time
+from src.model.flow import flow_losses, shift_time
 from src.model.sample import _pad_pair, _predict_velocity, _time_grid, am2_pc_sample, decode_latents, sample_latents
 from src.train.optim import CPUAdamW, EMAUpdater, build_optimizer
 from src.train.schedule import lr_at_step
@@ -262,167 +260,6 @@ def _eval_val_metrics(
 
 
 # ---------------------------------------------------------------------------
-# 1. Loss & Objective Showdown
-# ---------------------------------------------------------------------------
-
-def run_loss_showdown(
-    cfg: dict[str, Any],
-    data_dir: Path | None,
-    dev: torch.device,
-    *,
-    mode: str = "full",
-    log_fn: Callable[[str], None] | None = None,
-    cancel: Any = None,
-) -> dict[str, Any]:
-    use_cuda = dev.type == "cuda"
-    amp = use_cuda
-    m = copy.deepcopy(cfg["model"] if use_cuda else load_config(tiny=True)["model"])
-    seq_len = min(int(cfg["text"]["max_tokens"]), 80) if use_cuda else 16
-    bs = (16 if mode == "quick" else 32) if use_cuda else 4
-    steps = (4 if mode == "quick" else 12) if use_cuda else 6
-    lr = 2e-4 if use_cuda else 1.5e-3
-
-    t_batches, v_batch, data_source = _load_bench_batches(
-        cfg, data_dir, dev, batch_size=bs, n_train_batches=steps, seq_len=seq_len, model_cfg=m,
-    )
-    repa = False
-    torch.manual_seed(42)
-    base_net = build_dit(m, repa=repa).to("cpu")
-    base_sd = copy.deepcopy(base_net.state_dict())
-    n_params = count_parameters(base_net)
-    del base_net
-
-    candidates = [
-        {"name": "L0_mse", "paper": "Baseline Rectified Flow", "loss_type": "mse", "min_snr_gamma": 0.0, "direction_loss_weight": 0.0, "self_correct": False},
-        {"name": "L1_mse_minsnr5", "paper": "Min-SNR-gamma (ICCV 23)", "loss_type": "mse", "min_snr_gamma": 5.0, "direction_loss_weight": 0.0, "self_correct": False},
-        {"name": "E1_mse_dir", "paper": "Velocity Direction (E1)", "loss_type": "mse", "min_snr_gamma": 0.0, "direction_loss_weight": 1.0, "self_correct": False},
-        {"name": "L3_dual_space", "paper": "Profile C L3 Dual-Space", "loss_type": "l3_dual_space", "min_snr_gamma": 0.0, "direction_loss_weight": 0.0, "self_correct": False},
-        {"name": "L6_norm_adaptive", "paper": "Profile C L6 Adaptive", "loss_type": "l6_norm_adaptive", "min_snr_gamma": 0.0, "direction_loss_weight": 0.0, "self_correct": False},
-        {"name": "SC_HFR_no_sc", "paper": "SC-HFR (edge/FFT/SSIM only)", "loss_type": "sc_hfr_latent", "min_snr_gamma": 0.0, "direction_loss_weight": 0.0, "self_correct": False},
-        {"name": "SC_HFR_latent", "paper": "SC-HFR Full (+self-correct)", "loss_type": "sc_hfr_latent", "min_snr_gamma": 0.0, "direction_loss_weight": 0.0, "self_correct": True},
-        {"name": "SC_HFR_minsnr5", "paper": "SC-HFR + Min-SNR-5", "loss_type": "sc_hfr_latent", "min_snr_gamma": 5.0, "direction_loss_weight": 0.0, "self_correct": True},
-    ]
-    if mode == "quick":
-        candidates = [c for c in candidates if c["name"] in ("L0_mse", "L3_dual_space", "L6_norm_adaptive", "SC_HFR_latent")]
-
-    rows = []
-    for cand in candidates:
-        if cancel is not None and cancel.is_set():
-            break
-        if log_fn:
-            log_fn(f"  Loss showdown: {cand['name']} ({steps} steps, bs={bs}, src={data_source})…")
-        net = build_dit(m, repa=repa).to(dev)
-        net.load_state_dict(base_sd)
-        opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=0.01, fused=use_cuda)
-        scaler = torch.amp.GradScaler("cuda", enabled=amp)
-        bal = L6Balance(device=dev) if cand["loss_type"] == "l6_norm_adaptive" else None
-        cal = SCHFRCalibration(device=dev) if cand["loss_type"] == "sc_hfr_latent" else None
-
-        val0, lcqi0 = _eval_val_metrics(net, v_batch, dev, amp)
-        _empty_cache(dev)
-        _reset_peak(dev)
-        step_ms_list = []
-        gmax = 0.0
-        overflows = 0
-        last_loss = None
-        err = None
-        try:
-            for si in range(steps):
-                z, h, mask = [x.to(dev) for x in t_batches[si]]
-                if amp:
-                    h = h.to(torch.float16)
-                g_rng = torch.Generator(device="cpu").manual_seed(5000 + si)
-                t_v = torch.empty((bs,)).uniform_(0.05, 0.90, generator=g_rng).to(dev)
-                noise = torch.randn(z.shape, generator=g_rng).to(dev)
-                opt.zero_grad(set_to_none=True)
-                _sync(dev)
-                t0 = time.perf_counter()
-                with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
-                    loss, _ = flow_losses(
-                        net, z, h, mask,
-                        loss_type=cand["loss_type"],
-                        t=t_v,
-                        noise=noise,
-                        min_snr_gamma=cand["min_snr_gamma"],
-                        direction_weight=cand["direction_loss_weight"],
-                        l6_balance=bal,
-                        schfr_cal=cal,
-                        curriculum_alpha=min(1.0, 0.5 + 0.5 * (si / max(1, steps - 1))),
-                        self_correct=bool(cand["self_correct"] and si % 2 == 1),
-                        defer_reduce=True,
-                    )
-                scaler.scale(loss).backward()
-                scaler.unscale_(opt)
-                gn = float(torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0).item())
-                old_sc = float(scaler.get_scale()) if amp else 1.0
-                scaler.step(opt)
-                scaler.update()
-                new_sc = float(scaler.get_scale()) if amp else 1.0
-                if amp and new_sc < old_sc:
-                    overflows += 1
-                    if bal is not None:
-                        bal.discard_pending()
-                    if cal is not None:
-                        cal.discard_pending()
-                else:
-                    if bal is not None:
-                        bal.commit(sync=False)
-                    if cal is not None:
-                        cal.commit(sync=False)
-                _sync(dev)
-                if si >= 1:
-                    step_ms_list.append((time.perf_counter() - t0) * 1000.0)
-                if math.isfinite(gn):
-                    gmax = max(gmax, gn)
-                else:
-                    overflows += 1
-                last_loss = float(loss.detach().item())
-            val1, lcqi1 = _eval_val_metrics(net, v_batch, dev, amp)
-            med_ms = sorted(step_ms_list)[len(step_ms_list) // 2] if step_ms_list else 0.0
-            drop_pct = round(100.0 * (val0 - val1) / max(val0, 1e-8), 2)
-            rows.append({
-                "name": cand["name"],
-                "paper": cand["paper"],
-                "status": "PASS",
-                "params": n_params,
-                "step_ms": round(med_ms, 2),
-                "img_per_s": round(bs / max(1e-6, med_ms / 1e3), 1) if med_ms > 0 else 0.0,
-                "peak_gib": _peak_gib(dev),
-                "grad_norm_max": round(gmax, 3),
-                "overflow_skips": overflows,
-                "train_loss_end": round(last_loss, 4) if last_loss is not None else None,
-                "val_mse_start": val0,
-                "val_mse_end": val1,
-                "val_drop_pct": drop_pct,
-                "lcqi_start": lcqi0,
-                "lcqi_end": lcqi1,
-                "lcqi_gain": round(lcqi1 - lcqi0, 2),
-            })
-        except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}"
-            rows.append({"name": cand["name"], "paper": cand["paper"], "status": "FAIL", "error": err})
-        finally:
-            del net, opt, scaler, bal, cal
-            gc.collect()
-            _empty_cache(dev)
-
-    ok_rows = [r for r in rows if r.get("status") == "PASS" and int(r.get("overflow_skips", 0)) < steps and r.get("val_drop_pct", 0.0) > 0.0]
-    if not ok_rows:
-        ok_rows = [r for r in rows if r.get("status") == "PASS"]
-    best_quality = max(ok_rows, key=lambda r: (r["lcqi_end"], r["val_drop_pct"]))["name"] if ok_rows else None
-    best_speed = max(ok_rows, key=lambda r: r["img_per_s"])["name"] if ok_rows else None
-    return {
-        "data_source": data_source,
-        "device": str(dev),
-        "batch_size": bs,
-        "steps": steps,
-        "best_quality": best_quality,
-        "best_speed": best_speed,
-        "rows": rows,
-    }
-
-
-# ---------------------------------------------------------------------------
 # 2. Architecture Showdown (T4-DiT-v2 vs Classic DiT vs E5 vs Dual-Stream vs B/2)
 # ---------------------------------------------------------------------------
 
@@ -490,7 +327,7 @@ def run_arch_showdown(
                     _sync(dev)
                     t0 = time.perf_counter()
                     with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
-                        loss, _ = flow_losses(net, z, h, mask, loss_type="l3_dual_space", t=t_v, self_correct=False)
+                        loss, _ = flow_losses(net, z, h, mask, loss_type="sc_hfr_latent", t=t_v, self_correct=False)
                     scaler.scale(loss).backward()
                     scaler.unscale_(opt)
                     torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -618,7 +455,7 @@ def run_opt_and_memory_showdown(
                 _sync(dev)
                 t0 = time.perf_counter()
                 with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
-                    loss, _ = flow_losses(net, z, h, mask, loss_type="l3_dual_space", t=t_v, self_correct=False)
+                    loss, _ = flow_losses(net, z, h, mask, loss_type="sc_hfr_latent", t=t_v, self_correct=False)
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -992,22 +829,6 @@ def generate_comparison_charts(telemetry: dict[str, Any], out_dir: Path) -> list
         fig.savefig(fp, dpi=120, bbox_inches="tight", facecolor="#f7fbff")
         plt.close(fig)
         saved.append(name)
-
-    try:
-        losses = (telemetry.get("loss_showdown") or {}).get("rows") or []
-        ok = [r for r in losses if r.get("status") == "PASS"]
-        if ok:
-            names = [r["name"] for r in ok]
-            fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.2))
-            a1.barh(names, [r["img_per_s"] for r in ok], color="#0b72e7")
-            a1.set_title("Loss Showdown: Throughput (img/s)")
-            a1.invert_yaxis()
-            a2.barh(names, [r["lcqi_end"] for r in ok], color="#0f6c4f")
-            a2.set_title("Loss Showdown: Val Single-Step L-CQI (%)")
-            a2.invert_yaxis()
-            _finish(fig, "chart_losses.png")
-    except Exception:
-        pass
 
     try:
         archs = (telemetry.get("arch_showdown") or {}).get("rows") or []

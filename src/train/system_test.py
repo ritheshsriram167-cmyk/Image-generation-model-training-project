@@ -2,10 +2,9 @@
 
 Presets (selectable from the UI "Test" tab or CLI `--preset`):
   - fidelity     : Single GPU, 1 then 2 images, training cycles and time to 90% pixel CQI
-  - prototypes   : Matched 360p training comparison on two GPUs using a scanned source
   - all          : Full Kaggle T4 x2 Suite (resources + 2-GPU NCCL/DDP + pipeline + research + generation + charts)
   - gpu_pipeline : 2x T4 GPU, NCCL/DDP (no_sync vs sync), /dev/shm, DataLoader sweep, paths & connection
-  - research     : Head-to-head showdown of all research losses, architectures, optimizers, offload, EMA-K, schedules
+  - research     : Head-to-head showdown of SC-HFR architectures, optimizers, offload, EMA-K, schedules
   - generation   : Image generation speed & quality (Euler/Heun/AB2/AM2-PC vs RK4, CFG/Rescale/Interval, SD-VAE vs TAESD, K4)
   - quick        : Fast health check (~15-30s)
 
@@ -51,23 +50,23 @@ from src.config import (
 )
 
 PRESETS: dict[str, dict[str, Any]] = {
-    "fidelity": {
-        "label": "Time to 90% fidelity",
-        "desc": "One GPU, one then two images. Compare SC-HFR and progressive L3 against the same source crops.",
+    "arch_arena": {
+        "label": "360p Neural Network Arena (≤ 5 GB)",
+        "desc": "Compares 4 from-scratch architectures (NN1 T4-DiT, NN2 DDT-Asym, NN3 Sana-LinearConv, NN4 U-MemDiT) at 640×360 with Fixed SC-HFR, AM2-PC & 5 GB scaling blueprint.",
         "mode": "full", "include_ddp": False, "include_gpu_bench": False,
         "include_pipeline": False, "include_compile": False,
         "include_research": False, "include_generation": False,
     },
-    "prototypes": {
-        "label": "360p training comparison",
-        "desc": "Two independent T4 runs, ten images, equal training time and paired prompt samples.",
+    "fidelity": {
+        "label": "Time to 90% fidelity",
+        "desc": "Fixed SC-HFR at each target resolution with one photo and then two photos on one GPU.",
         "mode": "full", "include_ddp": False, "include_gpu_bench": False,
         "include_pipeline": False, "include_compile": False,
         "include_research": False, "include_generation": False,
     },
     "all": {
         "label": "All-in-One Kaggle T4×2 Suite",
-        "desc": "Runs everything: hardware, 2-GPU NCCL/DDP, data pipeline, all research losses/architectures/optimizers, image generation samplers/decoders, comparison charts & downloadable ZIP.",
+        "desc": "Runs everything: hardware, 2-GPU NCCL/DDP, data pipeline, SC-HFR architecture and optimizer benchmarks, image generation samplers/decoders, comparison charts & downloadable ZIP.",
         "mode": "full",
         "include_ddp": True,
         "include_gpu_bench": True,
@@ -88,8 +87,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "include_generation": False,
     },
     "research": {
-        "label": "Research Methods Showdown",
-        "desc": "Controlled head-to-head ablations: L0/L1/E1/L3/L6/SC-HFR losses, Classic DiT vs T4-DiT-v2 vs no-pad77 vs E5 vs Dual-Stream vs B/2, AdamW/Muon/NAdam/CPUAdamW, Grad-Ckpt, EMA-K.",
+        "label": "Architecture and optimizer benchmarks",
+        "desc": "Compare architecture, optimizer and memory settings using Fixed SC-HFR.",
         "mode": "full",
         "include_ddp": False,
         "include_gpu_bench": True,
@@ -366,7 +365,13 @@ def _kill_proc_quiet(proc: subprocess.Popen | None) -> None:
 
 FIDELITY_MINUTES = (0, 5, 10, 20, 60)
 FIDELITY_INTERVALS = (1, 10, 20, 25, 50, 100, 200)
-FIDELITY_PROTOCOL = 2
+FIDELITY_PROTOCOL = 3
+ARENA_SCALES = ("screen", "medium", "large", "max_5gb")
+ARENA_MINUTES = (1, 2, 4, 6, 10, 20)
+ARENA_INTERVALS = (25, 50, 100, 200)
+ARENA_STEPS = (4, 8, 16)
+ARENA_PHOTOS = (2, 4)
+ARENA_DEFAULT_ARCHS = ("nn1_dit", "nn2_ddt", "nn3_sana", "nn4_umem")
 
 
 @dataclass
@@ -380,13 +385,18 @@ class DiagOptions:
     include_research: bool = True
     include_generation: bool = True
     auto_resume: bool = False
-    trial_minutes: int = 5
     trial_seed: int = 42
-    swap_gpus: bool = False
     fidelity_minutes: int = 60
     fidelity_every: int = 100
     fidelity_160: bool = True
     fidelity_continue: bool = True
+    arena_scale: str = "screen"
+    arena_minutes: int = 4
+    arena_every: int = 50
+    arena_steps: int = 8
+    arena_photos: int = 2
+    arena_continue: bool = True
+    arena_archs: tuple[str, ...] = ARENA_DEFAULT_ARCHS
 
 
 def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) -> DiagOptions:
@@ -395,6 +405,32 @@ def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) ->
         raise ValueError(f"Unknown preset '{preset}'. Choose one of: {list(PRESETS)}.")
     base = {k: v for k, v in PRESETS[p].items() if k not in ("label", "desc")}
     raw = dict(overrides or {})
+    if p == "arch_arena":
+        scale = str(raw.get("arena_scale", DiagOptions.arena_scale))
+        minutes = raw.get("arena_minutes", DiagOptions.arena_minutes)
+        every = raw.get("arena_every", DiagOptions.arena_every)
+        steps = raw.get("arena_steps", DiagOptions.arena_steps)
+        photos = raw.get("arena_photos", DiagOptions.arena_photos)
+        seed = raw.get("trial_seed", 42)
+        raw_archs = raw.get("arena_archs")
+        if raw_archs is None:
+            archs = ARENA_DEFAULT_ARCHS
+        else:
+            archs = tuple(dict.fromkeys(str(a) for a in raw_archs if str(a) in ARENA_DEFAULT_ARCHS))
+        if (scale not in ARENA_SCALES or type(minutes) is not int or minutes not in ARENA_MINUTES
+                or type(every) is not int or every not in ARENA_INTERVALS
+                or type(steps) is not int or steps not in ARENA_STEPS
+                or type(photos) is not int or photos not in ARENA_PHOTOS
+                or type(seed) is not int or not 0 <= seed <= 2147483647 or not archs):
+            raise ValueError("Invalid Neural Network Arena options.")
+        return DiagOptions(
+            preset=p, **base, trial_seed=seed,
+            arena_scale=scale, arena_minutes=minutes, arena_every=every,
+            arena_steps=steps, arena_photos=photos,
+            arena_continue=bool(raw.get("arena_continue", True)),
+            arena_archs=archs,
+            auto_resume=bool(raw.get("auto_resume")),
+        )
     if p == "fidelity":
         minutes = raw.get("fidelity_minutes", DiagOptions.fidelity_minutes)
         every, seed = raw.get("fidelity_every", DiagOptions.fidelity_every), raw.get("trial_seed", 42)
@@ -405,12 +441,6 @@ def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) ->
                            fidelity_160=bool(raw.get("fidelity_160", True)),
                            fidelity_continue=bool(raw.get("fidelity_continue", True)),
                            auto_resume=bool(raw.get("auto_resume")))
-    if p == "prototypes":
-        minutes, seed = raw.get("trial_minutes", 5), raw.get("trial_seed", 42)
-        if minutes not in (5, 10) or type(seed) is not int or not 0 <= seed <= 2147483647:
-            raise ValueError("Choose 5 or 10 minutes and a nonnegative 31-bit seed.")
-        return DiagOptions(preset=p, **base, trial_minutes=minutes, trial_seed=seed,
-                           swap_gpus=bool(raw.get("swap_gpus")), auto_resume=bool(raw.get("auto_resume")))
     for k in ("mode", "include_ddp", "include_gpu_bench", "include_pipeline", "include_compile", "include_research", "include_generation", "auto_resume"):
         if k in raw and raw[k] is not None:
             base[k] = raw[k]
@@ -482,8 +512,8 @@ class _DiagRunner:
             "checks": list(self.checks),
             "logs": tail,
             "rankings": copy.deepcopy(self.rankings),
-            "prototypes": copy.deepcopy(self.telemetry.get("prototypes")),
             "fidelity": copy.deepcopy(self.telemetry.get("fidelity")),
+            "arch_arena": copy.deepcopy(self.telemetry.get("arch_arena")),
             "charts": list(self.charts_saved),
         })
 
@@ -745,7 +775,7 @@ class _DiagRunner:
     def _check_model_correctness(self) -> None:
         import torch
         from src.model.dit import build_dit, count_parameters
-        from src.model.flow import L6Balance, SCHFRCalibration, _gaussian_blur_2d, flow_losses
+        from src.model.flow import SCHFRCalibration, _gaussian_blur_2d, flow_losses
         from src.train.optim import _split_muon_params
 
         t0 = time.perf_counter()
@@ -822,9 +852,8 @@ class _DiagRunner:
         cal = SCHFRCalibration(device=dev)
         snap = cal.snapshot_tensor()
         SCHFRCalibration(device=dev).restore(snap)
-        l6 = L6Balance(device=dev)
-        l6_ok = hasattr(l6, "commit") and hasattr(l6, "discard_pending")
-        self.add_check("model", "Calibration Snapshot/Restore", "PASS" if (snap.numel() == 20 and l6_ok) else "FAIL", f"SCHFRCalibration snapshot elems={snap.numel()}, L6Balance defer={l6_ok}", elapsed_s=time.perf_counter() - t0)
+        self.add_check("model", "Calibration Snapshot/Restore", "PASS" if snap.numel() == 20 else "FAIL",
+                       f"SCHFRCalibration snapshot elems={snap.numel()}", elapsed_s=time.perf_counter() - t0)
         del net, oracle
         if use_cuda:
             torch.cuda.empty_cache()
@@ -1224,27 +1253,13 @@ finally:
 
     def _check_research_showdowns(self) -> None:
         if not self.options.include_research:
-            self.add_check("research", "Research Loss Showdown", "SKIP", "Disabled in preset/options.")
             self.add_check("research", "Architecture Showdown (T4-DiT-v2)", "SKIP", "Disabled in preset/options.")
             self.add_check("research", "Optimizer, Offload & EMA-K Showdown", "SKIP", "Disabled in preset/options.")
             return
         import torch
-        from src.train.research_bench import run_arch_showdown, run_loss_showdown, run_opt_and_memory_showdown
+        from src.train.research_bench import run_arch_showdown, run_opt_and_memory_showdown
         dev = torch.device("cuda", 0) if (torch.cuda.is_available() and not self.cfg.get("tiny")) else torch.device("cpu")
 
-        # 1. Losses
-        t0 = time.perf_counter()
-        self.current_check = "Loss Showdown (L0/L1/E1/L3/L6/SC-HFR)"
-        self._emit_progress()
-        lr = run_loss_showdown(self.cfg, self._resolved_data_dir, dev, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
-        self.telemetry["loss_showdown"] = lr
-        self.rankings["loss"] = {"best_quality": lr["best_quality"], "best_speed": lr["best_speed"], "data_source": lr["data_source"]}
-        l_ok = sum(1 for r in lr["rows"] if r.get("status") == "PASS")
-        self.add_check("research", "Research Loss Showdown", "PASS" if l_ok else "FAIL", f"{l_ok}/{len(lr['rows'])} ran ({lr['data_source']}) | Best quality: {lr['best_quality']} | Fastest: {lr['best_speed']}", elapsed_s=time.perf_counter() - t0, data=lr)
-
-        if self.cancel.is_set():
-            return
-        # 2. Architectures
         t1 = time.perf_counter()
         self.current_check = "Architecture Showdown (T4-DiT-v2 vs Classic vs E5)"
         self._emit_progress()
@@ -1256,7 +1271,7 @@ finally:
 
         if self.cancel.is_set():
             return
-        # 3. Optimizers / Offload / EMA-K
+        # Optimizers / Offload / EMA-K
         t2 = time.perf_counter()
         self.current_check = "Optimizer, Offload, GradCkpt & EMA-K Showdown"
         self._emit_progress()
@@ -1353,13 +1368,11 @@ finally:
         if tel.get("fidelity"):
             from src.train.fidelity_trial import fidelity_summary
             lines.extend(fidelity_summary(tel["fidelity"]))
-        if tel.get("prototypes"):
-            from src.train.prototype_trial import comparison_summary
-            lines.extend(comparison_summary(tel["prototypes"]))
+        if tel.get("arch_arena"):
+            from src.train.arch_arena import arena_summary
+            lines.extend(arena_summary(tel["arch_arena"]))
         if rk:
             lines += ["## Winner Summary (Measured)", ""]
-            if rk.get("loss"):
-                lines.append(f"- **Best Loss (Quality):** `{rk['loss'].get('best_quality')}` | **Fastest Loss:** `{rk['loss'].get('best_speed')}` (data=`{rk['loss'].get('data_source')}`)")
             if rk.get("architecture"):
                 lines.append(f"- **Fastest Architecture:** `{rk['architecture'].get('best_speed')}` | **Smallest:** `{rk['architecture'].get('smallest_params')}`")
             if rk.get("optimizer"):
@@ -1371,15 +1384,6 @@ finally:
             lines += ["## GPUs", ""]
             for g in gpus:
                 lines.append(f"- **GPU {g['index']}:** {g['name']} (cc `{g['compute_capability']}`, `{g['free_gib']}/{g['total_gib']} GiB` free, FP16=`{g.get('fp16_tflops', 'n/a')}` TF, FP32=`{g.get('fp32_tflops', 'n/a')}` TF, BW=`{g.get('vram_copy_gb_s', 'n/a')}` GB/s)")
-            lines.append("")
-        ls = tel.get("loss_showdown")
-        if ls and ls.get("rows"):
-            lines += ["## Research Loss Showdown", "", "| Method | img/s | step ms | VRAM GiB | gmax | val drop % | L-CQI end |", "|---|---:|---:|---:|---:|---:|---:|"]
-            for r in ls["rows"]:
-                if r.get("status") == "PASS":
-                    lines.append(f"| `{r['name']}` | {r['img_per_s']} | {r['step_ms']} | {r['peak_gib']} | {r['grad_norm_max']} | {r['val_drop_pct']}% | {r['lcqi_end']}% |")
-                else:
-                    lines.append(f"| `{r['name']}` | ERR | - | - | - | - | {r.get('error', '')} |")
             lines.append("")
         ar = tel.get("arch_showdown")
         if ar and ar.get("rows"):
@@ -1432,26 +1436,27 @@ finally:
             ("ddp", "2-GPU NCCL / DDP Test", self._check_ddp_nccl),
             ("paths", "Project & Dataset Paths", self._check_paths),
             ("pipeline", "Data Pipeline & Worker Sweep", self._check_data_pipeline),
-            ("research", "Research Methods Showdowns", self._check_research_showdowns),
+            ("research", "SC-HFR architecture and optimizer benchmarks", self._check_research_showdowns),
             ("generation", "Image Generation Speed & Quality", self._check_generation_showdown),
             ("integrations", "MEGA & Kaggle Secrets Status", self._check_integrations),
             ("logs", "Server Log Tail & Error Scan", self._collect_server_logs),
         ]
         if self.options.preset == "fidelity":
-            from src.train.fidelity_trial import run_fidelity
+            from src.train.fidelity_trial import _cases, run_fidelity
             steps = [resources, devices, ("fidelity", "Time to 90% fidelity", lambda: run_fidelity(self))]
-            self.total_steps = 3 + 2 * (4 + int(self.options.fidelity_160))
-        elif self.options.preset == "prototypes":
-            from src.train.prototype_trial import run_comparison
-            steps = [resources, devices, ("prototypes", "360p training comparison", lambda: run_comparison(self))]
-            self.total_steps = 3 + self.options.trial_minutes * 60
+            self.total_steps = len(steps) + len(_cases(self.options.fidelity_160))
+        elif self.options.preset == "arch_arena":
+            from src.train.arch_arena import build_arena_cases, run_arch_arena
+            counts = [1, 2, 4] if self.options.arena_photos == 4 else [1, 2]
+            steps = [resources, devices, ("arch_arena", "360p Neural Network Arena", lambda: run_arch_arena(self))]
+            self.total_steps = len(steps) + len(build_arena_cases(self.options.arena_archs, counts))
         else:
             self.total_steps = len(steps)
         self.done_steps = 0
         for cat, name, fn in steps:
             self._step(cat, name, fn)
 
-        if self.options.preset not in ("prototypes", "fidelity"):
+        if self.options.preset not in ("fidelity", "arch_arena"):
             self.charts_saved = generate_comparison_charts(self.telemetry, self.out_dir)
         counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0}
         for ch in self.checks:
@@ -1523,14 +1528,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Image Training Lab 2x T4 GPU, Pipeline, Research & Generation Diagnostic Suite")
     parser.add_argument("--preset", choices=list(PRESETS), default="all")
     parser.add_argument("--trial-source", help="Dataset ID in the saved lab catalog")
-    parser.add_argument("--trial-minutes", type=int, choices=(5,10), default=5)
     parser.add_argument("--trial-seed", type=int, default=42)
-    parser.add_argument("--swap-gpus", action="store_true")
     parser.add_argument("--fidelity-minutes", type=int, choices=FIDELITY_MINUTES, default=DiagOptions.fidelity_minutes,
                         help="Minutes per stage. Zero removes the time limit. Five checks without improvement still end a stage.")
     parser.add_argument("--fidelity-every", type=int, choices=FIDELITY_INTERVALS, default=DiagOptions.fidelity_every)
     parser.add_argument("--fidelity-160", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--fidelity-continue", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--arena-scale", choices=list(ARENA_SCALES), default=DiagOptions.arena_scale)
+    parser.add_argument("--arena-minutes", type=int, choices=ARENA_MINUTES, default=DiagOptions.arena_minutes)
+    parser.add_argument("--arena-every", type=int, choices=ARENA_INTERVALS, default=DiagOptions.arena_every)
+    parser.add_argument("--arena-steps", type=int, choices=ARENA_STEPS, default=DiagOptions.arena_steps)
+    parser.add_argument("--arena-photos", type=int, choices=ARENA_PHOTOS, default=DiagOptions.arena_photos)
+    parser.add_argument("--arena-continue", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--arena-archs", nargs="+", choices=list(ARENA_DEFAULT_ARCHS), default=list(ARENA_DEFAULT_ARCHS))
     parser.add_argument("--out", default="")
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--mode", choices=("quick", "full"), default=None)
@@ -1540,11 +1550,11 @@ def main() -> None:
     out = Path(args.out).resolve() if args.out else (resolve_scratch(cfg) / "diagnostics" / rid)
     opts = options_from_preset(args.preset, vars(args))
     context = {}
-    if opts.preset in ("prototypes", "fidelity"):
+    if opts.preset in ("fidelity", "arch_arena"):
         from src.config import setup_runtime
         from src.data.catalog import Catalog
         if args.tiny or not args.trial_source:
-            parser.error("Use a real dataset with --trial-source for this comparison.")
+            parser.error(f"Use a real dataset with --trial-source for the {opts.preset} test.")
         setup_runtime(cfg)
         catalog = Catalog(cfg)
         try:

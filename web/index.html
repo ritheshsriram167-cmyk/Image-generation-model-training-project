@@ -98,16 +98,12 @@ input,textarea,select{width:100%;background:var(--field);color:var(--text);borde
 #diagLogs{height:290px}
 .diagOpts{display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-top:8px}
 #sysTest [hidden]{display:none!important}
-#trialOptions{padding:14px;border:1px solid var(--line);border-radius:12px;margin:12px 0;background:#eef7ff}
-#trialOptions .row{align-items:end}
-#trialOptions label{min-width:min(160px,100%)}
-#trialOptions select,#trialOptions input[type=number]{width:100%}
-.trialLane{padding:12px;border-radius:10px;background:white;border-left:3px solid var(--blue)}
-.trialLane:last-child{border-left-color:var(--ok)}
-.trialLane strong,.trialLane small{display:block}
-#trialStatus{font-weight:600;color:var(--blue-deep);margin:10px 0}
-#trialResult td,#trialResult th,#fidelityResult td,#fidelityResult th{white-space:nowrap}
+#fidelityResult td,#fidelityResult th{white-space:nowrap}
 #fidelityOptions{padding:14px;border-radius:12px;background:#eef7ff;margin:12px 0}
+#arenaOptions{padding:14px;border-radius:12px;background:#f3f0ff;border:1px solid #d5c6ff;margin:12px 0}
+#arenaOptions .controls{align-items:end}
+#arenaOptions select,#arenaOptions input[type=number]{width:100%}
+#arenaResult td,#arenaResult th{white-space:nowrap}
 #fidelityOptions .controls{align-items:end}
 #fidelityOptions select,#fidelityOptions input[type=number]{width:100%}
 #fidelityStatus{margin:10px 0;font-weight:600}
@@ -119,11 +115,11 @@ input,textarea,select{width:100%;background:var(--field);color:var(--text);borde
 #fidelityResult .btn.danger:enabled{background:var(--bad);color:#fff;border-color:var(--bad)}
 #fidelityResult .btn.danger:disabled{opacity:1;color:#6b4650;background:#f4eef0;border-color:#cdb9bf}
 #fidelityAdvanceHint{display:block;font-weight:600}
+#fidelityVae{display:block;white-space:pre-line;margin:8px 0}
 #fidelityActiveRow td{background:#e4f2ff;border-bottom:1px solid var(--line)}
 #fidelityActiveRow button{position:sticky;left:8px;margin-right:12px}
 #fidelityHistory{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
 #fidelityHistory span{background:#edf5ff;padding:6px 9px;border-radius:6px;font-size:12px;font-variant-numeric:tabular-nums}
-#fidelityDecisions{padding-left:20px}
 .diagOpts label.checkRow{margin:0;font-weight:600;color:var(--text);font-size:13px}
 .diagBar{height:8px;background:#cfe4f9;border-radius:99px;overflow:hidden;margin:10px 0 6px}
 .diagBar i{display:block;height:100%;width:0;background:var(--shine)}
@@ -213,7 +209,7 @@ tr:last-child td{border-bottom:none}
     <button data-p="test" disabled><svg viewBox="0 0 24 24"><path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 17v4M17 19h4"/></svg>Test Model</button>
     <button data-p="sysTest" id="sysTestNav"><svg viewBox="0 0 24 24"><path d="M9 3h6M10 3v5l-5.5 9.5A2 2 0 0 0 6.2 20h11.6a2 2 0 0 0 1.7-2.5L14 8V3M7 15h10"/></svg>Test</button>
   </nav>
-  <div class="sideFoot"><span class="badge" id="connBadge" style="margin:0 0 8px;display:inline-flex">● Connecting…</span><br><span id="coreSplitFoot">CPU core split: detecting…</span><br>T4-DiT-v2 · SC-HFR Latent<br>3-Tier Labels · Fixed Size<br>Auto MEGA Secrets Sync</div>
+  <div class="sideFoot"><span class="badge" id="connBadge" style="margin:0 0 8px;display:inline-flex">● Connecting…</span><br><span id="coreSplitFoot">CPU core split: detecting…</span><br>T4-DiT-v2 · Fixed SC-HFR<br>3-Tier Labels · Fixed Size<br>Auto MEGA Secrets Sync</div>
 </aside>
 
 <main>
@@ -248,13 +244,7 @@ tr:last-child td{border-bottom:none}
     <div class="controls">
       <label for="trainSize" style="margin:0">Fixed image size</label>
       <select class="resolution" id="trainSize" disabled aria-describedby="sizeHint"></select>
-      <label for="lossPreset" style="margin:0">Algorithm / Loss</label>
-      <select id="lossPreset" aria-label="Research loss function">
-        <option value="sc_hfr_latent">SC-HFR Latent (Hierarchical Self-Correcting)</option>
-        <option value="l3_dual_space">L3 Dual-Space (experimental)</option>
-        <option value="l6_norm_adaptive">L6 Norm-Adaptive (experimental)</option>
-        <option value="mse">Baseline MSE (L0)</option>
-      </select>
+      <span class="badge blue" title="Hierarchical Self-Correcting Flow Refinement">Fixed SC-HFR</span>
       <label for="lrSched" style="margin:0">Schedule</label>
       <select id="lrSched" aria-label="LR schedule">
         <option value="wsd">WSD (70% Stable / 30% Cosine)</option>
@@ -300,7 +290,7 @@ tr:last-child td{border-bottom:none}
 
   <div class="grid stats">
     <div class="card stat"><small>Training steps</small><b id="step">0</b><div class="bar"><i id="prog"></i></div></div>
-    <div class="card stat"><small>Training loss</small><b id="loss">–</b><div class="sub" id="lossName">SC-HFR Latent</div></div>
+    <div class="card stat"><small>Training loss</small><b id="loss">–</b><div class="sub" id="lossName">Fixed SC-HFR</div></div>
     <div class="card stat"><small>Validation velocity MSE</small><b id="val">–</b></div>
     <div class="card stat"><small>CQI (0–100%)</small><b id="cqi">–</b><div class="sub">Paired pixel similarity</div></div>
     <div class="card stat"><small>L-CQI (0–100%)</small><b id="lcqi">–</b><div class="sub" id="latentDetail">Paired latent similarity</div></div>
@@ -325,7 +315,7 @@ tr:last-child td{border-bottom:none}
   </div>
 
   <details class="card compact" id="tuningPanel">
-    <summary style="cursor:pointer;color:var(--blue);font-weight:700;font-size:14.5px">Adjustable Hyperparameters &amp; Large-Dataset Defaults (Learning Speed, Loss, Eval &amp; 10-Model Retention)</summary>
+    <summary style="cursor:pointer;color:var(--blue);font-weight:700;font-size:14.5px">Adjustable Hyperparameters &amp; Large-Dataset Defaults (Learning Speed, Eval &amp; 10-Model Retention)</summary>
     <p style="font-size:12.5px;color:var(--dim);margin-top:8px">All defaults are pre-tuned for large-dataset training (<code>sc_hfr_latent</code>, <code>wsd</code>, <code>lr=1e-4</code>, <code>warmup=1000</code>, <code>cycles=1000</code>, <code>mega_keep_versions=10</code>). Eval/test counts and retention apply immediately; recipe changes apply to the next training start.</p>
     <div class="tuneGrid">
       <label>Learning rate (lr)<input id="optLr" type="number" step="any" min="1e-8"></label>
@@ -494,14 +484,7 @@ tr:last-child td{border-bottom:none}
             <option value="512">512 × 512</option>
           </select>
         </label>
-        <label>Training algorithm
-          <select id="projLoss">
-            <option value="sc_hfr_latent" selected>SC-HFR Latent (Hierarchical Self-Correcting)</option>
-            <option value="l3_dual_space">L3 Dual-Space</option>
-            <option value="l6_norm_adaptive">L6 Norm-Adaptive</option>
-            <option value="mse">Baseline MSE</option>
-          </select>
-        </label>
+        <div><small>Training method</small><div><strong>Fixed SC-HFR</strong></div></div>
       </div>
       <button class="btn" id="createProj">Create &amp; activate project</button>
       <p id="projMsg" role="status"></p>
@@ -726,7 +709,7 @@ tr:last-child td{border-bottom:none}
       <span class="badge" id="diagSkipBadge" hidden>0 SKIP</span>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <button class="btn" id="diagStartBtn" type="button">Run Full Test</button>
+      <button class="btn" id="diagStartBtn" type="button">Run 90% Fidelity Test</button>
       <button class="btn danger" id="fidelityEndStage" type="button" disabled hidden>Force stop &amp; start next</button>
       <button class="btn danger" id="diagStopBtn" type="button" disabled>Stop Test</button>
       <a class="btn ghost sm" id="diagDlZip" hidden download>Download Full Bundle (.zip)</a>
@@ -770,20 +753,17 @@ tr:last-child td{border-bottom:none}
       </div>
     </div>
     <div class="presetGrid" id="diagPresetGrid">
-      <button type="button" class="presetBtn" data-preset="fidelity"><strong>Time to 90% fidelity</strong><small>One T4 · Test 1 then Test 2 · one and two images · 360p and 480p · optional 160p</small></button>
-      <button type="button" class="presetBtn" data-preset="prototypes"><strong>360p training comparison</strong><small>Test 1 vs Test 2 · ten images · one T4 each · compare at 2, 5 and optionally 10 minutes</small></button>
-      <button type="button" class="presetBtn on" data-preset="all"><strong>All-in-One Kaggle T4×2</strong><small>Hardware + 2-GPU NCCL + pipeline + all research methods + samplers + charts + ZIP</small></button>
+      <button type="button" class="presetBtn on" data-preset="fidelity"><strong>Fixed SC-HFR · Time to 90%</strong><small>One T4 · one and two photos · 360p and 480p · optional 160p</small></button>
+      <button type="button" class="presetBtn" data-preset="arch_arena"><strong>360p Neural Network Arena (≤ 5 GB)</strong><small>From-scratch NN1 T4-DiT vs NN2 DDT-Asym vs NN3 Sana-Lin vs NN4 U-MemDiT + 5 GB blueprint</small></button>
+      <button type="button" class="presetBtn" data-preset="all"><strong>All-in-One Kaggle T4×2</strong><small>Hardware + 2-GPU NCCL + pipeline + SC-HFR benchmarks + samplers + charts + ZIP</small></button>
       <button type="button" class="presetBtn" data-preset="gpu_pipeline"><strong>2× T4 GPU &amp; Pipeline</strong><small>P2P, TFLOPS, NCCL no_sync overlap, /dev/shm, DataLoader worker sweep &amp; paths</small></button>
-      <button type="button" class="presetBtn" data-preset="research"><strong>Research Methods Showdown</strong><small>L0/L1/E1/L3/L6/SC-HFR, T4-DiT-v2 vs Classic vs E5, AdamW/Muon/NAdam/CPU offload</small></button>
+      <button type="button" class="presetBtn" data-preset="research"><strong>Architecture &amp; optimizer benchmarks</strong><small>Fixed SC-HFR · compare model architectures, optimizers and memory use</small></button>
       <button type="button" class="presetBtn" data-preset="generation"><strong>Image Gen Speed &amp; Quality</strong><small>Euler/Heun/AB2/AM2-PC vs RK4, CFG/Rescale/Interval, SD-VAE vs TAESD, K4 flip</small></button>
       <button type="button" class="presetBtn" data-preset="quick"><strong>Quick Health Check</strong><small>Fast ~15–30s sanity pass for versions, paths, oracle, IPC &amp; log errors</small></button>
     </div>
     <div id="fidelityOptions" hidden>
-      <div class="row">
-        <div class="trialLane"><strong>Test 1 · Fixed SC-HFR</strong><small>Train at the target resolution from cycle one.</small></div>
-        <div class="trialLane"><strong>Test 2 · Progressive L3</strong><small>Train at a smaller size for 48 seconds, then at the target size.</small></div>
-      </div>
-      <p>Both methods use GPU 0 in sequence. Each cycle trains once on every selected photo. A stage ends when every photo reaches 90% pixel CQI, after <strong>5 consecutive checks without improvement</strong>, or at the time limit. The next stage starts automatically.</p>
+      <strong>Test 1 · Fixed SC-HFR</strong>
+      <p>Each stage uses GPU 0 at its selected resolution from cycle one. Each cycle trains once on every selected photo. A stage ends when every photo reaches 90% pixel CQI, after <strong>5 consecutive checks without improvement</strong>, or at the time limit. The next stage starts automatically.</p>
       <div class="controls">
         <label style="flex:2;min-width:180px">Scanned dataset<select id="fidelitySource"></select></label>
         <label>Seed<input id="fidelitySeed" type="number" value="42" min="0" max="2147483647" step="1" required></label>
@@ -795,22 +775,26 @@ tr:last-child td{border-bottom:none}
       <small>Generates from noise at four steps. Each stage also checks 1, 2, 4, 8 and 16 sampling steps at its best checkpoint. The ZIP includes prompts and generated copies of your photos. Project weights stay unchanged.</small>
       <div class="controls"><button type="button" class="btn" id="fidelityRun">Run fidelity test</button><small id="fidelityHint"></small></div>
     </div>
-    <div id="trialOptions" hidden>
-      <div class="row">
-        <div class="trialLane"><strong>Test 1 · Fixed SC-HFR</strong><small>Current training loss at 640 × 360 throughout</small></div>
-        <div class="trialLane"><strong>Test 2 · Progressive L3</strong><small>384 × 216 for 48 seconds, then 640 × 360</small></div>
-      </div>
-      <div class="row" style="margin-top:12px">
-        <label style="flex:2">Scanned dataset<select id="trialSource"></select></label>
-        <label>Training time per GPU<select id="trialMinutes"><option value="5">2 and 5 min</option><option value="10">2, 5 and 10 min</option></select></label>
-        <label>Seed<input type="number" id="trialSeed" min="0" max="2147483647" step="1" value="42" required></label>
-      </div>
+    <div id="arenaOptions" hidden>
+      <strong>360p From-Scratch Neural Network Arena (≤ 5.0 GB Weight Cap)</strong>
+      <p>Tests genuinely distinct architectures on the <strong>exact same 640×360 photos, full prompts, and SD-VAE latents</strong> using Fixed SC-HFR. Every ZIP report includes measured learning curves, side-by-side 360p contact sheets, 4/8/16-step sweeps, alternate-seed stability, and the exact meta-device 5.0 GB scaling blueprint.</p>
       <div class="controls">
-        <label class="checkRow"><input type="checkbox" id="trialSwap"> Swap GPUs for a repeat run</label>
-        <button class="btn" type="button" id="trialRun">Run both prototypes</button>
+        <label style="flex:2;min-width:180px">Scanned dataset<select id="arenaSource"></select></label>
+        <label>Scale tier<select id="arenaScale"><option value="screen" selected>screen (~30M · fast Kaggle)</option><option value="medium">medium (~140M · 360p prod)</option><option value="large">large (~345M · heavy)</option><option value="max_5gb">max_5gb (~1.08B · CPU offload)</option></select></label>
+        <label>Budget/stage<select id="arenaMinutes"><option value="1">1 min</option><option value="2">2 min</option><option value="4" selected>4 min</option><option value="6">6 min</option><option value="10">10 min</option><option value="20">20 min</option></select></label>
+        <label>Photos<select id="arenaPhotos"><option value="2" selected>1 &amp; 2 photos</option><option value="4">1, 2 &amp; 4 photos</option></select></label>
+        <label>AM2-PC steps<select id="arenaSteps"><option value="4">4 steps</option><option value="8" selected>8 steps (rec)</option><option value="16">16 steps</option></select></label>
+        <label>Check every<select id="arenaEvery"><option value="25">25 cyc</option><option value="50" selected>50 cyc</option><option value="100">100 cyc</option><option value="200">200 cyc</option></select></label>
+        <label>Seed<input id="arenaSeed" type="number" value="42" min="0" max="2147483647" step="1" required></label>
       </div>
-      <small id="trialHint"></small>
-      <small>Two fresh models share ten random crops. Up to four more images are held out. Setup, warm-up and scoring add time. The report includes prompts and generated images. Active project weights stay separate.</small>
+      <div class="diagOpts" style="margin-top:8px">
+        <label class="checkRow"><input type="checkbox" class="arenaArchCb" value="nn1_dit" checked> NN1 Standard T4-DiT</label>
+        <label class="checkRow"><input type="checkbox" class="arenaArchCb" value="nn2_ddt" checked> NN2 DDT-Asym</label>
+        <label class="checkRow"><input type="checkbox" class="arenaArchCb" value="nn3_sana" checked> NN3 Sana-LinearConv</label>
+        <label class="checkRow"><input type="checkbox" class="arenaArchCb" value="nn4_umem" checked> NN4 U-MemDiT</label>
+        <label class="checkRow"><input type="checkbox" id="arenaContinue" checked> Continue 1× → multi-photo weights</label>
+      </div>
+      <div class="controls" style="margin-top:8px"><button type="button" class="btn" id="arenaRun">Run 360p Neural Network Arena</button><small id="arenaHint"></small></div>
     </div>
     <div class="diagOpts" id="diagSuiteOptions">
       <label class="checkRow"><input id="diagOptDdp" type="checkbox" checked> 2-GPU NCCL / DDP</label>
@@ -851,27 +835,23 @@ tr:last-child td{border-bottom:none}
       <tbody id="fidelityRows"></tbody></table>
     </div>
     <small>Milestones show the first observed cycle and training seconds. Wall time includes checks. Totals include previous training for a continued model. Reproducing a training photo measures memorization.</small>
-    <ul id="fidelityDecisions"></ul>
     <details><summary>Sampling steps at the best four-step checkpoint</summary>
       <div class="tableWrap"><table><thead><tr><th>Test</th><th>Size</th><th>Photos</th><th>Steps</th><th>Minimum CQI</th><th>ms/image</th></tr></thead><tbody id="fidelitySweep"></tbody></table></div>
     </details>
   </div>
-  <div class="card compact" id="trialResult" hidden>
-    <div class="sectionTitle"><h3>360p comparison · 4, 8 and 16 sampling steps</h3><small id="trialMeta"></small></div>
-    <div id="trialStatus" role="status"></div>
-    <div class="tableWrap">
-      <table><thead><tr><th>Time</th><th>Method</th><th>Updates</th><th>Train img/s</th><th>Peak GiB</th><th>GPU use</th><th>Avg CPU cores</th><th>Est. Wh</th><th>Held-out MSE</th><th>Steps</th><th>ms/image</th><th>Seen logit</th><th>New logit</th><th>New margin</th></tr></thead>
-      <tbody id="trialRows"></tbody></table>
-    </div>
-    <small>Higher SigLIP logits suggest closer prompt matches. New margin compares the intended prompt against alternatives. Lower held-out error is better. Inspect the paired images below for artifacts and repeated content.</small>
-    <details><summary>Prompts in grid order</summary><ol id="trialPrompts"></ol></details>
-    <div id="trialWeights" class="controls"></div>
+  <div class="card compact" id="arenaResult" hidden>
+    <div class="sectionTitle"><h3>360p Neural Network Arena Leaderboard</h3><small id="arenaMeta"></small></div>
+    <p id="arenaStatus" role="status"></p>
+    <div class="tableWrap"><table><thead><tr><th>Rank</th><th>ID</th><th>Architecture</th><th>Params</th><th>FP32 GB</th><th>1×360p Min</th><th>Multi Min (Mean)</th><th>Alt-Seed</th><th>cyc/s</th><th>VRAM</th><th>Score</th></tr></thead><tbody id="arenaRankRows"></tbody></table></div>
+    <h3 style="font-size:13.5px;margin:14px 0 6px">Stage-by-Stage Measured Results</h3>
+    <div class="tableWrap"><table><thead><tr><th>Arch</th><th>Photos</th><th>Stop</th><th>Params</th><th>Cycles</th><th>Train s</th><th>ms/cyc</th><th>Best Min (Mean)</th><th>Per Photo</th><th>Sharp %</th><th>Sweep</th><th>Alt Seed</th><th>Peak GiB</th></tr></thead><tbody id="arenaStageRows"></tbody></table></div>
+    <details style="margin-top:10px"><summary>5.0 GB Blueprint Simulation (exact meta-device params &amp; T4 VRAM fit)</summary>
+      <div class="tableWrap"><table><thead><tr><th>Scale</th><th>ID</th><th>Arch</th><th>Params (M)</th><th>FP16 GB</th><th>FP32 GB</th><th>≤5 GB</th><th>360p GF</th><th>480p GF</th><th>720p GF</th><th>T4 Fit</th></tr></thead><tbody id="arenaSimRows"></tbody></table></div>
+    </details>
   </div>
-
   <div class="card compact" id="diagWinnersCard" hidden>
     <div class="sectionTitle" style="margin-bottom:8px"><h3>Best Methods Summary (Measured)</h3><small style="margin:0">Ranked strictly from completed benchmarks on this machine</small></div>
     <div class="grid stats" style="margin:0">
-      <div class="card stat" style="padding:12px"><small>Best Loss (Quality / Speed)</small><b id="diagWinLoss" style="font-size:14px">–</b></div>
       <div class="card stat" style="padding:12px"><small>Best Architecture</small><b id="diagWinArch" style="font-size:14px">–</b></div>
       <div class="card stat" style="padding:12px"><small>Best Optimizer / Offload</small><b id="diagWinOpt" style="font-size:14px">–</b></div>
       <div class="card stat" style="padding:12px"><small>Best Image Generator</small><b id="diagWinGen" style="font-size:14px">–</b></div>
@@ -896,11 +876,9 @@ tr:last-child td{border-bottom:none}
 
   <div class="card compact" id="diagResearchTables" hidden>
     <div class="sectionTitle"><h3>Research Showdown Tables</h3><small style="margin:0">Same weights, batch &amp; seed across every candidate</small></div>
-    <h3 style="font-size:13.5px;margin:8px 0 6px">1. Loss &amp; Objective Comparison</h3>
-    <div class="tableWrap"><table><thead><tr><th>Method</th><th>Paper / Source</th><th>img/s</th><th>step ms</th><th>VRAM</th><th>gmax</th><th>val drop %</th><th>L-CQI end</th></tr></thead><tbody id="diagLossRows"></tbody></table></div>
-    <h3 style="font-size:13.5px;margin:14px 0 6px">2. Architecture Comparison (T4-DiT-v2 vs Classic vs E5 vs Dual-Stream)</h3>
+    <h3 style="font-size:13.5px;margin:14px 0 6px">1. Architecture Comparison (T4-DiT-v2 vs Classic vs E5 vs Dual-Stream)</h3>
     <div class="tableWrap"><table><thead><tr><th>Architecture</th><th>Params (M)</th><th>AR MB (2×)</th><th>blk0.norm</th><th>img/s</th><th>step ms</th><th>VRAM</th><th>val drop %</th></tr></thead><tbody id="diagArchRows"></tbody></table></div>
-    <h3 style="font-size:13.5px;margin:14px 0 6px">3. Optimizer, CPU Offload, Grad-Ckpt &amp; Zero-Sync EMA-K</h3>
+    <h3 style="font-size:13.5px;margin:14px 0 6px">2. Optimizer, CPU Offload, Grad-Ckpt &amp; Zero-Sync EMA-K</h3>
     <div class="tableWrap"><table><thead><tr><th>Variant</th><th>Status</th><th>img/s</th><th>step ms</th><th>VRAM</th><th>val drop %</th></tr></thead><tbody id="diagOptRows"></tbody></table></div>
   </div>
 
@@ -925,7 +903,7 @@ tr:last-child td{border-bottom:none}
     <div class="tableWrap">
       <table>
         <thead><tr><th>Category</th><th>Check</th><th>Status</th><th>Time</th><th>Detail / Measurements</th></tr></thead>
-        <tbody id="diagCheckRows"><tr><td colspan="5" style="color:var(--dim)">Click <b>Run Full Test</b> to inspect your 2 T4 GPUs, compute resources, dataset paths, and pipeline, then download the complete ZIP log bundle.</td></tr></tbody>
+        <tbody id="diagCheckRows"><tr><td colspan="5" style="color:var(--dim)">Choose a scanned dataset to run Fixed SC-HFR, or select a hardware or pipeline check above.</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -971,7 +949,7 @@ const labels={
 const phaseName=k=>k==="captioning"&&!s.three_tier_captions?"Short and long captions":labels[k]||k;
 let catalogBusy=false,catalogLoaded=false,scanTimer,previewBusy=false,pollTimer,repeatPoll=false,failures=0,authExpired=false,lastLatencyMs=null,sourceError="",actionLabel="",catalogEpoch=0;
 const testNav=document.querySelector('nav [data-p="test"]');
-let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",manualSecretKey="",diagKey="",diagRunsKey="",diagChartKey="",diagPreset="all",diagSelectedRun="",diagData=null,diagBusy=false,diagLastRunId="",settingsLoaded=false,chartsDirty=true;
+let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",manualSecretKey="",diagKey="",diagRunsKey="",diagChartKey="",diagPreset="fidelity",diagSelectedRun="",diagData=null,diagBusy=false,diagLastRunId="",settingsLoaded=false,chartsDirty=true;
 const sizeLabel=n=>n+" × "+n;
 const sizeControls=[$("trainSize"),$("prepSize")];
 const fmt=n=>Number.isFinite(n)?n.toLocaleString("en-US"):"–";
@@ -1299,7 +1277,8 @@ function renderProjectsAndMega(busy){
         const card=document.createElement("div");
         card.className="projCard"+(active?.id===p.id?" active":"");
         const left=document.createElement("div");
-        left.append(node("strong",p.name),node("small",sizeLabel(p.image_size)+" px · "+(p.loss_type||"sc_hfr_latent")+" · "+p.version_count+" version(s) · step "+fmt(p.latest_step)));
+        const method=p.loss_type&&p.loss_type!=="sc_hfr_latent"?"Saved method: "+p.loss_type:"Fixed SC-HFR";
+        left.append(node("strong",p.name),node("small",sizeLabel(p.image_size)+" px · "+method+" · "+p.version_count+" version(s) · step "+fmt(p.latest_step)));
         const btn=node("button",active?.id===p.id?"Active":"Switch");
         btn.className="btn sm "+(active?.id===p.id?"ghost":"");
         btn.disabled=busy||active?.id===p.id;
@@ -1415,7 +1394,7 @@ function render(){
   $("profileNote").textContent=s.profile?s.profile+" profile · "+phaseName("captioning")+" · checkpoint every "+(s.checkpoint_minutes||10)+" min":"";
   $("start").textContent=same&&!ready?"Prepare & train":s.project&&s.stage==="finished"&&s.default_cycles!=="max"?"Train 1 more cycle":"Start training";
   $("start").disabled=busy||!same||(ready&&s.stage==="finished"&&!s.project&&s.default_cycles!=="max"&&s.step>=s.total);
-  for(const id of ["lossPreset","lrSched","emaK"])$(id).disabled=busy;
+  for(const id of ["lrSched","emaK"])$(id).disabled=busy;
   $("stop").disabled=(!s.running&&s.job!=="prepare")||pending;
   $("prepare").disabled=busy||!same||ready;
   $("prepare").textContent=p.stage==="failed"&&same&&!resized?"Resume & retry preparation":"Start captioning & encoding";
@@ -1429,8 +1408,7 @@ function render(){
   $("prog").parentElement.hidden=!!s.open_ended&&!finished;
   $("prog").style.width=(finished?100:Math.max(0,Math.min(100,100*(s.step-origin)/Math.max(1,s.total-origin))))+"%";
   $("loss").textContent=format(s.loss);
-  const lossOption=Array.from($("lossPreset").options).find(o=>o.value===s.active_loss);
-  $("lossName").textContent=lossOption?.textContent||$("lossPreset").selectedOptions[0]?.textContent||"SC-HFR Latent";
+  $("lossName").textContent=s.active_loss&&s.active_loss!=="sc_hfr_latent"?"Saved metrics · "+s.active_loss:"Fixed SC-HFR";
   $("val").textContent=format(s.val);
   $("clip").textContent=format(s.clip);
   $("kid").textContent=format(s.kid);
@@ -1598,7 +1576,6 @@ async function poll(){
       losses=[];clips=[];valLosses=[];speeds=[];chartsDirty=true;
     }
     if((!connected&&initial)||d.project?.id!==s.project?.id){
-      if(d.default_loss_type)$("lossPreset").value=d.default_loss_type;
       if(d.default_lr_schedule)$("lrSched").value=d.default_lr_schedule;
       if(d.default_ema_update_every){
         const interval=String(d.default_ema_update_every);
@@ -1708,7 +1685,7 @@ function startJob(train){
   if(!s.plan||!selection().same)return;
   const image_size=lockedSize()??selectedSize??s.image_size;
   const body={datasets:[...selected],selection:s.plan.id,image_size};
-  if(train)Object.assign(body,{loss_type:$("lossPreset").value,lr_schedule:$("lrSched").value,ema_update_every:Number($("emaK").value)});
+  if(train)Object.assign(body,{lr_schedule:$("lrSched").value,ema_update_every:Number($("emaK").value)});
   if(train&&s.prep.stage==="ready"&&image_size===s.image_size){
     if(s.project&&s.stage==="finished"&&s.default_cycles!=="max")body.add_cycles=1;
     return action("train/start",body);
@@ -1755,7 +1732,7 @@ $("newds").onkeydown=e=>{if(e.key==="Enter")$("add").click()};
 $("createProj").onclick=async()=>{
   const name=$("projName").value.trim();
   if(!name){$("projMsg").textContent="Enter a project name.";return}
-  const res=await action("projects",{name,image_size:Number($("projSize").value),loss_type:$("projLoss").value});
+  const res=await action("projects",{name,image_size:Number($("projSize").value)});
   if(res){$("projName").value="";$("projMsg").textContent="Created & activated project '"+res.name+"' (fixed "+sizeLabel(res.image_size)+" px)."}
   else $("projMsg").textContent=notice;
 };
@@ -1883,7 +1860,6 @@ function readSettingsForm(){
   const rawCyc=$("optCycles").value.trim().toLowerCase();
   return {
     train:{
-      loss_type:$("lossPreset").value,
       lr_schedule:$("lrSched").value,
       ema_update_every:Number($("emaK").value),
       lr:Number($("optLr").value),
@@ -1933,10 +1909,9 @@ $("resetDefaultsBtn").onclick=async()=>{
   const res=await action("settings",{reset_defaults:true});
   if(res){
     fillSettingsForm(res);
-    if(res.train.loss_type)$("lossPreset").value=res.train.loss_type;
     if(res.train.lr_schedule)$("lrSched").value=res.train.lr_schedule;
     if(res.train.ema_update_every)$("emaK").value=String(res.train.ema_update_every);
-    $("settingsMsg").textContent="Reset to Large-Dataset Defaults (SC-HFR Latent, WSD, lr=1e-4, keep last 10 models).";
+    $("settingsMsg").textContent="Reset to Large-Dataset Defaults (Fixed SC-HFR, WSD, lr=1e-4, keep last 10 models).";
   }else $("settingsMsg").textContent=notice;
 };
 $("runEvalBtn").onclick=async()=>{
@@ -2001,7 +1976,7 @@ async function refreshDiagnostics(runId=""){
   }finally{diagBusy=false}
 }
 let fidelityCatalogKey=null,fidelityResultsKey=null,endingStage="";
-const fidelityProtocol=2;
+const fidelityProtocol=3;
 function runningFidelity(run,view=diagData){
   // Older status summaries omit the preset even when a live plan is available.
   return !!(run?.running&&(run.preset==="fidelity"||run.fidelity_stage||
@@ -2012,7 +1987,7 @@ function activeFidelityStage(run){
   // An already-running v2 server only exposes the stage in its detailed report.
   const f=diagData?.run_id===run.run_id?diagData?.telemetry?.fidelity:null;
   const live=f?.live;
-  if(f?.protocol!==fidelityProtocol||!live?.best||live.stop||f.rows.some(r=>r.id===live.id))return null;
+  if(![2,fidelityProtocol].includes(f?.protocol)||!live?.best||live.stop||f.rows.some(r=>r.id===live.id))return null;
   return {...live,last:live.id===f.cases.at(-1)?.id};
 }
 function renderStageControls(view,cardStop){
@@ -2020,7 +1995,7 @@ function renderStageControls(view,cardStop){
   const detail=view.running&&view.run_id===run.run_id?view.telemetry?.fidelity:null;
   const live=detail?.live;
   const showCurrent=!!(active&&cardStop&&live?.id);
-  const legacy=!!detail&&detail.protocol!==fidelityProtocol;
+  const legacy=!!detail&&![2,fidelityProtocol].includes(detail.protocol);
   const stage=activeFidelityStage(run);
   const sameStage=!!stage&&stage.id===live?.id;
   const key=run.run_id+"/"+stage?.id;
@@ -2069,7 +2044,7 @@ function renderFidelity(view,activeRun){
       else src.add(new Option("No eligible scanned dataset",""));
     }
     for(const el of $("fidelityOptions").querySelectorAll("input,select"))el.disabled=activeRun;
-    const minutes=Number($("fidelityMinutes").value),stages=$("fidelity160").checked?10:8;
+    const minutes=Number($("fidelityMinutes").value),stages=$("fidelity160").checked?5:4;
     const error=!src.value?"Scan a dataset with at least two photos first.":
       !$("fidelitySeed").validity.valid?"Choose an integer seed between 0 and 2147483647.":"";
     const patienceCycles=5*Number($("fidelityEvery").value);
@@ -2090,7 +2065,8 @@ function renderFidelity(view,activeRun){
     $("diagMsg").textContent="Stage complete. Its best measured score is in the results below.";
   }
   $("fidelityMeta").textContent=(f.protocol?"Fidelity v"+f.protocol+" · ":"")+f.gpu+" · seed "+f.seed+" · "+
-    f.rows.length+" / "+f.cases.length+" stages · check every "+f.every+" cycles";
+    f.rows.length+" / "+f.cases.length+" stages · check every "+f.every+" cycles"+
+    (f.paired_every?" · full prompts · guidance "+f.guidance+"×":"");
   const latest=live?.last?" · last scores "+live.last.cqi.map(n=>format(n,2)+"%").join(" / "):"";
   $("fidelityStatus").textContent=(view.running?view.current_check||"Starting…":
     f.interrupted||(f.rows.length===f.cases.length?"Completed all stages.":"Partial report. See the checks and log."))+latest;
@@ -2130,8 +2106,14 @@ function renderFidelity(view,activeRun){
   const cacheKey=JSON.stringify([view.run_id,f.rows.length,!!f.inputs]);
   if(cacheKey===fidelityResultsKey)return;
   fidelityResultsKey=cacheKey;
-  $("fidelityVae").textContent=Object.entries(f.inputs?.resolutions||{}).map(([h,m])=>
-    h+"p VAE round trip "+m.vae_cqi.join("% / ")+"% · "+m.upscaled.filter(Boolean).length+"/2 upscaled").join("   |   ");
+  const inputInfo=Object.entries(f.inputs?.resolutions||{}).map(([h,m])=>
+    h+"p VAE round trip "+m.vae_cqi.join("% / ")+"%"+
+    (m.fitted_cqi?" · after fitting "+m.fitted_cqi.join("% / ")+"%":"")+
+    " · "+m.upscaled.filter(Boolean).length+"/2 upscaled"+
+    (m.fit_oom_photos?.length?" · low VRAM, kept original encoding for photo "+m.fit_oom_photos.join(", "):""));
+  if(f.inputs?.elapsed_s!=null)inputInfo.unshift("Shared preparation took "+format(f.inputs.elapsed_s,2)+
+    "s. VAE scores measure image reconstruction. Only generated images count toward 90%.");
+  $("fidelityVae").textContent=inputInfo.join("\n");
   const makeRow=values=>{const tr=node("tr");for(const v of values)tr.append(node("td",String(v)));return tr};
   const point=x=>x?fmt(x.cycles)+" / "+format(x.train_s,2):"Unreached";
   $("fidelityRows").replaceChildren(...f.rows.map(r=>makeRow([r.arm,r.height+"p",r.count,r.parent_best?"Continued":"Fresh",
@@ -2139,69 +2121,8 @@ function renderFidelity(view,activeRun){
     point(r.milestones["43"]),point(r.milestones["90"]),fmt(r.cycles),format(r.train_s,2),format(r.wall_s,2),
     format(r.mean_cycle_ms,2),fmt(r.total_cycles)+" / "+format(r.total_train_s,2),
     r.best.cqi.map(n=>format(n,2)+"%").join(" / "),r.alternate_seed?format(r.alternate_seed.minimum,2)+"%":"Skipped",r.min_steps??"–",r.gpu_pct==null?"–":r.gpu_pct+"%"])));
-  const who=n=>n?"Test "+n:"tie or unavailable";
-  $("fidelityDecisions").replaceChildren(...f.comparisons.map(p=>node("li",p.count+" photo(s) · "+p.height+
-    "p · highest minimum score "+who(p.top_cqi)+" · "+(p.reached.length?
-    "fastest training to 90% "+who(p.fastest)+" · fewest cycles "+who(p.fewest_cycles):"neither reached 90% at four steps")+
-    " · fewest sampling steps to 90% "+who(p.fewest_sampler_steps))));
   $("fidelitySweep").replaceChildren(...f.rows.flatMap(r=>r.sweep.map(x=>makeRow([r.arm,r.height+"p",r.count,
     x.steps,format(x.minimum,2)+"%",format(x.ms_image,2)]))));
-}
-let trialCatalogKey=null,trialRowsKey=null;
-function renderTrial(view,activeRun,ready){
-  if(diagPreset==="prototypes"){
-    const eligible=datasets.filter(d=>d.state==="ready"&&d.images>=10);
-    const key=JSON.stringify(eligible.map(d=>[d.id,d.images,d.version]));
-    const src=$("trialSource");
-    if(key!==trialCatalogKey){
-      trialCatalogKey=key;
-      const old=src.value;
-      src.replaceChildren(...eligible.map(d=>new Option(d.id+" · "+fmt(d.images)+" images",d.id)));
-      if(eligible.length)src.value=eligible.find(d=>d.id===old)?.id||eligible.find(d=>selected.has(d.id))?.id||eligible[0].id;
-      else src.add(new Option("No eligible scanned dataset",""));
-    }
-    for(const id of ["trialSource","trialSeed","trialMinutes","trialSwap"])$(id).disabled=activeRun;
-    const swap=$("trialSwap").checked;
-    const error=!src.value?"Scan a dataset with at least ten images in Datasets first.":
-      !$("trialSeed").validity.valid?"Choose an integer seed between 0 and 2147483647.":"";
-    $("trialHint").textContent=error||("Test 1 on GPU "+(swap?1:0)+" · Test 2 on GPU "+(swap?0:1)+" · Both train at the same time.");
-    $("diagStartBtn").disabled||=!!error;
-    $("trialRun").disabled=$("diagStartBtn").disabled;
-    $("trialRun").textContent=$("diagStartBtn").textContent;
-  }
-  const trial=view.telemetry?.prototypes;
-  $("trialResult").hidden=!trial;
-  if(!trial)return;
-  $("trialMeta").textContent="Seed "+trial.seed+" · Test 1 on GPU "+trial.gpu_by_arm["1"]+" · Test 2 on GPU "+trial.gpu_by_arm["2"];
-  const pairs=trial.pairs||[],last=pairs.at(-1);
-  const verdict=last?.comparisons.map(c=>c.sample_steps+" steps · "+(c.novel_leader?
-    "Test "+c.novel_leader+" leads on new prompts by "+format(Math.abs(c.delta_logit),3):
-    c.delta_logit===0?"Tied":"Unranked")).join("  /  ");
-  const alt=last?.faster_match;
-  const match=alt?"Test "+alt.arm+" at "+alt.steps+" steps matched both new-prompt scores of Test 1 at 16 steps with "+alt.speedup+"× throughput.":
-    "No faster match established against Test 1 at 16 steps.";
-  $("trialStatus").textContent=(view.running?view.current_check+"  ·  ":"")+(last?
-    last.target_s/60+" min · "+verdict+" · "+match:view.running?"Waiting for the first matched pair.":"No complete pair. See the checks and log below.");
-  const key=JSON.stringify([view.run_id,pairs.length,ready,trial.weights,trial.inputs?.prompts?.length]);
-  if(trialRowsKey===key)return;
-  trialRowsKey=key;
-  $("trialPrompts").replaceChildren(...(trial.inputs?.prompts||[]).map((p,i)=>node("li",(i<10?"Seen "+(i+1):"New "+(i-9))+" · "+p)));
-  const rows=[];
-  for(const pair of pairs)for(const arm of pair.arms)for(const sample of arm.samples){
-    const tr=node("tr");
-    for(const val of [format(arm.train_s,1)+"s","Test "+arm.arm,fmt(arm.steps),format(arm.images_s,1),
-      format(arm.train_peak_gib,2),arm.gpu_pct==null?"–":arm.gpu_pct+"%",format(arm.avg_cpu_cores,2),format(arm.estimated_gpu_wh,2),
-      format(arm.validation_mse),sample.sample_steps,format(sample.ms_image,1),
-      format(sample.seen?.logit,3),format(sample.novel?.logit,3),format(sample.novel?.margin,3)])tr.append(node("td",val));
-    rows.push(tr);
-  }
-  $("trialRows").replaceChildren(...rows);
-  $("trialWeights").replaceChildren();
-  if(ready&&trial.weights?.length===2)for(const arm of [1,2]){
-    const a=node("a","Download Test "+arm+" weights","btn ghost sm");
-    a.href="/api/diagnostics/download?format=prototype_"+arm+"&run_id="+encodeURIComponent(view.run_id);
-    a.download="";$("trialWeights").append(a);
-  }
 }
 function renderDiagnostics(){
   const live=s.diagnostics||{};
@@ -2215,7 +2136,6 @@ function renderDiagnostics(){
   $("diagStateBadge").className="badge "+badgeCls;
   $("diagStateBadge").textContent=phase==="pausing"?"Pausing active task…":
     phase==="cancelling"?"Stopping test…":
-    phase==="prototypes"?"Comparing prototypes":
     phase==="fidelity"?"Measuring fidelity":
     view.running||phase==="running"?"Running "+fmt(view.done||0)+" / "+fmt(view.total||11):
     phase==="done"?(view.counts?.FAIL>0?"Checks failed":"Complete"):phase==="cancelled"?"Stopped":phase==="failed"?"Failed":"Idle";
@@ -2230,7 +2150,7 @@ function renderDiagnostics(){
   $("diagPauseWarn").hidden=!hasOtherJob||activeRun;
   if(hasOtherJob&&!activeRun){
     $("diagPauseWarnTitle").textContent="Active task running: "+s.job;
-    $("diagPauseWarnDesc").textContent="Clicking Run Full Test will safely pause '"+s.job+"' (saving checkpoint/state first), free the GPUs, and then run all diagnostic checks.";
+    $("diagPauseWarnDesc").textContent="Starting a test will pause '"+s.job+"' (saving checkpoint/state first), free the GPUs, and run the selected checks.";
   }
   const pj=live.paused_job;
   $("diagResumeBanner").hidden=!pj||activeRun;
@@ -2242,13 +2162,13 @@ function renderDiagnostics(){
     $("diagResumeBtn").textContent="Resume "+(pj.kind==="prepare"?"Preparation":"Training");
   }
   $("diagStartBtn").disabled=!connected||activeRun||pending||!!s.resuming;
-  const presetShort={fidelity:"90% Fidelity Test",prototypes:"360p Comparison",all:"Full Suite",gpu_pipeline:"GPU & Pipeline",research:"Research",generation:"Gen Test",quick:"Quick Check"}[diagPreset]||"Test";
+  const presetShort={fidelity:"90% Fidelity Test",arch_arena:"360p NN Arena",all:"Full Suite",gpu_pipeline:"GPU & Pipeline",research:"Research",generation:"Gen Test",quick:"Quick Check"}[diagPreset]||"Test";
   $("diagStartBtn").textContent=activeRun?"Test Running…":hasOtherJob?"Pause '"+s.job+"' & Run "+presetShort:"Run "+presetShort;
   $("diagStopBtn").disabled=!activeRun||!connected;
   const rid=view.run_id||"";
   const ready=!!view.bundle_ready&&!!rid&&!(activeRun&&rid===live.run_id);
-  renderTrial(view,activeRun,ready);
   renderFidelity(view,activeRun);
+  renderArena(view,activeRun);
   const q=rid?"?run_id="+encodeURIComponent(rid):"";
   for(const [id,fmtName,label,fname] of [
     ["diagDlZip","zip","Download Full Bundle (.zip)"+(view.bundle_size?" · "+bytes(view.bundle_size):""),view.bundle_name||("lab-diagnostics-"+rid+".zip")],
@@ -2312,22 +2232,15 @@ function renderDiagnostics(){
   if(nextKey!==diagKey){
     diagKey=nextKey;
     const rk=view.rankings||{};
-    const hasRk=!!(rk.loss||rk.architecture||rk.optimizer||rk.generation);
+    const hasRk=!!(rk.architecture||rk.optimizer||rk.generation||rk.arch_arena);
     $("diagWinnersCard").hidden=!hasRk;
     if(hasRk){
-      $("diagWinLoss").textContent=rk.loss?(rk.loss.best_quality||"–")+" / "+(rk.loss.best_speed||"–"):"–";
-      $("diagWinArch").textContent=rk.architecture?(rk.architecture.best_speed||"–")+" (min: "+(rk.architecture.smallest_params||"–")+")":"–";
+      $("diagWinArch").textContent=rk.arch_arena?.winner||(rk.architecture?(rk.architecture.best_speed||"–")+" (min: "+(rk.architecture.smallest_params||"–")+")":"–");
       $("diagWinOpt").textContent=rk.optimizer?(rk.optimizer.best_speed||"–")+(rk.optimizer.cpu_offload_vs_gpu_pct!=null?" (CPU "+rk.optimizer.cpu_offload_vs_gpu_pct+"%)":""):"–";
       $("diagWinGen").textContent=rk.generation?(rk.generation.best_balanced||rk.generation.best_quality||"–")+" · fast: "+(rk.generation.best_fastest||"–"):"–";
     }
-    const ls=(tel.loss_showdown||{}).rows||[],ar=(tel.arch_showdown||{}).rows||[],op=(tel.opt_showdown||{}).rows||[];
-    $("diagResearchTables").hidden=!(ls.length||ar.length||op.length);
-    $("diagLossRows").replaceChildren(...ls.map(r=>{
-      const tr=document.createElement("tr");
-      if(r.status==="PASS")tr.append(node("td",r.name),node("td",r.paper||""),node("td",String(r.img_per_s)),node("td",String(r.step_ms)),node("td",r.peak_gib+" GiB"),node("td",String(r.grad_norm_max)),node("td",r.val_drop_pct+"%"),node("td",r.lcqi_end+"%"));
-      else{const td=node("td",r.error||r.status);td.colSpan=6;tr.append(node("td",r.name),node("td",r.paper||""),td)}
-      return tr;
-    }));
+    const ar=(tel.arch_showdown||{}).rows||[],op=(tel.opt_showdown||{}).rows||[];
+    $("diagResearchTables").hidden=!(ar.length||op.length);
     $("diagArchRows").replaceChildren(...ar.map(r=>{
       const tr=document.createElement("tr");
       if(r.status==="PASS")tr.append(node("td",r.name),node("td",String(r.params_m)),node("td",String(r.allreduce_mb_2gpu)),node("td",r.blk0_norm_dtype),node("td",String(r.img_per_s)),node("td",String(r.step_ms)),node("td",r.peak_gib+" GiB"),node("td",r.val_drop_pct+"%"));
@@ -2372,7 +2285,7 @@ function renderDiagnostics(){
       }));
     }
     if(!checks.length){
-      const tr=document.createElement("tr"),td=node("td","No checks recorded yet. Click Run Full Test above.");td.colSpan=5;td.style.color="var(--dim)";tr.append(td);
+      const tr=document.createElement("tr"),td=node("td","No checks recorded yet. Click Run the selected test above.");td.colSpan=5;td.style.color="var(--dim)";tr.append(td);
       $("diagCheckRows").replaceChildren(tr);
     }else{
       $("diagCheckRows").replaceChildren(...checks.map(ch=>{
@@ -2395,9 +2308,51 @@ function renderDiagnostics(){
     if(el.textContent!==nextTxt){el.textContent=nextTxt;if(stick)el.scrollTop=el.scrollHeight}
   }
 }
+let arenaCatalogKey=null,arenaResultsKey=null;
+function renderArena(view,activeRun){
+  if(diagPreset==="arch_arena"){
+    const src=$("arenaSource"),need=Number($("arenaPhotos").value||2);
+    const eligible=datasets.filter(d=>d.state==="ready"&&d.images>=need);
+    const key=JSON.stringify([need,eligible.map(d=>[d.id,d.images,d.version])]);
+    if(arenaCatalogKey!==key){
+      arenaCatalogKey=key;
+      const old=src.value;
+      src.replaceChildren(...eligible.map(d=>new Option(d.id+" · "+fmt(d.images)+" images",d.id)));
+      if(eligible.length)src.value=eligible.find(d=>d.id===old)?.id||eligible.find(d=>selected.has(d.id))?.id||eligible[0].id;
+      else src.add(new Option("Need scanned dataset with >= "+need+" images",""));
+    }
+    for(const el of $("arenaOptions").querySelectorAll("input,select"))el.disabled=activeRun;
+    const archs=[...document.querySelectorAll(".arenaArchCb:checked")].map(el=>el.value);
+    const stages=archs.length*(need===4?3:2);
+    const err=!src.value?"Scan a dataset with at least "+need+" photos first.":!archs.length?"Select at least one architecture.":!$("arenaSeed").validity.valid?"Invalid seed.":"";
+    $("arenaHint").textContent=err||(stages+" stages · up to "+(stages*Number($("arenaMinutes").value))+" min max · scale="+$("arenaScale").value+" · "+$("arenaSteps").value+"-step AM2-PC");
+    $("diagStartBtn").disabled||=!!err;
+    $("arenaRun").disabled=$("diagStartBtn").disabled;
+    $("arenaRun").textContent=$("diagStartBtn").textContent;
+  }
+  const a=view.telemetry?.arch_arena;
+  $("arenaResult").hidden=!a;
+  if(!a)return;
+  $("arenaMeta").textContent=(a.scale||"")+" · "+(a.resolution||"640x360")+" · "+(a.rows?.length||0)+" / "+(a.cases?.length||0)+" stages · "+a.eval_steps+"-step AM2-PC";
+  $("arenaStatus").textContent=view.running?(view.current_check||"Running Arena…"):(a.interrupted||"Arena complete — download Full Bundle (.zip) for contact sheets & charts.");
+  const rKey=JSON.stringify([view.run_id,a.rows?.length||0,a.simulation?.length||0]);
+  if(rKey===arenaResultsKey)return;
+  arenaResultsKey=rKey;
+  const makeRow=vals=>{const tr=node("tr");for(const v of vals)tr.append(node("td",String(v)));return tr};
+  const lb=a.ranking?.leaderboard||[];
+  $("arenaRankRows").replaceChildren(...lb.map((x,i)=>makeRow(["#"+(i+1),x.code,x.label,x.params_m+"M",x.fp32_gb+"G",x.cqi_1x+"%",x.cqi_multi_min+"% ("+x.cqi_multi_mean+"%)",x.alt_seed_min+"%",x.cycles_per_s,x.peak_gib+" GiB",x.composite_score])));
+  $("arenaStageRows").replaceChildren(...(a.rows||[]).map(r=>{
+    if(r.stop==="oom")return makeRow([r.code+" "+r.label,r.count,"OOM","-","0","0","-","-","-","-","-","-",r.peak_gib??"-"]);
+    const b=r.best||{};
+    return makeRow([r.code+" "+r.label,r.count,r.stop,r.params_m+"M",fmt(r.cycles),format(r.train_s,1),format(r.mean_cycle_ms,2),
+      format(b.minimum,2)+"% ("+format(b.mean,2)+"%)",(b.cqi||[]).map(v=>format(v,1)).join(", "),(b.sharpness_pct||[]).map(v=>Math.round(v)).join(", "),
+      (r.sweep||[]).map(s=>s.steps+":"+format(s.minimum,1)).join(" "),r.alternate_seed?format(r.alternate_seed.minimum,2)+"%":"-",r.peak_gib]);
+  }));
+  $("arenaSimRows").replaceChildren(...(a.simulation||[]).map(s=>makeRow([s.scale,s.code,s.label,s.params_m,s.fp16_gb,s.fp32_gb,s.passes_5gb_fp32?"YES":"NO",s.gflops_360p,s.gflops_480p,s.gflops_720p,s.t4_fit])));
+}
 const DIAG_PRESETS={
   fidelity:{mode:"full",ddp:false,gpu:false,pipe:false,comp:false,res:false,gen:false},
-  prototypes:{mode:"full",ddp:false,gpu:false,pipe:false,comp:false,res:false,gen:false},
+  arch_arena:{mode:"full",ddp:false,gpu:false,pipe:false,comp:false,res:false,gen:false},
   all:{mode:"full",ddp:true,gpu:true,pipe:true,comp:false,res:true,gen:true},
   gpu_pipeline:{mode:"full",ddp:true,gpu:true,pipe:true,comp:false,res:false,gen:false},
   research:{mode:"full",ddp:false,gpu:true,pipe:false,comp:false,res:true,gen:false},
@@ -2407,9 +2362,9 @@ const DIAG_PRESETS={
 function selectDiagPreset(p){
   const cfg=DIAG_PRESETS[p];if(!cfg)return;
   diagPreset=p;
-  $("trialOptions").hidden=p!=="prototypes";
   $("fidelityOptions").hidden=p!=="fidelity";
-  const experiment=p==="prototypes"||p==="fidelity";
+  $("arenaOptions").hidden=p!=="arch_arena";
+  const experiment=p==="fidelity"||p==="arch_arena";
   $("diagMode").disabled=experiment;
   for(const label of $("diagSuiteOptions").querySelectorAll("label"))label.hidden=experiment&&!label.contains($("diagOptAutoResume"));
   $("diagMode").value=cfg.mode;
@@ -2424,10 +2379,10 @@ function selectDiagPreset(p){
 }
 document.querySelectorAll("#diagPresetGrid .presetBtn").forEach(b=>b.onclick=()=>selectDiagPreset(b.dataset.preset));
 $("diagMode").onchange=()=>renderDiagnostics();
-$("trialRun").onclick=()=>$("diagStartBtn").click();
 $("fidelityRun").onclick=()=>$("diagStartBtn").click();
 $("fidelityOptions").oninput=()=>renderDiagnostics();
-for(const id of ["trialSource","trialMinutes","trialSeed","trialSwap"])$(id).oninput=()=>renderDiagnostics();
+$("arenaRun").onclick=()=>$("diagStartBtn").click();
+$("arenaOptions").oninput=()=>renderDiagnostics();
 $("diagRunSelect").onchange=()=>{
   diagSelectedRun=$("diagRunSelect").value;
   void refreshDiagnostics(diagSelectedRun);
@@ -2446,14 +2401,19 @@ $("diagStartBtn").onclick=async()=>{
     include_generation:$("diagOptGen").checked,
     auto_resume:$("diagOptAutoResume").checked,
   };
-  if(diagPreset==="prototypes"){
-    Object.assign(body,{trial_source:$("trialSource").value,trial_minutes:Number($("trialMinutes").value),
-      trial_seed:Number($("trialSeed").value),swap_gpus:$("trialSwap").checked});
-  }
   if(diagPreset==="fidelity"){
     Object.assign(body,{trial_source:$("fidelitySource").value,trial_seed:Number($("fidelitySeed").value),
       fidelity_every:Number($("fidelityEvery").value),fidelity_minutes:Number($("fidelityMinutes").value),
       fidelity_160:$("fidelity160").checked,fidelity_continue:$("fidelityContinue").checked});
+  }
+  if(diagPreset==="arch_arena"){
+    Object.assign(body,{
+      trial_source:$("arenaSource").value,trial_seed:Number($("arenaSeed").value),
+      arena_scale:$("arenaScale").value,arena_minutes:Number($("arenaMinutes").value),
+      arena_every:Number($("arenaEvery").value),arena_steps:Number($("arenaSteps").value),
+      arena_photos:Number($("arenaPhotos").value),arena_continue:$("arenaContinue").checked,
+      arena_archs:[...document.querySelectorAll(".arenaArchCb:checked")].map(el=>el.value),
+    });
   }
   try{
     if(body.preset==="fidelity"){
@@ -2541,6 +2501,7 @@ if(location.hostname==="127.0.0.1"||location.hostname==="localhost"){
     }
   }).catch(()=>{});
 }
+selectDiagPreset(diagPreset);
 updateCanvasDisplay();
 void refreshCatalog();
 poll();

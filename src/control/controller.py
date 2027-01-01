@@ -185,7 +185,8 @@ class Controller:
         return with_image_size(self.c, size, default_size=self._default_size, min_side=self._min_side)
 
     def _training_options(self, source):
-        return {key: source[key] for key in ADJUSTABLE_TRAIN_KEYS
+        # Historical project/version records retain their original training metadata.
+        return {key: ("sc_hfr_latent" if key == "loss_type" else source[key]) for key in ADJUSTABLE_TRAIN_KEYS
                 if key in source and (source[key] is not None or key in ("cycles", "grad_clip"))}
 
     def get_settings(self) -> dict:
@@ -1008,8 +1009,8 @@ class Controller:
             if self.c.get("tiny"):
                 size = int(self.c["data"]["image_size"])
             cfg = self._size_config(size)
-            if loss_type not in ("mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"):
-                raise ValueError("Unsupported loss_type.")
+            if loss_type != "sc_hfr_latent":
+                raise ValueError("Only Fixed SC-HFR is supported for training.")
             rec = self.projects.create_project(
                 name,
                 image_size=size,
@@ -1442,6 +1443,8 @@ class Controller:
             if project and cfg["data"]["image_size"] != project["image_size"]:
                 raise ValueError(f"Prepare at the active project's fixed size of {project['image_size']} px.")
             if train_when_ready:
+                if loss_type not in (None, "sc_hfr_latent"):
+                    raise ValueError("Only Fixed SC-HFR is supported for training.")
                 merged = dict(extra_train_options or {}, loss_type=loss_type, lr_schedule=lr_schedule, ema_update_every=ema_update_every)
                 options = self._training_options(merged)
                 cfg["train"] = dict(cfg["train"], **options)
@@ -1897,8 +1900,8 @@ class Controller:
             if run_id(self.c,ids,self.plan) != binding.get("id"):
                 raise RuntimeError("Dataset fingerprint changed. Prepare the new selection.")
             if loss_type is not None:
-                if loss_type not in ("mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"):
-                    raise ValueError("Unsupported loss_type.")
+                if loss_type != "sc_hfr_latent":
+                    raise ValueError("Only Fixed SC-HFR is supported for training.")
                 self.c["train"]["loss_type"] = loss_type
             if lr_schedule is not None:
                 if lr_schedule not in ("wsd", "hold_cosine", "cosine"):
@@ -2470,8 +2473,9 @@ class Controller:
         with self._lock:
             ds = self._diag_state
             stage = None
-            if ds.get("running") and ds.get("preset") == "fidelity":
-                trial = (ds.get("telemetry") or {}).get("fidelity") or {}
+            if ds.get("running") and ds.get("preset") in ("fidelity", "arch_arena"):
+                key = ds.get("preset")
+                trial = (ds.get("telemetry") or {}).get(key) or {}
                 live = trial.get("live") or {}
                 cases = trial.get("cases") or []
                 index = len(trial.get("rows") or [])
@@ -2622,7 +2626,7 @@ class Controller:
     def diagnostics_download_path(self, fmt: str = "zip", run_id: str | None = None) -> tuple[Path, str, str]:
         import re
         fmt = (fmt or "zip").lower()
-        if fmt not in ("zip", "txt", "json", "prototype_1", "prototype_2"):
+        if fmt not in ("zip", "txt", "json"):
             raise ValueError("Unsupported diagnostic download format.")
         if run_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id):
             raise ValueError("Invalid diagnostic run ID.")
@@ -2633,11 +2637,6 @@ class Controller:
         target = (self._diag_dir / rid).resolve()
         if not target.is_relative_to(self._diag_dir.resolve()) or not target.is_dir():
             raise FileNotFoundError("Diagnostic run not found.")
-        if fmt in ("prototype_1", "prototype_2"):
-            fp = target / (fmt + ".safetensors")
-            if fp.is_symlink() or not fp.is_file():
-                raise FileNotFoundError("Prototype weights unavailable.")
-            return fp, f"{rid}-{fp.name}", "application/octet-stream"
         if fmt == "zip":
             fp = target / "bundle.zip"
             return fp, f"lab-diagnostics-{rid}.zip", "application/zip"
@@ -2653,19 +2652,16 @@ class Controller:
         preset = str(raw.get("preset") or "all")
         opts = options_from_preset(preset, raw)
         trial_source = None
-        if opts.preset in ("prototypes", "fidelity"):
-            fidelity = opts.preset == "fidelity"
-            minimum = 2 if fidelity else 10
+        if opts.preset in ("fidelity", "arch_arena"):
             if not raw.get("trial_source"):
-                raise ValueError("Select a scanned dataset for this comparison.")
+                raise ValueError("Select a scanned dataset for this test.")
             trial_source = self.catalog.selected([raw["trial_source"]])[0]
-            if trial_source.get("images", 0) < minimum:
-                raise ValueError(f"Choose a dataset with at least {minimum} images.")
+            min_imgs = opts.arena_photos if opts.preset == "arch_arena" else 2
+            if trial_source.get("images", 0) < min_imgs:
+                raise ValueError(f"Choose a dataset with at least {min_imgs} images.")
             import torch
-            if fidelity and (not torch.cuda.is_available() or self.c.get("tiny")):
-                raise ValueError("The fidelity comparison needs one CUDA GPU and real images.")
-            if not fidelity and (torch.cuda.device_count() < 2 or self.c.get("tiny")):
-                raise ValueError("Select GPU T4 x2 for this real-image comparison.")
+            if not torch.cuda.is_available() or self.c.get("tiny"):
+                raise ValueError("This experiment needs one CUDA GPU and real images.")
         with self._lock:
             self._claim()
             if self._active_kind == "diagnostics" or self._diag_waiting or self._diag_thread is not None:
@@ -2711,7 +2707,11 @@ class Controller:
                 "running": True,
                 "phase": "pausing" if paused_job else "starting",
                 "done": 0,
-                "total": 12,
+                "total": (
+                    7 + int(opts.fidelity_160)
+                    if opts.preset == "fidelity"
+                    else (3 + len(opts.arena_archs) * (3 if opts.arena_photos == 4 else 2) if opts.preset == "arch_arena" else 12)
+                ),
                 "current_check": (f"Pausing active {paused_job['kind']} task safely…" if paused_job else "Initializing diagnostics…"),
                 "run_id": run_id,
                 "preset": opts.preset,
@@ -2745,15 +2745,18 @@ class Controller:
         """A delayed or duplicate request cannot end the next stage or another run."""
         with self._lock:
             ds = self._diag_state
-            fidelity = (ds.get("telemetry") or {}).get("fidelity") or {}
-            live = fidelity.get("live") or {}
+            preset_key = ds.get("preset")
+            if preset_key not in ("fidelity", "arch_arena"):
+                raise RuntimeError("Stage stop is only supported for Fidelity or Neural Network Arena.")
+            trial = (ds.get("telemetry") or {}).get(preset_key) or {}
+            live = trial.get("live") or {}
             if (not ds.get("running") or self._diag_stop.is_set() or ds.get("run_id") != run_id
-                    or ds.get("preset") != "fidelity" or live.get("id") != stage_id
+                    or live.get("id") != stage_id
                     or live.get("saving")
-                    or any(row["id"] == stage_id for row in fidelity.get("rows", []))):
+                    or any(row["id"] == stage_id for row in trial.get("rows", []))):
                 raise RuntimeError("That stage is no longer training. Check the current stage before trying again.")
             for runner in list(self._diag_runner_ref):
-                if runner.run_id != run_id or runner.options.preset != "fidelity":
+                if runner.run_id != run_id or runner.options.preset != preset_key:
                     continue
                 advance = runner.fidelity_advance
                 if advance is None:
@@ -2765,7 +2768,7 @@ class Controller:
                         raise RuntimeError("Could not signal the current stage. Retry if it is still running.") from exc
                     ds["ending_stage_id"] = stage_id
                 return {"ok": True, "run_id": run_id, "stage_id": stage_id}
-        raise RuntimeError("The fidelity worker has already finished.")
+        raise RuntimeError("The stage worker has already finished.")
 
     def stop_diagnostics(self) -> dict[str, Any]:
         self._diag_stop.set()
@@ -2924,9 +2927,10 @@ class Controller:
                         rankings=prog.get("rankings") or {},
                         charts=prog.get("charts") or [],
                     )
-                    for section in ("prototypes", "fidelity"):
-                        if prog.get(section):
-                            self._diag_state["telemetry"] = {section: prog[section]}
+                    if prog.get("fidelity"):
+                        self._diag_state["telemetry"] = {"fidelity": prog["fidelity"]}
+                    elif prog.get("arch_arena"):
+                        self._diag_state["telemetry"] = {"arch_arena": prog["arch_arena"]}
 
             out_dir = self._diag_dir / run_id
             rep = run_system_diagnostics(
@@ -3494,7 +3498,7 @@ class Controller:
             "default_preview_decoder": str(self.c["sample"].get("preview_decoder", "sd")),
             "default_autoguidance_weight": float(self.c["sample"].get("autoguidance_weight", 0.0)),
             "default_best_of": int(self.c["sample"].get("best_of", 1)),
-            "default_loss_type": str(self.c["train"].get("loss_type", "l3_dual_space")),
+            "default_loss_type": str(self.c["train"].get("loss_type", "sc_hfr_latent")),
             "default_lr_schedule": str(self.c["train"].get("lr_schedule", "wsd")),
             "default_ema_update_every": int(self.c["train"].get("ema_update_every", 1)),
             "checkpoint_minutes": float(self.c["train"].get("checkpoint_minutes", 10)),

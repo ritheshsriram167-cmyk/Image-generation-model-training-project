@@ -33,7 +33,7 @@ E3 and E6 are skipped when PyTorch lacks Muon. E7 requires a trained E0 checkpoi
 
 ## Research references
 
-The [training research review](docs/RESEARCH_CHANGES.md) records the L3 scaling correction, L6 distributed update rule and WSD learning-rate floor. Keep results from different objective revisions separate.
+The [training research review](docs/RESEARCH_CHANGES.md) covers Fixed SC-HFR, validation and the WSD learning-rate floor. Compare results only at matching training and evaluation settings.
 
 - The optional time shift uses the mapping from [SD3, equation 23](https://arxiv.org/html/2403.03206v1). The default disables shifting.
 - E2 uses the [REPA](https://arxiv.org/html/2410.06940v1) cosine objective with clean DINOv2 features. The 80% cutoff is a project setting.

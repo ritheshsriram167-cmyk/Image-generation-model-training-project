@@ -33,7 +33,7 @@ def forecast(c, rows, batch, world):
     print("\n## Configured schedule forecast\n")
     print(f"Training rows {rows:,} · {c['data']['image_size']} px · {world} replicas × {batch} images "
           f"× {t['grad_accum']} accumulation steps = {effective} images per update.\n")
-    print(f"Loss `{t.get('loss_type', 'mse')}` · schedule `{t.get('lr_schedule', 'hold_cosine')}` · "
+    print(f"Loss `{t.get('loss_type', 'sc_hfr_latent')}` · schedule `{t.get('lr_schedule', 'hold_cosine')}` · "
           f"recipe flags `{objective_tags(t)}`.\n")
     if unlimited:
         print("Open-ended training. The last row is a planning horizon. Patience can change the rate or end the run.\n")

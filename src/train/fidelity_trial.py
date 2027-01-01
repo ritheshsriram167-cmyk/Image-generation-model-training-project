@@ -3,19 +3,65 @@ from __future__ import annotations
 
 import json
 import os
+import random
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from src.config import read_json, session_budget, write_json
-from src.train.prototype_trial import _inputs, _launch, _monitor
+from src.config import ROOT, read_json, session_budget, worker_env, write_json
+from src.data.catalog import allowed_roots, sampled_rows, validate_source
 from src.train.system_test import FIDELITY_PROTOCOL, _kill_proc_quiet, scrub_diag
 
 PATIENCE = 5
+FIDELITY_TRAINING = dict(guidance=1., rescale_cfg=0., paired_every=4, fit_steps=12)
 STOP_LABELS = {"target": "90% reached", "plateau": "No improvement", "limit": "Time limit",
                "manual": "Completed manually"}
+
+
+def _inputs(runner, work, cfg, *, minimum=2):
+    source = runner.context.get("trial_source")
+    if not source:
+        raise ValueError("Open Test in the lab and choose a scanned dataset.")
+    total = source["images"]
+    if total < minimum:
+        raise ValueError(f"The selected dataset needs at least {minimum} images.")
+    local_path = validate_source(source["id"], allowed_roots(runner.cfg))
+    plan = dict(total=total, count=min(total, 160), sources=[source], seed=cfg["seed"])
+    candidates = [[path, member, digest.hex() if digest else None]
+                  for _, _, path, member, _, digest in sampled_rows(runner.cfg, plan, with_hash=True)]
+    random.Random(cfg["seed"]).shuffle(candidates)
+    write_json(work / "candidates.json", dict(rows=candidates,
+               hf=None if local_path is not None else source["id"]))
+
+
+def _launch(work, gpu):
+    env = worker_env(world=1)
+    for key in ("KAGGLE_USER_SECRETS_TOKEN", "KAGGLE_IAP_TOKEN", "LAB_SECRET_SNAPSHOT",
+                "LAB_NOTEBOOK_SECRET_FD", "RANK", "LOCAL_RANK", "WORLD_SIZE"):
+        env.pop(key, None)
+    env.update(CUDA_VISIBLE_DEVICES=gpu, TOKENIZERS_PARALLELISM="false", PYTHONUNBUFFERED="1")
+    with (work / "worker_0.log").open("wb") as log:
+        return subprocess.Popen([sys.executable, "-m", "src.train.fidelity_worker", str(work)],
+                                cwd=ROOT, env=env, start_new_session=os.name=="posix", stdout=log, stderr=subprocess.STDOUT)
+
+
+def _monitor(device):
+    """Only attribute GPU samples to the device running this stage."""
+    try:
+        raw = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,uuid,utilization.gpu", "--format=csv,noheader,nounits"],
+            timeout=2, text=True, stderr=subprocess.DEVNULL)
+        for line in raw.splitlines():
+            index, uuid, util = (s.strip() for s in line.split(","))
+            if device in (index, uuid):
+                return float(util)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def check_progress(score: float, previous_best: float | None, stale: int, *, timed_out: bool):
@@ -35,8 +81,8 @@ def _cases(include_160):
     stages = [(1, 360), (1, 480), (2, 360), (2, 480)]
     if include_160:
         stages.append((2, 160))
-    return [dict(id=f"m{arm}_{count}x{height}", arm=arm, count=count, height=height)
-            for arm in (1,2) for count, height in stages]
+    return [dict(id=f"m1_{count}x{height}", arm=1, count=count, height=height)
+            for count, height in stages]
 
 
 def _describe(row):
@@ -54,32 +100,6 @@ def _request_stage_end(work, specs, stage_id):
         write_json(marker, {"reason":"manual"})
 
 
-def _compare(rows):
-    """Rank only reached targets, charging all preceding work for continued training."""
-    pairs = []
-    for a in rows:
-        if a["arm"] != 1:
-            continue
-        b = next((r for r in rows if r["arm"]==2 and
-                  (r["count"],r["height"])==(a["count"],a["height"])), None)
-        if b is None:
-            continue
-        valid = [r for r in (a,b) if r["stop"]=="target"]
-
-        def leader(candidates, field, maximize=False):
-            ordered = sorted(candidates, key=lambda r:r[field], reverse=maximize)
-            if not ordered or (len(ordered)>1 and ordered[0][field]==ordered[1][field]):
-                return None
-            return ordered[0]["arm"]
-
-        pairs.append(dict(count=a["count"], height=a["height"], reached=[r["arm"] for r in valid],
-                          fastest=leader(valid, "total_train_s"), fewest_cycles=leader(valid, "total_cycles"),
-                          top_cqi=leader([dict(arm=r["arm"], value=r["best"]["minimum"]) for r in (a,b)],
-                                         "value", True),
-                          fewest_sampler_steps=leader([r for r in (a,b) if r["min_steps"]], "min_steps")))
-    return pairs
-
-
 def _accept(runner, work, report, row, usage):
     parent = next((r for r in report["rows"] if r["arm"]==row["arm"] and r["height"]==row["height"]
                    and r["count"]==1 and row["parent_best"] is not None), None)
@@ -92,43 +112,29 @@ def _accept(runner, work, report, row, usage):
         (work/name).replace(runner.out_dir/name)
         runner.extra_files.append(name)
     report["rows"].append(row)
-    report["comparisons"] = _compare(report["rows"])
     runner.done_steps = 2 + len(report["rows"])
     detail = (f"{row['cycles']} cycles, {row['train_s']:.2f}s training, {row['wall_s']:.2f}s with checks. "
               f"Best minimum pixel CQI {row['best']['minimum']:.2f}% at cycle {row['best']['cycles']}.")
+    scores = row["best"]["cqi"]
+    if len(scores) > 1:
+        detail += " At that cycle, " + ", ".join(f"photo {i} scored {v:.2f}%" for i,v in enumerate(scores,1)) + "."
+    refs = report.get("inputs", {}).get("resolutions", {}).get(str(row["height"]), {})
+    fitted = refs.get("fitted_cqi", refs.get("vae_cqi", []))
+    for i, (score, ref) in enumerate(zip(scores, fitted), 1):
+        if score < 90 and ref < 90:
+            detail += f" Photo {i} also scored below 90% in VAE reconstruction ({ref:.2f}%)."
     hit = row["stop"] == "target"
     reason = STOP_LABELS[row["stop"]]
     if row.get("manual_end") and row["stop"] != "manual":
         reason += " · remaining sampling checks stopped manually"
     if row["stop"] == "plateau":
-        reason += f" for {row['stale_checks']} consecutive checks"
+        reason += f" at two decimal places for {row['stale_checks']} consecutive checks"
     runner.add_check("fidelity", _describe(row), "PASS" if hit else "WARN",
-                     f"{reason}. {detail}")
+                     f"{reason}. {detail}", elapsed_s=row["stage_s"])
     if row.get("manual_end"):
         following = report["cases"][len(report["rows"]):]
         runner.log(f"{_describe(row)} · completed manually. " +
                    (f"Starting {_describe(following[0])}." if following else "Plan complete. Preparing the report."))
-    if row["arm"] == 2:
-        _grid(runner, report, row)
-
-
-def _grid(runner, report, row):
-    count, height = row["count"], row["height"]
-    cols = [r for r in report["rows"] if r["height"]==height and r["count"]==count]
-    width = report["sizes"][str(height)][0]
-    grid = Image.new("RGB", (2*width, count*(height+32)), "#102038")
-    draw = ImageDraw.Draw(grid)
-    for col, record in enumerate(cols):
-        best = record["best"]
-        for i, value in enumerate(best["cqi"]):
-            x, y = col*width, i*(height+32)
-            label = f"T{record['arm']}  /  {height}p  /  #{i+1}  /  {value:.2f}%  /  cycle {best['cycles']}"
-            draw.text((x+8,y+8), label, fill="white")
-            with Image.open(runner.out_dir / f"fidelity_{record['id']}_{i+1}.png") as im:
-                grid.paste(im, (x,y+32))
-    name = f"paired_{count}x{height}.png"
-    grid.save(runner.out_dir/name)
-    runner.charts_saved.append(name)
 
 
 def _plot_progress(runner, trace):
@@ -137,18 +143,16 @@ def _plot_progress(runner, trace):
         for line in stream:
             entry = json.loads(line)
             key = entry["count"], entry["height"]
-            points.setdefault(key, {1:[],2:[]})[entry["arm"]].append((entry["train_s"],entry["minimum"]))
+            points.setdefault(key, []).append((entry["train_s"],entry["minimum"]))
     if not points:
         return
     canvas = Image.new("RGB", (990, 60+200*len(points)), "white")
     draw = ImageDraw.Draw(canvas)
     draw.text((16,12),"Minimum pixel CQI (%) by training time in each stage (seconds)",fill="#14293f")
-    colors = {1:"#0360c4",2:"#ba5207"}
-    draw.text((16,32),"Test 1   Fixed SC-HFR",fill=colors[1])
-    draw.text((207,32),"Test 2   Progressive L3",fill=colors[2])
-    for i, ((count,height),series) in enumerate(points.items()):
+    draw.text((16,32),"Test 1   Fixed SC-HFR",fill="#0360c4")
+    for i, ((count,height),samples) in enumerate(points.items()):
         y0 = 87+i*200
-        xmax = max(1, max(x for values in series.values() for x,_ in values))
+        xmax = max(1, max(x for x,_ in samples))
         draw.text((16,y0-22),f"{height}p   /   {count} photo(s)",fill="#14293f")
         for score in (0,43,90,100):
             y = y0+1.4*(100-score)
@@ -156,13 +160,11 @@ def _plot_progress(runner, trace):
             draw.line((55,y,960,y),fill="#229950" if score==90 else "#dde6ed")
         for tick in range(6):
             draw.text((55+181*tick-5,y0+144),f"{xmax*tick/5:.1f}",fill="#446283")
-        for arm, samples in series.items():
-            curve = [(55+x*905/xmax, y0+(100-v)*1.4) for x,v in samples]
-            if curve:
-                if len(curve)>1:
-                    draw.line(curve,fill=colors[arm],width=2)
-                x,y = curve[-1]
-                draw.ellipse((x-3,y-3,x+3,y+3),fill=colors[arm])
+        curve = [(55+x*905/xmax, y0+(100-v)*1.4) for x,v in samples]
+        if len(curve)>1:
+            draw.line(curve,fill="#0360c4",width=2)
+        x,y = curve[-1]
+        draw.ellipse((x-3,y-3,x+3,y+3),fill="#0360c4")
     name = "fidelity_progress.png"
     canvas.save(runner.out_dir/name)
     runner.charts_saved.insert(0,name)
@@ -217,7 +219,7 @@ def _supervise(runner, work, cfg, report, device):
     cases = cfg["cases"]
     checkpoints = _CheckpointLog(cases)
     usage = {s["id"]: [] for s in cases}
-    proc = _launch(work, 0, device, module="src.train.fidelity_worker")
+    proc = _launch(work, device)
     previous = None
     last_change = time.monotonic()
     sample_at = log_at = 0.
@@ -229,10 +231,18 @@ def _supervise(runner, work, cfg, report, device):
             if meta:
                 meta["prompts"] = [scrub_diag(t,runner.secrets,max_len=512) for t in meta["prompts"]]
                 report["inputs"] = meta
-                info = meta["resolutions"]["480"]
-                runner.add_check("fidelity", "Shared input photos", "WARN" if any(info["upscaled"]) else "PASS",
-                                 f"480p upscaled crops {sum(info['upscaled'])}/2. "
-                                 f"VAE round-trip pixel CQI {info['vae_cqi']}.")
+                details = []
+                warn = False
+                for height, info in meta["resolutions"].items():
+                    warn |= any(info["upscaled"]) or bool(info.get("fit_oom_photos"))
+                    text = f"{height}p upscaled {sum(info['upscaled'])}/2. VAE round trip {info['vae_cqi']}."
+                    if "fitted_cqi" in info:
+                        text += f" After latent fit {info['fitted_cqi']}."
+                    if info.get("fit_oom_photos"):
+                        text += f" Low VRAM. Kept original encoding for photo(s) {info['fit_oom_photos']}."
+                    details.append(text)
+                runner.add_check("fidelity", "Shared input photos", "WARN" if warn else "PASS",
+                                 " ".join(details), elapsed_s=meta.get("elapsed_s"))
         for spec in cases[len(report["rows"]):]:
             row = read_json(work / f"row_{spec['id']}.json")
             if not row:
@@ -290,9 +300,9 @@ def _supervise(runner, work, cfg, report, device):
                 raise TimeoutError("No progress from the fidelity worker. See the last phase in the log.")
             if now >= sample_at:
                 if state.get("phase") == "Training":
-                    reading = _monitor({1:device}).get(1)
-                    if reading:
-                        usage[state["id"]].append(reading[0])
+                    reading = _monitor(device)
+                    if reading is not None:
+                        usage[state["id"]].append(reading)
                 runner._emit_progress()
                 sample_at = now + 1.5
             if now >= log_at and "cycles" not in state:
@@ -343,18 +353,20 @@ def run_fidelity(runner):
     cfg.update(seed=opts.trial_seed, sizes=sizes, cases=cases, every=opts.fidelity_every, protocol=FIDELITY_PROTOCOL,
                supervisor_pid=os.getpid(), session_stop=session_budget(runner.cfg)["stop"],
                limit_s=opts.fidelity_minutes*60, schedule_seconds=300,
-               coarse={"360":[384,216], "480":[512,288], "160":[168,96]},
                schedule=dict(lr_schedule="wsd",total_steps=100000,warmup_steps=25,lr=.0001,final_lr=.000001))
     cfg["continue"] = opts.fidelity_continue
-    report = {k:cfg[k] for k in ("seed","sizes","coarse","continue","every","limit_s","schedule_seconds","schedule","cases","model")}
-    report.update(rows=[], comparisons=[], target=90, patience=PATIENCE, protocol=FIDELITY_PROTOCOL,
+    cfg.update(FIDELITY_TRAINING)
+    report = {k:cfg[k] for k in ("seed","sizes","continue","every","limit_s","schedule_seconds","schedule","cases","model")}
+    report.update(rows=[], method="Fixed SC-HFR", target=90, patience=PATIENCE, protocol=FIDELITY_PROTOCOL,
                   metric="pixel CQI", sampler="am2_pc", steps=4,
-                  noise_seed=cfg["seed"]+1701, optimizer="fused AdamW", coarse_seconds=48,
-                  guidance=4., rescale_cfg=.5, gpu=torch.cuda.get_device_name(0),
+                  noise_seed=cfg["seed"]+1701, optimizer="fused AdamW",
+                  **FIDELITY_TRAINING, gpu=torch.cuda.get_device_name(0),
                   source_version=runner.context["trial_source"]["version"])
     runner.telemetry["fidelity"] = report
     runner.log(f"Fidelity v{FIDELITY_PROTOCOL} · 90% target · check every {cfg['every']} cycles · "
                f"automatically advance after {PATIENCE} checks without improvement.")
+    runner.log(f"Full prompts · guidance {cfg['guidance']:g} · shared training noise every {cfg['paired_every']} updates · "
+               f"up to {cfg['fit_steps']} latent fitting steps per photo and resolution.")
     runner._emit_progress()
     with tempfile.TemporaryDirectory(dir=runner.out_dir, prefix="fidelity-") as tmp:
         work = Path(tmp)
@@ -371,9 +383,14 @@ def fidelity_summary(report):
         + (f"{limit//60} min wall limit per stage." if limit else "No per-stage time limit."),
         f"Training advances after {PATIENCE} consecutive checks without a new best minimum CQI at two decimal places. "
         "The 90% target uses unrounded scores.",
-        "Test 1 uses fixed SC-HFR. Test 2 uses L3 and switches to target resolution after 48 training seconds.",
+        "Test 1 uses Fixed SC-HFR at the target resolution for every cycle.",
         "Each cycle is one successful update with every image. Four-step AM2-PC uses identical noise for both prompts. "
         "The lowest individual score must reach 90 at the same check. This measures reproduction of seen photos.",
+    ]
+    if report.get("paired_every"):
+        lines.append(f"Full prompts with guidance {report['guidance']:g}. Every {report['paired_every']} updates "
+                     "both photos share a fresh high-noise training draw. Evaluation seeds are held out.")
+    lines += [
         "The two-image stage starts from the best earlier EMA at the same resolution when available."
         if report["continue"] else "All stages start fresh.",
         "Times exclude shared setup and warm-up. Stage wall time includes the checks. Total training cost includes any parent stage.",
@@ -393,18 +410,15 @@ def fidelity_summary(report):
                      f"{r['total_cycles']} / {r['total_train_s']:.2f} | {scores} | "
                      + (f"{r['alternate_seed']['minimum']:.2f}" if r.get("alternate_seed") else "skipped")
                      + f" | {r['min_steps'] or '-'} |")
-    lines += ["", "### Matched comparisons", ""]
-    def label(arm):
-        return f"Test {arm}" if arm else "tie or no result"
-    for p in report["comparisons"]:
-        lines.append(f"- {p['count']} image(s) at {p['height']}p · highest observed minimum {label(p['top_cqi'])} · "
-                     f"least training time to 90% {label(p['fastest'])} · fewest cycles {label(p['fewest_cycles'])} · "
-                     f"fewest sampler steps at best checkpoint {label(p['fewest_sampler_steps'])}")
     if report.get("inputs"):
         info = report["inputs"]
         lines += ["", "### Input checks", "", f"Source sizes {info['source_sizes']}"]
+        if "elapsed_s" in info:
+            lines.append(f"Shared preparation took {info['elapsed_s']:.2f}s including latent fitting. "
+                         "All generated outputs are scored against the original RGB crops.")
         for h, meta in info["resolutions"].items():
-            lines.append(f"- {h}p · upscaled {sum(meta['upscaled'])}/2 · VAE round-trip CQI {meta['vae_cqi']}")
+            fit = f" · fitted CQI {meta['fitted_cqi']}" if "fitted_cqi" in meta else ""
+            lines.append(f"- {h}p · upscaled {sum(meta['upscaled'])}/2 · VAE round-trip CQI {meta['vae_cqi']}{fit}")
     if report.get("interrupted") or report.get("partial"):
         lines += ["", report.get("interrupted","Interrupted stage. Inspect the diagnostic log.")]
         if report.get("partial",{}).get("best"):

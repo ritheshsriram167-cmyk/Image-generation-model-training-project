@@ -23,7 +23,7 @@ from src.train.schedule import Event, events, lr_at_step, periodic_events, trim_
 from src.data.shards import ShardStore
 from src.data.worker import RealTextEncoder, RealVAE
 from src.model.dit import build_dit, count_parameters
-from src.model.flow import L6Balance, SCHFRCalibration, compute_sc_loss, flow_losses
+from src.model.flow import SCHFRCalibration, compute_sc_loss, flow_losses
 from src.model.sample import image_to_data_url
 from src.tiny import TinyTextEncoder, TinyVAE
 from src.train.checkpoint import load_checkpoint, publish_verified_checkpoint, snapshot_checkpoint, unwrap_model, write_checkpoint, write_named_checkpoint
@@ -251,19 +251,16 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
             if weight > 0:
                 dino = torch.randn((candidate, tokens, m.get("repa_dim", 768)), device=device, dtype=torch.float16)
 
-            lt = str(t.get("loss_type", "mse")).lower()
-            is_schfr = lt == "sc_hfr_latent"
-            probe_cal = SCHFRCalibration(device) if is_schfr else None
-            probe_l6 = L6Balance(device) if lt == "l6_norm_adaptive" else None
+            probe_cal = SCHFRCalibration(device)
             probe_scaler = torch.amp.GradScaler("cuda", enabled=True, init_scale=4096.0)
 
             def probe_loss(probe_idx: int):
                 return flow_losses(
-                    net, z, h, mask, dino_feats=dino, l6_balance=probe_l6, schfr_cal=probe_cal,
-                    curriculum_alpha=0.5 if is_schfr else 1.0,
-                    self_correct=(is_schfr and (probe_idx % 6 == 0)),
+                    net, z, h, mask, dino_feats=dino, schfr_cal=probe_cal,
+                    curriculum_alpha=0.5,
+                    self_correct=(probe_idx % 6 == 0),
                     defer_reduce=True,
-                    loss_type=t.get("loss_type", "mse"), time_shift=t.get("time_shift", 0.0),
+                    loss_type=t["loss_type"], time_shift=t.get("time_shift", 0.0),
                     min_snr_gamma=t.get("min_snr_gamma", 0.0), direction_weight=t.get("direction_loss_weight", 0.0),
                     repa_weight=weight, use_repa=weight > 0,
                 )[0]
@@ -275,10 +272,7 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
                 probe_scaler.scale(loss).backward()
                 probe_scaler.step(opt)
                 probe_scaler.update()
-                if probe_cal is not None:
-                    probe_cal.discard_pending()
-                if probe_l6 is not None:
-                    probe_l6.discard_pending()
+                probe_cal.discard_pending()
             torch.cuda.synchronize(device)
             t0 = time.monotonic()
             for pi in range(2, 5):
@@ -288,10 +282,7 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
                 probe_scaler.scale(loss).backward()
                 probe_scaler.step(opt)
                 probe_scaler.update()
-                if probe_cal is not None:
-                    probe_cal.discard_pending()
-                if probe_l6 is not None:
-                    probe_l6.discard_pending()
+                probe_cal.discard_pending()
             torch.cuda.synchronize(device)
             dt = max(time.monotonic() - t0, 1e-6)
             peak = torch.cuda.max_memory_allocated(device)
@@ -623,12 +614,8 @@ def train_loop(
     attempts = loaded["attempts"]
     data_pos = loaded["data_pos"]
     saved_sched = loaded.get("scheduler", {})
-    loss_type = str(t.get("loss_type", "mse")).lower()
+    loss_type = t["loss_type"]
     is_new_dataset = bool(loaded.get("new_dataset"))
-    balance = (L6Balance(dev, None if is_new_dataset else saved_sched.get("l6_history"), distributed=multi)
-               if loss_type == "l6_norm_adaptive" else None)
-    if balance is not None and not is_new_dataset and saved_sched.get("l6_w_mean") is not None:
-        balance.restore(saved_sched.get("l6_history"), w_mean=float(saved_sched["l6_w_mean"]))
     cal_file = train_dir / "calibration_state.json"
     raw_cal_doc = read_json(cal_file, {}) or {}
     cal_matches = (
@@ -641,9 +628,8 @@ def train_loop(
     saved_schfr = None if is_new_dataset else saved_sched.get("schfr_state")
     if saved_schfr is None and isinstance(saved_cal_doc.get("schfr"), dict):
         saved_schfr = saved_cal_doc["schfr"]
-    schfr_cal = (SCHFRCalibration(dev, saved_schfr, distributed=multi)
-                 if loss_type == "sc_hfr_latent" else None)
-    sc_alpha_floor = float(schfr_cal.curriculum_alpha) if (schfr_cal is not None and not is_new_dataset and schfr_cal.updates > 0) else 0.0
+    schfr_cal = SCHFRCalibration(dev, saved_schfr, distributed=multi)
+    sc_alpha_floor = float(schfr_cal.curriculum_alpha) if (not is_new_dataset and schfr_cal.updates > 0) else 0.0
 
     def _export_calibration_json(step_val: int) -> dict:
         cal_doc: dict[str, Any] = {
@@ -658,21 +644,14 @@ def train_loop(
             "manifest_hash": manifest["manifest_hash"],
             "updated_at": time.time(),
         }
-        if schfr_cal is not None:
-            cal_doc["schfr"] = schfr_cal.to_dict()
-        if balance is not None:
-            cal_doc["l6_history"] = [round(float(x), 6) for x in balance.snapshot().tolist()]
+        cal_doc["schfr"] = schfr_cal.to_dict()
         return cal_doc
 
     scaling_factor_ref = [0.5 if c.get("tiny") else 0.18215]
 
     def schedule_state():
         extra = {"schedule_batch": schedule_batch}
-        if balance is not None:
-            extra["l6_history"] = balance.snapshot()
-            extra["l6_w_mean"] = float(balance._w_mean.detach().item())
-        if schfr_cal is not None:
-            extra["schfr_state"] = schfr_cal.snapshot_tensor()
+        extra["schfr_state"] = schfr_cal.snapshot_tensor()
         return extra
 
     dataset_start = int(saved_sched.get("dataset_start_step", 0))
@@ -948,15 +927,12 @@ def train_loop(
                         latents = (means.float() + std * eps) * scaling_factor
                         sync = not multi or (j + 1 == accum)
                         sc_frac = progress if progress is not None else local_step / max(1, horizon)
-                        if loss_type == "sc_hfr_latent":
-                            sc_horizon = max(200, int(0.18 * eval_every_cycles * steps_per_cycle)) if max_cycles_mode else max(1.0, 0.18 * horizon)
-                            raw_alpha = min(1.0, max(0.0, (local_step - 1) / sc_horizon))
-                            sc_alpha = max(sc_alpha_floor, raw_alpha)
-                        else:
-                            sc_alpha = 1.0
-                        do_sc = (loss_type == "sc_hfr_latent" and j + 1 == accum and local_step >= 15 and local_step % 6 == 0)
+                        sc_horizon = max(200, int(0.18 * eval_every_cycles * steps_per_cycle)) if max_cycles_mode else max(1.0, 0.18 * horizon)
+                        raw_alpha = min(1.0, max(0.0, (local_step - 1) / sc_horizon))
+                        sc_alpha = max(sc_alpha_floor, raw_alpha)
+                        do_sc = (j + 1 == accum and local_step >= 15 and local_step % 6 == 0)
                         t_draw = None
-                        if schfr_cal is not None and local_step >= 20:
+                        if local_step >= 20:
                             t_draw = schfr_cal.sample_timesteps(latents.size(0), generator=gen, shift=t_shift)
                         # When multi+do_sc, defer self_correct backward so wrapped DDP marks every param ready once.
                         if multi and do_sc:
@@ -964,7 +940,7 @@ def train_loop(
                                 with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
                                     loss, parts = flow_losses(
                                         wrapped, latents, hidden, mask,
-                                        dino_feats=dino_feats, rng=gen, l6_balance=balance,
+                                        dino_feats=dino_feats, rng=gen,
                                         schfr_cal=schfr_cal, curriculum_alpha=sc_alpha,
                                         progress=sc_frac, self_correct=True,
                                         defer_self_correct=True, defer_reduce=True,
@@ -996,7 +972,7 @@ def train_loop(
                                 with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
                                     loss, _parts = flow_losses(
                                         wrapped, latents, hidden, mask,
-                                        dino_feats=dino_feats, rng=gen, l6_balance=balance,
+                                        dino_feats=dino_feats, rng=gen,
                                         schfr_cal=schfr_cal, curriculum_alpha=sc_alpha,
                                         progress=sc_frac, self_correct=do_sc,
                                         defer_reduce=True,
@@ -1029,10 +1005,7 @@ def train_loop(
                         torch.cuda.empty_cache()
 
                 if oom_hit:
-                    if balance is not None:
-                        balance.discard_pending()
-                    if schfr_cal is not None:
-                        schfr_cal.discard_pending()
+                    schfr_cal.discard_pending()
                     oom_shrinks += 1
                     new_bs = max(1, int(batch_size * 0.75))
                     if multi:
@@ -1072,20 +1045,14 @@ def train_loop(
                     else:
                         skipped = bool(bad.item())
                     if skipped:
-                        if balance is not None:
-                            balance.discard_pending()
-                        if schfr_cal is not None:
-                            schfr_cal.discard_pending()
+                        schfr_cal.discard_pending()
                         if amp:
                             scaler.update(new_scale=scaler.get_scale() * scaler.get_backoff_factor())
                     else:
                         scaler.step(optimizer)
                         scaler.update()
-                        if balance is not None:
-                            balance.commit(sync=multi)
-                        if schfr_cal is not None:
-                            schfr_cal.commit(curriculum_alpha=sc_alpha, sync=multi)
-                            sc_alpha_floor = max(sc_alpha_floor, sc_alpha)
+                        schfr_cal.commit(curriculum_alpha=sc_alpha, sync=multi)
+                        sc_alpha_floor = max(sc_alpha_floor, sc_alpha)
                     optimizer.zero_grad(set_to_none=True)
                     # Rejected attempts consume their inputs but never advance optimizer time.
                     data_pos += effective
@@ -1152,11 +1119,8 @@ def train_loop(
                             step = restored["step"]
                             data_pos = restored["data_pos"]
                             r_sched = restored.get("scheduler", {})
-                            if balance is not None:
-                                balance.restore(r_sched.get("l6_history"), w_mean=r_sched.get("l6_w_mean"))
-                            if schfr_cal is not None:
-                                schfr_cal.restore(r_sched.get("schfr_state"))
-                                sc_alpha_floor = float(schfr_cal.curriculum_alpha) if schfr_cal.updates > 0 else 0.0
+                            schfr_cal.restore(r_sched.get("schfr_state"))
+                            sc_alpha_floor = float(schfr_cal.curriculum_alpha) if schfr_cal.updates > 0 else 0.0
                             dataset_start = int(r_sched.get("dataset_start_step", 0))
                             best_score = float(r_sched["best_score"]) if r_sched.get("best_score") is not None else float("-inf")
                             best_val_score = float(r_sched["best_val_score"]) if r_sched.get("best_val_score") is not None else float("-inf")
@@ -1175,11 +1139,8 @@ def train_loop(
                             if main:
                                 print(f"No checkpoint yet; re-initializing weights with halved LR factor={lr_factor}", flush=True)
                             _reinit_model(c, net, ema, optimizer, scaler, amp, int(t["seed"]), ema_fast=ema_fast)
-                            if balance is not None:
-                                balance.restore()
-                            if schfr_cal is not None:
-                                schfr_cal.restore()
-                                sc_alpha_floor = 0.0
+                            schfr_cal.restore()
+                            sc_alpha_floor = 0.0
                             step = attempts = dataset_start = 0
                             schedule_batch = effective
                             ag_saved = False

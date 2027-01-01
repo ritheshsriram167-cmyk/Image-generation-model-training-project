@@ -1,0 +1,557 @@
+"""Isolated single-GPU worker for the 360p Neural Network Architecture Arena (NN1-NN4).
+
+Shares identical prepared 640x360 photos, full T5 prompts, and SD-VAE latents across every
+selected architecture. Evaluates memorization (1x360p) and multi-image recall (2x360p, optional
+4x360p) using Fixed SC-HFR + AM2-PC (default 8 steps, plus 4/8/16 sweep + alternate seed).
+"""
+from __future__ import annotations
+
+import copy
+import gc
+import hashlib
+import io
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image, ImageOps
+
+from src.config import pin_worker_thread, read_json, write_json
+from src.data.coordinator import read_raw_bytes
+from src.data.labels import clean_external_caption, read_sidecar_caption
+from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, normalize_caption, to_rgb_white
+from src.metrics import compute_cqi
+from src.model.architectures import (
+    ARCH_META,
+    TARGET_360P_SIZE,
+    build_architecture,
+    model_size_report,
+)
+from src.model.flow import SCHFRCalibration, flow_losses
+from src.model.sample import decode_latents, sample_latents
+from src.train.fidelity_worker import _fit_code
+from src.train.optim import CPUAdamW, EMAUpdater
+from src.train.schedule import lr_at_step
+
+DEVICE = torch.device("cuda:0")
+ARENA_PROTOCOL = 1
+PATIENCE = 5
+
+
+def _read_photo(row, source, data, *, size: tuple[int, int]):
+    path, member, expected = row
+    limit = data["max_file_mb"] * 2**20
+    caption = None
+    if source is not None:
+        ds, column = source
+        example = ds[member]
+        val = example[data["hf_column"]] or {}
+        raw = val.get("bytes")
+        if raw is None and val.get("path"):
+            raw, _ = read_raw_bytes(val["path"], -1, limit)
+        if column:
+            caption = clean_external_caption(example.get(column))
+    else:
+        raw, _ = read_raw_bytes(path, member, limit)
+        if member < 0 and raw:
+            caption = read_sidecar_caption(path)
+    if not raw or len(raw) > limit:
+        return None
+    if expected and hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("Dataset changed after scanning. Refresh it before running the Arena.")
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            if im.width * im.height > data["max_pixels"]:
+                return None
+            rgb = to_rgb_white(ImageOps.exif_transpose(im))
+            upscaled = rgb.width < size[0] or rgb.height < size[1]
+            cropped = ImageOps.fit(rgb, size, method=Image.Resampling.LANCZOS)
+            cropped.info.clear()
+            return cropped, caption, hashlib.sha256(cropped.tobytes()).hexdigest(), upscaled, rgb.size
+    except (OSError, ValueError, Image.DecompressionBombError, SyntaxError):
+        return None
+
+
+def _sharpness_ratio(gen_rgb: torch.Tensor, ref_rgb: torch.Tensor) -> float:
+    def _lap_var(t: torch.Tensor) -> float:
+        gray = t.float().mean(dim=0)
+        if min(gray.shape) < 3:
+            return 1.0
+        lap = gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:] - 4.0 * gray[1:-1, 1:-1]
+        return float(lap.var(unbiased=False).item())
+    r = _lap_var(ref_rgb)
+    return round(100.0 * _lap_var(gen_rgb) / max(r, 1e-6), 2)
+
+
+def _prepare_shared(cfg: dict, work: Path, status):
+    started = time.monotonic()
+    plan = read_json(work / "candidates.json")
+    max_photos = max(int(s["count"]) for s in cfg["cases"])
+    size = tuple(TARGET_360P_SIZE)
+    source = None
+    if plan.get("hf"):
+        from src.data.catalog import hf_dataset
+        ds, _, column = hf_dataset(plan["hf"], cfg["data"])
+        source = ds, column
+    status(f"Selecting {max_photos} distinct 360p photos")
+    chosen = {}
+    for candidate in plan["rows"]:
+        item = _read_photo(candidate, source, cfg["data"], size=size)
+        if item and item[2] not in chosen:
+            if len(chosen) < max_photos:
+                chosen[item[2]] = item
+            elif not item[3]:
+                drop_k = next((k for k, old in chosen.items() if old[3]), None)
+                if drop_k is not None:
+                    del chosen[drop_k]
+                    chosen[item[2]] = item
+        if len(chosen) >= max_photos and sum(not r[3] for r in chosen.values()) >= max_photos:
+            break
+    if len(chosen) < max_photos:
+        raise ValueError(f"Need at least {max_photos} distinct usable images in the selected dataset.")
+    picked = sorted(chosen.values(), key=lambda r: r[3])[:max_photos]
+    photos, captions, hashes, upscaled, sizes = map(list, zip(*picked))
+
+    # Save exact 360p reference crops locally in work dir strictly for the side-by-side contact sheet.
+    for i, im in enumerate(photos, 1):
+        im.save(work / f"arena_target_{i}.png")
+
+    missing = [i for i, txt in enumerate(captions) if not txt]
+    if missing:
+        status(f"Captioning {len(missing)} selected photo(s)")
+        captioner = RealCaptioner(cfg, DEVICE)
+        for i, txt in zip(missing, captioner.caption_batch([photos[i] for i in missing]), strict=True):
+            captions[i] = txt
+        del captioner
+        torch.cuda.empty_cache()
+    prompts = [normalize_caption(t) for t in captions]
+    if any(not t.strip() for t in prompts):
+        raise ValueError("Selected photos need usable captions.")
+
+    status("Encoding prompts once for all architectures")
+    encoder = RealTextEncoder(cfg, DEVICE)
+    h, mask = encoder.encode_padded(prompts + [""])
+    seen_texts = set()
+    tagged = False
+    for p in prompts:
+        k = p.casefold()
+        if k in seen_texts:
+            tagged = True
+        seen_texts.add(k)
+    if tagged or any(torch.equal(h[i], h[j]) for i in range(max_photos) for j in range(i + 1, max_photos)):
+        tagged = True
+        prompts = [f"Photo {i+1}. {text}" for i, text in enumerate(prompts)]
+        h, mask = encoder.encode_padded(prompts + [""])
+    if not torch.isfinite(h).all():
+        raise FloatingPointError("Non-finite text features")
+    del encoder
+    torch.cuda.empty_cache()
+
+    status("Encoding 640x360 latents & measuring SD-VAE ceiling")
+    vae = RealVAE(cfg, DEVICE)
+    scale = float(vae.config.scaling_factor)
+    rgb = np.stack([np.asarray(im) for im in photos])
+    target = torch.from_numpy(rgb).to(DEVICE).permute(0, 3, 1, 2)
+    width, height = size
+    extra = -width % 8
+    padded = np.pad(rgb, ((0, 0), (0, 0), (extra // 2, extra - extra // 2), (0, 0)), mode="edge")
+    mean, logvar = vae.encode(torch.from_numpy(padded))
+    if not torch.isfinite(mean).all() or not torch.isfinite(logvar).all():
+        raise FloatingPointError("Non-finite SD-VAE encodings")
+    latents = mean.to(DEVICE)
+    recon_t = vae.decode(latents)
+    recon = ((recon_t.clamp(-1, 1) + 1) * 127.5).round().byte()[:, :, :, extra // 2 : extra // 2 + width]
+    vae_cqi = [compute_cqi(r, t, round_score=False) for r, t in zip(recon, target, strict=True)]
+    del recon_t, recon
+    fitted_cqi, oom_photos = vae_cqi.copy(), []
+    for i, base_s in enumerate(vae_cqi):
+        status(f"Refining 360p latent for photo {i+1}/{max_photos}")
+        try:
+            code, sc = _fit_code(vae, latents[i : i + 1], target[i : i + 1], extra // 2, base_s, int(cfg.get("fit_steps", 12)))
+            if sc > base_s:
+                latents[i : i + 1].copy_(code)
+                fitted_cqi[i] = sc
+        except torch.cuda.OutOfMemoryError:
+            oom_photos.append(i + 1)
+            torch.cuda.empty_cache()
+
+    info = {
+        "resolution": f"{width}x{height}",
+        "latent_hw": list(latents.shape[-2:]),
+        "source_sizes": [list(s) for s in sizes],
+        "upscaled": [bool(u) for u in upscaled],
+        "train_hashes": hashes,
+        "tagged": tagged,
+        "prompts": prompts,
+        "vae_cqi": [round(float(x), 2) for x in vae_cqi],
+        "fitted_cqi": [round(float(x), 2) for x in fitted_cqi],
+        "fit_oom_photos": oom_photos,
+        "elapsed_s": round(time.monotonic() - started, 3),
+    }
+    write_json(work / "inputs.json", info)
+    return dict(vae=vae, h=h, mask=mask, latents=latents * scale, target=target, offset=extra // 2, info=info)
+
+
+class ArenaStage:
+    """Runs one (architecture, photo_count) stage at 640x360 with fair matched settings."""
+
+    def __init__(self, cfg: dict, cache: dict, spec: dict, parent_state: dict | None):
+        self.cfg = cfg
+        self.spec = spec
+        self.arch_id = spec["arch_id"]
+        self.scale = cfg["scale"]
+        self.seed = int(cfg["seed"])
+        self.train_count = int(spec["count"])
+        self.default_steps = int(cfg["eval_steps"])
+        self.end = float(cfg["schedule_seconds"])
+        self.use_grad_ckpt = bool(self.scale in ("large", "max_5gb"))
+        self.offload_cpu = bool(self.scale == "max_5gb")
+        n = self.train_count
+        indices = list(range(n)) + [-1]
+        self.h = cache["h"][indices]
+        self.mask = cache["mask"][indices]
+        self.latents = cache["latents"][:n]
+        self.target = cache["target"][:n]
+        self.offset = cache["offset"]
+        self.vae = cache["vae"]
+        self.text_dim = int(self.h.shape[-1])
+        self.lat_h = int(self.latents.shape[-2])
+        rng = torch.Generator(device=DEVICE).manual_seed(self.seed + 1701)
+        base_noise = torch.randn(self.latents[:1].shape, device=DEVICE, generator=rng)
+        self.fixed_noise = base_noise.expand(n, -1, -1, -1).contiguous()
+        self.parent_loaded = False
+        self._parent_ref = parent_state
+        self._init_model(parent_state)
+        self._probe()
+        self._init_model(parent_state)
+        self.parent_loaded = parent_state is not None
+        self.size_info = model_size_report(self.net)
+        torch.cuda.synchronize()
+
+    def _init_model(self, parent_state: dict | None):
+        torch.manual_seed(self.seed)
+        self.net = build_architecture(
+            self.arch_id, self.scale, text_dim=self.text_dim, latent=self.lat_h
+        ).to(DEVICE).train()
+        self.net.grad_checkpointing = self.use_grad_ckpt
+        if parent_state is not None:
+            self.net.load_state_dict(parent_state)
+        if self.offload_cpu:
+            self.opt = CPUAdamW(self.net.parameters(), lr=1e-4, weight_decay=0.01)
+        else:
+            self.opt = torch.optim.AdamW(self.net.parameters(), lr=1e-4, weight_decay=0.01, fused=True)
+        self.ema = copy.deepcopy(self.net).to("cpu" if self.offload_cpu else DEVICE).eval().requires_grad_(False)
+        self.ema_updater = EMAUpdater(self.net, self.ema, optimizer=self.opt)
+        self.grad_scale = 1024.0
+        self.scaler = torch.amp.GradScaler("cuda", init_scale=self.grad_scale)
+        self.cal = SCHFRCalibration(DEVICE)
+        self.step = 0
+        self.skipped = 0
+        self.elapsed = 0.0
+        self.rng = torch.Generator(device=DEVICE)
+        self.last_loss = None
+        self.lr = 0.0
+
+    def _batch(self):
+        n = self.train_count
+        z = self.latents
+        self.rng.manual_seed(self.seed + 1_000_003 + self.step)
+        if n > 1 and self.step % int(self.cfg["paired_every"]) == 0:
+            noise = torch.randn(z[:1].shape, device=z.device, generator=self.rng).expand_as(z)
+            draws = dict(t=z.new_full((n,), 0.999), noise=noise)
+        else:
+            t = self.cal.sample_timesteps(n, generator=self.rng) if self.step >= 19 else None
+            draws = dict(t=t, use_iw=t is not None)
+        return z, self.h[:n], self.mask[:n], draws
+
+    def update(self, elapsed: float):
+        progress = min(1.0, elapsed / max(1.0, self.end))
+        self.lr = lr_at_step(self.cfg["schedule"], self.step + 1, progress=progress)
+        self.opt.param_groups[0]["lr"] = self.lr
+        z, hidden, mask, draws = self._batch()
+        alpha = min(1.0, progress / 0.18)
+        self.opt.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", dtype=torch.float16):
+            loss, _ = flow_losses(
+                self.net, z, hidden, mask, rng=self.rng,
+                loss_type="sc_hfr_latent",
+                schfr_cal=self.cal, progress=progress, curriculum_alpha=alpha,
+                self_correct=bool(self.step >= 14 and (self.step + 1) % 6 == 0),
+                defer_reduce=True, **draws,
+            )
+        self.scaler.scale(loss).backward()
+        self.scaler.unscale_(self.opt)
+        torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
+        old_scale = self.grad_scale
+        self.scaler.step(self.opt)
+        self.scaler.update()
+        self.grad_scale = self.scaler.get_scale()
+        if self.grad_scale < old_scale:
+            self.cal.discard_pending()
+            self.skipped += 1
+            if self.skipped > 25:
+                raise FloatingPointError(f"Too many skipped FP16 updates ({self.arch_id})")
+            return
+        self.step += 1
+        self.cal.commit(curriculum_alpha=alpha)
+        self.ema_updater(min(0.999, (1 + self.step) / (10 + self.step)))
+        self.last_loss = loss.detach()
+
+    def _probe(self):
+        # Warm up normal pass, self-correction pass, and inference/VAE outside measured timing.
+        try:
+            self.update(0.0)
+            self.step = 17
+            self.update(self.end)
+            self.opt.zero_grad(set_to_none=True)
+            self._sample(2)
+            torch.cuda.synchronize()
+        except torch.cuda.OutOfMemoryError:
+            if not self.use_grad_ckpt:
+                self.use_grad_ckpt = True
+            elif not self.offload_cpu:
+                self.offload_cpu = True
+            else:
+                raise
+            torch.cuda.empty_cache()
+            self._init_model(self._parent_ref)
+            self.update(0.0)
+            self.step = 17
+            self.update(self.end)
+            self.opt.zero_grad(set_to_none=True)
+            self._sample(2)
+            torch.cuda.synchronize()
+
+    @torch.no_grad()
+    def _sample(self, steps: int):
+        n = self.train_count
+        ema_net = self.ema
+        moved = False
+        if self.offload_cpu:
+            ema_net = ema_net.to(DEVICE)
+            moved = True
+        try:
+            with torch.autocast("cuda", dtype=torch.float16):
+                z = sample_latents(
+                    ema_net, self.fixed_noise,
+                    self.h[-1:].expand(n, -1, -1), self.mask[-1:].expand(n, -1),
+                    self.h[:n], self.mask[:n],
+                    sampler="am2_pc", guidance=1.0, rescale_cfg=0.0, steps=steps,
+                )
+            return decode_latents(self.vae, z)
+        finally:
+            if moved:
+                ema_net.to("cpu")
+                torch.cuda.empty_cache()
+
+    @torch.no_grad()
+    def score(self, steps: int | None = None):
+        st = int(steps or self.default_steps)
+        torch.cuda.synchronize()
+        t0 = time.monotonic()
+        images = self._sample(st)
+        ms = (time.monotonic() - t0) * 1000.0 / self.train_count
+        h, w = self.target.shape[-2:]
+        images = [im.crop((self.offset, 0, self.offset + w, h)) for im in images]
+        rgb = torch.from_numpy(np.stack([np.asarray(im) for im in images])).to(DEVICE).permute(0, 3, 1, 2)
+        scores = [compute_cqi(img, ref, round_score=False) for img, ref in zip(rgb, self.target, strict=True)]
+        sharp = [_sharpness_ratio(img, ref) for img, ref in zip(rgb, self.target, strict=True)]
+        if not all(math.isfinite(s) for s in scores):
+            raise FloatingPointError("Non-finite pixel CQI")
+        rec = dict(
+            steps=st,
+            cqi=[round(float(s), 4) for s in scores],
+            minimum=round(float(min(scores)), 4),
+            mean=round(float(sum(scores) / len(scores)), 4),
+            sharpness_pct=[round(float(x), 2) for x in sharp],
+            ms_image=round(ms, 2),
+        )
+        return rec, images
+
+
+def _run_stage(stage: ArenaStage, spec: dict, work: Path, status):
+    cfg = stage.cfg
+    interval = int(cfg["every"])
+    cap = float(cfg["limit_s"])
+    min_cycles = int(cfg.get("min_cycles", interval * 2))
+    advance = work / f"advance_{spec['id']}.json"
+    start = time.monotonic()
+    next_ping = start
+    stale = 0
+    best = best_state = best_images = None
+    milestones: dict[str, dict] = {}
+    scoring_s = 0.0
+    torch.cuda.reset_peak_memory_stats()
+
+    with (work / "arena_trace.jsonl").open("a", encoding="utf8") as trace:
+        while True:
+            if stage.step:
+                status("Scoring", **spec, cycles=stage.step, train_s=stage.elapsed, best=best, stale_checks=stale)
+            t_sc = time.monotonic()
+            sample, images = stage.score()
+            scoring_s += time.monotonic() - t_sc
+            tp = dict(cycles=stage.step, train_s=round(stage.elapsed, 4), wall_s=round(time.monotonic() - start, 4))
+            score = sample["minimum"]
+            if score >= 90.0:
+                stale, stop = 0, "target"
+            else:
+                if best is None or round(score, 2) > round(best["minimum"], 2):
+                    stale = 0
+                else:
+                    stale += 1
+                timed_out = bool(cap and (time.monotonic() - start) >= cap)
+                if stale >= PATIENCE and stage.step >= min_cycles:
+                    stop = "plateau"
+                else:
+                    stop = "limit" if timed_out else None
+            cmd = read_json(advance)
+            if cmd and stop is None:
+                stop = cmd.get("reason", "manual")
+            entry = dict(**tp, **sample, stale_checks=stale, stop=stop)
+            trace.write(json.dumps(dict(**spec, **entry), allow_nan=False) + "\n")
+            trace.flush()
+            for th in (43, 70, 90):
+                if score >= th:
+                    milestones.setdefault(str(th), entry)
+            if best is None or entry["minimum"] > best["minimum"]:
+                best, best_images = entry, images
+                if best_state is None:
+                    best_state = {k: v.detach().cpu().clone() for k, v in stage.ema.state_dict().items()}
+                else:
+                    for k, v in stage.ema.state_dict().items():
+                        best_state[k].copy_(v.detach().cpu())
+            status("Checked", **spec, cycles=stage.step, train_s=stage.elapsed, last=entry, best=best, stale_checks=stale, stop=stop)
+            if stop is not None:
+                break
+            until = stage.step + interval
+            torch.cuda.synchronize()
+            t0, e0 = time.monotonic(), stage.elapsed
+            while stage.step < until:
+                if advance.is_file():
+                    break
+                stage.update(stage.elapsed)
+                torch.cuda.synchronize()
+                now = time.monotonic()
+                stage.elapsed = e0 + (now - t0)
+                if now >= next_ping:
+                    status("Training", **spec, cycles=stage.step, train_s=stage.elapsed, last=entry, best=best, stale_checks=stale)
+                    next_ping = now + 2.0
+                if cap and (now - start) >= cap:
+                    break
+            if stage.last_loss is not None and not math.isfinite(float(stage.last_loss)):
+                raise FloatingPointError(f"Non-finite training loss in {stage.arch_id}")
+            cmd = read_json(advance)
+            if cmd:
+                stop = cmd.get("reason", "manual")
+                break
+
+    # Step sweep (4, 8, 16) at best checkpoint + held-out alternate seed check
+    manual = stop == "manual" or read_json(advance, {}).get("reason") == "manual"
+    sweep = [{k: best[k] for k in ("steps", "cqi", "minimum", "mean", "sharpness_pct", "ms_image")}]
+    if not manual and best_state is not None:
+        stage.ema.load_state_dict({k: v.to(next(stage.ema.parameters()).device) for k, v in best_state.items()})
+        for st in (4, 8, 16):
+            if st == stage.default_steps:
+                continue
+            status(f"Sweeping {st} steps", **spec, cycles=stage.step, train_s=stage.elapsed, best=best, stop=stop)
+            rec, _ = stage.score(st)
+            sweep.append(rec)
+    sweep.sort(key=lambda r: r["steps"])
+
+    alt = None
+    if not manual:
+        status("Alternate seed check", **spec, cycles=stage.step, train_s=stage.elapsed, best=best, stop=stop)
+        og = torch.Generator(device=DEVICE).manual_seed(stage.seed + 1702)
+        alt_noise = torch.randn(stage.fixed_noise[:1].shape, device=DEVICE, generator=og)
+        stage.fixed_noise = alt_noise.expand_as(stage.fixed_noise).contiguous()
+        alt, _ = stage.score()
+        alt["seed"] = stage.seed + 1702
+
+    for i, im in enumerate(best_images or [], 1):
+        im.save(work / f"arena_{spec['id']}_{i}.png")
+
+    meta = ARCH_META[stage.arch_id]
+    row = dict(
+        **spec,
+        code=meta["code"],
+        label=meta["label"],
+        scale=stage.scale,
+        **stage.size_info,
+        grad_checkpointing=stage.use_grad_ckpt,
+        cpu_offload=stage.offload_cpu,
+        parent_loaded=stage.parent_loaded,
+        cycles=stage.step,
+        train_s=round(stage.elapsed, 3),
+        wall_s=round(time.monotonic() - start, 3),
+        scoring_s=round(scoring_s, 3),
+        mean_cycle_ms=round(1000.0 * stage.elapsed / stage.step, 3) if stage.step else None,
+        cycles_per_s=round(stage.step / max(1e-6, stage.elapsed), 2) if stage.step else 0.0,
+        peak_gib=round(torch.cuda.max_memory_allocated() / 2**30, 3),
+        skipped=stage.skipped,
+        stop=stop,
+        stale_checks=stale,
+        manual_end=manual,
+        best=best,
+        milestones=milestones,
+        sweep=sweep,
+        alternate_seed=alt,
+    )
+    write_json(work / f"row_{spec['id']}.json", row)
+    if spec["count"] == 1 and cfg.get("continue", True) and best_state is not None:
+        return best_state
+    return None
+
+
+def main():
+    work = Path(sys.argv[1])
+    cfg = read_json(work / "arena.json")
+    if cfg.get("protocol") != ARENA_PROTOCOL:
+        raise RuntimeError("Arena server/worker protocol mismatch. Restart updated lab.")
+    pin_worker_thread()
+    torch.set_num_threads(max(1, min(4, int(os.getenv("OMP_NUM_THREADS", "1")))))
+    if torch.cuda.device_count() != 1:
+        raise RuntimeError("Arena worker expects exactly one visible CUDA GPU.")
+    torch.cuda.set_device(0)
+    torch.manual_seed(int(cfg["seed"]))
+
+    def status(phase, **fields):
+        if os.name == "posix" and os.getppid() != cfg["supervisor_pid"]:
+            raise SystemExit("Arena supervisor exited.")
+        if cfg.get("session_stop") is not None and time.monotonic() >= cfg["session_stop"]:
+            raise SystemExit("Session reserve reached.")
+        write_json(work / "status_0.json", dict(protocol=ARENA_PROTOCOL, phase=phase, **fields))
+
+    cache = _prepare_shared(cfg, work, status)
+    parents: dict[str, dict] = {}
+    for spec in cfg["cases"]:
+        aid = spec["arch_id"]
+        parent = parents.get(aid) if (spec["count"] > 1 and cfg.get("continue", True)) else None
+        status("Initializing model", **spec)
+        try:
+            stage = ArenaStage(cfg, cache, spec, parent)
+            res = _run_stage(stage, spec, work, status)
+            if spec["count"] == 1 and res is not None:
+                parents[aid] = res
+            del stage
+        except torch.cuda.OutOfMemoryError as exc:
+            meta = ARCH_META[aid]
+            row = dict(
+                **spec, code=meta["code"], label=meta["label"], scale=cfg["scale"],
+                status="WARN", error=f"OOM on Tesla T4: {exc}", cycles=0, train_s=0.0, wall_s=0.0,
+                peak_gib=round(torch.cuda.max_memory_allocated() / 2**30, 3),
+                stop="oom", best={"minimum": 0.0, "mean": 0.0, "cqi": [0.0] * spec["count"], "cycles": 0},
+                sweep=[], alternate_seed=None, milestones={},
+            )
+            write_json(work / f"row_{spec['id']}.json", row)
+        gc.collect()
+        torch.cuda.empty_cache()
+    status("Complete")
+
+
+if __name__ == "__main__":
+    main()

@@ -153,7 +153,7 @@ def snapshot_checkpoint(
         "manifest_hash": manifest_hash,
         "flow_convention": "noise_t1_data_t0",
         "time_shift": float(c["train"].get("time_shift", 0.0)),
-        "loss_type": str(c["train"].get("loss_type", "mse")),
+        "loss_type": str(c["train"].get("loss_type", "sc_hfr_latent")),
         "image_size": int(c["data"]["image_size"]),
         "project_id": c.get("project_id"),
         "lr_factor": float(lr_factor),
@@ -303,11 +303,6 @@ def _validate_state(state, net, optimizer, scaler):
     scheduler = state["scheduler"]
     if "schedule_batch" in scheduler and (type(scheduler["schedule_batch"]) is not int or scheduler["schedule_batch"] < 1):
         raise ValueError("Invalid initial effective batch")
-    if "l6_history" in scheduler:
-        history = scheduler["l6_history"]
-        if (not isinstance(history, torch.Tensor) or history.shape != (17,) or history.dtype != torch.float32
-                or not torch.isfinite(history).all() or not (history > 0).all()):
-            raise ValueError("Invalid L6 loss history")
     if "schfr_state" in scheduler:
         sh = scheduler["schfr_state"]
         if isinstance(sh, torch.Tensor):
@@ -443,9 +438,8 @@ def load_checkpoint(
             _validate_state(state,base_net,optimizer,scaler)
             if topology:
                 old = state["scheduler"].get("topology")
-                if (str(c["train"].get("loss_type", "")).lower() == "l6_norm_adaptive"
-                        and not new_dataset and "l6_history" not in state["scheduler"]):
-                    raise ValueError("L6 checkpoint lacks time-bin history. Start a new training run.")
+                if state.get("loss_type", "sc_hfr_latent") != "sc_hfr_latent":
+                    raise ValueError("This checkpoint used a different training method. Keep it for inference and start a new Fixed SC-HFR project.")
                 if old and any(old.get(k) != topology[k] for k in ("world","accum","recipe")):
                     raise ValueError("Training topology or recipe changed. Start a new run.")
                 if old and old["batch"] != topology["batch"] and not (

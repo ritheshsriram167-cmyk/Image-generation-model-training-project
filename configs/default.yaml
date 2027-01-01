@@ -105,7 +105,7 @@ train:
   warmup_steps: 1000
   weight_decay: 0.01
   grad_clip: 1.0            # 0 or null disables clipping
-  loss_type: sc_hfr_latent  # mse | l3_dual_space | l6_norm_adaptive | sc_hfr_latent (hierarchical self-correcting)
+  loss_type: sc_hfr_latent  # Fixed SC-HFR at the project resolution
   min_snr_gamma: 0.0        # experimental capped (1 + SNR) weight for flow. 0 disables.
   time_shift: 0.0           # SD3 alpha for training and sampling. 0 disables, 1 is identity, >1 favors noise.
   direction_loss_weight: 0.0  # E1 test: 1.0 adds (1 - cosine(pred, target))

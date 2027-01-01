@@ -13,7 +13,7 @@ from src.config import read_json, write_json
 from src.data.shards import ShardStore
 from src.metrics import compute_cqi, compute_latent_cqi
 from src.model.dino import RealDINOv2, TinyDINOv2, laplacian_variance
-from src.model.flow import flow_loss, sd3_time_shift
+from src.model.flow import validation_velocity_mse, sd3_time_shift
 from src.model.sample import decode_latents, generate_images, image_to_data_url, sample_latents
 
 
@@ -135,7 +135,7 @@ class Evaluator:
                 lengths = torch.tensor([len(r["emb"]) for r in rows],device=self.device)
                 mask = torch.arange(emb.shape[1],device=self.device)[None,:] < lengths[:,None]
                 with torch.autocast("cuda",enabled=self.device.type=="cuda",dtype=torch.float16):
-                    loss = flow_loss(net,z,emb,mask,t=torch.cat(times),noise=torch.cat(noises))
+                    loss = validation_velocity_mse(net,z,emb,mask,t=torch.cat(times),noise=torch.cat(noises))
                 total[0] += loss.double()*len(rows)
                 total[1] += len(rows)
         except Exception as exc:

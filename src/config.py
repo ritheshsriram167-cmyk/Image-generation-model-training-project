@@ -330,8 +330,8 @@ def validate_config(c: dict) -> None:
         raise ValueError("train.optimizer must be adamw or muon")
     if t.get("optimizer", "adamw") == "muon" and bool(t.get("optimizer_cpu", False)):
         raise ValueError("train.optimizer='muon' cannot be combined with train.optimizer_cpu=true.")
-    if str(t.get("loss_type", "mse")).lower() not in ("mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"):
-        raise ValueError("train.loss_type must be mse, l3_dual_space, l6_norm_adaptive, or sc_hfr_latent")
+    if t.setdefault("loss_type", "sc_hfr_latent") != "sc_hfr_latent":
+        raise ValueError("Only Fixed SC-HFR is supported. Set train.loss_type to sc_hfr_latent.")
     for key in ("min_snr_gamma", "time_shift"):
         positive(t.get(key, 0.0), key, zero=True, integer=False)
     positive(t.get("ema_update_every", 1), "ema_update_every")
@@ -510,13 +510,7 @@ def objective_tags(t: dict) -> dict:
         tags["time_shift_rule"] = "sd3-alpha-v1"
     if t.get("min_snr_gamma", 0.0) not in (0.0, 5.0):
         tags["snr_rule"] = "uniform-flow-cap-v2"
-    loss = str(t.get("loss_type", "")).lower()
-    if loss == "l3_dual_space":
-        tags["l3_rule"] = "quadratic-charbonnier-v2"
-    if loss == "l6_norm_adaptive":
-        tags["l6_rule"] = "causal-16bin-ddp-v3"
-    if loss == "sc_hfr_latent":
-        tags["schfr_rule"] = "latent-hierarchical-sc-v1"
+    tags["schfr_rule"] = "latent-hierarchical-sc-v1"
     return tags
 
 
@@ -536,7 +530,7 @@ def train_run_id(c: dict, data_run_id: str) -> str:
         "caption_dropout": c["train"].get("caption_dropout", 0.1),
         "short_caption_ratio": c["train"].get("short_caption_ratio", 0.25),
         "medium_caption_ratio": c["train"].get("medium_caption_ratio", 0.25),
-        "loss_type": c["train"].get("loss_type", "mse"),
+        "loss_type": c["train"].get("loss_type", "sc_hfr_latent"),
         "min_snr_gamma": c["train"].get("min_snr_gamma", 0.0),
         "time_shift": c["train"].get("time_shift", 0.0),
         "ema_decay": c["train"].get("ema_decay", 0.9999),

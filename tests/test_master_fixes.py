@@ -11,7 +11,6 @@ import torch
 from src.config import load_config, train_run_id, worker_env
 from src.model.dit import build_dit
 from src.model.flow import (
-    L6Balance,
     SCHFRCalibration,
     _gaussian_blur_2d,
     flow_losses,
@@ -119,12 +118,6 @@ def test_schfr_calibration_inverse_shift_warmup_iw_and_snapshot():
     assert torch.allclose(cal2.bin_errors, cal.bin_errors, atol=1e-6)
     assert torch.allclose(cal2._w_mean, cal._w_mean, atol=1e-6)
 
-    # L6Balance deferred reduce + discard_pending.
-    l6 = L6Balance(torch.device("cpu"))
-    wl, off = l6.weights(err, ts, shift=2.0, defer_reduce=True)
-    assert wl.shape == (4,) and off.shape == (4,)
-    l6.discard_pending()
-    assert l6.pending.abs().sum().item() == 0.0
 
 
 def test_split_muon_excludes_adaln_table_and_non_hidden_tensors():
@@ -377,7 +370,7 @@ def test_mega_pending_marker_error_kind_chain_and_e0_isolation(tmp_path):
 
     # E0 baseline is isolated from default.yaml research settings.
     e0 = EXPERIMENTS["E0"]["overrides"]
-    assert e0["train"]["loss_type"] == "mse"
+    assert e0["train"]["loss_type"] == "sc_hfr_latent"
     assert e0["train"]["lr_schedule"] == "hold_cosine"
     assert e0["model"]["adaln_single"] is False
     assert e0["model"]["registers"] == 0

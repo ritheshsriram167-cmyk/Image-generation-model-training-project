@@ -67,7 +67,7 @@ def test_authenticated_lifecycle(tmp_path,monkeypatch):
         const first={id:"m1_1x360",arm:1,count:1,height:360};
         const second={...first,id:"m1_1x480",height:480};
         const run={running:true,run_id:"live-fixture"};
-        const trial={cases:[first,second],rows:[],comparisons:[],live:{...first,best:{minimum:89.45,cqi:[89.45]}}};
+        const trial={cases:[first,second],rows:[],live:{...first,best:{minimum:89.45,cqi:[89.45]}}};
         const view={...run,telemetry:{fidelity:trial}};
         s.diagnostics=run;
         $("sysTest").classList.add("on");

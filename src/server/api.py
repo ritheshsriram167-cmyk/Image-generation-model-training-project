@@ -25,7 +25,7 @@ class CreateProjectBody(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     image_size: int = Field(default=256, gt=0, strict=True)
     arch_preset: str = Field(default="t4_dit_v2", max_length=40)
-    loss_type: Literal["mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"] = "sc_hfr_latent"
+    loss_type: Literal["sc_hfr_latent"] = "sc_hfr_latent"
 
 
 class AddDatasetBody(BaseModel):
@@ -41,7 +41,7 @@ class ConfirmBody(BaseModel):
 
 
 class TrainingOptions(BaseModel):
-    loss_type: Literal["mse", "l3_dual_space", "l6_norm_adaptive", "sc_hfr_latent"] | None = None
+    loss_type: Literal["sc_hfr_latent"] | None = None
     lr_schedule: Literal["wsd", "hold_cosine", "cosine"] | None = None
     ema_update_every: int | None = Field(default=None, ge=1, le=64)
     ema_decay: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -91,15 +91,23 @@ class EndFidelityStageBody(BaseModel):
 
 
 class DiagnosticsStartBody(BaseModel):
-    preset: Literal["all", "gpu_pipeline", "research", "generation", "quick", "prototypes", "fidelity"] = "all"
+    preset: Literal["all", "gpu_pipeline", "research", "generation", "quick", "fidelity", "arch_arena"] = "all"
     fidelity_minutes: Literal[0, 5, 10, 20, 60] = 60
     fidelity_every: Literal[1, 10, 20, 25, 50, 100, 200] = 100
     fidelity_160: bool = True
     fidelity_continue: bool = True
+    arena_scale: Literal["screen", "medium", "large", "max_5gb"] = "screen"
+    arena_minutes: Literal[1, 2, 4, 6, 10, 20] = 4
+    arena_every: Literal[25, 50, 100, 200] = 50
+    arena_steps: Literal[4, 8, 16] = 8
+    arena_photos: Literal[2, 4] = 2
+    arena_continue: bool = True
+    arena_archs: list[Literal["nn1_dit", "nn2_ddt", "nn3_sana", "nn4_umem"]] = Field(
+        default_factory=lambda: ["nn1_dit", "nn2_ddt", "nn3_sana", "nn4_umem"],
+        min_length=1, max_length=4,
+    )
     trial_source: str | None = Field(default=None, max_length=1024)
-    trial_minutes: Literal[5, 10] = 5
     trial_seed: int = Field(default=42, ge=0, le=2147483647, strict=True)
-    swap_gpus: bool = False
     mode: Literal["quick", "full"] | None = None
     include_ddp: bool | None = None
     include_gpu_bench: bool | None = None

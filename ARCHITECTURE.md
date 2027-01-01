@@ -15,7 +15,7 @@ src/
     verify.py          near-dup dHash, bad caption filter, count verification, val split by hash, 50 review pairs, manifest
   model/
     dit.py             ~39.8M-param DiT (patch 2, width 384, depth 12, heads 6, adaLN-Zero, 2D sin-cos, cross-attn)
-    flow.py            rectified flow (t=0 data, t=1 noise): x_t=(1-t)*z+t*noise, target=noise-z, MSE loss
+    flow.py            rectified flow (t=0 data, t=1 noise): x_t=(1-t)*z+t*noise, target=noise-z, Fixed SC-HFR
     sample.py          deterministic Euler sampler (t=1 -> t=0), CFG, VAE scaling & decode
   train/
     checkpoint.py      atomic CPU-copied async checkpointing (keep 3), manifest/config hash guard, RNG/scheduler restore
@@ -88,7 +88,7 @@ Empty CFG embedding lives once in `empty_text.safetensors` (`emb`: `[L_empty, D]
 - `t = sigmoid(normal(0, 1))`, `t ∈ (0, 1)` where `t = 0` is **data** and `t = 1` is **noise**.
 - Forward mixing: `x_t = (1 - t) * latent + t * noise`
 - Target velocity: `v_target = noise - latent`
-- Loss: `MSE(model(x_t, t, hidden, mask), noise - latent)`
+- Fixed SC-HFR combines velocity, latent reconstruction and structural errors with calibrated self-correction. Validation tracks velocity MSE.
 - Euler sampling (`t = 1 -> 0`): `dt = 1 / steps`, `t_i = 1 - i / steps`, `v = v_empty + cfg * (v_text - v_empty)`, `x = x - v * dt`, then decode `x / vae.config.scaling_factor`.
 
 ## API Contract (§10 + Subset Selector)
