@@ -2001,8 +2001,9 @@ let fidelityCatalogKey=null,fidelityResultsKey=null,endingStage="";
 const fidelityProtocol=3;
 function runningFidelity(run,view=diagData){
   // Older status summaries omit the preset even when a live plan is available.
-  return !!(run?.running&&(run.preset==="fidelity"||run.fidelity_stage||
-    (view?.run_id===run.run_id&&view?.telemetry?.fidelity)));
+  return !!(run?.running&&(run.preset==="fidelity"||
+    (run.preset!=="arch_arena"&&run.preset!=="backward_test"&&(run.fidelity_stage||
+    (view?.run_id===run.run_id&&view?.telemetry?.fidelity)))));
 }
 function activeFidelityStage(run){
   if("fidelity_stage" in run)return run.fidelity_stage;
@@ -2206,7 +2207,7 @@ function renderDiagnostics(){
     }
   }
   $("diagCopyBtn").disabled=!(view.summary_md);
-  const done=Number(view.done||0),tot=Math.max(1,Number(view.total||11));
+  const done=Number(view.done||0),tot=Math.max(1,Number(view.total||12));
   $("diagProgBar").style.width=(phase==="done"?100:Math.max(0,Math.min(100,100*done/tot)))+"%";
   $("diagPhaseText").textContent=activeRun?(view.current_check||"Running diagnostics…"):
     view.error?("Error: "+view.error):
@@ -2229,6 +2230,7 @@ function renderDiagnostics(){
       opts.push(new Option(r.run_id+cc,r.run_id));
     }
     sel.replaceChildren(...opts);
+    if(diagSelectedRun&&!runs.some(r=>r.run_id===diagSelectedRun))diagSelectedRun="";
     sel.value=diagSelectedRun;
   }
 
@@ -2250,7 +2252,7 @@ function renderDiagnostics(){
   const hl=tel.error_highlights||[];
   $("diagTileErr").textContent=checks.some(x=>x.category==="logs")?hl.length+" line"+(hl.length===1?"":"s"):"–";
 
-  const nextKey=JSON.stringify([rid,checks,tel.error_highlights?.length||0,view.rankings||{},view.charts||[]]);
+  const nextKey=JSON.stringify([rid,checks,hl,view.nvidia_smi||"",tel.arch_showdown?.rows?.length||0,tel.opt_showdown?.rows?.length||0,tel.generation_showdown?.samplers?.length||0,view.rankings||{},view.charts||[]]);
   if(nextKey!==diagKey){
     diagKey=nextKey;
     const rk=view.rankings||{};
@@ -2323,12 +2325,10 @@ function renderDiagnostics(){
     $("diagSmi").textContent=view.nvidia_smi||"No nvidia-smi output captured yet.";
   }
   const logLines=view.logs||[];
-  if(logLines.length){
-    const el=$("diagLogs");
-    const stick=el.scrollHeight-el.scrollTop-el.clientHeight<40;
-    const nextTxt=logLines.join("\n")+"\n";
-    if(el.textContent!==nextTxt){el.textContent=nextTxt;if(stick)el.scrollTop=el.scrollHeight}
-  }
+  const logEl=$("diagLogs");
+  const nextTxt=logLines.length?(logLines.join("\n")+"\n"):"";
+  const stick=logEl.scrollHeight-logEl.scrollTop-logEl.clientHeight<40;
+  if(logEl.textContent!==nextTxt){logEl.textContent=nextTxt;if(stick&&nextTxt)logEl.scrollTop=logEl.scrollHeight}
 }
 let arenaCatalogKey=null,arenaResultsKey=null,bwCatalogKey=null;
 function renderArena(view,activeRun){
@@ -2345,11 +2345,11 @@ function renderArena(view,activeRun){
     }
     for(const el of $("bwOptions").querySelectorAll("input,select"))el.disabled=activeRun;
     const x=Number($("bwPasses").value||10),tgt=Number($("bwTarget").value||70);
-    const err=!src.value?"Scan a dataset with at least "+need+" photos first.":!$("bwPasses").validity.valid?"X must be 2–32.":!$("bwTarget").validity.valid?"Target must be 40–95%.":!$("bwSeed").validity.valid?"Invalid seed.":"";
-    $("bwHint").textContent=err||("2 fresh-weight tests: 1× vs "+x+"× ("+$("bwMode").value+") · "+need+"×360p · stop at "+tgt+"% min CQI, 5 stale checks, or "+$("bwMaxCycles").value+" cyc");
+    const err=!src.value?"Scan a dataset with at least "+need+" photos first.":!$("bwPasses").validity.valid?"X must be 2–32.":!$("bwPhotos").validity.valid?"Photos must be 1–20.":!$("bwMaxCycles").validity.valid?"Max cycles must be 100–20,000.":!$("bwTarget").validity.valid?"Target must be 40–95%.":!$("bwSeed").validity.valid?"Invalid seed.":"";
+    $("bwHint").textContent=err||("2 parallel fresh-weight tests (dual-T4 when available): 1× vs "+x+"× ("+$("bwMode").value+") · "+need+"×360p · stop at "+tgt+"% min CQI, 5 stale checks, or "+$("bwMaxCycles").value+" cyc");
     $("diagStartBtn").disabled||=!!err;
     $("bwRun").disabled=$("diagStartBtn").disabled;
-    $("bwRun").textContent=activeRun?"Test Running…":"Run 1× vs "+x+"× Backward Pass Test";
+    $("bwRun").textContent=activeRun?"Test Running…":$("diagStartBtn").textContent;
   }
   if(diagPreset==="arch_arena"){
     const src=$("arenaSource"),need=Number($("arenaPhotos").value||2);
@@ -2378,18 +2378,32 @@ function renderArena(view,activeRun){
   const a=view.telemetry?.arch_arena;
   $("arenaResult").hidden=!a;
   if(!a)return;
-  $("arenaMeta").textContent=(a.mode==="backward_test"?("1× vs "+a.backward_passes+"× "+a.backward_mode+" · target "+a.target_cqi+"%"):(a.scale||""))+" · "+(a.resolution||"640x360")+" · "+(a.rows?.length||0)+" / "+(a.cases?.length||0)+" stages · "+a.eval_steps+"-step AM2-PC";
-  $("arenaStatus").textContent=view.running?(view.current_check||"Running Arena…"):(a.interrupted||"Arena complete — download Full Bundle (.zip) for contact sheets & charts.");
-  const rKey=JSON.stringify([view.run_id,a.rows?.length||0,a.simulation?.length||0]);
+  const isBw=a.mode==="backward_test";
+  const aHeading=$("arenaResult").querySelector(".sectionTitle h3");
+  if(aHeading)aHeading.textContent=isBw?("1× vs "+a.backward_passes+"× Backward Pass Results"):"360p Neural Network Arena Leaderboard";
+  const simWrap=$("arenaResult").querySelector("details");
+  if(simWrap)simWrap.hidden=!(a.simulation&&a.simulation.length);
+  $("arenaMeta").textContent=(isBw?("1× vs "+a.backward_passes+"× "+a.backward_mode+" · target "+a.target_cqi+"%"):(a.scale||""))+" · "+(a.resolution||"640x360")+" · "+(a.rows?.length||0)+" / "+(a.cases?.length||0)+" stages · "+a.eval_steps+"-step AM2-PC"+(a.workers>1?" · "+a.workers+"× T4 parallel":"");
+  $("arenaStatus").textContent=view.running?(view.current_check||"Running…"):(a.interrupted||"Complete — download Full Bundle (.zip) for contact sheets & charts.");
+  const rKey=JSON.stringify([view.run_id,a.mode,a.rows?.length||0,a.simulation?.length||0,a.ranking||{},(a.inputs?.fitted_cqi||[]).length]);
   if(rKey===arenaResultsKey)return;
   arenaResultsKey=rKey;
   const makeRow=vals=>{const tr=node("tr");for(const v of vals)tr.append(node("td",String(v)));return tr};
+  const pct=v=>v==null?"–":(format(v,2)+"%");
   const lb=a.ranking?.leaderboard||[];
-  $("arenaRankRows").replaceChildren(...lb.map((x,i)=>makeRow(["#"+(i+1),x.code,x.label,x.params_m+"M",x.fp32_gb+"G",(x.cqi_first??x.cqi_1x)+"%",x.cqi_multi_min+"% ("+x.cqi_multi_mean+"%)",x.alt_seed_min+"%",x.cycles_per_s,x.peak_gib+" GiB",x.composite_score])));
+  $("arenaRankRows").replaceChildren(...lb.map((x,i)=>makeRow([
+    "#"+(i+1),x.code,x.label+(x.incomplete?" (partial)":""),x.params_m+"M",x.fp32_gb+"G",
+    pct(x.cqi_first??x.cqi_1x),
+    x.cqi_multi_min==null?("unreached ("+(x.reached_count??"?")+")"):(format(x.cqi_multi_min,2)+"% ("+format(x.cqi_multi_mean,2)+"%)"),
+    pct(x.alt_seed_min),x.cycles_per_s,x.peak_gib+" GiB",
+    isBw&&x.target_train_s!=null?(format(x.target_train_s,1)+"s"):x.composite_score,
+  ])));
   $("arenaStageRows").replaceChildren(...(a.rows||[]).map(r=>{
     if(r.stop==="oom")return makeRow([r.code+" "+r.label,r.count,"OOM","-","0","0","-","-","-","-","-","-",r.peak_gib??"-"]);
     const b=r.best||{};
-    return makeRow([r.code+" "+r.label,r.count,r.stop,r.params_m+"M",fmt(r.cycles),format(r.train_s,1),format(r.mean_cycle_ms,2),
+    const cycLbl=isBw?(fmt(r.cycles)+" (bwd "+fmt(r.total_backward_passes??r.cycles)+")"):fmt(r.cycles);
+    const msLbl=isBw?(format(r.mean_cycle_ms,1)+" / "+format(r.mean_pass_ms,1)+"p"):format(r.mean_cycle_ms,2);
+    return makeRow([r.code+" "+r.label,r.count,r.stop,r.params_m+"M",cycLbl,format(r.train_s,1),msLbl,
       format(b.minimum,2)+"% ("+format(b.mean,2)+"%)",(b.cqi||[]).map(v=>format(v,1)).join(", "),(b.sharpness_pct||[]).map(v=>Math.round(v)).join(", "),
       (r.sweep||[]).map(s=>s.steps+":"+format(s.minimum,1)).join(" "),r.alternate_seed?format(r.alternate_seed.minimum,2)+"%":"-",r.peak_gib]);
   }));

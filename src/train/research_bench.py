@@ -129,21 +129,18 @@ def rk4_sample(
 
 
 def _nfe_count(sampler: str, steps: int, guidance: float, interval: tuple[float, float], shift: float) -> int:
-    if sampler == "heun":
-        mult = 2
-    elif sampler == "rk4":
-        mult = 4
-    else:
-        mult = 1
     passes = 0
-    for t_val, t_next, _ in _time_grid(steps, shift):
-        for tv in ([t_val, t_next] if sampler == "heun" else [t_val]):
+    for t_val, t_next, dt in _time_grid(steps, shift):
+        if sampler == "rk4":
+            t_mid = t_val - 0.5 * dt
+            pts = (t_val, t_mid, t_mid, t_next)
+        elif sampler == "heun":
+            pts = (t_val, t_next)
+        else:
+            pts = (t_val,)
+        for tv in pts:
             guided = interval[0] <= tv <= interval[1] and guidance not in (0.0, 1.0)
             passes += 2 if guided else 1
-        if sampler == "rk4":
-            guided = interval[0] <= t_val <= interval[1] and guidance not in (0.0, 1.0)
-            passes = steps * 4 * (2 if guided else 1)
-            break
     return passes
 
 
@@ -296,6 +293,7 @@ def run_arch_showdown(
         specs = [s for s in specs if s[0] in ("Classic_DiT", "T4_DiT_v2", "E5_adapter_longskip")]
 
     rows = []
+    batch_cache: dict[tuple[int, int], tuple] = {}
     for name, seq_len, ov in specs:
         if cancel is not None and cancel.is_set():
             break
@@ -303,13 +301,18 @@ def run_arch_showdown(
         cur_bs = 16 if ("B2_probe" in name and use_cuda) else bs
         if log_fn:
             log_fn(f"  Arch showdown: {name} (seq={seq_len}, bs={cur_bs})…")
-        t_batches, v_batch, _src = _load_bench_batches(cfg, data_dir, dev, batch_size=cur_bs, n_train_batches=steps, seq_len=seq_len, model_cfg=m)
+        ck = (seq_len, cur_bs)
+        if ck not in batch_cache:
+            batch_cache[ck] = _load_bench_batches(cfg, data_dir, dev, batch_size=cur_bs, n_train_batches=steps, seq_len=seq_len, model_cfg=m)
+        t_batches, v_batch, _src = batch_cache[ck]
         net = opt = scaler = None
         try:
+            torch.manual_seed(42)
             net = build_dit(m, repa=False).to(dev)
             n_params = count_parameters(net)
             opt = torch.optim.AdamW(net.parameters(), lr=1e-4, weight_decay=0.01, fused=use_cuda)
-            scaler = torch.amp.GradScaler("cuda", enabled=amp)
+            scaler = torch.amp.GradScaler("cuda", init_scale=1024.0, enabled=amp)
+            bench_rng = torch.Generator(device=dev).manual_seed(123)
             norm_dt = []
             h0 = net.blocks[0].norm.register_forward_hook(lambda _mod, inp, _out: norm_dt.append(str(inp[0].dtype)) if not norm_dt and inp else None)
             _empty_cache(dev)
@@ -322,12 +325,12 @@ def run_arch_showdown(
                     z, h, mask = [x.to(dev) for x in t_batches[si]]
                     if amp:
                         h = h.to(torch.float16)
-                    t_v = torch.empty((cur_bs,), device=dev).uniform_(0.1, 0.85)
+                    t_v = torch.empty((cur_bs,), device=dev).uniform_(0.1, 0.85, generator=bench_rng)
                     opt.zero_grad(set_to_none=True)
                     _sync(dev)
                     t0 = time.perf_counter()
                     with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
-                        loss, _ = flow_losses(net, z, h, mask, loss_type="sc_hfr_latent", t=t_v, self_correct=False)
+                        loss, _ = flow_losses(net, z, h, mask, rng=bench_rng, loss_type="sc_hfr_latent", t=t_v, self_correct=False)
                     scaler.scale(loss).backward()
                     scaler.unscale_(opt)
                     torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -675,6 +678,7 @@ def run_generation_showdown(
         cfg_specs = cfg_specs[:4]
     g_steps = 16 if use_cuda else 6
     cfg_rows = []
+    cfg_latents: dict[str, torch.Tensor] = {}
     z_cfg4 = None
     for cname, gv, phi, iv in cfg_specs:
         if cancel is not None and cancel.is_set():
@@ -691,6 +695,7 @@ def run_generation_showdown(
                 )
             _sync(dev)
             dt_ms = (time.perf_counter() - t0) * 1000.0
+            cfg_latents[cname] = z
             if cname == "CFG_4.0_raw":
                 z_cfg4 = z
             clip_frac = round(100.0 * float((z.abs() > 4.0).float().mean().item()), 2)
@@ -703,11 +708,16 @@ def run_generation_showdown(
                 "ms_per_img": round(dt_ms / batch, 1),
                 "latent_std": round(float(z.std().item()), 3),
                 "clip_gt4_pct": clip_frac,
-                "lcqi_vs_cfg4": compute_latent_cqi(z, z_cfg4) if z_cfg4 is not None else None,
+                "lcqi_vs_cfg4": None,
                 "status": "PASS",
             })
         except Exception as exc:
             cfg_rows.append({"name": cname, "status": "FAIL", "error": f"{type(exc).__name__}: {exc}"})
+    # Backfill lcqi_vs_cfg4 for ALL rows (including CFG_1.0 and CFG_1.5 run before CFG_4.0_raw!).
+    if z_cfg4 is not None:
+        for row in cfg_rows:
+            if row.get("status") == "PASS" and row["name"] in cfg_latents:
+                row["lcqi_vs_cfg4"] = compute_latent_cqi(cfg_latents[row["name"]], z_cfg4)
 
     # 4c. Real Decoder (SD-VAE vs TAESD) & K4 Flip Commutation Check (only on CUDA with real models).
     decoder_audit: dict[str, Any] = {"status": "SKIP", "reason": "Requires CUDA & HF SD-VAE/TAESD weights."}
@@ -724,7 +734,8 @@ def run_generation_showdown(
                 decoder_audit["taesd_error"] = f"{type(exc).__name__}: {exc}"
             scale = float(vae.config.scaling_factor)
 
-            # Decode sampled latent batch
+            # Warm up SD-VAE & TAESD once so allocator/cuDNN init doesn't skew taesd_speedup_x.
+            _ = decode_latents(vae, z_ref[:1])
             _sync(dev)
             t0 = time.perf_counter()
             sd_imgs = decode_latents(vae, z_ref)
@@ -732,6 +743,7 @@ def run_generation_showdown(
             sd_ms = (time.perf_counter() - t0) * 1000.0 / batch
             res: dict[str, Any] = {"status": "PASS", "sd_decode_ms_per_img": round(sd_ms, 1)}
             if taesd is not None:
+                _ = decode_latents(taesd, z_ref[:1])
                 _sync(dev)
                 t1 = time.perf_counter()
                 ta_imgs = decode_latents(taesd, z_ref)
@@ -749,8 +761,9 @@ def run_generation_showdown(
                     taesd_vs_sd_psnr_db=round(sum(psnrs) / len(psnrs), 2),
                     taesd_vs_sd_cqi=round(sum(cqis) / len(cqis), 2),
                 )
-                grid_rows = [sd_imgs[:2], ta_imgs[:2]]
-                grid_labels = [f"SD-VAE ({sd_ms:.0f}ms)", f"TAESD ({ta_ms:.0f}ms)"]
+                # Append decoder comparison rows instead of overwriting the sampler grid!
+                grid_rows.extend([sd_imgs[:2], ta_imgs[:2]])
+                grid_labels.extend([f"SD-VAE ({sd_ms:.0f}ms)", f"TAESD ({ta_ms:.0f}ms)"])
 
             # K4 Flip commutation check on up to 4 real validation images (if available; zero raw images saved!).
             val_dir = (data_dir / "val_images") if data_dir else None

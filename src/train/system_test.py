@@ -136,12 +136,14 @@ _SAFE_ENV_KEYS = (
     "TMPDIR", "LAB_ISOLATE_CTRL_CORE", "LAB_V2_GPU_COUNT",
     "KAGGLE_KERNEL_RUN_TYPE", "KAGGLE_CONTAINER_NAME",
 )
-_SECRET_ENV_RE = re.compile(r"(TOKEN|KEY|SECRET|PASSWORD|PASS|CRED|EMAIL|WEBHOOK|AUTH|COOKIE|JWT|PRIVATE)", re.I)
+_SECRET_ENV_RE = re.compile(r"(TOKEN|KEY|SECRET|PASSWORD|PASSWD|PWD|CRED|EMAIL|WEBHOOK|AUTH|COOKIE|JWT|PRIVATE)", re.I)
+_NON_SECRET_ENV_KEYS = {"TOKENIZERS_PARALLELISM", "TORCH_NCCL_ASYNC_ERROR_HANDLING"}
+_NON_SECRET_SHORT_VALS = {"true", "false", "none", "null", "0", "1", "yes", "no", "auto", "off", "on"}
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _URL_RE = re.compile(r"https?://\S+")
 _ERROR_LINE_RE = re.compile(
-    r"(traceback|runtimeerror|outofmemoryerror|cuda out of memory|nccl|timeout|killed|"
-    r"bus error|sigsegv|sigterm|sigkill|error:|exception:|assert|failed|nan|inf\b)",
+    r"(traceback|runtimeerror|outofmemoryerror|cuda out of memory|\bnccl error|\btimeout\b|\bkilled\b|"
+    r"bus error|sigsegv|sigterm|sigkill|\berror:|exception:|\bassertionerror|\bfailed\b(?!\s*=\s*0)|\bnan\b|\binf\b)",
     re.I,
 )
 
@@ -154,43 +156,53 @@ def _collect_secret_values() -> tuple[str, ...]:
     except Exception:
         pass
     for k, v in os.environ.items():
-        if v and len(v) >= 4 and _SECRET_ENV_RE.search(k):
+        if k in _NON_SECRET_ENV_KEYS:
+            continue
+        if v and len(v) >= 3 and _SECRET_ENV_RE.search(k) and v.strip().lower() not in _NON_SECRET_SHORT_VALS:
             vals.append(v)
     return tuple(dict.fromkeys(vals))
 
 
 def scrub_diag(text: str, extra: tuple[str, ...] = (), *, max_len: int = 4096) -> str:
-    """Scrub secrets, emails, tokens, passwords & URLs while keeping full tracebacks intact."""
+    """Scrub secrets, emails, tokens, passwords & URLs while preserving traceback tails."""
     s = str(text or "")
-    vals = extra if extra else _collect_secret_values()
+    vals = list(extra) if extra else list(_collect_secret_values())
     if extra:
-        try:
-            from src.control.secrets_scanner import manual_secret_values
-            vals = (*manual_secret_values(), *extra)
-        except Exception:
-            pass
-    for val in vals:
-        if val and len(val) >= 4:
-            s = s.replace(val, "[REDACTED]")
+        vals.extend(_collect_secret_values())
+    # Deduplicate & replace longest first so substrings cannot leave partial suffixes.
+    for val in sorted(dict.fromkeys(v for v in vals if v and len(v) >= 3 and v.strip().lower() not in _NON_SECRET_SHORT_VALS), key=len, reverse=True):
+        s = s.replace(val, "[REDACTED]")
     s = re.sub(r"hf_[A-Za-z0-9_-]{8,}", "[REDACTED]", s)
     s = re.sub(r"KGAT_[A-Za-z0-9_-]+", "[REDACTED]", s)
     s = re.sub(r"/k/[^/\s]+/[^/\s]+/", "/k/[ID]/[TOKEN]/", s)
     s = re.sub(r"([?&]token=)[^&\s]+", r"\1[REDACTED]", s)
+    s = re.sub(r"(?i)\b(bearer)\s+[^\s,;\"'}]+", r"\1 [REDACTED]", s)
     s = re.sub(
-        r"(?i)(bearer|token|api[_-]?key|password|authorization|secret)([:= ]+)[^\s,;\"']+",
+        r"(?i)(authorization)([\"']?\s*[:=]\s*[\"']?(?:(?:bearer|basic)\s+)?)[^\s,;\"'}]+",
+        r"\1\2[REDACTED]",
+        s,
+    )
+    s = re.sub(
+        r"(?i)(token|api[_-]?key|access[_-]?key|password|passwd|pwd|secret|\bsid)([\"']?\s*[:=]\s*)(\"[^\"]+\"|'[^']+'|[^\s,;\"'}]+)",
         r"\1\2[REDACTED]",
         s,
     )
     s = _EMAIL_RE.sub("[EMAIL]", s)
     s = _URL_RE.sub("[URL]", s)
     if len(s) > max_len:
-        s = s[: max_len - 20] + " ...[truncated]"
+        # Keep the tail on tracebacks so the actual exception type/message is never sliced off!
+        if "Traceback" in s or "Error:" in s or "Exception:" in s:
+            head = max(120, max_len // 4)
+            tail = max_len - head - 22
+            s = s[:head] + "\n...[truncated]...\n" + s[-tail:]
+        else:
+            s = s[: max_len - 20] + " ...[truncated]"
     return s
 
 
 def _sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for section in ("data", "model", "caption", "text", "dino", "train", "sample", "score", "server", "session"):
+    for section in ("data", "model", "caption", "text", "vae", "dino", "train", "sample", "score", "server", "session"):
         if isinstance(cfg.get(section), dict):
             out[section] = copy.deepcopy(cfg[section])
     st = cfg.get("storage") or {}
@@ -748,7 +760,7 @@ class _DiagRunner:
                 "sm_count": int(props.multi_processor_count),
                 "total_gib": round(total_b / 2**30, 2), "free_gib": round(free_b / 2**30, 2),
                 "used_gib": round((total_b - free_b) / 2**30, 2),
-                "bf16_supported": bool(torch.cuda.is_bf16_supported()) if i == 0 else bool(props.major >= 8),
+                "bf16_supported": bool(props.major >= 8 or (i == 0 and torch.cuda.is_bf16_supported())),
             }
             if self.options.include_gpu_bench and not self.cancel.is_set():
                 try:
@@ -798,6 +810,39 @@ class _DiagRunner:
                 except Exception as exc:
                     g["bench_error"] = f"{type(exc).__name__}: {exc}"
             gpu_infos.append(g)
+        if count >= 1:
+            torch.cuda.set_device(0)
+        # Simultaneous dual-T4 FP16 GEMM stress + GPU0->GPU1 copy check when >= 2 GPUs exist.
+        dual_stress = None
+        if count >= 2 and self.options.include_gpu_bench and not self.cancel.is_set():
+            try:
+                ns, s_reps = (2048, 8) if self.options.mode == "quick" else (4096, 16)
+                as_ = [torch.randn((ns, ns), device=torch.device("cuda", k), dtype=torch.float16) for k in (0, 1)]
+                bs_ = [torch.randn((ns, ns), device=torch.device("cuda", k), dtype=torch.float16) for k in (0, 1)]
+                for k in (0, 1):
+                    _ = as_[k] @ bs_[k]
+                torch.cuda.synchronize(0); torch.cuda.synchronize(1)
+                ts = time.perf_counter()
+                for _ in range(s_reps):
+                    for k in (0, 1):
+                        _ = as_[k] @ bs_[k]
+                torch.cuda.synchronize(0); torch.cuda.synchronize(1)
+                dt_s = max(1e-6, time.perf_counter() - ts)
+                dual_tf = round((2.0 * 2.0 * ns**3 * s_reps / dt_s) / 1e12, 2)
+                del as_, bs_
+                p_src = torch.empty(16 * 1024 * 1024, device="cuda:0", dtype=torch.float32)
+                p_dst = torch.empty_like(p_src, device="cuda:1")
+                p_dst.copy_(p_src); torch.cuda.synchronize(1)
+                tp = time.perf_counter()
+                for _ in range(5):
+                    p_dst.copy_(p_src)
+                torch.cuda.synchronize(1)
+                peer_gb = round(((5 * p_src.numel() * 4) / max(1e-6, time.perf_counter() - tp)) / 1e9, 2)
+                del p_src, p_dst
+                dual_stress = {"combined_fp16_tflops": dual_tf, "p2p_0to1_gb_s": peer_gb}
+                torch.cuda.empty_cache()
+            except Exception as exc:
+                dual_stress = {"error": f"{type(exc).__name__}: {exc}"}
         for i in range(count):
             for j in range(count):
                 if i != j:
@@ -808,17 +853,24 @@ class _DiagRunner:
                     p2p.append({"src": i, "dst": j, "p2p": can})
         self.telemetry["gpus"] = gpu_infos
         self.telemetry["gpu_p2p"] = p2p
+        if dual_stress:
+            self.telemetry["dual_gpu_stress"] = dual_stress
+        bench_errs = [g["bench_error"] for g in gpu_infos if g.get("bench_error")]
         desc = [
             f"GPU{g['index']}: {g['name']} cc={g['compute_capability']} {g['free_gib']}/{g['total_gib']} GiB free"
             + (f", FP16={g['fp16_tflops']} TF, FP32={g['fp32_tflops']} TF, BW={g.get('vram_copy_gb_s')} GB/s" if "fp16_tflops" in g else "")
+            + (f" [ERR: {g['bench_error']}]" if g.get("bench_error") else "")
             for g in gpu_infos
         ]
+        if dual_stress and "combined_fp16_tflops" in dual_stress:
+            desc.append(f"Dual-T4={dual_stress['combined_fp16_tflops']} TF, P2P_BW={dual_stress['p2p_0to1_gb_s']} GB/s")
         if p2p:
             desc.append("P2P=" + ",".join(f"{r['src']}->{r['dst']}:{int(r['p2p'])}" for r in p2p))
-        required = 1 if self.options.preset == "fidelity" else 2
+        required = 1 if self.options.preset in ("fidelity", "arch_arena", "backward_test") else 2
         title = f"CUDA GPUs ({count})" + (" & Compute Bench" if self.options.include_gpu_bench else "")
-        self.add_check("gpus", title, "PASS" if count >= required else "WARN", " | ".join(desc),
-                       elapsed_s=time.perf_counter() - t0, data={"gpus": gpu_infos, "p2p": p2p, "nvidia_smi": smi_rows})
+        gpu_status = "WARN" if (bench_errs or count < required) else "PASS"
+        self.add_check("gpus", title, gpu_status, " | ".join(desc),
+                       elapsed_s=time.perf_counter() - t0, data={"gpus": gpu_infos, "p2p": p2p, "dual_stress": dual_stress, "nvidia_smi": smi_rows})
 
     # ------------------------------------------------------------------
     # Correctness checks
@@ -883,7 +935,7 @@ class _DiagRunner:
                 super().__init__()
                 self.bias = torch.nn.Parameter(torch.zeros(1))
             def forward(self, x, t, h, mask=None, **_kw):
-                return (x - _cur_tgt[0]) / t.view(-1, 1, 1, 1).clamp_min(1e-4) + self.bias * 0.0
+                return (x - _cur_tgt[0]) / t.view(-1, 1, 1, 1).clamp_min(1e-4) + self.bias
 
         oracle = _Oracle().to(dev)
         max_loss = max_grad = 0.0
@@ -901,10 +953,19 @@ class _DiagRunner:
         self.add_check("model", "SC-HFR Oracle Zero-Loss Sanity", "PASS" if (max_loss < 1e-4 and max_grad < 1e-3) else "FAIL", f"alpha in {{0,0.5,1}}: max_loss={max_loss:.2e}, max_grad={max_grad:.2e}")
 
         cal = SCHFRCalibration(device=dev)
+        cal.bin_errors.fill_(2.5)
+        cal.global_error.fill_(1.75)
+        cal.curriculum_alpha = 0.42
+        cal.updates = 17
         snap = cal.snapshot_tensor()
-        SCHFRCalibration(device=dev).restore(snap)
-        self.add_check("model", "Calibration Snapshot/Restore", "PASS" if snap.numel() == 20 else "FAIL",
-                       f"SCHFRCalibration snapshot elems={snap.numel()}", elapsed_s=time.perf_counter() - t0)
+        cal2 = SCHFRCalibration(device=dev)
+        cal2.restore(snap)
+        cal_ok = (snap.numel() == 20 and torch.allclose(cal2.bin_errors, cal.bin_errors) and abs(float(cal2.global_error) - 1.75) < 1e-4 and cal2.updates == 17)
+        cal3 = SCHFRCalibration(device=dev)
+        cal3.restore(cal.to_dict())
+        cal_ok = cal_ok and torch.allclose(cal3.bin_errors, cal.bin_errors, atol=1e-4) and cal3.updates == 17
+        self.add_check("model", "Calibration Snapshot/Restore", "PASS" if cal_ok else "FAIL",
+                       f"SCHFRCalibration snapshot elems={snap.numel()}, roundtrip_ok={cal_ok}", elapsed_s=time.perf_counter() - t0)
         del net, oracle
         if use_cuda:
             torch.cuda.empty_cache()
@@ -1031,7 +1092,8 @@ try:
         torch.cuda.synchronize(r)
         ms = (time.perf_counter() - ta) * 1000.0 / 5.0
         bw[f'ar_{{mb}}m_ms'] = round(ms, 2)
-        bw[f'ar_{{mb}}m_gbs'] = round((mb / 1024.0) / max(1e-6, ms / 1e3), 2)
+        bw[f'ar_{{mb}}m_gibs'] = round((mb / 1024.0) / max(1e-6, ms / 1e3), 2)
+        bw[f'ar_{{mb}}m_gbs'] = bw[f'ar_{{mb}}m_gibs']
         del buf
 
     bcast = torch.ones((32 * 1024 * 1024) // 4, device=dev, dtype=torch.float32)
@@ -1051,14 +1113,16 @@ try:
     net = build_dit(m, repa=False).to(dev)
     wrapped = DDP(net, device_ids=[r], output_device=r, broadcast_buffers=False)
     opt = torch.optim.AdamW(wrapped.parameters(), lr=1e-4, fused=True)
-    scaler = torch.amp.GradScaler('cuda', enabled=True)
-    cal = SCHFRCalibration(device=dev)
+    scaler = torch.amp.GradScaler('cuda', init_scale=1024.0, enabled=True)
+    cal = SCHFRCalibration(device=dev, distributed=True)
+    from src.model.flow import compute_sc_loss
     bs, seq, lt = {bs}, {seq_len}, {loss_type!r}
 
     def _run_accum(use_no_sync):
         ms_out = []
+        skips = 0
         torch.cuda.reset_peak_memory_stats(r)
-        for _s in range(2):
+        for _s in range(3):
             opt.zero_grad(set_to_none=True)
             torch.cuda.synchronize(r)
             ts = time.perf_counter()
@@ -1069,23 +1133,34 @@ try:
                     h = torch.randn((bs, seq, m['text_dim']), device=dev, dtype=torch.float16)
                     mask = torch.ones((bs, seq), device=dev, dtype=torch.bool)
                     tv = torch.empty((bs,), device=dev).uniform_(0.15, 0.60)
+                    do_sc = (lt == 'sc_hfr_latent' and micro == 1)
                     with torch.autocast('cuda', dtype=torch.float16):
-                        loss, _ = flow_losses(wrapped, z, h, mask, loss_type=lt, t=tv,
+                        loss, parts = flow_losses(wrapped, z, h, mask, loss_type=lt, t=tv,
                             schfr_cal=cal if lt == 'sc_hfr_latent' else None, curriculum_alpha=0.5,
-                            self_correct=(lt == 'sc_hfr_latent' and micro == 1), defer_reduce=True,
-                            defer_self_correct=(lt == 'sc_hfr_latent' and micro == 1))
-                    scaler.scale(loss / 2.0).backward()
+                            self_correct=do_sc, defer_reduce=True, defer_self_correct=do_sc)
+                    sc_b = parts.get('sc_batch')
+                    if do_sc and sc_b is not None:
+                        with wrapped.no_sync():
+                            scaler.scale(loss / 2.0).backward()
+                        sc_l = (0.20 / 2.0) * compute_sc_loss(wrapped, sc_b[0], sc_b[1], sc_b[2], sc_b[3], sc_b[4], amp_on=sc_b[6], amp_dtype=sc_b[7], target_sobel_cache=sc_b[5])
+                        scaler.scale(sc_l).backward()
+                    else:
+                        scaler.scale(loss / 2.0).backward()
             cal.commit(sync=True)
             scaler.unscale_(opt)
             gn = torch.nn.utils.clip_grad_norm_(wrapped.parameters(), 1.0)
+            old_sc = float(scaler.get_scale())
             scaler.step(opt); scaler.update(); torch.cuda.synchronize(r)
+            if float(scaler.get_scale()) < old_sc:
+                skips += 1
             ms_out.append(round((time.perf_counter() - ts) * 1000.0, 2))
-            assert torch.isfinite(loss).item() and torch.isfinite(gn).item()
-        return ms_out[-1], round(torch.cuda.max_memory_allocated(r) / 2**30, 2)
+            assert torch.isfinite(loss).item()
+        return ms_out[-1], round(torch.cuda.max_memory_allocated(r) / 2**30, 2), skips
 
-    ms_always, _ = _run_accum(False)
-    ms_nosync, peak_gib = _run_accum(True)
-    p_sum = next(net.parameters()).detach().float().sum()
+    _run_accum(False)  # warmup allocator/cuDNN
+    ms_always, _, sk0 = _run_accum(False)
+    ms_nosync, peak_gib, sk1 = _run_accum(True)
+    p_sum = sum(p.detach().float().sum() for p in net.parameters())
     p_all = [torch.zeros_like(p_sum) for _ in range(world)]
     dist.all_gather(p_all, p_sum)
     diff = max(abs((x - p_all[0]).item()) for x in p_all)
@@ -1095,7 +1170,7 @@ try:
         'step_ms_sync': ms_always, 'step_ms_nosync': ms_nosync,
         'nosync_speedup_x': round(ms_always / max(ms_nosync, 1e-6), 3),
         'eff_img_per_s': round(eff / max(1e-6, ms_nosync / 1e3), 1),
-        'peak_gib': peak_gib, 'param_sync_diff': diff, **bw,
+        'peak_gib': peak_gib, 'param_sync_diff': diff, 'skips': sk0 + sk1, **bw,
     }}), flush=True)
 finally:
     dist.destroy_process_group()
@@ -1308,30 +1383,48 @@ finally:
             self.add_check("research", "Optimizer, Offload & EMA-K Showdown", "SKIP", "Disabled in preset/options.")
             return
         import torch
+        from concurrent.futures import ThreadPoolExecutor
         from src.train.research_bench import run_arch_showdown, run_opt_and_memory_showdown
-        dev = torch.device("cuda", 0) if (torch.cuda.is_available() and not self.cfg.get("tiny")) else torch.device("cpu")
+        has_2gpu = torch.cuda.is_available() and torch.cuda.device_count() >= 2 and not self.cfg.get("tiny")
+        dev0 = torch.device("cuda", 0) if (torch.cuda.is_available() and not self.cfg.get("tiny")) else torch.device("cpu")
+        dev1 = torch.device("cuda", 1) if has_2gpu else dev0
 
-        t1 = time.perf_counter()
-        self.current_check = "Architecture Showdown (T4-DiT-v2 vs Classic vs E5)"
-        self._emit_progress()
-        ar = run_arch_showdown(self.cfg, self._resolved_data_dir, dev, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
+        if has_2gpu:
+            self.current_check = "Dual-T4 Parallel: Arch Showdown (GPU 0) + Opt/Offload Showdown (GPU 1)"
+            self._emit_progress()
+            t_both = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_ar = pool.submit(run_arch_showdown, self.cfg, self._resolved_data_dir, dev0, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
+                f_op = pool.submit(run_opt_and_memory_showdown, self.cfg, self._resolved_data_dir, dev1, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
+                ar = f_ar.result()
+                opr = f_op.result()
+            t1 = t2 = time.perf_counter() - t_both
+        else:
+            t1_s = time.perf_counter()
+            self.current_check = "Architecture Showdown (T4-DiT-v2 vs Classic vs E5)"
+            self._emit_progress()
+            ar = run_arch_showdown(self.cfg, self._resolved_data_dir, dev0, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
+            t1 = time.perf_counter() - t1_s
+            if self.cancel.is_set():
+                return
+            t2_s = time.perf_counter()
+            self.current_check = "Optimizer, Offload, GradCkpt & EMA-K Showdown"
+            self._emit_progress()
+            opr = run_opt_and_memory_showdown(self.cfg, self._resolved_data_dir, dev1, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
+            t2 = time.perf_counter() - t2_s
+
         self.telemetry["arch_showdown"] = ar
         self.rankings["architecture"] = {"best_speed": ar["best_speed"], "smallest_params": ar["smallest_params"]}
         a_ok = sum(1 for r in ar["rows"] if r.get("status") == "PASS")
-        self.add_check("research", "Architecture Showdown (T4-DiT-v2)", "PASS" if a_ok else "FAIL", f"{a_ok}/{len(ar['rows'])} ran | Fastest: {ar['best_speed']} | Smallest: {ar['smallest_params']}", elapsed_s=time.perf_counter() - t1, data=ar)
+        a_status = "PASS" if (ar["rows"] and a_ok == len(ar["rows"])) else ("WARN" if a_ok else "FAIL")
+        self.add_check("research", "Architecture Showdown (T4-DiT-v2)", a_status, f"{a_ok}/{len(ar['rows'])} ran | Fastest: {ar['best_speed']} | Smallest: {ar['smallest_params']}", elapsed_s=t1, data=ar)
 
-        if self.cancel.is_set():
-            return
-        # Optimizers / Offload / EMA-K
-        t2 = time.perf_counter()
-        self.current_check = "Optimizer, Offload, GradCkpt & EMA-K Showdown"
-        self._emit_progress()
-        opr = run_opt_and_memory_showdown(self.cfg, self._resolved_data_dir, dev, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
         self.telemetry["opt_showdown"] = opr
         self.rankings["optimizer"] = {"best_speed": opr["best_speed"], "cpu_offload_vs_gpu_pct": opr["cpu_offload_vs_gpu_pct"]}
         o_ok = sum(1 for r in opr["rows"] if r.get("status") == "PASS")
+        o_status = "PASS" if (opr["rows"] and o_ok == len(opr["rows"])) else ("WARN" if o_ok else "FAIL")
         off_txt = f" | CPU offload delta: {opr['cpu_offload_vs_gpu_pct']}%" if opr["cpu_offload_vs_gpu_pct"] is not None else ""
-        self.add_check("research", "Optimizer, Offload & EMA-K Showdown", "PASS" if o_ok else "FAIL", f"{o_ok}/{len(opr['rows'])} ran | Fastest: {opr['best_speed']}{off_txt}", elapsed_s=time.perf_counter() - t2, data=opr)
+        self.add_check("research", "Optimizer, Offload & EMA-K Showdown", o_status, f"{o_ok}/{len(opr['rows'])} ran | Fastest: {opr['best_speed']}{off_txt}", elapsed_s=t2, data=opr)
 
     def _check_generation_showdown(self) -> None:
         if not self.options.include_generation:
@@ -1351,10 +1444,12 @@ finally:
             "decoder_audit": gr["decoder_audit"].get("status"),
         }
         da = gr["decoder_audit"]
+        s_ok = sum(1 for r in gr.get("samplers", []) if r.get("status") == "PASS")
+        g_status = "FAIL" if (gr.get("samplers") and s_ok == 0) else ("WARN" if (s_ok < len(gr.get("samplers", [])) or da.get("status") in ("WARN", "FAIL")) else "PASS")
         da_txt = f" | TAESD {da['taesd_speedup_x']}x ({da['taesd_vs_sd_psnr_db']} dB)" if "taesd_speedup_x" in da else ""
         k4_txt = f" | K4 flip={da['k4_latent_flip_loss_db']} dB" if "k4_latent_flip_loss_db" in da else ""
         self.add_check(
-            "generation", "Image Generation Speed & Quality Showdown", "PASS",
+            "generation", "Image Generation Speed & Quality Showdown", g_status,
             f"Best quality: {gr['best_quality_sampler']} | Fastest: {gr['best_fastest_sampler']} | Balanced: {gr['best_balanced_sampler']} ({gr['checkpoint_used']}){da_txt}{k4_txt}",
             elapsed_s=time.perf_counter() - t0, data=gr,
         )
@@ -1535,6 +1630,8 @@ finally:
         (self.out_dir / "summary.md").write_text(self._build_summary_md(report), encoding="utf-8")
         self.log(f"Finished ({self.options.preset}): {counts['PASS']} PASS, {counts['WARN']} WARN, {counts['FAIL']} FAIL, {counts['SKIP']} SKIP in {report['duration_s']:.2f}s.")
 
+        report["bundle_name"] = f"lab-diagnostics-{self.run_id}.zip"
+        write_json(self.out_dir / "report.json", report)
         bundle_path = self.out_dir / "bundle.zip"
         bundle_files = [
             "report.json", "summary.md", "test_runner.log", "server_logs_tail.log",
@@ -1550,7 +1647,6 @@ finally:
                 if fp.is_file():
                     zf.write(fp, arcname=f"{self.run_id}/{fn}")
                     seen_arc.add(fn)
-        report["bundle_name"] = f"lab-diagnostics-{self.run_id}.zip"
         report["bundle_size"] = bundle_path.stat().st_size
         write_json(self.out_dir / "report.json", report)
         self.phase = "done" if not self.cancel.is_set() else "cancelled"

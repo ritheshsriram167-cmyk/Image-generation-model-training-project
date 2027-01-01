@@ -168,6 +168,8 @@ def _get_laplacian_kernel(c: int, device: torch.device) -> Tensor:
     k = _LOSS_KERNEL_CACHE.get(key)
     if k is not None:
         return k
+    if len(_LOSS_KERNEL_CACHE) > 64:
+        _LOSS_KERNEL_CACHE.clear()
     base = torch.tensor([[1.0, 1.0, 1.0], [1.0, -8.0, 1.0], [1.0, 1.0, 1.0]], device=device, dtype=torch.float32) / 8.0
     k = base.view(1, 1, 3, 3).expand(c, 1, 3, 3).contiguous()
     _LOSS_KERNEL_CACHE[key] = k
@@ -213,6 +215,8 @@ def _get_fft_grid(hp: int, wp: int, device: torch.device) -> tuple[Tensor, Tenso
     fy = torch.fft.fftfreq(hp, device=device, dtype=torch.float32).view(hp, 1) * 2.0
     fx = torch.fft.rfftfreq(wp, device=device, dtype=torch.float32).view(1, wf) * 2.0
     r_grid = (torch.sqrt(fy * fy + fx * fx) / math.sqrt(2.0)).clamp(0.0, 1.0)
+    if len(_LOSS_KERNEL_CACHE) > 64:
+        _LOSS_KERNEL_CACHE.clear()
     _LOSS_KERNEL_CACHE[key] = (mult, r_grid)
     return mult, r_grid
 
@@ -249,7 +253,7 @@ def _latent_ssim_err(pred: Tensor, target: Tensor, *, per_sample: bool = False) 
     """Cancellation-free FP32 two-pass Gaussian SSIM error for latents (zero GPU->CPU sync!)."""
     if min(pred.shape[-2:]) < 6:
         return torch.zeros((pred.size(0),), device=pred.device, dtype=torch.float32) if per_sample else torch.zeros((), device=pred.device, dtype=torch.float32)
-    data_range = (target.detach().float().std() * 6.0).clamp_min(1.0)
+    data_range = (target.detach().float().std(dim=(1, 2, 3), keepdim=True) * 6.0).clamp_min(1.0)
     _score, err = ssim_2pass_components(pred.float(), target.float(), k=5, sigma=1.0, data_range=data_range)
     return err if per_sample else err.mean()
 
@@ -270,6 +274,7 @@ class SCHFRCalibration:
         self.pending = torch.zeros((2, self.bins), device=device, dtype=torch.float32)
         self._w_pending = torch.zeros(2, device=device, dtype=torch.float32)
         self._w_mean = torch.ones((), device=device, dtype=torch.float32)
+        self._already_reduced = False
         self.curriculum_alpha = 0.0
         self.updates = 0
         self.restore(saved)
@@ -307,6 +312,8 @@ class SCHFRCalibration:
             ge = saved.get("global_error")
             if ge is not None and math.isfinite(float(ge)) and float(ge) > 0:
                 self.global_error.fill_(min(1e3, max(1e-4, float(ge))))
+            if "w_mean" in saved and math.isfinite(float(saved["w_mean"])) and float(saved["w_mean"]) > 0:
+                self._w_mean.fill_(min(10.0, max(0.1, float(saved["w_mean"]))))
             ca = saved.get("curriculum_alpha")
             if ca is not None and math.isfinite(float(ca)):
                 self.curriculum_alpha = min(1.0, max(0.0, float(ca)))
@@ -377,6 +384,7 @@ class SCHFRCalibration:
         totals = torch.cat((sums_b, cnts_b, w.sum().view(1)))
         if self.distributed:
             dist.all_reduce(totals)
+            self._already_reduced = True
         self.pending.add_(totals[: 2 * self.bins].view(2, self.bins))
         self._w_pending[0].add_(totals[-1])
         self._w_pending[1].add_(totals[self.bins : 2 * self.bins].sum())
@@ -388,21 +396,26 @@ class SCHFRCalibration:
     def discard_pending(self):
         self.pending.zero_()
         self._w_pending.zero_()
+        self._already_reduced = False
 
     @torch.no_grad()
     def commit(self, curriculum_alpha: float = 1.0, *, sync: bool = False):
-        if sync and self.distributed:
+        if sync and self.distributed and not self._already_reduced:
             buf = torch.cat((self.pending.reshape(-1), self._w_pending))
             dist.all_reduce(buf)
             self.pending.copy_(buf[: 2 * self.bins].view(2, self.bins))
             self._w_pending.copy_(buf[2 * self.bins :])
+        self._already_reduced = False
         sums, counts = self.pending.unbind()
+        total_cnt = counts.sum()
+        has_data = total_cnt > 0
         means = (sums / counts.clamp_min(1.0)).clamp_(1e-4, 1e3)
         self.bin_errors.lerp_(torch.where(counts > 0, means, self.bin_errors), 0.05)
-        self.global_error.lerp_((sums.sum() / counts.sum().clamp_min(1.0)).clamp_(1e-4, 1e3), 0.05)
-        if self._w_pending[1].item() > 0:
-            w_m = (self._w_pending[0] / self._w_pending[1].clamp_min(1.0)).clamp(0.1, 10.0)
-            self._w_mean.lerp_(w_m, 0.1)
+        global_cand = (sums.sum() / total_cnt.clamp_min(1.0)).clamp_(1e-4, 1e3)
+        self.global_error.lerp_(torch.where(has_data, global_cand, self.global_error), 0.05)
+        w_cnt = self._w_pending[1]
+        w_m = (self._w_pending[0] / w_cnt.clamp_min(1.0)).clamp(0.1, 10.0)
+        self._w_mean.lerp_(torch.where(w_cnt > 0, w_m, self._w_mean), 0.1)
         self.pending.zero_()
         self._w_pending.zero_()
         self.curriculum_alpha = float(min(1.0, max(self.curriculum_alpha, max(0.0, curriculum_alpha))))
@@ -422,6 +435,7 @@ class SCHFRCalibration:
             "bin_errors": [round(float(x), 6) for x in self.bin_errors.detach().cpu().tolist()],
             "bin_probs": [round(float(x), 6) for x in self.bin_probs().detach().cpu().tolist()],
             "global_error": round(float(self.global_error.detach().cpu().item()), 6),
+            "w_mean": round(float(self._w_mean.detach().cpu().item()), 6),
             "curriculum_alpha": round(float(self.curriculum_alpha), 4),
             "updates": int(self.updates),
         }
@@ -507,6 +521,8 @@ def flow_losses(
         else:
             noise = noise.float()
         if t is None:
+            if use_iw:
+                raise ValueError("use_iw=True requires t sampled from schfr_cal.sample_timesteps()")
             draw = torch.randn(z.size(0), device=z.device, dtype=torch.float32, generator=rng).sigmoid()
             t = sd3_time_shift(draw, time_shift)
         else:
@@ -548,10 +564,13 @@ def flow_losses(
         per_sample = 0.65 * l_v + 0.50 * g_c * l_z
         if min_snr_gamma > 0.0:
             per_sample = per_sample * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
+        iw_vec: Tensor | None = None
         if schfr_cal is not None:
-            cal_w = schfr_cal.weights((0.5 * l_v + 0.5 * l_z).detach(), t.detach(), shift=time_shift, defer_reduce=defer_reduce)
+            cal_err = (0.5 * l_v + 0.5 * g_c * l_z).detach()
+            cal_w = schfr_cal.weights(cal_err, t.detach(), shift=time_shift, defer_reduce=defer_reduce)
             if use_iw:
-                cal_w = cal_w * schfr_cal.importance_weight(t.detach(), shift=time_shift)
+                iw_vec = schfr_cal.importance_weight(t.detach(), shift=time_shift)
+                cal_w = cal_w * iw_vec
             core_loss = (per_sample * cal_w).mean()
         else:
             core_loss = per_sample.mean()
@@ -563,7 +582,8 @@ def flow_losses(
         loss_ssim = _latent_ssim_err(z_hat, z_target, per_sample=True)
         # Gate structural high-frequency penalties per sample so pure-noise rows stay damped.
         s_gate = (s / 0.40).clamp(0.0, 1.0).square()
-        struct_loss = ((0.20 * loss_edge + 0.12 * loss_lap + 0.06 * loss_fft + 0.10 * loss_ssim) * (0.25 + 0.75 * s_gate)).mean()
+        struct_vec = (0.20 * loss_edge + 0.12 * loss_lap + 0.06 * loss_fft + 0.10 * loss_ssim) * (0.25 + 0.75 * s_gate)
+        struct_loss = (struct_vec * iw_vec).mean() if iw_vec is not None else struct_vec.mean()
         base_loss = core_loss + struct_loss
         # Pillar E: Reflective self-correction strictly on low/mid-noise guesses (t <= 0.65).
         if self_correct and z.size(0) >= 1:
@@ -598,14 +618,16 @@ def flow_losses(
             p_norm = p_f.pow(2).sum(dim=1, keepdim=True).clamp_min(1e-8).sqrt()
             t_norm = t_f.pow(2).sum(dim=1, keepdim=True).clamp_min(1e-8).sqrt()
             cos = ((p_f * t_f).sum(dim=1, keepdim=True) / (p_norm * t_norm)).clamp(-1.0, 1.0)
-            direction = (1.0 - cos).mean()
+            dir_vec = (1.0 - cos).mean(dim=(1, 2, 3))
+            direction = (dir_vec * iw_vec).mean() if iw_vec is not None else dir_vec.mean()
         else:
             direction = torch.zeros((), device=z.device, dtype=torch.float32)
 
         if use_repa and repa_weight > 0 and (proj is None or dino_feats is None or proj.shape != dino_feats.shape):
             raise ValueError("REPA requires aligned projector and DINO patch features of the same shape")
         if use_repa and repa_weight > 0:
-            align = -F.cosine_similarity(proj.float(), dino_feats.float(), dim=-1, eps=1e-6).mean()
+            align_vec = -F.cosine_similarity(proj.float(), dino_feats.float(), dim=-1, eps=1e-6).mean(dim=-1)
+            align = (align_vec * iw_vec).mean() if iw_vec is not None else align_vec.mean()
             total = base_loss + float(direction_weight) * direction + float(repa_weight) * align
         else:
             align = torch.zeros((), device=z.device, dtype=torch.float32)

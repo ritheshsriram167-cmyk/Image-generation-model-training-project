@@ -280,8 +280,9 @@ class DDTModel(nn.Module):
         # Semantic condition fusion into freshly patchified noisy latents (preserves high-freq edges!).
         self.cond_norm = RMSNorm(width, elementwise_affine=True)
         self.cond_proj = nn.Linear(width, width)
-        self.cond_gate = nn.Parameter(torch.full((1, 1, width), 0.25))
-        self.dec_time_gate = nn.Sequential(nn.SiLU(), nn.Linear(width, width))
+        # Initialize gate at 1.0 (not 0.25) so the deep encoder receives full gradient flow from step 0.
+        self.cond_gate = nn.Parameter(torch.full((1, 1, width), 1.0))
+        self.dec_time_gate = nn.Sequential(nn.SiLU(), zero_init(nn.Linear(width, width)))
 
         self.decoder = nn.ModuleList(
             DiTBlock(width, heads, swiglu=True, rmsnorm=True, qk_norm=True, adaln_single=True, fused_qkv=True)
@@ -312,7 +313,7 @@ class DDTModel(nn.Module):
                 x = checkpoint(blk, x, mod_in, ctx, attn_mask, rope, n_reg, use_reentrant=False)
             else:
                 x = blk(x, mod_in, ctx, attn_mask, rope=rope, n_registers=n_reg)
-        return x[:, n_reg:] if n_reg > 0 else x
+        return x
 
     def forward(
         self,
@@ -328,7 +329,7 @@ class DDTModel(nn.Module):
         b, _, h, w = z.shape
         p = self.patch
         pad_h, pad_w = (-h) % p, (-w) % p
-        z_pad = F.pad(z, (0, pad_w, 0, pad_h)) if (pad_h or pad_w) else z
+        z_pad = F.pad(z, (0, pad_w, 0, pad_h), mode="replicate") if (pad_h or pad_w) else z
         ph, pw = z_pad.shape[-2:]
         gh, gw = ph // p, pw // p
 
@@ -341,24 +342,34 @@ class DDTModel(nn.Module):
         ctx = self.text(h_in.to(act_dtype))
         attn_mask = m_in[:, None, None, :]
 
+        n_reg = self.registers
         if cached_cond is None:
-            cond = self.encode_condition(z_pad, t, ctx, attn_mask, rope)
+            cond_all = self.encode_condition(z_pad, t, ctx, attn_mask, rope)
         else:
-            cond = cached_cond.to(act_dtype)
+            cond_all = cached_cond.to(act_dtype)
+        if n_reg > 0 and cond_all.shape[1] == x_dec.shape[1] + n_reg:
+            enc_reg, cond = cond_all[:, :n_reg], cond_all[:, n_reg:]
+        else:
+            enc_reg, cond = None, cond_all
 
         t_dec = _time_embed(t, self.time_inv_freq, self.time_dec, act_dtype)
         mod_dec = self.adaln_dec(t_dec).reshape(b, 6, self.width)
-        # Fuse deep semantic condition into freshly projected noisy latent tokens.
+        # Fuse deep semantic condition into freshly projected noisy latent tokens & preserve global registers.
         s_proj = self.cond_proj(self.cond_norm(cond))
         time_scale = 1.0 + 0.25 * torch.tanh(self.dec_time_gate(t_dec)).unsqueeze(1)
         x = x_dec + (self.cond_gate.to(act_dtype) * time_scale) * s_proj
+        dec_reg = n_reg if enc_reg is not None else 0
+        if enc_reg is not None:
+            x = torch.cat([enc_reg, x], dim=1)
 
         for blk in self.decoder:
             if self.training and self.grad_checkpointing:
-                x = checkpoint(blk, x, mod_dec, ctx, attn_mask, rope, 0, use_reentrant=False)
+                x = checkpoint(blk, x, mod_dec, ctx, attn_mask, rope, dec_reg, use_reentrant=False)
             else:
-                x = blk(x, mod_dec, ctx, attn_mask, rope=rope, n_registers=0)
+                x = blk(x, mod_dec, ctx, attn_mask, rope=rope, n_registers=dec_reg)
 
+        if dec_reg > 0:
+            x = x[:, dec_reg:]
         fm = mod_dec[:, :2] + self.final_table.to(mod_dec.dtype).unsqueeze(0)
         scale, shift = fm[:, 0:1], fm[:, 1:2]
         y = self.out(self.norm(x) * (1.0 + scale) + shift)
@@ -366,7 +377,7 @@ class DDTModel(nn.Module):
         if pad_h or pad_w:
             vel = vel[:, :, :h, :w]
         if return_cond:
-            return vel, cond
+            return vel, cond_all
         if return_proj:
             return vel, None
         return vel
@@ -445,7 +456,7 @@ class SanaLinearDiT(nn.Module):
         b, _, h, w = z.shape
         p = self.patch
         pad_h, pad_w = (-h) % p, (-w) % p
-        z_pad = F.pad(z, (0, pad_w, 0, pad_h)) if (pad_h or pad_w) else z
+        z_pad = F.pad(z, (0, pad_w, 0, pad_h), mode="replicate") if (pad_h or pad_w) else z
         ph, pw = z_pad.shape[-2:]
         gh, gw = ph // p, pw // p
 
@@ -584,12 +595,12 @@ class UMemDiT(nn.Module):
         self._rope_cache: dict = {}
 
         # Residual 2-stage latent Conv-Stem removes 2x2 patchify seam artifacts.
-        gn_groups = max(1, min(8, conv_ch // 8))
+        gn_groups = next((g for g in (8, 4, 2, 1) if conv_ch % g == 0 and g <= max(1, conv_ch // 4)), 1)
         self.conv_stem = nn.Sequential(
-            nn.Conv2d(4, conv_ch, kernel_size=3, padding=1),
+            nn.Conv2d(4, conv_ch, kernel_size=3, padding=1, padding_mode="replicate"),
             nn.GroupNorm(gn_groups, conv_ch),
             nn.SiLU(),
-            nn.Conv2d(conv_ch, 4, kernel_size=3, padding=1),
+            nn.Conv2d(conv_ch, 4, kernel_size=3, padding=1, padding_mode="replicate"),
         )
         nn.init.zeros_(self.conv_stem[-1].weight)
         nn.init.zeros_(self.conv_stem[-1].bias)
@@ -619,10 +630,10 @@ class UMemDiT(nn.Module):
 
         # Residual latent refinement head smooths patch boundaries before velocity prediction exits.
         self.conv_head = nn.Sequential(
-            nn.Conv2d(4, conv_ch, kernel_size=3, padding=1),
+            nn.Conv2d(4, conv_ch, kernel_size=3, padding=1, padding_mode="replicate"),
             nn.GroupNorm(gn_groups, conv_ch),
             nn.SiLU(),
-            nn.Conv2d(conv_ch, 4, kernel_size=3, padding=1),
+            nn.Conv2d(conv_ch, 4, kernel_size=3, padding=1, padding_mode="replicate"),
         )
         nn.init.zeros_(self.conv_head[-1].weight)
         nn.init.zeros_(self.conv_head[-1].bias)
@@ -639,11 +650,11 @@ class UMemDiT(nn.Module):
         b, _, h, w = z.shape
         p = self.patch
         pad_h, pad_w = (-h) % p, (-w) % p
-        z_pad = F.pad(z, (0, pad_w, 0, pad_h)) if (pad_h or pad_w) else z
+        z_pad = F.pad(z, (0, pad_w, 0, pad_h), mode="replicate") if (pad_h or pad_w) else z
         ph, pw = z_pad.shape[-2:]
         gh, gw = ph // p, pw // p
 
-        z_stem = z_pad + self.conv_stem(z_pad.to(self.conv_stem[0].weight.dtype)).to(z_pad.dtype)
+        z_stem = z_pad + self.conv_stem(z_pad).to(z_pad.dtype)
         x = self.patches(z_stem).flatten(2).transpose(1, 2)
         act_dtype = x.dtype
         rc, rs = _make_2d_rope(gh, gw, self.width // self.heads, z.device, self._rope_cache)
@@ -691,7 +702,7 @@ class UMemDiT(nn.Module):
         scale, shift = fm[:, 0:1], fm[:, 1:2]
         y = self.out(self.norm(x) * (1.0 + scale) + shift)
         vel = y.reshape(b, gh, gw, 4, p, p).permute(0, 3, 1, 4, 2, 5).reshape(b, 4, ph, pw)
-        vel = vel + self.conv_head(vel.to(self.conv_head[0].weight.dtype)).to(vel.dtype)
+        vel = vel + self.conv_head(vel).to(vel.dtype)
         if pad_h or pad_w:
             vel = vel[:, :, :h, :w]
         return (vel, None) if return_proj else vel

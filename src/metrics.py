@@ -100,7 +100,9 @@ def ssim_2pass_components(
 
         lum_den = mu_p * mu_p + mu_t * mu_t + c1
         lum_err = ((mu_p - mu_t) * (mu_p - mu_t)) / lum_den
-        lum_sim = (2.0 * mu_p * mu_t + c1) / lum_den
+        # Clamp lum_sim >= 0 so zero-centered signed SD-VAE latents with opposite signs (p=-t)
+        # cannot flip the sign of cs_err and report near-zero error / ~96% similarity.
+        lum_sim = ((2.0 * mu_p * mu_t + c1) / lum_den).clamp_min(0.0)
         cs_den = var_p + var_t + c2
         cs_err = diff_sq / cs_den
         err = (lum_err + lum_sim * cs_err).mean(dim=(1, 2, 3))
@@ -233,7 +235,7 @@ def compute_latent_cqi(pred: Tensor, target: Tensor) -> float:
         t = t.unsqueeze(0)
     if float((p - t).abs().max().item()) < 1e-7:
         return 100.0
-    data_range = max(float(t.std().item()) * 6.0, 1.0)
+    data_range = (t.std(dim=(1, 2, 3), keepdim=True) * 6.0).clamp_min(1.0)
     s_val = _ms_ssim_score(p, t, data_range=data_range)
     pf = p.flatten(2) - p.flatten(2).mean(dim=-1, keepdim=True)
     tf = t.flatten(2) - t.flatten(2).mean(dim=-1, keepdim=True)

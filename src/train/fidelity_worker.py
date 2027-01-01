@@ -1,7 +1,9 @@
 """Run the single-GPU memorization experiment in an isolated process."""
 from __future__ import annotations
 
+import argparse
 import copy
+import gc
 import hashlib
 import io
 import json
@@ -9,6 +11,7 @@ import math
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +25,7 @@ from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, normalize_c
 from src.metrics import compute_cqi
 from src.model.dit import build_dit
 from src.model.flow import SCHFRCalibration, flow_losses
-from src.model.sample import decode_latents, sample_latents
+from src.model.sample import sample_latents
 from src.train.fidelity_trial import FIDELITY_TRAINING, MAX_CYCLES, check_progress
 from src.train.optim import EMAUpdater
 from src.train.schedule import lr_at_step
@@ -30,6 +33,28 @@ from src.train.system_test import FIDELITY_PROTOCOL
 
 
 DEVICE = torch.device("cuda:0")
+
+
+def _configure_cuda_backends() -> None:
+    if not torch.cuda.is_available():
+        return
+    try:
+        torch.backends.cudnn.benchmark = True
+    except Exception:
+        pass
+    try:
+        torch.set_float32_matmul_precision("high")
+    except Exception:
+        pass
+    try:
+        cap = torch.cuda.get_device_capability(0)
+        if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+            torch.backends.cuda.enable_flash_sdp(cap[0] >= 8)
+        if cap[0] >= 8:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+    except Exception:
+        pass
 
 
 def _read_image(row, source, data, *, size):
@@ -106,17 +131,32 @@ def _prepare(cfg, work, status):
     master = tuple(cfg["sizes"]["480"])
     status("Picking two distinct source photos")
     chosen = {}
-    for candidate in plan["rows"]:
-        item = _read_image(candidate, source, cfg["data"], size=master)
-        if item and item[2] not in chosen:
-            if len(chosen) < 2:
-                chosen[item[2]] = item
-            elif not item[3]:
-                # Retain at most two decoded photos when most candidates need enlargement.
-                del chosen[next(k for k, old in chosen.items() if old[3])]
-                chosen[item[2]] = item
-        if sum(not r[3] for r in chosen.values()) >= 2:
-            break
+    rows = plan["rows"]
+    if source is None and len(rows) > 1:
+        n_threads = max(2, min(16, (os.cpu_count() or 4) * 2))
+        batch_sz = max(4, n_threads)
+        with ThreadPoolExecutor(max_workers=n_threads) as pool:
+            for start_i in range(0, len(rows), batch_sz):
+                for item in pool.map(lambda r: _read_image(r, None, cfg["data"], size=master), rows[start_i : start_i + batch_sz]):
+                    if item and item[2] not in chosen:
+                        if len(chosen) < 2:
+                            chosen[item[2]] = item
+                        elif not item[3]:
+                            del chosen[next(k for k, old in chosen.items() if old[3])]
+                            chosen[item[2]] = item
+                if sum(not r[3] for r in chosen.values()) >= 2:
+                    break
+    else:
+        for candidate in rows:
+            item = _read_image(candidate, source, cfg["data"], size=master)
+            if item and item[2] not in chosen:
+                if len(chosen) < 2:
+                    chosen[item[2]] = item
+                elif not item[3]:
+                    del chosen[next(k for k, old in chosen.items() if old[3])]
+                    chosen[item[2]] = item
+            if sum(not r[3] for r in chosen.values()) >= 2:
+                break
     if len(chosen) < 2:
         raise ValueError("The catalog sample contains fewer than two distinct usable images. Try a different dataset or seed.")
     photos, captions, hashes, _, sizes = map(list, zip(*sorted(chosen.values(), key=lambda r: r[3])[:2]))
@@ -214,12 +254,14 @@ class FidelityStage:
         self.vae = cache["vae"]
         self.end = cfg["schedule_seconds"]
         self.checkpointing = False
+        self.net = self.ema = self.average = self.opt = self.scaler = None
         # Identical noise for both prompts makes the second image depend on the caption.
         rng = torch.Generator(device=DEVICE).manual_seed(self.seed+1701)
         noise = torch.randn(self.latents[:1].shape, device=DEVICE, generator=rng)
         self.fixed_noise = noise.expand(n,-1,-1,-1).contiguous()
         self._reset()
         self._probe()
+        self._free()
         self._reset()
         if parent is not None:
             self.net.load_state_dict(parent)
@@ -227,13 +269,22 @@ class FidelityStage:
         self.initial_hash = _hash_weights(self.net)
         torch.cuda.synchronize()
 
+    def _free(self):
+        self.net = self.ema = self.average = self.opt = self.scaler = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     def _reset(self):
         torch.manual_seed(self.seed)
         self.net = build_dit(self.cfg["model"]).to(DEVICE).train()
         self.net.grad_checkpointing = self.checkpointing
         self.ema = copy.deepcopy(self.net).eval().requires_grad_(False)
         self.average = EMAUpdater(self.net, self.ema)
-        self.opt = torch.optim.AdamW(self.net.parameters(), lr=1e-4, weight_decay=0.01, fused=True)
+        try:
+            self.opt = torch.optim.AdamW(self.net.parameters(), lr=1e-4, weight_decay=0.01, fused=True)
+        except (TypeError, RuntimeError):
+            self.opt = torch.optim.AdamW(self.net.parameters(), lr=1e-4, weight_decay=0.01, foreach=True)
         self.grad_scale = 1024.
         self.scaler = torch.amp.GradScaler("cuda", init_scale=self.grad_scale)
         self.cal = SCHFRCalibration(DEVICE)
@@ -246,9 +297,8 @@ class FidelityStage:
     def _training_batch(self):
         n = self.train_count
         z = self.latents[:n]
-        # Keep training draws separate from both evaluation seeds. Regularly train at the
-        # noisy end of the path where two prompts must give different predictions.
-        self.rng.manual_seed(self.seed + 1_000_003 + self.step)
+        # Keep training draws separate from both evaluation seeds; salt retries after FP16 overflow skips.
+        self.rng.manual_seed(self.seed + 1_000_003 + self.step + self.skipped * 997)
         if self.step % self.cfg["paired_every"] == 0:
             noise = torch.randn(z[:1].shape, device=z.device, generator=self.rng).expand_as(z)
             draws = dict(t=z.new_full((n,), .999), noise=noise)
@@ -291,39 +341,54 @@ class FidelityStage:
         self.last_loss = loss.detach()
 
     def _probe(self):
-        self._update(0.)
-        # Exercise the additional correction pass as well as the full resolution.
-        self.step = 17
-        self._update(self.end)
-        self.opt.zero_grad(set_to_none=True)
-        # Warm inference and the VAE outside the measured segments.
-        self._sample(0, min(2, self.train_count), 2)
-        torch.cuda.synchronize()
+        for _ in range(3):
+            try:
+                self._update(0.)
+                self.step = 17
+                self._update(self.end)
+                self.opt.zero_grad(set_to_none=True)
+                self._sample_rgb(0, min(2, self.train_count), 2)
+                torch.cuda.synchronize()
+                return
+            except torch.cuda.OutOfMemoryError:
+                if not self.checkpointing:
+                    self.checkpointing = True
+                    self._free()
+                    self._reset()
+                else:
+                    raise
 
     @torch.no_grad()
-    def _sample(self, start, stop, steps):
+    def _sample_rgb(self, start, stop, steps):
         noise = self.fixed_noise[start:stop]
+        scale = float(self.vae.config.scaling_factor)
         with torch.autocast("cuda", dtype=torch.float16):
             z = sample_latents(self.ema, noise, self.h[-1:].expand(stop-start,-1,-1),
                                self.mask[-1:].expand(stop-start,-1), self.h[start:stop], self.mask[start:stop],
                                sampler="am2_pc", guidance=self.cfg["guidance"],
                                rescale_cfg=self.cfg["rescale_cfg"], steps=steps)
-        return decode_latents(self.vae, z)
+        dec = self.vae.decode(z.float() / scale)
+        if not torch.isfinite(dec).all():
+            raise FloatingPointError("Non-finite VAE output")
+        return ((dec.clamp(-1, 1) + 1) * 127.5).round().byte()
 
     @torch.no_grad()
-    def score(self, steps=4):
+    def score(self, steps=4, *, want_images=False):
         torch.cuda.synchronize()
         start = time.monotonic()
-        images = self._sample(0, self.train_count, steps)
+        rgb_full = self._sample_rgb(0, self.train_count, steps)
         ms = (time.monotonic()-start)*1000/self.train_count
         height, width = self.target.shape[-2:]
-        if any(im.size != (width+(-width % 8), height) for im in images):
+        if rgb_full.shape[-2] != height or rgb_full.shape[-1] != (width+(-width % 8)):
             raise ValueError("Unexpected VAE output dimensions")
-        images = [im.crop((self.offset,0,self.offset+width,height)) for im in images]
-        rgb = torch.from_numpy(np.stack([np.asarray(im) for im in images])).to(DEVICE).permute(0,3,1,2)
+        rgb = rgb_full[:,:,:,self.offset:self.offset+width]
         scores = [compute_cqi(img, ref, round_score=False) for img, ref in zip(rgb, self.target, strict=True)]
         if not all(math.isfinite(s) for s in scores):
             raise FloatingPointError("Invalid pixel CQI")
+        images = None
+        if want_images:
+            arr = rgb_full.permute(0,2,3,1).contiguous().cpu().numpy()
+            images = [Image.fromarray(a).crop((self.offset,0,self.offset+width,height)) for a in arr]
         return dict(steps=steps, cqi=scores, minimum=min(scores), ms_image=round(ms,2)), images
 
 
@@ -334,7 +399,7 @@ def _hash_weights(net):
     return digest.hexdigest()
 
 
-def _train(stage, spec, work, status, parent_best):
+def _train(stage, spec, work, status, parent_best, *, trace_name="fidelity_trace.jsonl"):
     cfg = stage.cfg
     interval, cap = cfg["every"], cfg["limit_s"]
     max_cycles = int(cfg.get("max_cycles", MAX_CYCLES))
@@ -348,15 +413,23 @@ def _train(stage, spec, work, status, parent_best):
     scoring_s = 0.
     first_per_image = [None]*stage.train_count
     torch.cuda.reset_peak_memory_stats()
+    def _call_score(steps=None, *, want_images: bool = False):
+        try:
+            return stage.score(want_images=want_images) if steps is None else stage.score(steps, want_images=want_images)
+        except TypeError as exc:
+            if "want_images" not in str(exc):
+                raise
+            return stage.score() if steps is None else stage.score(steps)
+
     # An initial measurement costs no training cycles. This also detects retained
     # performance on image one when the second photo is introduced.
-    with (work/"fidelity_trace.jsonl").open("a", encoding="utf8") as trace:
+    with (work/trace_name).open("a", encoding="utf8") as trace:
         while True:
             if stage.step:
                 status("Generating and scoring", **spec, cycles=stage.step, train_s=stage.elapsed,
                        best=best, milestones=milestones, stale_checks=stale_checks)
             scoring_start = time.monotonic()
-            sample, images = stage.score()
+            sample, imgs = _call_score(want_images=False)
             scoring_s += time.monotonic()-scoring_start
             timepoint = dict(cycles=stage.step, train_s=round(stage.elapsed,4),
                              wall_s=round(time.monotonic()-start,4), scoring_s=round(scoring_s,4),
@@ -381,8 +454,8 @@ def _train(stage, spec, work, status, parent_best):
                 if value >= 90 and first_per_image[i] is None:
                     first_per_image[i] = timepoint
             if best is None or entry["minimum"] > best["minimum"]:
-                best, best_images = entry, images
-                # Only retain one EMA on device. Avoid a CPU transfer at every improvement.
+                best = entry
+                best_images = imgs
                 if best_state is None:
                     best_state = {k:v.detach().clone() for k,v in stage.ema.state_dict().items()}
                 else:
@@ -401,27 +474,36 @@ def _train(stage, spec, work, status, parent_best):
                 if advance.is_file() or (max_cycles and stage.step >= max_cycles):
                     break
                 stage._update(stage.elapsed)
-                torch.cuda.synchronize()
                 now = time.monotonic()
                 stage.elapsed = elapsed0 + now-t0
                 if now >= next_ping:
+                    torch.cuda.synchronize()
+                    now = time.monotonic()
+                    stage.elapsed = elapsed0 + now-t0
                     status("Training", **spec, cycles=stage.step, train_s=stage.elapsed, last=entry,
                            best=best, milestones=milestones, first_per_image=first_per_image,
                            stale_checks=stale_checks)
                     next_ping = now+2
                 if cap and now-start >= cap:
                     break
+            torch.cuda.synchronize()
+            stage.elapsed = elapsed0 + time.monotonic()-t0
             if stage.last_loss is not None and not math.isfinite(float(stage.last_loss)):
                 raise FloatingPointError("The training loss is not finite")
             command = read_json(advance)
             if command:
-                # Preserve the last measured score at its real cycle, even mid-interval.
                 stop = command["reason"]
                 stale_checks = command.get("stale_checks", stale_checks)
                 timepoint = dict(cycles=stage.step, train_s=round(stage.elapsed,4),
                                  wall_s=round(time.monotonic()-start,4), scoring_s=round(scoring_s,4),
                                  previous_check=prev_step)
                 break
+    status("Saving stage", **spec, cycles=stage.step, train_s=stage.elapsed,
+           best=best, milestones=milestones, stop=stop, saving=True)
+    if best_state is not None:
+        stage.ema.load_state_dict(best_state)
+    if best_images is None:
+        _, best_images = _call_score(want_images=True)
     row = dict(**spec, **timepoint, initial_hash=stage.initial_hash, milestones=milestones,
                first_per_image=first_per_image, best=best, skipped=stage.skipped,
                last=entry, parent_best=parent_best,
@@ -435,14 +517,14 @@ def _train(stage, spec, work, status, parent_best):
 
     # Keep the actual measured checkpoint even if the user stops mid-sweep.
     row["sweep"] = [{k:best[k] for k in ("steps","cqi","minimum","ms_image")}]
-    if not manual_end():
+    if not manual_end() and best_state is not None:
         stage.ema.load_state_dict(best_state)
     for steps in (1,2,8,16):
         if manual_end():
             break
         status(f"Checking best weights at {steps} sampling steps", **spec, cycles=stage.step,
                train_s=stage.elapsed, best=best, milestones=milestones, stop=stop, stale_checks=stale_checks)
-        rec, _ = stage.score(steps)
+        rec, _ = _call_score(steps, want_images=False)
         row["sweep"].append(rec)
     row["sweep"].sort(key=lambda sample:sample["steps"])
     row["min_steps"] = min((r["steps"] for r in row["sweep"] if r["minimum"] >= 90), default=None)
@@ -468,44 +550,104 @@ def _train(stage, spec, work, status, parent_best):
     return None
 
 
+def _save_fidelity_cache(cache, path: Path) -> None:
+    payload = {
+        "h": cache["h"].detach().cpu(),
+        "mask": cache["mask"].detach().cpu(),
+        "data": {k: {"target": v["target"].detach().cpu(), "latents": v["latents"].detach().cpu(), "offset": int(v["offset"])} for k, v in cache["data"].items()},
+    }
+    tmp = path.with_suffix(".pt.tmp")
+    torch.save(payload, tmp)
+    tmp.replace(path)
+
+
+def _load_fidelity_cache(cfg, path: Path):
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    vae = RealVAE(cfg, DEVICE)
+    return {
+        "vae": vae,
+        "h": payload["h"].to(DEVICE),
+        "mask": payload["mask"].to(DEVICE),
+        "data": {k: {"target": v["target"].to(DEVICE), "latents": v["latents"].to(DEVICE), "offset": int(v["offset"])} for k, v in payload["data"].items()},
+    }
+
+
 def main():
-    work = Path(sys.argv[1])
+    parser = argparse.ArgumentParser()
+    parser.add_argument("work")
+    parser.add_argument("--slot", type=int, default=0)
+    parser.add_argument("--prep-only", action="store_true")
+    parser.add_argument("--cache-file", default="")
+    parser.add_argument("--task-file", default="")
+    args = parser.parse_args()
+
+    work = Path(args.work)
+    slot = int(args.slot)
     cfg = read_json(work/"trial.json")
     if cfg.get("protocol") != FIDELITY_PROTOCOL or any(k not in cfg for k in FIDELITY_TRAINING):
         raise RuntimeError("The server and fidelity worker versions differ. Restart the updated Kaggle lab.")
     if any(spec.get("arm") != 1 for spec in cfg["cases"]):
         raise ValueError("The fidelity plan must use Fixed SC-HFR.")
     pin_worker_thread()
-    torch.set_num_threads(max(1, min(4, int(os.getenv("OMP_NUM_THREADS","1")))))
+    torch.set_num_threads(max(1, min(4, int(os.getenv("OMP_NUM_THREADS","2")))))
     if torch.cuda.device_count() != 1:
         raise RuntimeError("Expected exactly one visible GPU")
     torch.cuda.set_device(0)
+    _configure_cuda_backends()
     torch.manual_seed(cfg["seed"])
 
-    def status(phase, **fields):
-        # The worker owns a separate process group. Never train unattended after
-        # losing its supervisor, even when the per-stage time limit is disabled.
-        if os.name == "posix" and os.getppid() != cfg["supervisor_pid"]:
-            raise SystemExit("Fidelity supervisor exited.")
-        if cfg["session_stop"] is not None and time.monotonic() >= cfg["session_stop"]:
-            raise SystemExit("Session reserve reached.")
-        write_json(work/"status_0.json", dict(protocol=FIDELITY_PROTOCOL, phase=phase, **fields))
+    status_path = work / f"status_{slot}.json"
+    trace_name = f"fidelity_trace_{slot}.jsonl"
 
-    cache = _prepare(cfg, work, status)
+    def status(phase, **fields):
+        if os.name == "posix" and os.getppid() != cfg["supervisor_pid"]:
+            raise SystemExit(0)
+        if cfg["session_stop"] is not None and time.monotonic() >= cfg["session_stop"]:
+            write_json(status_path, dict(protocol=FIDELITY_PROTOCOL, slot=slot, phase="SessionReserve", **fields))
+            raise SystemExit(0)
+        write_json(status_path, dict(protocol=FIDELITY_PROTOCOL, phase=phase, **fields))
+
+    cache_file = Path(args.cache_file) if args.cache_file else None
+    if args.prep_only:
+        cache = _prepare(cfg, work, status)
+        if cache_file is not None:
+            _save_fidelity_cache(cache, cache_file)
+        del cache
+        gc.collect()
+        torch.cuda.empty_cache()
+        status("Prepared")
+        return
+
+    if cache_file is not None and cache_file.is_file():
+        status("Loading shared cache")
+        cache = _load_fidelity_cache(cfg, cache_file)
+    else:
+        cache = _prepare(cfg, work, status)
+
+    assigned = read_json(Path(args.task_file), []) if (args.task_file and Path(args.task_file).is_file()) else cfg["cases"]
     parents = {}
     initial = None
-    for spec in cfg["cases"]:
+    for spec in assigned:
         key = spec["height"]
         parent, parent_best = parents.pop(key, (None,None))
         status("Loading and warming up", **spec)
-        stage = FidelityStage(cfg, cache, spec, parent)
+        try:
+            stage = FidelityStage(cfg, cache, spec, parent)
+        except torch.cuda.OutOfMemoryError as exc:
+            row = dict(**spec, stop="oom", error=f"OOM on Tesla T4: {exc}", cycles=0, train_s=0.0, wall_s=0.0, stage_s=0.0,
+                       peak_gib=round(torch.cuda.max_memory_allocated()/2**30, 3),
+                       best={"minimum": 0.0, "cqi": [0.0]*spec["count"], "cycles": 0}, milestones={}, sweep=[], alternate_seed=None)
+            write_json(work / f"row_{spec['id']}.json", row)
+            gc.collect()
+            torch.cuda.empty_cache()
+            continue
         if parent is None:
             if initial is not None and stage.initial_hash != initial:
                 raise RuntimeError("Fresh initializations did not match")
             initial = stage.initial_hash
         else:
             del parent
-        result = _train(stage, spec, work, status, parent_best)
+        result = _train(stage, spec, work, status, parent_best, trace_name=trace_name)
         if result is not None:
             parents[key] = result
         del stage, result

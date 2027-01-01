@@ -1,0 +1,9 @@
+# Keep the Kaggle CUDA PyTorch environment. Install these into the notebook's private directory.
+transformers==4.57.3
+huggingface-hub==0.36.0
+diffusers==0.36.0
+sentencepiece==0.2.1
+safetensors==0.6.2
+accelerate==1.12.0
+tokenizers==0.22.1
+filelock==3.20.0

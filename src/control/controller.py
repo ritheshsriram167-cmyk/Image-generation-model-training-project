@@ -2474,14 +2474,15 @@ class Controller:
             ds = self._diag_state
             stage = None
             if ds.get("running") and ds.get("preset") in ("fidelity", "arch_arena", "backward_test"):
-                key = ds.get("preset")
+                key = "arch_arena" if ds.get("preset") == "backward_test" else ds.get("preset")
                 trial = (ds.get("telemetry") or {}).get(key) or {}
                 live = trial.get("live") or {}
                 cases = trial.get("cases") or []
-                index = len(trial.get("rows") or [])
-                if index < len(cases) and live.get("id") == cases[index]["id"]:
-                    stage = dict(**cases[index], last=index+1==len(cases), saving=bool(live.get("saving")),
-                                 ending=ds.get("ending_stage_id")==live["id"])
+                match = next((c for c in cases if c["id"] == live.get("id")), None)
+                if match is not None and not any(r["id"] == match["id"] for r in (trial.get("rows") or [])):
+                    done_ids = {r["id"] for r in (trial.get("rows") or [])}
+                    stage = dict(**match, last=(len(done_ids) + 1 == len(cases)), saving=bool(live.get("saving")),
+                                 ending=ds.get("ending_stage_id") == live["id"])
             return {
                 "running": bool(ds.get("running")),
                 "fidelity_stage": stage,
@@ -2514,6 +2515,7 @@ class Controller:
             if isinstance(rep, dict):
                 runs.append({
                     "run_id": d.name,
+                    "preset": (rep.get("options") or {}).get("preset"),
                     "started_at": rep.get("started_at"),
                     "finished_at": rep.get("finished_at"),
                     "duration_s": rep.get("duration_s"),
@@ -2528,12 +2530,17 @@ class Controller:
     def _prune_old_diag_runs(self, keep: int = 5) -> None:
         if not self._diag_dir.is_dir():
             return
-        dirs = sorted(
-            [p for p in self._diag_dir.iterdir() if p.is_dir() and p.name.startswith("diag-")],
+        active_id = self._diag_state.get("run_id") if self._diag_state.get("running") else None
+        # Only count completed runs with report.json so failed/empty dirs cannot evict valid history.
+        valid_dirs = sorted(
+            [
+                p for p in self._diag_dir.iterdir()
+                if p.is_dir() and p.name.startswith("diag-") and p.name != active_id and (p / "report.json").is_file()
+            ],
             key=lambda p: p.name,
             reverse=True,
         )
-        for old in dirs[keep:]:
+        for old in valid_dirs[keep:]:
             shutil.rmtree(old, ignore_errors=True)
 
     def get_diagnostics(self, run_id: str | None = None) -> dict[str, Any]:
@@ -2584,13 +2591,17 @@ class Controller:
         ds["fidelity_protocol"] = FIDELITY_PROTOCOL
         rid = ds.get("run_id")
         if rid and not ds.get("running"):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(rid)):
+                rid = None
+                ds["run_id"] = None
+        if rid and not ds.get("running"):
             target = (self._diag_dir / rid)
             rep = read_json(target / "report.json", None)
             if isinstance(rep, dict):
                 ds["telemetry"] = rep.get("telemetry") or {}
                 ds["rankings"] = rep.get("rankings") or ds.get("rankings") or {}
                 ds["charts"] = rep.get("charts") or []
-                ds["preset"] = (rep.get("options") or {}).get("preset")
+                ds["preset"] = (rep.get("options") or {}).get("preset") or ds.get("preset")
                 ds["duration_s"] = rep.get("duration_s")
                 ds["checks"] = rep.get("checks") or ds.get("checks") or []
                 ds["counts"] = rep.get("counts") or ds.get("counts")
@@ -2603,6 +2614,7 @@ class Controller:
                 ds["summary_md"] = sum_fp.read_text(encoding="utf-8", errors="replace") if sum_fp.is_file() else ""
                 bp = target / "bundle.zip"
                 ds["bundle_ready"] = bp.is_file()
+                ds["bundle_name"] = rep.get("bundle_name") or f"lab-diagnostics-{rid}.zip"
                 ds["bundle_size"] = bp.stat().st_size if bp.is_file() else 0
         ds["runs"] = self._list_diag_runs()
         ds["presets"] = {k: {"label": v["label"], "desc": v["desc"], **{f: v[f] for f in ("mode", "include_ddp", "include_gpu_bench", "include_pipeline", "include_compile", "include_research", "include_generation")}} for k, v in PRESETS.items()}
@@ -2774,8 +2786,11 @@ class Controller:
     def stop_diagnostics(self) -> dict[str, Any]:
         self._diag_stop.set()
         for r in list(self._diag_runner_ref):
-            proc = getattr(r, "active_proc", None)
-            if proc is not None:
+            procs = list(getattr(r, "active_procs", None) or [])
+            single = getattr(r, "active_proc", None)
+            if single is not None and single not in procs:
+                procs.append(single)
+            for proc in procs:
                 try:
                     _terminate_proc(proc, grace_s=3)
                 except Exception:
@@ -2807,10 +2822,13 @@ class Controller:
         ds_ids = list(pj.get("datasets") or [])
         selection = pj.get("selection")
         img_size = pj.get("image_size")
-        self.dismiss_diag_paused()
         if kind == "prepare":
-            return self.start_prepare(ds_ids, train_when_ready=bool(pj.get("train_when_ready")), selection=selection, image_size=img_size)
-        return self.start_train(ds_ids, selection=selection, image_size=img_size)
+            res = self.start_prepare(ds_ids, train_when_ready=bool(pj.get("train_when_ready")), selection=selection, image_size=img_size)
+        else:
+            res = self.start_train(ds_ids, selection=selection, image_size=img_size)
+        # Only dismiss paused_job metadata AFTER restart succeeds so errors never drop the banner!
+        self.dismiss_diag_paused()
+        return res
 
     def _run_diagnostics_job(
         self,
@@ -2956,18 +2974,20 @@ class Controller:
                     finished_at=rep.get("finished_at"),
                     counts=rep.get("counts"),
                     rankings=rep.get("rankings") or {},
+                    telemetry=rep.get("telemetry") or {},
                     charts=rep.get("charts") or [],
                     checks=rep.get("checks") or [],
                     bundle_ready=bool(rep.get("bundle_size")),
                     bundle_name=rep.get("bundle_name"),
                     bundle_size=int(rep.get("bundle_size") or 0),
                     error=None,
+                    ending_stage_id=None,
                 )
                 latest_doc = {
                     k: self._diag_state.get(k)
                     for k in (
-                        "run_id", "phase", "started_at", "finished_at", "paused_job",
-                        "counts", "bundle_ready", "bundle_name", "bundle_size", "error",
+                        "run_id", "preset", "phase", "started_at", "finished_at", "paused_job",
+                        "counts", "rankings", "charts", "bundle_ready", "bundle_name", "bundle_size", "error",
                     )
                 }
             write_json(self._diag_dir / "latest.json", latest_doc)
@@ -2991,7 +3011,16 @@ class Controller:
                     current_check="failed",
                     finished_at=time.time(),
                     error=err,
+                    ending_stage_id=None,
                 )
+                fail_doc = {
+                    k: self._diag_state.get(k)
+                    for k in (
+                        "run_id", "preset", "phase", "started_at", "finished_at", "paused_job",
+                        "counts", "bundle_ready", "bundle_name", "bundle_size", "error",
+                    )
+                }
+            write_json(self._diag_dir / "latest.json", fail_doc)
             self.log(f"System test failed: {err}")
         finally:
             with self._lock:

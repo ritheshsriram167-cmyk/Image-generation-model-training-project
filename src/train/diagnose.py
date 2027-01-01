@@ -200,15 +200,22 @@ def run_diagnosis(
 
         # 4 & 5. Raw vs EMA weights + Precision audit.
         if state is not None:
-            bad_dtypes = []
+            bad_dtypes, non_finite = [], []
             for part in ("model", "ema") + (("ema_fast",) if "ema_fast" in state else ()):
                 for k, v in state[part].items():
-                    if v.is_floating_point() and v.dtype != torch.float32:
-                        bad_dtypes.append(f"{part}.{k}:{v.dtype}")
+                    if v.is_floating_point():
+                        if v.dtype != torch.float32:
+                            bad_dtypes.append(f"{part}.{k}:{v.dtype}")
+                        if not torch.isfinite(v).all():
+                            non_finite.append(f"{part}.{k}")
             checks.append({
                 "name": "Precision (fp32 weights/EMA)",
-                "status": "PASS" if not bad_dtypes else "FAIL",
-                "detail": "All model & EMA tensors are float32." if not bad_dtypes else f"Non-fp32 tensors: {bad_dtypes[:5]}",
+                "status": "PASS" if (not bad_dtypes and not non_finite) else "FAIL",
+                "detail": (
+                    "All model & EMA tensors are finite float32."
+                    if (not bad_dtypes and not non_finite)
+                    else f"Non-fp32={bad_dtypes[:4]} Non-finite={non_finite[:4]}"
+                ),
             })
 
             raw_net = build_dit(c["model"], repa=bool(c["model"].get("repa") or float(c["train"].get("repa_weight", 0)) > 0)).to(dev).eval()
@@ -239,8 +246,15 @@ def run_diagnosis(
                 "detail": f"raw LapVar={r_sh:.2f}, ema LapVar={e_sh:.2f} ({p_re.name})",
             })
 
-            if ("ema_fast" in state and str(sched.get("best_ema")) == str(c["train"].get("ema_decay_fast", .999))):
-                ema_net.load_state_dict(state["ema_fast"])
+            best_ema_val = sched.get("best_ema")
+            fast_ema_val = c["train"].get("ema_decay_fast", .999)
+            swapped_fast = False
+            try:
+                if "ema_fast" in state and best_ema_val is not None and abs(float(best_ema_val) - float(fast_ema_val)) < 1e-6:
+                    ema_net.load_state_dict(state["ema_fast"])
+                    swapped_fast = True
+            except (TypeError, ValueError):
+                pass
             convention = state.get("flow_convention")
             saved_shift = state.get("time_shift")
             del state
@@ -254,10 +268,11 @@ def run_diagnosis(
             p_st = out_dir / "sampler_steps.png"
             _make_grid(sweep_rows, [f"steps={n}" for n in step_list]).save(p_st)
             images_saved.append(p_st.name)
+            ema_tag = f"ema_fast({fast_ema_val})" if swapped_fast else "ema"
             checks.append({
                 "name": "Sampler vs training",
                 "status": "FAIL" if not sf_match else ("PASS" if convention and saved_shift is not None else "WARN"),
-                "detail": f"flow={convention or 'unspecified'}, checkpoint time shift={saved_shift}, scaling_factor match={sf_match} ({scale} vs {vae.config.scaling_factor}), sweep={step_list} ({p_st.name})",
+                "detail": f"weights={ema_tag}, flow={convention or 'unspecified'}, checkpoint time shift={saved_shift}, scaling_factor match={sf_match} ({scale} vs {vae.config.scaling_factor}), sweep={step_list} ({p_st.name})",
             })
 
             # 7. Prompt sensitivity & CFG sweep (2 very different prompts, guidance 1,2,4,6,8).
@@ -284,7 +299,11 @@ def run_diagnosis(
                 checks.append({"name": nm, "status": "SKIP", "detail": "No checkpoint provided."})
 
         # 8. Overfit up to 100 training images (no EMA, no caption dropout).
+        import gc
         del text_enc, vae
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         ov_items = manifest["train_items"][:overfit_limit]
         if not ov_items or overfit_limit < 1 or overfit_steps < 1:
             raise ValueError("The overfit diagnostic requires training images and a positive step count")
@@ -302,20 +321,26 @@ def run_diagnosis(
         bs = min(len(ov_rows), 16)
         @torch.no_grad()
         def fixed_mse():
-            probe = torch.Generator(device=dev).manual_seed(43)
-            total = torch.zeros((), device=dev)
-            for i in range(0, len(ov_rows), bs):
-                z = z_all[i:i + bs]
-                total += len(z) * validation_velocity_mse(ov_net, z, h_all[i:i + bs], m_all[i:i + bs], rng=probe)
-            return (total / len(ov_rows)).item()
+            was_train = ov_net.training
+            ov_net.eval()
+            try:
+                probe = torch.Generator(device=dev).manual_seed(43)
+                total = torch.zeros((), device=dev)
+                for i in range(0, len(ov_rows), bs):
+                    z = z_all[i:i + bs]
+                    total += len(z) * validation_velocity_mse(ov_net, z, h_all[i:i + bs], m_all[i:i + bs], rng=probe)
+                return (total / len(ov_rows)).item()
+            finally:
+                ov_net.train(was_train)
 
-        ov_net.train()
         initial_mse = fixed_mse()
+        ov_net.train()
         for step_i in range(overfit_steps):
             idx = torch.arange(step_i * bs, step_i * bs + bs, device=dev) % len(ov_rows)
             ov_opt.zero_grad(set_to_none=True)
             loss = flow_loss(ov_net, z_all[idx], h_all[idx], m_all[idx], rng=rng)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(ov_net.parameters(), 1.0)
             ov_opt.step()
         final_mse = fixed_mse()
         ov_ok = final_mse < initial_mse * 0.7

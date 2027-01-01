@@ -43,6 +43,26 @@ def test_scrub_diag_redacts_secrets_and_preserves_traceback():
         clear_manual_secrets()
 
 
+def test_scrub_diag_preserves_prose_and_tail_redacts_json_secrets(monkeypatch):
+    monkeypatch.setenv("FAKE_API_TOKEN", "false")
+    prose = "Enable MEGA_EMAIL and MEGA_PASSWORD in Kaggle Secrets; flag=false; inside=1"
+    out = scrub_diag(prose)
+    assert "MEGA_PASSWORD in Kaggle Secrets" in out
+    assert "flag=false" in out
+    assert "inside=1" in out
+
+    j = '{"token": "secret123", "Authorization": "Bearer mytok123", "MEGA_PASSWORD": "my secret pass"}'
+    jo = scrub_diag(j)
+    for bad in ("secret123", "mytok123", "my secret pass"):
+        assert bad not in jo
+
+    long_tb = "Traceback (most recent call last):\n" + ("  frame line\n" * 400) + "RuntimeError: boom at the end"
+    trunc = scrub_diag(long_tb, max_len=300)
+    assert "Traceback" in trunc
+    assert "RuntimeError: boom at the end" in trunc
+    assert len(trunc) <= 300
+
+
 def test_run_system_diagnostics_produces_clean_bundle_cpu(tmp_path: Path):
     cfg = load_config(tiny=True)
     cfg["storage"]["scratch_dir"] = str(tmp_path / "scratch")

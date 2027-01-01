@@ -69,6 +69,8 @@ def _predict_velocity(
     if guide_net is not None and autoguidance_weight > 0.0:
         t = torch.full((batch,), t_val, device=x.device, dtype=torch.float32)
         v_final = net(x, t, hidden_text, mask_text).float()
+        if autoguidance_weight == 1.0:
+            return _apply_rescale_cfg(v_final, v_final, float(rescale_cfg))
         v_early = guide_net(x, t, hidden_text, mask_text).float()
         v_ag = v_early + float(autoguidance_weight) * (v_final - v_early)
         return _apply_rescale_cfg(v_ag, v_final, float(rescale_cfg))
@@ -76,7 +78,11 @@ def _predict_velocity(
     # K1 fix: single-pass bypass at guidance=1.0 (conditional-only) and guidance=0.0 (unconditional-only).
     if guidance == 0.0:
         t = torch.full((batch,), t_val, device=x.device, dtype=torch.float32)
-        return net(x, t, hidden_empty, mask_empty).float()
+        v_empty = net(x, t, hidden_empty, mask_empty).float()
+        if rescale_cfg > 0.0:
+            v_text = net(x, t, hidden_text, mask_text).float()
+            return _apply_rescale_cfg(v_empty, v_text, float(rescale_cfg))
+        return v_empty
     if guidance == 1.0:
         t = torch.full((batch,), t_val, device=x.device, dtype=torch.float32)
         return net(x, t, hidden_text, mask_text).float()
@@ -343,7 +349,8 @@ def generate_images(
     if guidance is None:
         guidance = float(s_cfg.get("guidance", 4.0))
     use_sampler = sampler or s_cfg.get("sampler", "am2_pc")
-    iv = guidance_interval if guidance_interval is not None else tuple(s_cfg.get("guidance_interval", (0.0, 1.0)))
+    raw_iv = s_cfg.get("guidance_interval")
+    iv = guidance_interval if guidance_interval is not None else (tuple(raw_iv) if raw_iv is not None else (0.0, 1.0))
     r_cfg = float(s_cfg.get("rescale_cfg", 0.5) if rescale_cfg is None else rescale_cfg)
     ag_w = float(s_cfg.get("autoguidance_weight", 0.0) if autoguidance_weight is None else autoguidance_weight)
     batch = len(prompts)

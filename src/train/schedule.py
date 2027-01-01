@@ -15,12 +15,15 @@ def lr_at_step(t: dict, step: int, lr_factor: float = 1.0, *, total_override: in
     if no_decay or total == 1:
         return peak
     policy = t.get("lr_schedule", "hold_cosine")
+    if policy not in ("cosine", "wsd", "hold_cosine"):
+        raise ValueError(f"Unknown lr_schedule '{policy}'.")
     start = {"cosine": 0.0, "wsd": 0.70, "hold_cosine": 0.80}[policy]
     if progress is None:
         start = max(1, warmup, int(total * start)) / total
         progress = step / total
-    elif policy == "cosine":
-        start = max(1, warmup) / total
+    else:
+        progress = max(0.0, float(progress))
+        start = (max(0, warmup) / total) if policy == "cosine" else max(start, warmup / total)
     if progress <= start:
         return peak
     frac = min(1.0, (progress - start) / (1.0 - start))
@@ -75,7 +78,8 @@ def events(t, step, now, last_save, *, stop=False, deadline=None, pending=False,
 
 
 def trim_history(history, step):
-    if not history:
+    if not history or not history.get("step"):
         return {}
-    indices = {value:i for i,value in enumerate(history["step"]) if value <= step}
-    return {k:[series[indices[s]] for s in sorted(indices)] for k,series in history.items()}
+    indices = {value: i for i, value in enumerate(history["step"]) if value <= step}
+    ordered = [indices[s] for s in sorted(indices)]
+    return {k: [series[i] for i in ordered if i < len(series)] for k, series in history.items()}

@@ -40,7 +40,7 @@ def _padded_tokens(lat_hw: tuple[int, int], patch: int) -> int:
     return gh * gw
 
 
-def _block_flops(arch_id: str, width: int, n_img: int, n_txt: int, mlp_ratio: float, mem_slots: int = 0) -> float:
+def _block_flops(arch_id: str, width: int, heads: int, n_img: int, n_txt: int, mlp_ratio: float, mem_slots: int = 0) -> float:
     """Forward MACs*2 FLOPs for one transformer block (linear + attention + DWConv)."""
     w = float(width)
     n = float(n_img)
@@ -48,8 +48,8 @@ def _block_flops(arch_id: str, width: int, n_img: int, n_txt: int, mlp_ratio: fl
     # Cross-attention projections & softmax score matrix (always quadratic in n_img x n_txt)
     cross_flops = 2.0 * (n * w * w + 2.0 * nt * w * w + n * w * w) + 4.0 * n * nt * w
     if arch_id == "nn3_sana":
-        # ReLU linear attention: QKV + Out + O(N * D^2) contraction (linear in N!).
-        d_head = max(32.0, w / 6.0)
+        # ReLU linear attention: QKV + Out + O(N * H * D^2) = O(N * W * d_head) contraction.
+        d_head = max(16.0, w / max(1.0, float(heads)))
         self_flops = 2.0 * (4.0 * n * w * w) + 4.0 * n * w * d_head
     else:
         self_flops = 2.0 * (4.0 * n * w * w) + 4.0 * n * n * w
@@ -64,16 +64,27 @@ def _block_flops(arch_id: str, width: int, n_img: int, n_txt: int, mlp_ratio: fl
 def estimate_gflops(arch_id: str, spec: dict[str, Any], lat_hw: tuple[int, int], *, n_txt: int = 128) -> float:
     p = int(spec["patch"])
     w = int(spec["width"])
-    n_img = _padded_tokens(lat_hw, p) + int(spec.get("registers", 0))
+    heads = int(spec.get("heads", 6))
+    n_tok = _padded_tokens(lat_hw, p)
+    n_img = n_tok + int(spec.get("registers", 0))
     if arch_id == "nn2_ddt":
         depth = int(spec["enc_depth"]) + int(spec["dec_depth"])
         mlp_ratio = 8.0 / 3.0
     else:
         depth = int(spec["depth"])
         mlp_ratio = float(spec.get("mlp_ratio", 8.0 / 3.0))
-    total = depth * _block_flops(arch_id, w, n_img, n_txt, mlp_ratio, int(spec.get("mem_slots", 0)))
-    # Patch conv + output linear
-    total += 2.0 * (4.0 * p * p * w * n_img * 2.0)
+    total = depth * _block_flops(arch_id, w, heads, n_img, n_txt, mlp_ratio, int(spec.get("mem_slots", 0)))
+    # Patch conv + output linear (NN2 has separate enc/dec patch stems + cond_proj)
+    total += 2.0 * (4.0 * p * p * w * n_tok * 2.0)
+    if arch_id == "nn2_ddt":
+        total += 2.0 * (4.0 * p * p * w * n_tok + n_tok * w * w)
+    elif arch_id == "nn4_umem":
+        half = depth // 2
+        conv_ch = float(spec.get("conv_ch", 64))
+        hw = float(lat_hw[0] * lat_hw[1])
+        # U-skip projections + residual conv_stem / conv_head (each 2x 3x3 convs)
+        total += float(half) * 2.0 * n_img * (2.0 * w) * w
+        total += 2.0 * 2.0 * hw * 9.0 * (4.0 * conv_ch + conv_ch * 4.0)
     return round(total / 1e9, 2)
 
 
@@ -86,8 +97,14 @@ def estimate_t4_vram(arch_id: str, params: int, spec: dict[str, Any], *, lat_hw:
     w_grad_gb = (params * 8.0) / 2**30
     opt_gpu_gb = (params * 8.0) / 2**30
     ema_gpu_gb = (params * 4.0) / 2**30
-    # Rough FP16 activation footprint per layer + CUDA/VAE overhead (~1.4 GiB)
+    # Rough FP16 activation footprint per layer + architecture extras + CUDA/VAE overhead (~1.4 GiB)
     bytes_per_tok = 22.0 * w  # SwiGLU/MixFFN/LN/Attn intermediates in FP16
+    if arch_id == "nn3_sana":
+        # FP32 ReLU linear attention keeps qf/kf/vf tensors alive in FP32.
+        bytes_per_tok += 12.0 * w
+    elif arch_id == "nn4_umem":
+        # U-skip clones + value residual cache.
+        bytes_per_tok += 4.0 * w
     act_no_ckpt = (batch * depth * n_tok * bytes_per_tok) / 2**30
     act_ckpt = (batch * (depth * 0.16 + 2.0) * n_tok * bytes_per_tok) / 2**30
     overhead_gb = 1.4

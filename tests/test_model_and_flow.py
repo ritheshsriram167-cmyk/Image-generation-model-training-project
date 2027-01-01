@@ -53,3 +53,47 @@ def test_overfit_learns_target_latent():
         opt.step()
         losses.append(loss.item())
     assert losses[-1] < losses[0] / 3.0
+
+
+def test_ssim_signed_latent_inversion_penalized():
+    from src.metrics import compute_latent_cqi, ssim_2pass_components
+
+    torch.manual_seed(7)
+    t = torch.randn(2, 4, 32, 32)
+    p = -t
+    sim, err = ssim_2pass_components(p, t, data_range=(t.std(dim=(1, 2, 3), keepdim=True) * 6.0).clamp_min(1.0))
+    assert float(sim.mean().item()) < 0.2
+    assert float(err.mean().item()) > 0.5
+    assert compute_latent_cqi(p, t) < 30.0
+    assert compute_latent_cqi(t, t) == 100.0
+
+
+def test_schfr_calibration_w_mean_roundtrip_and_already_reduced():
+    from src.model.flow import SCHFRCalibration
+
+    cal = SCHFRCalibration(bins=8, device=torch.device("cpu"))
+    cal._w_mean.fill_(1.73)
+    cal.bin_errors.copy_(torch.linspace(0.5, 2.0, 8))
+    cal.global_error.fill_(1.25)
+    cal.curriculum_alpha = 0.65
+    cal.updates = 12
+    snap = cal.snapshot_tensor()
+    as_dict = cal.to_dict()
+
+    cal_from_snap = SCHFRCalibration(bins=8, device=torch.device("cpu"))
+    cal_from_snap.restore(snap)
+    assert abs(float(cal_from_snap._w_mean.item()) - 1.73) < 1e-5
+    assert cal_from_snap.updates == 12
+
+    cal_from_dict = SCHFRCalibration(bins=8, device=torch.device("cpu"))
+    cal_from_dict.restore(as_dict)
+    assert abs(float(cal_from_dict._w_mean.item()) - 1.73) < 1e-4
+    assert cal_from_dict.updates == 12
+    assert abs(cal_from_dict.curriculum_alpha - 0.65) < 1e-4
+
+    # When _already_reduced=True, commit must clear flag and not call dist.all_reduce.
+    cal_from_dict.distributed = True
+    cal_from_dict._already_reduced = True
+    cal_from_dict.commit(curriculum_alpha=0.7, sync=True)
+    assert cal_from_dict._already_reduced is False
+    assert cal_from_dict.updates == 13

@@ -8,20 +8,24 @@ class CPUAdamW(torch.optim.Optimizer):
     """Ported from v1 offload.py: AMP unscales/clips live GPU grads before stepping CPU masters."""
 
     def __init__(self, parameters, **options):
-        values = list(parameters)
+        values = [p for p in parameters if isinstance(p, torch.nn.Parameter) and p.requires_grad]
+        if not values:
+            raise ValueError("CPUAdamW requires at least one trainable parameter.")
         super().__init__(values, options)
         self.masters: list[torch.nn.Parameter] = []
         self.buffers: list[torch.Tensor] = []
         self.device = values[0].device
         self.pinned = self.device.type == "cuda"
         for p in values:
-            host = torch.empty_like(p, device="cpu", pin_memory=self.pinned)
-            host.copy_(p.detach())
+            host = torch.empty(p.shape, dtype=torch.float32, device="cpu", pin_memory=self.pinned)
+            host.copy_(p.detach().float())
             self.masters.append(torch.nn.Parameter(host))
             self.buffers.append(torch.empty_like(host, pin_memory=self.pinned))
         inner_opts = dict(options)
+        inner_opts.pop("fused", None)
         use_foreach = inner_opts.pop("foreach", True)
         self.inner = torch.optim.AdamW(self.masters, foreach=use_foreach, **inner_opts)
+        self.state = self.inner.state
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -33,14 +37,17 @@ class CPUAdamW(torch.optim.Optimizer):
             if p.grad is None:
                 master.grad = None
             else:
-                buf.copy_(p.grad, non_blocking=self.pinned)
+                g = p.grad if p.grad.dtype == torch.float32 else p.grad.float()
+                buf.copy_(g, non_blocking=self.pinned)
                 master.grad = buf
         if self.pinned:
             torch.cuda.current_stream(self.device).synchronize()
-        self.inner.param_groups[0]["lr"] = group["lr"]
+        for k in ("lr", "weight_decay", "betas", "eps", "amsgrad"):
+            if k in group:
+                self.inner.param_groups[0][k] = group[k]
         self.inner.step()
         for p, master in zip(params, self.masters, strict=True):
-            p.copy_(master, non_blocking=self.pinned)
+            p.copy_(master if p.dtype == torch.float32 else master.to(p.dtype), non_blocking=self.pinned)
 
     def state_dict(self):
         return self.inner.state_dict()
@@ -48,9 +55,12 @@ class CPUAdamW(torch.optim.Optimizer):
     @torch.no_grad()
     def load_state_dict(self, state_dict):
         self.inner.load_state_dict(state_dict)
+        self.state = self.inner.state
         for p, master in zip(self.param_groups[0]["params"], self.masters, strict=True):
-            master.copy_(p)
-        self.param_groups[0]["lr"] = self.inner.param_groups[0]["lr"]
+            master.copy_(p.detach().float())
+        for k in ("lr", "weight_decay", "betas", "eps", "amsgrad"):
+            if k in self.inner.param_groups[0]:
+                self.param_groups[0][k] = self.inner.param_groups[0][k]
 
 
 class EMAUpdater:
@@ -61,11 +71,13 @@ class EMAUpdater:
         self.pending = None
         self.stage = None
         self.masters = None
-        if ema is not None and next(ema.parameters()).device.type == "cpu":
+        ema_params = list(ema.parameters()) if ema is not None else []
+        net_params = list(net.parameters()) if net is not None else []
+        if ema_params and ema_params[0].device.type == "cpu":
             if isinstance(optimizer, CPUAdamW):
                 self.masters = optimizer.masters
-            elif next(net.parameters()).is_cuda:
-                self.stage = [torch.empty_like(p, device="cpu", pin_memory=True) for p in net.parameters()]
+            elif net_params and net_params[0].is_cuda:
+                self.stage = [torch.empty_like(p, device="cpu", pin_memory=True) for p in net_params]
 
     def finish(self) -> None:
         if self.pending is not None:
@@ -142,7 +154,13 @@ def _split_muon_params(net) -> tuple[list[torch.nn.Parameter], list[torch.nn.Par
         low = name.lower()
         is_hidden_matrix = (
             p.ndim == 2
-            and (name.startswith("blocks.") or name.startswith("text_adapter.") or name.startswith("skip_projs."))
+            and (
+                name.startswith("blocks.")
+                or name.startswith("encoder.")
+                or name.startswith("decoder.")
+                or name.startswith("text_adapter.")
+                or name.startswith("skip_projs.")
+            )
             and not any(tok in low for tok in excluded)
         )
         if is_hidden_matrix:

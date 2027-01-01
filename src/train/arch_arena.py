@@ -1,4 +1,4 @@
-"""Supervisor, charts, contact sheets, and 5 GB blueprint report for the 360p Neural Network Arena."""
+"""Supervisor, dual-T4 parallel scheduler, charts, contact sheets, and 5 GB blueprint report."""
 from __future__ import annotations
 
 import json
@@ -18,7 +18,6 @@ from src.data.catalog import allowed_roots, sampled_rows, validate_source
 from src.model.arch_sim import format_blueprint_markdown, simulate_blueprints
 from src.model.architectures import ARCH_META, ARCH_ORDER, FIVE_GB_BYTES, SCALE_ORDER, TARGET_360P_SIZE
 from src.train.arch_arena_worker import ARENA_PROTOCOL, DEFAULT_MAX_CYCLES, PATIENCE
-from src.train.fidelity_trial import _monitor
 from src.train.system_test import _kill_proc_quiet, scrub_diag
 
 STOP_LABELS = {
@@ -37,6 +36,58 @@ BACKWARD_MODE_LABELS = {
     "inner_steps": "Separate opt steps",
     "repeat_same_noise": "Repeat same noise",
 }
+
+
+def _discover_gpus() -> list[str]:
+    """Return list of CUDA device identifiers usable in CUDA_VISIBLE_DEVICES."""
+    import torch
+
+    env_vis = [tok.strip() for tok in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if tok.strip()]
+    count = int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+    if env_vis and len(env_vis) >= count and count > 0:
+        return env_vis[:count]
+    return [str(i) for i in range(count)]
+
+
+def _norm_gpu_uuid(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    return s if s.startswith("GPU-") else (f"GPU-{s}" if "-" in s and len(s) >= 20 else s)
+
+
+def _monitor_all(devices: list[str]) -> dict[str, float]:
+    """One batched nvidia-smi query returning {device_token: gpu_util_pct}."""
+    out: dict[str, float] = {}
+    if not devices:
+        return out
+    try:
+        raw = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,uuid,utilization.gpu", "--format=csv,noheader,nounits"],
+            timeout=2, text=True, stderr=subprocess.DEVNULL,
+        )
+        by_id: dict[str, float] = {}
+        for line in raw.splitlines():
+            parts = [s.strip() for s in line.split(",")]
+            if len(parts) < 3:
+                continue
+            idx, uuid, util = parts[0], _norm_gpu_uuid(parts[1]), parts[2]
+            try:
+                val = float(util)
+            except ValueError:
+                continue
+            by_id[idx] = val
+            if uuid:
+                by_id[uuid] = val
+        for d in devices:
+            nd = _norm_gpu_uuid(d)
+            if d in by_id:
+                out[d] = by_id[d]
+            elif nd in by_id:
+                out[d] = by_id[nd]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return out
 
 
 def build_backward_cases(arch_id: str, passes: int, mode: str, photos: int = 10) -> list[dict[str, Any]]:
@@ -82,12 +133,17 @@ def _stop_label(stop: str | None, target_cqi: float = 90.0, max_cycles: int | No
 
 def _rank_backward_rows(rows: list[dict[str, Any]], target_cqi: float) -> dict[str, Any]:
     valid = [r for r in rows if r.get("stop") != "oom"]
+    tgt_key = f"{float(target_cqi):g}_min"
+    raw_key = f"{float(target_cqi):g}"
     leaderboard = []
     for r in valid:
         ms = r.get("milestones") or {}
-        t_min = (ms.get(f"{float(target_cqi):g}_min") or ms.get("70_min") or ms.get("70") or {}).get("train_s")
+        t_rec = ms.get(tgt_key) or ms.get(raw_key)
+        t_min = t_rec.get("train_s") if isinstance(t_rec, dict) else None
         hit_target = bool(r.get("stop") == "target" or float((r.get("best") or {}).get("minimum", 0.0)) >= float(target_cqi))
         b = r.get("best") or {}
+        alt_obj = r.get("alternate_seed")
+        alt_min = round(float(alt_obj["minimum"]), 2) if isinstance(alt_obj, dict) and alt_obj.get("minimum") is not None else None
         leaderboard.append({
             "id": r["id"],
             "arch_id": r["arch_id"],
@@ -111,7 +167,7 @@ def _rank_backward_rows(rows: list[dict[str, Any]], target_cqi: float) -> dict[s
             "cqi_first": round(float(b.get("minimum") or 0.0), 2),
             "cqi_multi_min": round(float(b.get("minimum") or 0.0), 2),
             "cqi_multi_mean": round(float(b.get("mean") or 0.0), 2),
-            "alt_seed_min": round(float((r.get("alternate_seed") or {}).get("minimum", b.get("minimum") or 0.0)), 2),
+            "alt_seed_min": alt_min,
             "cycles_per_s": float(r.get("cycles_per_s") or 0.0),
             "composite_score": round(float(b.get("minimum") or 0.0), 2),
         })
@@ -121,8 +177,9 @@ def _rank_backward_rows(rows: list[dict[str, Any]], target_cqi: float) -> dict[s
         -x["best_min"],
         x["train_s"],
     ))
+    hit_rows = [x for x in leaderboard if x["hit_target"] and x["target_train_s"] is not None]
     winner = leaderboard[0] if leaderboard else None
-    fastest = min(leaderboard, key=lambda x: x["target_train_s"] if x["target_train_s"] is not None else x["train_s"]) if leaderboard else None
+    fastest = min(hit_rows, key=lambda x: x["target_train_s"]) if hit_rows else winner
     return {"winner": winner, "fastest": fastest, "leaderboard": leaderboard}
 
 
@@ -172,23 +229,40 @@ def _prepare_candidates(runner, work: Path, seed: int, minimum: int) -> None:
     write_json(work / "candidates.json", dict(rows=candidates, hf=None if local_path is not None else source["id"]))
 
 
-def _launch_worker(work: Path, gpu: str) -> subprocess.Popen:
-    env = worker_env(world=1)
+def _launch_worker(
+    work: Path,
+    gpu: str,
+    *,
+    slot: int = 0,
+    world: int = 1,
+    prep_only: bool = False,
+    cache_file: Path | None = None,
+    task_file: Path | None = None,
+    log_path: Path | None = None,
+) -> subprocess.Popen:
+    env = worker_env(world=max(1, world))
     for key in (
         "KAGGLE_USER_SECRETS_TOKEN", "KAGGLE_IAP_TOKEN", "LAB_SECRET_SNAPSHOT",
         "LAB_NOTEBOOK_SECRET_FD", "RANK", "LOCAL_RANK", "WORLD_SIZE",
     ):
         env.pop(key, None)
     env.update(CUDA_VISIBLE_DEVICES=gpu, TOKENIZERS_PARALLELISM="false", PYTHONUNBUFFERED="1")
-    with (work / "arena_worker_0.log").open("wb") as log:
+    cmd = [sys.executable, "-m", "src.train.arch_arena_worker", str(work), "--slot", str(slot)]
+    if prep_only:
+        cmd.append("--prep-only")
+    if cache_file is not None:
+        cmd.extend(["--cache-file", str(cache_file)])
+    if task_file is not None:
+        cmd.extend(["--task-file", str(task_file)])
+    lp = log_path or (work / f"arena_worker_{slot}.log")
+    with lp.open("ab") as log:
         return subprocess.Popen(
-            [sys.executable, "-m", "src.train.arch_arena_worker", str(work)],
-            cwd=ROOT, env=env, start_new_session=(os.name == "posix"), stdout=log, stderr=subprocess.STDOUT,
+            cmd, cwd=ROOT, env=env, start_new_session=(os.name == "posix"), stdout=log, stderr=subprocess.STDOUT,
         )
 
 
 def _rank_rows(rows: list[dict[str, Any]], photo_counts: list[int]) -> dict[str, Any]:
-    """Compute transparent winner prioritizing max-count accuracy + stability + starting stage."""
+    """Compute transparent winner; never silently substitute a smaller stage into max_count."""
     by_arch: dict[str, dict[int, dict[str, Any]]] = {}
     for r in rows:
         if r.get("stop") == "oom":
@@ -199,44 +273,50 @@ def _rank_rows(rows: list[dict[str, Any]], photo_counts: list[int]) -> dict[str,
     leaderboard = []
     for aid, stages in by_arch.items():
         r_first = stages.get(first_cnt)
-        rm = stages.get(max_cnt) or max(stages.values(), key=lambda x: int(x["count"]))
-        c_first = float(r_first["best"]["minimum"]) if r_first else 0.0
-        cm = float(rm["best"]["minimum"]) if rm else 0.0
-        cm_mean = float(rm["best"]["mean"]) if rm else c_first
-        alt_m = float((rm.get("alternate_seed") or {}).get("minimum", cm)) if rm else cm
-        spd = float(rm.get("cycles_per_s") or 0.0) if rm else 0.0
+        r_max = stages.get(max_cnt)
+        incomplete = r_max is None or (first_cnt != max_cnt and r_first is None)
+        rm = r_max or max(stages.values(), key=lambda x: int(x["count"]))
+        c_first = float(r_first["best"]["minimum"]) if r_first else None
+        cm = float(r_max["best"]["minimum"]) if r_max else None
+        cm_mean = float(r_max["best"]["mean"]) if r_max else None
+        alt_obj = rm.get("alternate_seed") if r_max else None
+        alt_m = float(alt_obj["minimum"]) if isinstance(alt_obj, dict) and alt_obj.get("minimum") is not None else None
+        spd = float(rm.get("cycles_per_s") or 0.0) if r_max else 0.0
         peak = max(float(s.get("peak_gib") or 0.0) for s in stages.values())
         params_m = float(next(iter(stages.values())).get("params_m") or 0.0)
         fp32_gb = float(next(iter(stages.values())).get("fp32_gb") or 0.0)
-        if first_cnt == max_cnt or r_first is None:
-            composite = 0.70 * cm + 0.30 * alt_m
+        if cm is not None:
+            a_val = alt_m if alt_m is not None else cm
+            if first_cnt == max_cnt or c_first is None:
+                composite = 0.70 * cm + 0.30 * a_val
+            else:
+                composite = 0.50 * cm + 0.25 * a_val + 0.25 * c_first
         else:
-            composite = 0.50 * cm + 0.25 * alt_m + 0.25 * c_first
+            # Penalize/separate incomplete runs cleanly without disguising 4-photo as 10-photo!
+            composite = float(rm["best"]["minimum"])
         leaderboard.append({
             "arch_id": aid,
             "code": ARCH_META[aid]["code"],
             "label": ARCH_META[aid]["label"],
             "first_count": first_cnt,
             "max_count": max_cnt,
-            "params_m": params_m,
-            "fp32_gb": fp32_gb,
-            "cqi_1x": round(c_first, 2),
-            "cqi_first": round(c_first, 2),
-            "cqi_multi_min": round(cm, 2),
-            "cqi_multi_mean": round(cm_mean, 2),
-            "alt_seed_min": round(alt_m, 2),
+            "reached_count": int(rm["count"]),
+            "incomplete": incomplete,
+            "cqi_1x": round(c_first, 2) if c_first is not None else None,
+            "cqi_first": round(c_first, 2) if c_first is not None else None,
+            "cqi_multi_min": round(cm, 2) if cm is not None else None,
+            "cqi_multi_mean": round(cm_mean, 2) if cm_mean is not None else None,
+            "alt_seed_min": round(alt_m, 2) if alt_m is not None else None,
             "cycles_per_s": round(spd, 2),
             "peak_gib": round(peak, 3),
+            "params_m": params_m,
+            "fp32_gb": fp32_gb,
             "composite_score": round(composite, 2),
         })
-    leaderboard.sort(key=lambda x: (x["composite_score"], x["cycles_per_s"]), reverse=True)
+    leaderboard.sort(key=lambda x: (x["incomplete"], -x["composite_score"], -x["cycles_per_s"]))
     winner = leaderboard[0] if leaderboard else None
-    fastest = max(leaderboard, key=lambda x: x["cycles_per_s"]) if leaderboard else None
-    return {
-        "winner": winner,
-        "fastest": fastest,
-        "leaderboard": leaderboard,
-    }
+    fastest = max([x for x in leaderboard if not x["incomplete"]] or leaderboard, key=lambda x: x["cycles_per_s"]) if leaderboard else None
+    return {"winner": winner, "fastest": fastest, "leaderboard": leaderboard}
 
 
 def generate_scaling_chart(blueprints: list[dict[str, Any]], out_path: Path) -> None:
@@ -246,7 +326,6 @@ def generate_scaling_chart(blueprints: list[dict[str, Any]], out_path: Path) -> 
     draw = ImageDraw.Draw(canvas)
     draw.text((22, 16), "360p Neural Network Scaling Simulation (Exact Meta-Device Params vs 5.0 GB Cap)", fill="#12365e")
 
-    # Left panel: FP32 Checkpoint Size (GB) at max_5gb / large / medium / screen
     x0, y0, pw, ph = 60, 74, 460, 390
     draw.text((x0, y0 - 24), "FP32 Model Size (GB) — Dashed Red = 5.0 GB Cap", fill="#12365e")
     cap_gb = 5.0
@@ -274,7 +353,6 @@ def generate_scaling_chart(blueprints: list[dict[str, Any]], out_path: Path) -> 
             by1 = y0 + ph - (val / max_y) * ph
             draw.rectangle((bx1, by1, bx2, y0 + ph), fill=col)
 
-    # Right panel: FLOPs growth 360p -> 480p -> 720p (large scale)
     rx0, ry0, rpw, rph = 590, 74, 460, 390
     draw.text((rx0, ry0 - 24), "Forward GFLOPs Scaling (large tier: 360p → 480p → 720p)", fill="#12365e")
     large_rows = [b for b in blueprints if b["scale"] == "large"] or blueprints
@@ -298,7 +376,6 @@ def generate_scaling_chart(blueprints: list[dict[str, Any]], out_path: Path) -> 
         for px, py in pts:
             draw.ellipse((px - 4, py - 4, px + 4, py + 4), fill=col)
 
-    # Legend at bottom
     lx = 60
     for aid in ARCH_ORDER:
         m = ARCH_META[aid]
@@ -334,7 +411,9 @@ def _plot_progress(runner, trace: Path, *, mode: str = "arch_arena", target_cqi:
     counts = sorted({c for c, _ in series})
     keys_order = list(meta_by_key.keys()) if mode == "backward_test" else [a for a in ARCH_ORDER if a in meta_by_key]
     W, panel_h = 1040, 230
-    canvas = Image.new("RGB", (W, 90 + panel_h * len(counts)), "white")
+    legend_rows = 2 if (mode == "backward_test" and len(keys_order) > 1) else 1
+    header_h = 74 + 22 * legend_rows
+    canvas = Image.new("RGB", (W, header_h + panel_h * len(counts)), "white")
     draw = ImageDraw.Draw(canvas)
     title = (
         f"1× vs X× Backward Pass Test (Target {target_cqi:g}% min CQI) — Minimum Pixel CQI (%) vs Training Seconds"
@@ -342,18 +421,33 @@ def _plot_progress(runner, trace: Path, *, mode: str = "arch_arena", target_cqi:
         else "360p Neural Network Arena — Minimum Pixel CQI (%) vs Training Seconds"
     )
     draw.text((18, 14), title, fill="#12365e")
-    lx = 18
-    for skey in keys_order:
-        m = meta_by_key[skey]
-        draw.rectangle((lx, 40, lx + 14, 52), fill=m["color"])
-        draw.text((lx + 20, 39), f"{m['code']} {m['label']}", fill=m["color"])
-        lx += 380 if mode == "backward_test" else 235
+    if mode == "backward_test":
+        for li, skey in enumerate(keys_order):
+            m = meta_by_key[skey]
+            ly = 38 + li * 20
+            draw.rectangle((18, ly, 32, ly + 12), fill=m["color"])
+            draw.text((38, ly - 1), f"{m['code']} {m['label']}", fill=m["color"])
+    else:
+        lx = 18
+        for skey in keys_order:
+            m = meta_by_key[skey]
+            draw.rectangle((lx, 40, lx + 14, 52), fill=m["color"])
+            draw.text((lx + 20, 39), f"{m['code']} {m['label']}", fill=m["color"])
+            lx += 235
+    # Deduplicate nearby horizontal ticks so e.g. target=88 never collides with 90.
+    base_ticks = [0, 43, 60, int(round(target_cqi)), 90, 100]
+    ticks: list[int] = []
+    for sc in sorted(set(base_ticks)):
+        if not ticks or sc == int(round(target_cqi)) or abs(sc - ticks[-1]) >= 6:
+            ticks.append(sc)
+        elif ticks[-1] != int(round(target_cqi)):
+            ticks[-1] = sc
     for idx, cnt in enumerate(counts):
-        y0 = 96 + idx * panel_h
+        y0 = header_h + 16 + idx * panel_h
         sub = {sk: pts for (c, sk), pts in series.items() if c == cnt}
         xmax = max(1.0, max(x for pts in sub.values() for x, _ in pts))
         draw.text((18, y0 - 22), f"{cnt} photo(s) at 640×360", fill="#12365e")
-        for sc in sorted({0, 43, 60, int(round(target_cqi)), 90, 100}):
+        for sc in ticks:
             yy = y0 + (100 - sc) * 1.55
             col_line = "#229950" if sc == int(round(target_cqi)) else "#dde6ed"
             draw.line((58, yy, W - 26, yy), fill=col_line)
@@ -362,7 +456,7 @@ def _plot_progress(runner, trace: Path, *, mode: str = "arch_arena", target_cqi:
             tx = 58 + (W - 84) * t_i / 5
             draw.text((tx - 10, y0 + 162), f"{xmax * t_i / 5:.0f}s", fill="#446283")
         for skey in keys_order:
-            pts = sub.get(skey)
+            pts = sorted(sub.get(skey) or [], key=lambda z: z[0])
             if not pts:
                 continue
             col = meta_by_key[skey]["color"]
@@ -424,6 +518,15 @@ def _build_contact_sheets(
         runner.charts_saved.append(name)
 
 
+def _group_chains(cases: list[dict[str, Any]], *, mode: str, continue_weights: bool) -> list[list[dict[str, Any]]]:
+    if mode == "backward_test" or not continue_weights:
+        return [[c] for c in cases]
+    by_arch: dict[str, list[dict[str, Any]]] = {}
+    for c in cases:
+        by_arch.setdefault(c["arch_id"], []).append(c)
+    return list(by_arch.values())
+
+
 def _run_arena_cases(
     runner,
     *,
@@ -433,23 +536,43 @@ def _run_arena_cases(
     cases: list[dict[str, Any]],
     photo_counts: list[int],
     archs: list[str],
-    device: str,
+    devices: list[str],
 ) -> None:
     max_cycles = int(cfg["max_cycles"])
     target_cqi = float(cfg.get("target_cqi", 90.0))
+    chains = _group_chains(cases, mode=mode, continue_weights=bool(cfg.get("continue", True)))
+    # Dual-T4 parallel execution whenever >=2 GPUs and >=2 independent chains (cap max_5gb to 1 worker for host RAM).
+    n_workers = 1 if cfg.get("scale") == "max_5gb" else min(2, max(1, len(devices)), max(1, len(chains)))
+    active_devs = devices[:n_workers] if devices else ["0"]
+    report["workers"] = n_workers
+    report["devices"] = active_devs
     runner.telemetry["arch_arena"] = report
+    if n_workers >= 2:
+        runner.log(f"Dual-T4 parallel mode enabled: running {n_workers} isolated workers simultaneously across GPUs {active_devs}.")
     runner._emit_progress()
     stop_budget = session_budget(runner.cfg)["stop"]
+    hang_s = 1200 if cfg.get("scale") == "max_5gb" else 600
+
     with tempfile.TemporaryDirectory(dir=runner.out_dir, prefix="arena-") as tmp:
         work = Path(tmp)
         write_json(work / "arena.json", cfg)
         _prepare_candidates(runner, work, cfg["seed"], minimum=max(photo_counts))
-        proc = _launch_worker(work, device)
+        cache_file = work / "shared_cache.pt"
+        worker_logs: list[Path] = [work / f"arena_worker_{s}.log" for s in range(n_workers)]
+        trace_offsets: dict[int, int] = {s: 0 for s in range(n_workers)}
         usage: dict[str, list[float]] = {c["id"]: [] for c in cases}
-        prev = None
+        collected_ids: set[str] = set()
+        failed_slots: list[str] = []
+        fresh_hash: str | None = None
         last_change = time.monotonic()
+        prev_snap: dict[int, dict] = {}
         sample_at = log_at = 0.0
-        trace_offset = 0
+        procs: dict[int, subprocess.Popen] = {}
+
+        def _sync_active_procs():
+            live = [p for p in procs.values() if p.poll() is None]
+            runner.active_procs = live
+            runner.active_proc = live[0] if live else None
 
         def _enforce_max_cycles(stage_id: str | None, cycles: Any, stop_already: Any = None) -> None:
             if not stage_id or stop_already or cycles is None:
@@ -462,10 +585,7 @@ def _run_arena_cases(
                 marker = work / f"advance_{stage_id}.json"
                 if not marker.exists():
                     write_json(marker, {"reason": "max_cycles", "cycles": cyc})
-                    runner.log(
-                        f"{stage_id} · reached {cyc:,}/{max_cycles:,} cycles — "
-                        "force stopping stage and continuing to next."
-                    )
+                    runner.log(f"{stage_id} · reached {cyc:,}/{max_cycles:,} cycles — force stopping stage.")
 
         def _rank():
             if mode == "backward_test":
@@ -473,23 +593,28 @@ def _run_arena_cases(
             return _rank_rows(report["rows"], photo_counts)
 
         def _collect():
-            nonlocal trace_offset
-            tp = work / "arena_trace.jsonl"
-            if tp.is_file():
-                with tp.open("rb") as fh:
-                    fh.seek(trace_offset)
-                    while True:
-                        ln = fh.readline()
-                        if not ln.endswith(b"\n"):
-                            break
-                        trace_offset = fh.tell()
-                        e = json.loads(ln)
-                        extra = f" · bwd={e.get('total_backward_passes', e['cycles'])}" if mode == "backward_test" else ""
-                        runner.log(
-                            f"{_stage_label(e)} · cyc {e['cycles']:,}/{max_cycles:,}{extra} · min {e['minimum']:.2f}% "
-                            f"(mean {e['mean']:.2f}%) · {e['train_s']:.1f}s · stale {e['stale_checks']}/{PATIENCE}"
-                        )
-                        _enforce_max_cycles(e.get("id"), e.get("cycles"), e.get("stop"))
+            nonlocal fresh_hash
+            for s in range(n_workers):
+                for tp_name in (f"arena_trace_{s}.jsonl", "arena_trace.jsonl"):
+                    tp = work / tp_name
+                    if not tp.is_file() or (s > 0 and tp_name == "arena_trace.jsonl"):
+                        continue
+                    key = s if tp_name.startswith("arena_trace_") else -1
+                    off = trace_offsets.get(key, 0)
+                    with tp.open("rb") as fh:
+                        fh.seek(off)
+                        while True:
+                            ln = fh.readline()
+                            if not ln.endswith(b"\n"):
+                                break
+                            trace_offsets[key] = fh.tell()
+                            e = json.loads(ln)
+                            extra = f" · bwd={e.get('total_backward_passes', e['cycles'])}" if mode == "backward_test" else ""
+                            runner.log(
+                                f"[GPU {s}] {_stage_label(e)} · cyc {e['cycles']:,}/{max_cycles:,}{extra} · "
+                                f"min {e['minimum']:.2f}% (mean {e['mean']:.2f}%) · {e['train_s']:.1f}s · stale {e['stale_checks']}/{PATIENCE}"
+                            )
+                            _enforce_max_cycles(e.get("id"), e.get("cycles"), e.get("stop"))
             if "inputs" not in report:
                 meta = read_json(work / "inputs.json")
                 if meta:
@@ -502,16 +627,25 @@ def _run_arena_cases(
                         f"VAE CQI={meta['vae_cqi']} | fitted={meta['fitted_cqi']}",
                         elapsed_s=meta.get("elapsed_s"),
                     )
-            for spec in cases[len(report["rows"]):]:
-                row = read_json(work / f"row_{spec['id']}.json")
+            for spec in cases:
+                sid = spec["id"]
+                if sid in collected_ids:
+                    continue
+                row = read_json(work / f"row_{sid}.json")
                 if not row:
-                    break
-                row["gpu_pct"] = round(sum(usage[spec["id"]]) / len(usage[spec["id"]]), 1) if usage[spec["id"]] else None
+                    continue
+                collected_ids.add(sid)
+                row["gpu_pct"] = round(sum(usage[sid]) / len(usage[sid]), 1) if usage[sid] else None
                 for i in range(1, spec["count"] + 1):
-                    fn = f"arena_{spec['id']}_{i}.png"
+                    fn = f"arena_{sid}_{i}.png"
                     if (work / fn).is_file():
                         (work / fn).replace(runner.out_dir / fn)
                         runner.extra_files.append(fn)
+                if mode == "backward_test" and not row.get("parent_loaded") and row.get("initial_hash"):
+                    if fresh_hash is None:
+                        fresh_hash = row["initial_hash"]
+                    elif row["initial_hash"] != fresh_hash:
+                        runner.add_check("arch_arena", "Init parity check", "WARN", f"{sid} initial_hash differed from baseline.")
                 report["rows"].append(row)
                 report["ranking"] = _rank()
                 runner.done_steps = 2 + len(report["rows"])
@@ -530,71 +664,197 @@ def _run_arena_cases(
                     )
 
         def advance(stage_id: str) -> None:
-            if runner.cancel.is_set() or proc.poll() is not None:
+            if runner.cancel.is_set() or not any(p.poll() is None for p in procs.values()):
                 raise RuntimeError("Arena test is no longer running.")
-            cur = read_json(work / "status_0.json", {})
-            if cur.get("id") != stage_id or cur.get("saving") or (work / f"row_{stage_id}.json").is_file():
-                raise RuntimeError("This stage has already ended.")
+            found = False
+            for s in range(n_workers):
+                cur = read_json(work / f"status_{s}.json", {})
+                if cur.get("id") == stage_id and not cur.get("saving") and not (work / f"row_{stage_id}.json").is_file():
+                    found = True
+                    break
+            if not found:
+                raise RuntimeError("This stage has already ended or is saving.")
             write_json(work / f"advance_{stage_id}.json", {"reason": "manual"})
             runner.log(f"{stage_id} · manual stop requested, keeping best result.")
 
         runner.fidelity_advance = advance
         try:
-            while not runner.cancel.is_set():
+            # Step 1: When using 2 GPUs, prepare shared photos/prompts/latents ONCE on GPU 0.
+            if n_workers >= 2:
+                prep_proc = _launch_worker(
+                    work, active_devs[0], slot=0, world=1, prep_only=True,
+                    cache_file=cache_file, log_path=worker_logs[0],
+                )
+                procs[0] = prep_proc
+                _sync_active_procs()
+                prep_last = time.monotonic()
+                while not runner.cancel.is_set():
+                    now = time.monotonic()
+                    if stop_budget is not None and now >= stop_budget - 15:
+                        report["interrupted"] = "Session reserve reached"
+                        return
+                    code = prep_proc.poll()
+                    st = read_json(work / "status_0.json", {})
+                    if st != prev_snap.get(0):
+                        prev_snap[0] = st
+                        prep_last = now
+                        runner.current_check = st.get("phase", "Preparing shared inputs")
+                    _collect()
+                    if code is not None:
+                        if code or not cache_file.is_file():
+                            tail = worker_logs[0].read_text(encoding="utf8", errors="replace")[-3500:] if worker_logs[0].is_file() else ""
+                            runner.log(f"Shared prep failed ({code})\n{tail}")
+                            raise RuntimeError(f"Shared prep worker exited ({code}). See diagnostic log.")
+                        break
+                    if now - prep_last > 900:
+                        raise TimeoutError("No progress during shared input preparation.")
+                    if now >= log_at:
+                        runner.log(runner.current_check)
+                        log_at = now + 20.0
+                    runner.cancel.wait(0.4)
+                procs.pop(0, None)
+                _sync_active_procs()
+                prev_snap.clear()
+
+            # Step 2: Launch worker pool across active GPUs consuming independent chains dynamically.
+            queue = list(chains)
+            slot_last_change: dict[int, float] = {}
+            slot_tasks: dict[int, list[dict[str, Any]]] = {}
+
+            def _spawn_slot(s: int) -> bool:
+                if not queue:
+                    return False
+                chain = queue.pop(0)
+                tf = work / f"task_{s}.json"
+                write_json(tf, chain)
+                slot_tasks[s] = chain
+                p = _launch_worker(
+                    work, active_devs[s], slot=s, world=n_workers,
+                    cache_file=(cache_file if n_workers >= 2 else None),
+                    task_file=tf, log_path=worker_logs[s],
+                )
+                procs[s] = p
+                slot_last_change[s] = time.monotonic()
+                _sync_active_procs()
+                return True
+
+            if n_workers == 1:
+                flat = [c for ch in queue for c in ch]
+                queue.clear()
+                queue.append(flat)
+            for s in range(n_workers):
+                _spawn_slot(s)
+
+            while not runner.cancel.is_set() and procs:
                 now = time.monotonic()
                 if stop_budget is not None and now >= stop_budget - 15:
                     report["interrupted"] = "Session reserve reached"
                     break
-                code = proc.poll()
-                state = read_json(work / "status_0.json", {})
-                if state and state.get("phase") not in ("Saving", "Complete"):
-                    _enforce_max_cycles(state.get("id"), state.get("cycles"), state.get("stop"))
                 _collect()
-                if code is not None:
-                    if code:
-                        tail = (work / "arena_worker_0.log").read_text(encoding="utf8", errors="replace")[-3500:]
-                        runner.log(f"Arena worker failed ({code})\n{tail}")
-                        raise RuntimeError(f"Arena worker exited ({code}). See diagnostic log.")
-                    break
-                if state != prev:
-                    prev, last_change = state, now
-                    report["live"] = state
-                    lbl = f"{_stage_label(state)} · " if "arch_id" in state else ""
-                    det = state.get("phase", "Running")
-                    if "cycles" in state:
-                        det += f" · {state['cycles']:,}/{max_cycles:,} cyc · {state['train_s']:.1f}s"
-                    if state.get("best"):
-                        det += f" · best {state['best']['minimum']:.2f}%"
-                    runner.current_check = lbl + det
-                if now - last_change > (600 if "cycles" in state else 900):
-                    raise TimeoutError("No progress from Arena worker.")
+                live_slots: dict[str, Any] = {}
+                done_slots: list[int] = []
+                for s, p in list(procs.items()):
+                    state = read_json(work / f"status_{s}.json", {})
+                    if state and state.get("protocol") != ARENA_PROTOCOL:
+                        raise RuntimeError("Arena worker protocol mismatch. Restart updated lab.")
+                    if state and state.get("phase") not in ("Saving", "Complete", "SessionReserve"):
+                        _enforce_max_cycles(state.get("id"), state.get("cycles"), state.get("stop"))
+                    code = p.poll()
+                    if code is not None:
+                        if code:
+                            tail = worker_logs[s].read_text(encoding="utf8", errors="replace")[-3500:] if worker_logs[s].is_file() else ""
+                            runner.log(f"[GPU {s}] Arena worker failed ({code})\n{tail}")
+                            failed_slots.append(f"GPU {s} (exit {code})")
+                            runner.add_check("arch_arena", f"GPU {s} worker", "WARN", f"Worker exited ({code}); remaining slots continued.")
+                        done_slots.append(s)
+                        continue
+                    if state != prev_snap.get(s):
+                        prev_snap[s] = state
+                        slot_last_change[s] = now
+                        last_change = now
+                    timeout_lim = hang_s if "cycles" in state else 900
+                    if now - slot_last_change.get(s, now) > timeout_lim:
+                        raise TimeoutError(f"No progress from Arena worker on GPU {s}.")
+                    if state:
+                        live_slots[str(s)] = state
+                for s in done_slots:
+                    procs.pop(s, None)
+                    prev_snap.pop(s, None)
+                    _spawn_slot(s)
+                _sync_active_procs()
+
+                if live_slots:
+                    report["live_slots"] = live_slots
+                    primary = live_slots.get("0") or next(iter(live_slots.values()))
+                    report["live"] = primary
+                    parts_txt = []
+                    for sk, st in sorted(live_slots.items()):
+                        lbl = f"{st.get('code', st.get('arch_id', ''))} {st.get('count', '')}×" if "arch_id" in st else ""
+                        det = st.get("phase", "Running")
+                        if "cycles" in st:
+                            det += f" {st['cycles']:,} cyc"
+                        if st.get("best"):
+                            det += f" {st['best']['minimum']:.2f}%"
+                        parts_txt.append(f"G{sk}:{lbl} {det}".strip())
+                    runner.current_check = " | ".join(parts_txt)
+
                 if now >= sample_at:
-                    if state.get("phase") == "Training" and state.get("id") in usage:
-                        util = _monitor(device)
-                        if util is not None:
-                            usage[state["id"]].append(util)
+                    utils = _monitor_all(active_devs)
+                    for s, st in live_slots.items():
+                        si = int(s)
+                        if st.get("phase") == "Training" and st.get("id") in usage and si < len(active_devs):
+                            u = utils.get(active_devs[si])
+                            if u is not None:
+                                usage[st["id"]].append(u)
                     runner._emit_progress()
                     sample_at = now + 2.0
-                if now >= log_at and "cycles" not in state:
+                if now >= log_at and not any("cycles" in st for st in live_slots.values()):
                     runner.log(runner.current_check)
                     log_at = now + 20.0
-                runner.cancel.wait(0.5)
+                if procs:
+                    runner.cancel.wait(0.5)
+            if failed_slots and not report["rows"]:
+                raise RuntimeError(f"All Arena workers failed: {', '.join(failed_slots)}")
         finally:
             runner.fidelity_advance = None
-            _kill_proc_quiet(proc)
+            for p in list(procs.values()):
+                _kill_proc_quiet(p)
+            runner.active_procs = []
+            runner.active_proc = None
             if runner.cancel.is_set():
                 report["interrupted"] = "Stopped by user or session guard"
             report.pop("live", None)
+            report.pop("live_slots", None)
             _collect()
-            trace = work / "arena_trace.jsonl"
-            if trace.is_file():
-                with trace.open("rb") as src, (runner.out_dir / trace.name).open("wb") as dst:
+            # Persist worker logs into bundle!
+            for s, lp in enumerate(worker_logs):
+                if lp.is_file() and lp.stat().st_size > 0:
+                    dest = runner.out_dir / f"arena_worker_{s}.log"
+                    dest.write_bytes(lp.read_bytes()[-262144:])
+                    if dest.name not in runner.extra_files:
+                        runner.extra_files.append(dest.name)
+            # Merge per-slot trace JSONLs cleanly into one arena_trace.jsonl.
+            merged: list[dict[str, Any]] = []
+            for tp in [*(work / f"arena_trace_{s}.jsonl" for s in range(n_workers)), work / "arena_trace.jsonl"]:
+                if not tp.is_file():
+                    continue
+                with tp.open("rb") as src:
                     for ln in src:
                         if ln.endswith(b"\n"):
-                            dst.write(ln)
-                runner.extra_files.append(trace.name)
+                            try:
+                                merged.append(json.loads(ln))
+                            except json.JSONDecodeError:
+                                continue
+            if merged:
+                merged.sort(key=lambda e: (str(e.get("id", "")), int(e.get("cycles", 0))))
+                out_trace = runner.out_dir / "arena_trace.jsonl"
+                with out_trace.open("w", encoding="utf8") as dst:
+                    for rec in merged:
+                        dst.write(json.dumps(rec, allow_nan=False) + "\n")
+                if out_trace.name not in runner.extra_files:
+                    runner.extra_files.append(out_trace.name)
                 try:
-                    _plot_progress(runner, runner.out_dir / trace.name, mode=mode, target_cqi=target_cqi)
+                    _plot_progress(runner, out_trace, mode=mode, target_cqi=target_cqi)
                 except (OSError, ValueError) as exc:
                     runner.add_check("arch_arena", "Progress chart", "WARN", str(exc))
             try:
@@ -609,11 +869,12 @@ def _run_arena_cases(
                     summary_lbl = f"{w['code']} {w['label']} ({t_s:.1f}s to {target_cqi:g}%)" if t_s is not None else f"{w['code']} {w['label']} ({w['best_min']:.2f}% min)"
                     runner.rankings["arch_arena"] = {
                         "winner": summary_lbl,
-                        "fastest": f"{report['ranking']['fastest']['code']} ({report['ranking']['fastest']['train_s']:.1f}s)" if report["ranking"].get("fastest") else None,
+                        "fastest": f"{report['ranking']['fastest']['code']} ({report['ranking']['fastest']['target_train_s'] or report['ranking']['fastest']['train_s']:.1f}s)" if report["ranking"].get("fastest") else None,
                     }
                 else:
+                    tag = " (partial)" if w.get("incomplete") else ""
                     runner.rankings["arch_arena"] = {
-                        "winner": f"{w['code']} {w['label']} ({w['composite_score']:.2f})",
+                        "winner": f"{w['code']} {w['label']} ({w['composite_score']:.2f}){tag}",
                         "fastest": f"{report['ranking']['fastest']['code']} {report['ranking']['fastest']['label']} ({report['ranking']['fastest']['cycles_per_s']} cyc/s)" if report["ranking"].get("fastest") else None,
                     }
 
@@ -630,9 +891,7 @@ def run_arch_arena(runner) -> None:
     photo_counts = photo_counts_for(opts.arena_photos)
     scale = opts.arena_scale
     cases = build_arena_cases(archs, photo_counts)
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
-    uuid = str(getattr(torch.cuda.get_device_properties(0), "uuid", ""))
-    device = uuid if uuid.startswith("GPU-") else (visible or "0")
+    devices = _discover_gpus()
 
     blueprints = simulate_blueprints(SCALE_ORDER, tuple(ARCH_ORDER))
     scale_chart = "arena_scaling_5gb.png"
@@ -656,7 +915,6 @@ def run_arch_arena(runner) -> None:
         eval_steps=int(opts.arena_steps),
         paired_every=4,
         fit_steps=12,
-        continue_weights=bool(opts.arena_continue),
         schedule_seconds=(600 if int(opts.arena_minutes) == 0 else max(300, int(opts.arena_minutes) * 60)),
         schedule=dict(lr_schedule="wsd", total_steps=100000, warmup_steps=25, lr=1e-4, final_lr=1e-6),
         supervisor_pid=os.getpid(),
@@ -689,13 +947,13 @@ def run_arch_arena(runner) -> None:
     }
     budget_lbl = "no limit (5 stale checks)" if int(opts.arena_minutes) == 0 else f"{opts.arena_minutes}m/stage"
     runner.log(
-        f"360p Neural Network Arena v{ARENA_PROTOCOL} · scale={scale} · "
+        f"360p Neural Network Arena v{ARENA_PROTOCOL} · scale={scale} · gpus={len(devices)} · "
         f"archs={','.join(ARCH_META[a]['code'] for a in archs)} · "
         f"photos={photo_counts} · {budget_lbl} · hard cap={DEFAULT_MAX_CYCLES:,} cyc · {opts.arena_steps}-step AM2-PC"
     )
     _run_arena_cases(
         runner, mode="arch_arena", cfg=cfg, report=report,
-        cases=cases, photo_counts=photo_counts, archs=archs, device=device,
+        cases=cases, photo_counts=photo_counts, archs=archs, devices=devices,
     )
 
 
@@ -713,9 +971,7 @@ def run_backward_test(runner) -> None:
     target_cqi = float(opts.bw_target_cqi)
     max_cycles = int(opts.bw_max_cycles)
     cases = build_backward_cases(arch_id, passes, bw_mode, photos=photos)
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
-    uuid = str(getattr(torch.cuda.get_device_properties(0), "uuid", ""))
-    device = uuid if uuid.startswith("GPU-") else (visible or "0")
+    devices = _discover_gpus()
 
     cfg = {k: dict(runner.cfg[k]) for k in ("data", "model", "caption", "text", "vae")}
     cfg["data"].pop("sources", None)
@@ -734,7 +990,6 @@ def run_backward_test(runner) -> None:
         eval_steps=int(opts.arena_steps),
         paired_every=4,
         fit_steps=12,
-        continue_weights=False,
         schedule_seconds=(600 if int(opts.bw_minutes) == 0 else max(300, int(opts.bw_minutes) * 60)),
         schedule=dict(lr_schedule="wsd", total_steps=100000, warmup_steps=25, lr=1e-4, final_lr=1e-6),
         supervisor_pid=os.getpid(),
@@ -767,41 +1022,43 @@ def run_backward_test(runner) -> None:
         "ranking": {},
     }
     runner.log(
-        f"Backward Pass Test (1× vs {passes}× {bw_mode}) · {ARCH_META[arch_id]['label']} ({opts.bw_scale}) · "
+        f"Backward Pass Test (1× vs {passes}× {bw_mode}) · {ARCH_META[arch_id]['label']} ({opts.bw_scale}) · gpus={len(devices)} · "
         f"{photos}×360p · target min CQI={target_cqi:g}% (or {PATIENCE} stale checks / {max_cycles:,} cyc cap) · "
         f"check every {opts.bw_every} cyc · {opts.arena_steps}-step AM2-PC"
     )
     _run_arena_cases(
         runner, mode="backward_test", cfg=cfg, report=report,
-        cases=cases, photo_counts=photo_counts, archs=[arch_id], device=device,
+        cases=cases, photo_counts=photo_counts, archs=[arch_id], devices=devices,
     )
 
 
 def arena_summary(report: dict[str, Any]) -> list[str]:
     if report.get("mode") == "backward_test":
         target = float(report.get("target_cqi", 70.0))
+        tgt_g = f"{target:g}"
+        photos = int((report.get("photo_counts") or [10])[0])
         max_cyc = int(report.get("max_cycles", 5000))
         lines = [
-            f"## 1× vs {report.get('backward_passes', 10)}× Backward Pass Test (10×360p → {target:g}% CQI)",
+            f"## 1× vs {report.get('backward_passes', 10)}× Backward Pass Test ({photos}×360p → {tgt_g}% CQI)",
             "",
-            f"GPU: `{report.get('gpu', '?')}` · Arch: `{(report.get('archs') or ['nn1_dit'])[0]}` (`{report.get('scale')}`) · "
-            f"Resolution: **`{report.get('resolution')}`** · Photos: **`{(report.get('photo_counts') or [10])[0]}`** · "
+            f"GPU: `{report.get('gpu', '?')}` (workers=`{report.get('workers', 1)}`) · Arch: `{(report.get('archs') or ['nn1_dit'])[0]}` (`{report.get('scale')}`) · "
+            f"Resolution: **`{report.get('resolution')}`** · Photos: **`{photos}`** · "
             f"Pass mode: **`{report.get('backward_mode')}`** · Check every `{report.get('every')}` cycles · Hard cap: `{max_cyc:,}` cyc",
-            f"Stop rule: Stop automatically when min CQI ≥ **{target:g}%**, after `{report.get('patience', PATIENCE)}` stale checks (SD-VAE ceiling guard), or at `{max_cyc:,}` cycles.",
+            f"Stop rule: Stop automatically when min CQI ≥ **{tgt_g}%**, after `{report.get('patience', PATIENCE)}` stale checks (SD-VAE ceiling guard), or at `{max_cyc:,}` cycles.",
             "",
         ]
         fitted = (report.get("inputs") or {}).get("fitted_cqi") or []
         if fitted and min(fitted) < target:
             lines += [
-                f"> **SD-VAE Ceiling Note:** Worst photo's fitted SD-VAE ceiling is **`{min(fitted):.2f}%` (< {target:g}%)**, "
-                f"so strict `min ≥ {target:g}%` is unreachable on those exact photos; compare `60% min`, `68% min`, and `70% mean` milestones below.",
+                f"> **SD-VAE Ceiling Note:** Worst photo's fitted SD-VAE ceiling is **`{min(fitted):.2f}%` (< {tgt_g}%)**, "
+                f"so strict `min ≥ {tgt_g}%` is unreachable on those exact photos; compare `60% min`, `68% min`, and `{tgt_g}% mean` milestones below.",
                 "",
             ]
         if report.get("rows"):
             lines += [
                 "### Head-to-Head Results (Fresh Weights · Shared Inputs)",
                 "",
-                f"| Test | Mode | Stop | Cycles | Total Bwd Passes | Opt Steps | Train s | ms/cyc | ms/pass | Best Min (Mean) | 60% Min (s) | 68% Min (s) | {target:g}% Mean (s) | {target:g}% Min (s) | Peak GiB | GPU % |",
+                f"| Test | Mode | Stop | Cycles | Total Bwd Passes | Opt Steps | Train s | ms/cyc | ms/pass | Best Min (Mean) | 60% Min (s) | 68% Min (s) | {tgt_g}% Mean (s) | {tgt_g}% Min (s) | Peak GiB | GPU % |",
                 "|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---|---|---|---:|---:|",
             ]
             def _fmt_ms(ms_dict: dict[str, Any], key: str) -> str:
@@ -818,7 +1075,7 @@ def arena_summary(report: dict[str, Any]) -> list[str]:
                     f"{r['cycles']} | {r.get('total_backward_passes', r['cycles'])} | {r.get('opt_steps', r['cycles'])} | "
                     f"{r['train_s']:.1f} | {r['mean_cycle_ms'] or '-'} | {r.get('mean_pass_ms') or '-'} | "
                     f"**{b['minimum']:.2f}%** ({b['mean']:.2f}%) | {_fmt_ms(md, '60_min')} | {_fmt_ms(md, '68_min')} | "
-                    f"{_fmt_ms(md, f'{target:g}_mean')} | {_fmt_ms(md, f'{target:g}_min')} | "
+                    f"{_fmt_ms(md, f'{tgt_g}_mean')} | {_fmt_ms(md, f'{tgt_g}_min')} | "
                     f"{r['peak_gib']:.3f} | {r.get('gpu_pct') if r.get('gpu_pct') is not None else '-'} |"
                 )
             lines.append("")
@@ -835,10 +1092,12 @@ def arena_summary(report: dict[str, Any]) -> list[str]:
     stop_mode = "5 consecutive non-improving checks (max accuracy, does not stop early at 90%)" if report.get("until_plateau", True) else "90% target or 5 consecutive non-improving checks"
     counts = report.get("photo_counts") or [4, 5, 6, 10]
     first_c, max_c = min(counts), max(counts)
+    max_cyc = int(report.get("max_cycles", DEFAULT_MAX_CYCLES))
+    target = float(report.get("target_cqi", 90.0))
     lines = [
         "## 360p Neural Network Arena (From-Scratch NN1–NN4 · ≤ 5.0 GB Cap)",
         "",
-        f"GPU: `{report.get('gpu', '?')}` · Scale: **`{report.get('scale')}`** · Resolution: **`{report.get('resolution')}`** · "
+        f"GPU: `{report.get('gpu', '?')}` (workers=`{report.get('workers', 1)}`) · Scale: **`{report.get('scale')}`** · Resolution: **`{report.get('resolution')}`** · "
         f"Stages: **`{' → '.join(str(c) for c in counts)} photos`** · Sampler: `am2_pc` (`{report.get('eval_steps')}` steps) · "
         f"Check every `{report.get('every')}` cycles · Budget: **{budget_txt}** · Continue weights: `{report.get('continue')}`",
         f"Stop rule: {stop_mode}",
@@ -848,17 +1107,18 @@ def arena_summary(report: dict[str, Any]) -> list[str]:
     if rk:
         lines += [
             "### Overall Winner Leaderboard",
-            f"Composite score = `50% {max_c}-photo min CQI + 25% alternate-seed min CQI + 25% {first_c}-photo min CQI`.",
+            f"Composite score = `50% {max_c}-photo min CQI + 25% alternate-seed min CQI + 25% {first_c}-photo min CQI`. Incomplete runs are flagged and never substituted into `{max_c}×360p`.",
             "",
             f"| Rank | ID | Architecture | Params (M) | FP32 GB | {first_c}×360p Min | {max_c}×360p Min (Mean) | Alt-Seed Min | cyc/s | Peak VRAM | Score |",
-            "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "|---:|---|---|---:|---:|---|---|---|---|---:|---:|",
         ]
         for i, x in enumerate(rk, 1):
-            c_first = x.get("cqi_first", x.get("cqi_1x", 0.0))
+            c_first = f"{x['cqi_first']:.2f}%" if x.get("cqi_first") is not None else "-"
+            c_max = f"{x['cqi_multi_min']:.2f}% ({x['cqi_multi_mean']:.2f}%)" if x.get("cqi_multi_min") is not None else f"*unreached (max {x.get('reached_count', '?')})*"
+            alt_s = f"{x['alt_seed_min']:.2f}%" if x.get("alt_seed_min") is not None else "-"
             lines.append(
                 f"| #{i} | **{x['code']}** | `{x['label']}` | {x['params_m']:.2f} | {x['fp32_gb']:.3f} | "
-                f"{c_first:.2f}% | {x['cqi_multi_min']:.2f}% ({x['cqi_multi_mean']:.2f}%) | "
-                f"{x['alt_seed_min']:.2f}% | {x['cycles_per_s']:.2f} | {x['peak_gib']:.3f} GiB | **{x['composite_score']:.2f}** |"
+                f"{c_first} | {c_max} | {alt_s} | {x['cycles_per_s']:.2f} | {x['peak_gib']:.3f} GiB | **{x['composite_score']:.2f}** |"
             )
         lines.append("")
     if report.get("rows"):
@@ -878,7 +1138,7 @@ def arena_summary(report: dict[str, Any]) -> list[str]:
             sw = ", ".join(f"{s['steps']}:{s['minimum']:.1f}%" for s in r.get("sweep", []))
             alt = f"{r['alternate_seed']['minimum']:.2f}%" if r.get("alternate_seed") else "-"
             lines.append(
-                f"| **{r['code']}** `{r['label']}` | {r['count']} | {STOP_LABELS.get(r['stop'], r['stop'])} | "
+                f"| **{r['code']}** `{r['label']}` | {r['count']} | {_stop_label(r['stop'], target, max_cyc)} | "
                 f"{r['params_m']:.2f} | {r['fp16_mb']:.0f}/{r['fp32_mb']:.0f} | {r['cycles']} | {r['train_s']:.1f} | "
                 f"{r['mean_cycle_ms'] or '-'} | **{b['minimum']:.2f}%** ({b['mean']:.2f}%) | {per_p} | {sharp} | {sw} | {alt} | "
                 f"{r['peak_gib']:.3f} | {r.get('gpu_pct') if r.get('gpu_pct') is not None else '-'} |"

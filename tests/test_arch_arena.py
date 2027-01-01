@@ -505,3 +505,96 @@ def test_backward_pass_test_preset_modes_and_stop_rule(tmp_path: Path, monkeypat
     assert "SD-VAE Ceiling Note" in md
     assert "Total Bwd Passes" in md
     assert "B1" in md and "B10" in md
+
+
+def test_ddt_fixes_muon_routing_and_sana_dhead():
+    from src.model.arch_sim import estimate_gflops
+    from src.model.architectures import DDTModel
+    from src.train.optim import _split_muon_params
+
+    net = DDTModel(width=32, enc_depth=2, dec_depth=2, heads=4, patch=2, text_dim=16, latent=4, registers=4)
+    assert torch.allclose(net.cond_gate, torch.ones_like(net.cond_gate))
+    assert torch.count_nonzero(net.dec_time_gate[-1].weight).item() == 0
+    assert torch.count_nonzero(net.dec_time_gate[-1].bias).item() == 0
+
+    muon_params, adam_params = _split_muon_params(net)
+    assert len(muon_params) > 0, "NN2 encoder/decoder matrices must route to Muon"
+    assert len(adam_params) > 0
+
+    # Verify odd-latent forward pass works cleanly with replicate padding and registers preserved.
+    z = torch.randn(2, 4, 5, 7)
+    t = torch.tensor([0.2, 0.7])
+    h = torch.randn(2, 4, 16)
+    m = torch.ones(2, 4, dtype=torch.bool)
+    out = net(z, t, h, m)
+    assert out.shape == z.shape and torch.isfinite(out).all()
+
+    g4 = estimate_gflops("nn3_sana", {"width": 384, "depth": 8, "heads": 4, "patch": 2}, (45, 80))
+    g8 = estimate_gflops("nn3_sana", {"width": 384, "depth": 8, "heads": 8, "patch": 2}, (45, 80))
+    assert g4 > g8, f"Expected NN3 GFLOPs with heads=4 ({g4}) > heads=8 ({g8}) when d_head=width/heads"
+
+
+def test_dual_t4_ranking_chains_and_fidelity_trace_slots(tmp_path: Path):
+    from types import SimpleNamespace
+    from src.train.arch_arena import _group_chains, _rank_backward_rows, _rank_rows, build_arena_cases, build_backward_cases
+    from src.train.fidelity_trial import _CheckpointLog, _cases
+
+    # 1. Incomplete NN2 (missing 10x360) must NOT disguise 4x360 as 10x360.
+    rows = [
+        {
+            "id": "nn1_dit_4x360", "arch_id": "nn1_dit", "count": 4, "params_m": 29.8, "fp32_gb": 0.12,
+            "peak_gib": 4.0, "cycles_per_s": 4.0, "best": {"minimum": 60.0, "mean": 70.0},
+            "alternate_seed": {"minimum": 58.0},
+        },
+        {
+            "id": "nn1_dit_10x360", "arch_id": "nn1_dit", "count": 10, "params_m": 29.8, "fp32_gb": 0.12,
+            "peak_gib": 4.2, "cycles_per_s": 3.0, "best": {"minimum": 55.0, "mean": 68.0},
+            "alternate_seed": {"minimum": 53.0},
+        },
+        {
+            "id": "nn2_ddt_4x360", "arch_id": "nn2_ddt", "count": 4, "params_m": 30.0, "fp32_gb": 0.12,
+            "peak_gib": 4.0, "cycles_per_s": 2.0, "best": {"minimum": 88.0, "mean": 92.0},
+        },
+    ]
+    rk = _rank_rows(rows, [4, 10])
+    by_id = {x["arch_id"]: x for x in rk["leaderboard"]}
+    assert by_id["nn1_dit"]["incomplete"] is False
+    assert by_id["nn2_ddt"]["incomplete"] is True
+    assert by_id["nn2_ddt"]["cqi_multi_min"] is None
+    assert rk["winner"]["arch_id"] == "nn1_dit"
+
+    # 2. _rank_backward_rows must NOT fall back to 70_min when target_cqi=80.0.
+    bw_rows = [
+        {
+            "id": "nn1_dit_b1_10x360", "arch_id": "nn1_dit", "code": "B1", "label": "1x",
+            "count": 10, "backward_passes": 1, "backward_mode": "baseline", "stop": "plateau",
+            "cycles": 400, "train_s": 100.0, "best": {"minimum": 74.0, "mean": 82.0},
+            "milestones": {"70_min": {"cycles": 250, "train_s": 60.0}},
+        },
+    ]
+    brk = _rank_backward_rows(bw_rows, 80.0)
+    assert brk["leaderboard"][0]["hit_target"] is False
+    assert brk["leaderboard"][0]["target_train_s"] is None
+
+    # 3. _group_chains splits backward_test into independent single-case chains for dual-T4.
+    bw_cases = build_backward_cases("nn1_dit", 10, "accum_fresh_noise", photos=10)
+    bw_chains = _group_chains(bw_cases, mode="backward_test", continue_weights=True)
+    assert len(bw_chains) == 2 and all(len(ch) == 1 for ch in bw_chains)
+    ar_cases = build_arena_cases(("nn1_dit", "nn2_ddt"), [4, 10])
+    ar_chains = _group_chains(ar_cases, mode="arch_arena", continue_weights=True)
+    assert len(ar_chains) == 2 and all(len(ch) == 2 for ch in ar_chains)
+
+    # 4. _CheckpointLog tails fidelity_trace_0.jsonl & fidelity_trace_1.jsonl independently.
+    f_cases = _cases(False)
+    c0, c1 = f_cases[0], f_cases[1]
+    (tmp_path / "fidelity_trace_0.jsonl").write_text(
+        json.dumps({**c0, "cycles": 50, "minimum": 42.0}) + "\n", encoding="utf8"
+    )
+    (tmp_path / "fidelity_trace_1.jsonl").write_text(
+        json.dumps({**c1, "cycles": 40, "minimum": 51.0}) + "\n", encoding="utf8"
+    )
+    logger = _CheckpointLog(f_cases)
+    rep: dict = {}
+    logger.collect(SimpleNamespace(log=lambda _m: None), tmp_path, rep)
+    assert rep["recent_checks_by_id"][c0["id"]][-1]["cycles"] == 50
+    assert rep["recent_checks_by_id"][c1["id"]][-1]["cycles"] == 40
