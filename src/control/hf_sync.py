@@ -865,7 +865,14 @@ class HfSync:
             raise ValueError("Invalid project ID.")
         return f"{PROJECT_PREFIX}{project_id}"
 
-    def _prune_old_model_versions(self, client: HfHubClient, project_id: str, *, keep_versions: int) -> list[str]:
+    def _prune_old_model_versions(
+        self,
+        client: HfHubClient,
+        project_id: str,
+        *,
+        keep_versions: int,
+        errors_out: list[str] | None = None,
+    ) -> list[str]:
         """Keep only newest `keep_versions` `.pt` files inside `project-<id>/models/`. Never touches permanent folders."""
         limit = max(1, int(keep_versions))
         prefix = f"{self._project_prefix(project_id)}/models"
@@ -890,11 +897,20 @@ class HfSync:
         to_delete.extend(unique_keep[limit:])
         pruned: list[str] = []
         for row in to_delete:
-            try:
-                client.delete_file(row["path"], commit_message=f"Prune {row['name']} (keep last {limit})")
-                pruned.append(row["name"])
-            except Exception:
-                continue
+            deleted = False
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    client.delete_file(row["path"], commit_message=f"Prune {row['name']} (keep last {limit})")
+                    pruned.append(row["name"])
+                    deleted = True
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        time.sleep(0.5)
+            if not deleted and errors_out is not None and last_exc is not None:
+                errors_out.append(f"{row['name']}: {self._scrub(str(last_exc))}")
         return pruned
 
     def upload_model_version(
@@ -925,7 +941,10 @@ class HfSync:
                 remote_name = f"v{int(version):04d}_step-{int(step):09d}.pt"
                 remote_model_path = f"{proj_prefix}/models/{remote_name}"
                 uploaded = client.upload_file(local_path, remote_model_path, category="model")
-                pruned = self._prune_old_model_versions(client, project_id, keep_versions=retention)
+                prune_errors: list[str] = []
+                pruned = self._prune_old_model_versions(
+                    client, project_id, keep_versions=retention, errors_out=prune_errors,
+                )
                 now = time.time()
                 spec_doc = {
                     "schema": 1,
@@ -946,6 +965,8 @@ class HfSync:
                     "keep_versions": retention,
                     "pruned_versions": pruned,
                 }
+                if prune_errors:
+                    spec_doc["prune_errors"] = prune_errors
                 self._upload_json(client, f"{proj_prefix}/specs/v{int(version):04d}_step-{int(step):09d}_specs.json", spec_doc)
                 if calibration:
                     self._upload_json(client, f"{proj_prefix}/calibration/v{int(version):04d}_calibration.json", {

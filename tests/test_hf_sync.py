@@ -272,3 +272,57 @@ def test_hf_scoped_token_403_on_create_falls_back_to_existing_repo_and_read_only
     assert "[REDACTED]" not in ro_st["error"]
     hint = [r for r in ro_st["login_diag"] if r["step"] == "ensure_repo"][0].get("hint", "")
     assert "[REDACTED]" not in hint
+
+
+def test_hf_rolling_ten_deletes_previous_ten_and_reports_prune_errors(tmp_path, monkeypatch):
+    """Uploading 20 updates keeps only v0011..v0020; transient delete error retries; persistent error reports."""
+    ss.reset_secret_cache()
+    monkeypatch.setattr(hf_mod.time, "sleep", lambda _s: None)
+    tok = "hf_RollingRetentionToken_456"
+
+    class _FlakyDeleteApi(_FakeHfApi):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.fail_once: set[str] = set()
+            self.fail_always: set[str] = set()
+            self.delete_attempts: dict[str, int] = {}
+
+        def delete_file(self, *, path_in_repo: str, repo_id: str, repo_type: str, commit_message: str, token: str):
+            self.delete_attempts[path_in_repo] = self.delete_attempts.get(path_in_repo, 0) + 1
+            if path_in_repo in self.fail_always:
+                raise RuntimeError("HTTP 500 permanent delete failure")
+            if path_in_repo in self.fail_once:
+                self.fail_once.discard(path_in_repo)
+                raise RuntimeError("HTTP 429 transient rate limit")
+            return super().delete_file(
+                path_in_repo=path_in_repo, repo_id=repo_id, repo_type=repo_type,
+                commit_message=commit_message, token=token,
+            )
+
+    fake = _FlakyDeleteApi(tok, username="roll-user")
+    hs = HfSync(tmp_path / "roll", api=fake, downloader=fake.make_downloader(), use_kaggle_secrets=False, keep_versions=10)
+    hs.manual_connect(tok, repo_id="roll-user/auto-ten")
+
+    pid = "auto-ten-123"
+    fake.fail_once.add(f"project-{pid}/models/v0001_step-000000100.pt")
+    for v in range(1, 21):
+        ckpt = tmp_path / f"m_{v:02d}.pt"
+        ckpt.write_bytes(f"w-{v}".encode("utf-8"))
+        spec = hs.upload_model_version(pid, ckpt, version=v, step=v * 100, keep_versions=10)
+        assert not spec.get("prune_errors")
+
+    repo_files = fake.repos["roll-user/auto-ten"]
+    models = sorted(p.rsplit("/", 1)[-1] for p in repo_files if p.startswith(f"project-{pid}/models/"))
+    assert models == [f"v{v:04d}_step-{v * 100:09d}.pt" for v in range(11, 21)]
+    assert fake.delete_attempts[f"project-{pid}/models/v0001_step-000000100.pt"] == 2
+    specs = [p for p in repo_files if p.startswith(f"project-{pid}/specs/v")]
+    assert len(specs) == 20
+
+    # Persistent delete failure must be surfaced in prune_errors instead of silently swallowed.
+    stuck = f"project-{pid}/models/v0011_step-000001100.pt"
+    fake.fail_always.add(stuck)
+    ckpt21 = tmp_path / "m_21.pt"
+    ckpt21.write_bytes(b"w-21")
+    spec21 = hs.upload_model_version(pid, ckpt21, version=21, step=2100, keep_versions=10)
+    assert spec21.get("prune_errors") and any("v0011_step-000001100.pt" in e for e in spec21["prune_errors"])
+    assert fake.delete_attempts[stuck] == 2

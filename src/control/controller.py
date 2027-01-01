@@ -1224,6 +1224,8 @@ class Controller:
                         pruned_n = len(uploaded.get("pruned_versions") or [])
                         prune_note = f", pruned {pruned_n} older model(s)" if pruned_n else ""
                         self.log(f"HF Hub synced {entry['label']} (step {step:,}, keep last {self.hf.get_keep_versions()}{prune_note}, permanent logs/specs/graphs).")
+                    if uploaded.get("prune_errors"):
+                        self.log(f"HF Hub prune warning for {entry['label']}: {scrub('; '.join(uploaded['prune_errors']))}")
                     self._generate_and_archive_metrics(
                         project_id, train_dir, int(step),
                         tag=f"{entry['label']}_step-{int(step):09d}",
@@ -2025,8 +2027,10 @@ class Controller:
         pending_paths: dict[str, int] = {}
         pending_marker = train / "hf_pending.json"
 
-        def _submit_hf_ckpt(ckpt_p: Path, step_val: int) -> None:
+        def _submit_hf_ckpt(ckpt_p: Path, step_val: int, *, cleanup_after: bool = False) -> None:
             if not project_id:
+                if cleanup_after:
+                    Path(ckpt_p).unlink(missing_ok=True)
                 return
             p_key = str(Path(ckpt_p).resolve())
             stats_now = read_json(train / "stats.json", {}) or {}
@@ -2037,7 +2041,10 @@ class Controller:
             with self._lock:
                 self._hf_queued += 1
 
-            def _sync_and_clear(pid=project_id, tdir=train, cp=ckpt_p, pk=p_key, sv=int(step_val), stn=stats_now):
+            def _sync_and_clear(
+                pid=project_id, tdir=train, cp=ckpt_p, pk=p_key,
+                sv=int(step_val), stn=stats_now, drop=cleanup_after,
+            ):
                 try:
                     return self._sync_checkpoint_version(pid, tdir, cp, sv, stn)
                 except Exception as exc:
@@ -2045,6 +2052,8 @@ class Controller:
                     return None
                 finally:
                     self.hf.remove_pending_path(cp)
+                    if drop:
+                        cp.unlink(missing_ok=True)
                     with pending_lock:
                         rem = pending_paths.get(pk, 1) - 1
                         if rem <= 0:
@@ -2084,7 +2093,14 @@ class Controller:
         if force:
             cmd.append("--force")
         before = list_checkpoints(train)
+        seen_ckpts = set(before)
+        pushed_steps: set[int] = set()
         last = before[0] if before else None
+        best_pt = train / "checkpoints" / "best.pt"
+        try:
+            last_best_mtime = best_pt.stat().st_mtime_ns if best_pt.is_file() else 0
+        except OSError:
+            last_best_mtime = 0
         with self.log_file.open("ab") as out:
             proc = subprocess.Popen(cmd,cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,
                                     env=worker_env(world=max(1, world)),start_new_session=os.name=="posix")
@@ -2101,19 +2117,53 @@ class Controller:
                             raise TimeoutError("Stop grace expired. Last save may be incomplete.")
                         if self.budget["end"] and time.monotonic()>=self.budget["end"]:
                             raise TimeoutError("Session deadline exceeded")
+                        # Push every newly saved step checkpoint in ascending order (never skip rapid saves).
                         files = list_checkpoints(train)
-                        if files and files[0] != last and not self._stop_event.is_set():
-                            last = files[0]
-                            if files[0].stem != f"step-{self.c['train']['total_steps']:09d}":
-                                self._queue_model(backup, train, last)
+                        new_files = sorted(f for f in files if f not in seen_ckpts)
+                        for nf in new_files:
+                            seen_ckpts.add(nf)
+                            last = nf
+                            if nf.stem != f"step-{self.c['train']['total_steps']:09d}" and not self._stop_event.is_set():
+                                self._queue_model(backup, train, nf)
                             if project_id:
                                 step_num = 0
                                 try:
-                                    step_num = int(last.stem.split("-", 1)[1])
+                                    step_num = int(nf.stem.split("-", 1)[1])
                                 except (ValueError, IndexError):
                                     pass
                                 stats_now = read_json(train / "stats.json", {}) or {}
-                                _submit_hf_ckpt(last, step_num or int(stats_now.get("step", 0)))
+                                eff_step = step_num or int(stats_now.get("step", 0))
+                                pushed_steps.add(eff_step)
+                                _submit_hf_ckpt(nf, eff_step)
+                        # Also push updated best.pt weights when no step-*.pt was saved for that step.
+                        if project_id and best_pt.is_file():
+                            try:
+                                cur_best_mtime = best_pt.stat().st_mtime_ns
+                            except OSError:
+                                cur_best_mtime = last_best_mtime
+                            if cur_best_mtime != last_best_mtime:
+                                last_best_mtime = cur_best_mtime
+                                best_step = 0
+                                snap = train / "checkpoints" / f".hf-best-{secrets.token_hex(4)}.pt"
+                                try:
+                                    try:
+                                        os.link(best_pt, snap)
+                                    except OSError:
+                                        shutil.copyfile(best_pt, snap)
+                                    try:
+                                        meta = torch.load(snap, weights_only=True, map_location="cpu", mmap=True)
+                                        if isinstance(meta, dict):
+                                            best_step = int(meta.get("step") or 0)
+                                        del meta
+                                    except Exception:
+                                        best_step = int((read_json(train / "stats.json", {}) or {}).get("step", 0))
+                                    if best_step > 0 and best_step not in pushed_steps:
+                                        pushed_steps.add(best_step)
+                                        _submit_hf_ckpt(snap, best_step, cleanup_after=True)
+                                    else:
+                                        snap.unlink(missing_ok=True)
+                                except OSError:
+                                    snap.unlink(missing_ok=True)
                 result = read_json(train/"exit_status.json",{})
                 cyc_mode = self.c["train"].get("cycles")
                 expected = int(result.get("dataset_start_step", 0)) + self.c["train"]["total_steps"]
@@ -2127,7 +2177,8 @@ class Controller:
                 if not ckpt.is_file():
                     raise RuntimeError("No final recovery point")
                 self._queue_model(backup,train,ckpt,True)
-                _submit_hf_ckpt(ckpt, int(result["step"]))
+                if ckpt not in seen_ckpts and int(result["step"]) not in pushed_steps:
+                    _submit_hf_ckpt(ckpt, int(result["step"]))
                 return result
             finally:
                 _terminate_proc(proc)
