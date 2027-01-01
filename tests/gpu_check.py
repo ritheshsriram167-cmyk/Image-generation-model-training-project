@@ -11,7 +11,7 @@ import torch
 from PIL import Image
 
 from src.config import ROOT, load_config, setup_runtime
-from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, build_caption_tiers
+from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, medium_caption
 from src.model.dit import build_dit, count_parameters
 from src.model.flow import flow_losses
 from src.train.evaluate import Evaluator
@@ -112,8 +112,8 @@ def main() -> None:
     sample_im = Image.new("RGB", (256, 256), (90, 140, 210))
     cap = RealCaptioner(c, dev)
     caps = cap.caption_batch([sample_im], num_beams=1)
-    short_l, med_l, long_l = build_caption_tiers(caps[0])
-    print(f"  Captioner 3-tier PASS: short={short_l!r} | med={med_l[:50]!r} | long={long_l[:50]!r}")
+    med_l = medium_caption(caps[0])
+    print(f"  Captioner medium PASS: med={med_l[:80]!r}")
     del cap
     torch.cuda.empty_cache()
 

@@ -12,7 +12,7 @@ from src.data.catalog import make_plan, scan_source
 from src.data.coordinator import coordinate
 from src.data.shards import ShardStore, claim_work_unit, release_incomplete_claims
 from src.data.verify import verify_run
-from src.data.worker import caption_ok, compare_beams, decode_and_crop, flippable, normalize_caption, run_worker, short_caption
+from src.data.worker import caption_ok, compare_beams, decode_and_crop, flippable, medium_caption, normalize_caption, run_worker
 
 
 def _make_dataset(folder: Path, count: int = 200) -> Path:
@@ -42,7 +42,7 @@ def test_caption_helpers_and_alpha_compositing(tmp_path):
     raw = " The image shows a red bicycle by a wall. It has shiny spokes."
     norm = normalize_caption(raw)
     assert norm == "a red bicycle by a wall. It has shiny spokes."
-    assert short_caption(norm) == "a red bicycle by a wall"
+    assert medium_caption(norm) == "a red bicycle by a wall. It has shiny spokes."
     assert caption_ok(norm)
     assert not caption_ok("dog dog dog dog")
     assert not flippable("a street sign on the left")
@@ -89,7 +89,7 @@ def test_200_image_pipeline_and_crash_recovery(tmp_path):
     store = ShardStore(run_dir, manifest)
     try:
         item = manifest["train_items"][0]
-        rec = store.get_item(item["shard"], item["row"], use_short=False)
+        rec = store.get_item(item["shard"], item["row"])
         assert rec["mean"].shape == (4, 4, 4) and rec["logvar"].shape == (4, 4, 4)
         assert rec["emb"].shape[-1] == c["model"]["text_dim"]
     finally:

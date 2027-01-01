@@ -1,4 +1,4 @@
-"""Tests for Full Research Report upgrades, SC-HFR latent, 3-tier captions, fresh random subsets,
+"""Tests for Full Research Report upgrades, SC-HFR latent, medium-only captions, fresh random subsets,
 Kaggle Secrets scanner, pure-Python MEGA v1/v2 encrypted sync, Kaggle 3h Guard, and API/UI."""
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ from src.data.catalog import make_plan, sampled_rows, scan_source
 from src.data.coordinator import coordinate
 from src.data.shards import ShardStore
 from src.data.verify import verify_run
-from src.data.worker import build_caption_tiers
+from src.data.worker import medium_caption
 from src.metrics import compute_cqi, compute_latent_cqi, reflect16_fft_loss, ssim_2pass_components
 from src.model.dit import RMSNorm, build_dit
 from src.model.flow import SCHFRCalibration, flow_losses, min_snr_weight, sd3_time_shift
@@ -277,11 +277,9 @@ def test_metrics_cqi_lcqi_ssim_and_fft():
     assert compute_latent_cqi(z_noisy, z) < compute_latent_cqi(z, z)
 
 
-def test_three_tier_captions_and_k3_frozen_split(tmp_path):
-    s, m, l = build_caption_tiers("A red sports car parked along a winding coastal highway at sunset. Waves crash below the cliffs.")
-    assert s and m and l
-    assert len(s.split()) <= 4 and "car" in s.lower()
-    assert len(s) <= len(m) <= len(l)
+def test_medium_only_captions_and_k3_frozen_split(tmp_path):
+    med = medium_caption("A red sports car parked along a winding coastal highway at sunset. Waves crash below the cliffs.")
+    assert med and "car" in med.lower()
 
     inp = tmp_path / "inputs" / "ds"
     inp.mkdir(parents=True)
@@ -295,20 +293,20 @@ def test_three_tier_captions_and_k3_frozen_split(tmp_path):
     from src.data.worker import run_worker
     run_worker(c, data_dir)
     manifest = verify_run(c, data_dir)
-    assert manifest["three_tier_captions"] is True
+    assert manifest["label_mode"] == "medium"
+    assert "three_tier_captions" not in manifest
     assert manifest["split_seed"] == 777
     assert manifest["image_size"] == c["data"]["image_size"]
 
     store = ShardStore(data_dir, manifest)
     first_item = manifest["train_items"][0]
     assert store.has_medium(first_item["shard"])
-    for tier in ("short", "medium", "long"):
-        rec = store.get_item(first_item["shard"], first_item["row"], caption_tier=tier)
-        assert rec["emb"].ndim == 2 and torch.isfinite(rec["emb"]).all()
+    rec = store.get_item(first_item["shard"], first_item["row"])
+    assert rec["emb"].ndim == 2 and torch.isfinite(rec["emb"]).all()
     store.close()
 
     pairs = read_json(data_dir / "pairs" / "pairs.json", [])
-    assert pairs and len(pairs[0]) == 5
+    assert pairs and len(pairs[0]) == 3
 
 
 def test_project_store_single_model_rule_and_remote_import(tmp_path):
@@ -614,8 +612,8 @@ def test_projects_mega_kaggle_api_and_no_gdrive_ui(tmp_path, monkeypatch):
         assert upd.json()["storage"]["mega_keep_versions"] == 12
         assert client.get("/api/mega/status").json()["keep_versions"] == 12
 
-        bad_set = client.post("/api/settings", json={"train": {"short_caption_ratio": 0.8, "medium_caption_ratio": 0.5}})
-        assert bad_set.status_code == 409
+        bad_set = client.post("/api/settings", json={"train": {"caption_dropout": 1.5}})
+        assert bad_set.status_code == 422
 
         rst = client.post("/api/settings", json={"reset_defaults": True})
         assert rst.status_code == 200

@@ -43,7 +43,7 @@ ADJUSTABLE_TRAIN_KEYS = (
     "lr", "final_lr", "warmup_steps", "weight_decay", "grad_clip",
     "optimizer", "batch_per_gpu", "grad_accum", "cycles", "eval_every_cycles",
     "patience", "time_shift", "min_snr_gamma", "direction_loss_weight",
-    "repa_weight", "caption_dropout", "short_caption_ratio", "medium_caption_ratio",
+    "repa_weight", "caption_dropout",
     "checkpoint_minutes", "show_results_after_training", "results_every_cycles",
 )
 ADJUSTABLE_SAMPLE_KEYS = ("steps", "guidance", "sampler", "rescale_cfg", "preview_decoder", "autoguidance_weight", "best_of")
@@ -3604,7 +3604,7 @@ class Controller:
             "default_lr_schedule": str(self.c["train"].get("lr_schedule", "wsd")),
             "default_ema_update_every": int(self.c["train"].get("ema_update_every", 1)),
             "checkpoint_minutes": float(self.c["train"].get("checkpoint_minutes", 10)),
-            "three_tier_captions": bool(self.c["caption"].get("three_tier", True)),
+            "label_mode": "medium",
             "loss": stats.get("loss"),
             "lr": stats.get("lr", self.c["train"].get("lr")),
             "grad_norm": stats.get("grad_norm"),

@@ -437,10 +437,8 @@ def validate_config(c: dict) -> None:
         raise ValueError("Check train step count, grad_accum, lr, and final_lr")
     if c["storage"]["backup"] not in ("auto", "hf", "kaggle", "working", "mega", "none"):
         raise ValueError("storage.backup must be one of auto, hf, kaggle, working, mega, none")
-    if not (0 <= t["caption_dropout"] <= 1 and 0 <= t["short_caption_ratio"] <= 1 and 0 <= t.get("medium_caption_ratio", 0.0) <= 1 and 0 <= t["ema_decay"] <= 1):
+    if not (0 <= t["caption_dropout"] <= 1 and 0 <= t["ema_decay"] <= 1):
         raise ValueError("Probabilities and ema_decay must be in [0, 1]")
-    if float(t["short_caption_ratio"]) + float(t.get("medium_caption_ratio", 0.0)) > 1.0 + 1e-9:
-        raise ValueError("short_caption_ratio + medium_caption_ratio must not exceed 1.0")
 
 
 def temporary_path(requested, default: Path) -> Path:
@@ -510,8 +508,7 @@ def run_id(c: dict, dataset_ids: list[str], subset: dict | None = None) -> str:
                  if c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0 else None),
         "tiny": bool(c.get("tiny")),
     }
-    if c["caption"].get("three_tier", True) and c["caption"].get("dual_florence_pass"):
-        payload["caption_task_isolation"] = 1
+    payload["label_mode"] = "medium"
     return digest(payload, 16)
 
 
@@ -539,8 +536,7 @@ def train_run_id(c: dict, data_run_id: str) -> str:
         "weight_decay": c["train"].get("weight_decay", 0.01),
         "grad_clip": c["train"].get("grad_clip", 1.0),
         "caption_dropout": c["train"].get("caption_dropout", 0.1),
-        "short_caption_ratio": c["train"].get("short_caption_ratio", 0.25),
-        "medium_caption_ratio": c["train"].get("medium_caption_ratio", 0.25),
+        "label_mode": "medium",
         "loss_type": c["train"].get("loss_type", "sc_hfr_latent"),
         "min_snr_gamma": c["train"].get("min_snr_gamma", 0.0),
         "time_shift": c["train"].get("time_shift", 0.0),

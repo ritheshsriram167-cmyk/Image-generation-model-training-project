@@ -202,19 +202,17 @@ class ShardStore:
             self._keys_cache.popitem(last=False)
         return keys
 
-    def _offsets(self, shard_name: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    def _offsets(self, shard_name: str) -> torch.Tensor:
         cached = self._offset_cache.get(shard_name)
         if cached is not None:
             self._offset_cache.move_to_end(shard_name)
             return cached
         f = self._open(shard_name)
-        keys = self._keys(shard_name)
-        med_off = f.get_tensor("med_off") if "med_off" in keys else None
-        triple = (f.get_tensor("det_off"), f.get_tensor("short_off"), med_off)
-        self._offset_cache[shard_name] = triple
+        med_off = f.get_tensor("med_off")
+        self._offset_cache[shard_name] = med_off
         while len(self._offset_cache) > max(256, self._max_open):
             self._offset_cache.popitem(last=False)
-        return triple
+        return med_off
 
     def has_flips(self, shard_name: str) -> bool:
         return "flip_mean" in self._keys(shard_name)
@@ -233,17 +231,15 @@ class ShardStore:
         shard_name: str,
         row: int,
         *,
-        use_short: bool = False,
-        caption_tier: str | None = None,
         flipped: bool = False,
         with_dino: bool = False,
     ) -> dict:
         f = self._open(shard_name)
         keys = self._keys(shard_name)
-        det_off, short_off, med_off = self._offsets(shard_name)
+        med_off = self._offsets(shard_name)
         views = self._views.get(shard_name)
         if views is None:
-            views = {k: f.get_slice(k) for k in keys if k not in ("short_off", "det_off", "med_off", "flip_ok")}
+            views = {k: f.get_slice(k) for k in keys if k not in ("med_off", "flip_ok")}
             self._views[shard_name] = views
         if flipped and "flip_mean" in keys:
             mean = views["flip_mean"][row]
@@ -251,16 +247,8 @@ class ShardStore:
         else:
             mean = views["mean"][row]
             logvar = views["logvar"][row]
-        tier = caption_tier or ("short" if use_short else "long")
-        if tier == "short":
-            s0, s1 = int(short_off[row]), int(short_off[row + 1])
-            emb = views["short_emb"][s0:s1]
-        elif tier == "medium" and med_off is not None and "med_emb" in views:
-            s0, s1 = int(med_off[row]), int(med_off[row + 1])
-            emb = views["med_emb"][s0:s1]
-        else:
-            s0, s1 = int(det_off[row]), int(det_off[row + 1])
-            emb = views["det_emb"][s0:s1]
+        s0, s1 = int(med_off[row]), int(med_off[row + 1])
+        emb = views["med_emb"][s0:s1]
         out = {"mean": mean, "logvar": logvar, "emb": emb}
         if with_dino and "dino_patch" in keys:
             out["dino_patch"] = views["dino_patch"][row]

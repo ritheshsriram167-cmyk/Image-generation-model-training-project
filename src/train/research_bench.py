@@ -186,7 +186,7 @@ def _load_bench_batches(
                 store = ShardStore(data_dir, manifest)
                 try:
                     def _pack(items: list[dict[str, Any]]) -> tuple[Tensor, Tensor, Tensor]:
-                        rows = [store.get_item(it["shard"], it["row"], use_short=False, flipped=False) for it in items]
+                        rows = [store.get_item(it["shard"], it["row"], flipped=False) for it in items]
                         z = torch.stack([r["mean"] for r in rows]).float() * scale
                         if z.shape[-2] != lat or z.shape[-1] != lat:
                             z = torch.nn.functional.interpolate(z, size=(lat, lat), mode="bilinear", align_corners=False)

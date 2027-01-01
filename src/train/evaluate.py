@@ -126,7 +126,7 @@ class Evaluator:
                     heartbeat_cb()
                 rows, noises, times = [], [], []
                 for index,item in enumerate(my_items[first:first+batch_size],first):
-                    rec = store.get_item(item["shard"],item["row"],use_short=False,flipped=False)
+                    rec = store.get_item(item["shard"],item["row"],flipped=False)
                     rng = torch.Generator(device=self.device).manual_seed(seed+self.rank+index*self.world)
                     noises.append(torch.randn((1,*rec["mean"].shape),device=self.device,generator=rng))
                     draw = torch.randn(1,device=self.device,generator=rng).sigmoid()
@@ -400,7 +400,7 @@ class Evaluator:
                 for it in items[idx:idx+decode_batch]:
                     with Image.open(val_dir / f"{it['id']}.png") as im:
                         real_imgs.append(im.convert("RGB").copy())
-                    rec = store.get_item(it["shard"], it["row"], use_short=False, flipped=False)
+                    rec = store.get_item(it["shard"], it["row"], flipped=False)
                     means.append(rec["mean"])
                 reference = torch.stack(means).cpu().float() * self.scaling_factor
                 references.append(reference)

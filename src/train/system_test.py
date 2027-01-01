@@ -1358,7 +1358,7 @@ finally:
                     tr = time.perf_counter()
                     fin = True
                     for it in items:
-                        row = store.get_item(it["shard"], it["row"], use_short=False, flipped=False)
+                        row = store.get_item(it["shard"], it["row"], flipped=False)
                         if not bool(row["mean"].isfinite().all()):
                             fin = False
                     rps = round(len(items) / max(1e-6, time.perf_counter() - tr), 1)

@@ -40,8 +40,7 @@ def tensors_ok(c, path, n):
         want_dino = bool(c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0)
         dino_keys = ["dino_patch", "dino_cls"] if want_dino else []
         present = set(f.keys())
-        med_keys = ["med_emb", "med_off"] if c["caption"].get("three_tier", True) else []
-        if present != set(latent + dino_keys + med_keys + ["flip_ok","det_emb","det_off","short_emb","short_off"]):
+        if present != set(latent + dino_keys + ["flip_ok", "med_emb", "med_off"]):
             raise ValueError("Invalid shard keys")
         for k in latent:
             x = f.get_tensor(k)
@@ -59,8 +58,7 @@ def tensors_ok(c, path, n):
         flips = f.get_tensor("flip_ok")
         if flips.shape != (n,) or flips.dtype != torch.bool:
             raise ValueError("Invalid flips")
-        for k in (("det", "short", "med") if med_keys else ("det", "short")):
-            _check_embedding(c, f, k, n)
+        _check_embedding(c, f, "med", n)
         return flips.tolist()
 
 
@@ -110,7 +108,7 @@ def reconcile(c, root, coord, existing=None, progress=None):
             if not existing or existing.get("checksums", {}).get(shard_name) != shard_hash:
                 if tensors_ok(c, path, n) != [r["flip_ok"] for r in kept]:
                     raise ValueError("Flip flags disagree")
-            elif c["caption"].get("three_tier", True):
+            else:
                 with safe_open(str(path), framework="pt", device="cpu") as f:
                     _check_embedding(c, f, "med", n, check_values=False)
         return ids, meta.name, meta_hash, shard_name, shard_hash, len(rows)

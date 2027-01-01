@@ -228,7 +228,7 @@ class ProjectStore:
                     "lr", "final_lr", "warmup_steps", "weight_decay", "grad_clip", "optimizer",
                     "batch_per_gpu", "grad_accum", "cycles", "eval_every_cycles", "patience",
                     "time_shift", "min_snr_gamma", "direction_loss_weight", "repa_weight",
-                    "caption_dropout", "short_caption_ratio", "medium_caption_ratio",
+                    "caption_dropout",
                     "checkpoint_minutes", "show_results_after_training", "results_every_cycles",
                 ):
                     rec[k] = v

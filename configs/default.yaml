@@ -31,10 +31,9 @@ data:
 caption:
   mode: auto                # auto (use external captions/labels, skip Florence-2 when present) | florence | external_only | hybrid
   model: florence-community/Florence-2-base
-  task: "<MORE_DETAILED_CAPTION>"
-  three_tier: true          # generate short (subject), medium (scene), and long (full) labels per image
-  dual_florence_pass: false # true runs a second <CAPTION> pass for native medium label
-  max_new_tokens: 128
+  task: "<CAPTION>"
+  label_mode: medium        # single medium label per image (short & long removed)
+  max_new_tokens: 96
   num_beams: 1
   batch_size: auto
 text:
@@ -114,8 +113,6 @@ train:
   perceptual_weight: 0.0    # reserved, must remain zero
   perceptual_start_frac: 0.9
   caption_dropout: 0.1
-  medium_caption_ratio: 0.25 # 3-tier mix: 25% short, 25% medium, 50% long (minus dropout)
-  short_caption_ratio: 0.25
   ema_decay: 0.9999
   ema_decay_fast: 0.999
   ema_update_every: 1       # Zero-Sync EMA interval K (use 8 with d^K for large CPU EMA)

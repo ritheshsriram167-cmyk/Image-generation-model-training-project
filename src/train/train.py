@@ -68,8 +68,6 @@ class _StepShardDataset(Dataset):
         self.seed = int(c["train"]["seed"])
         self.flips = bool(c["data"]["flips"])
         self.drop_prob = float(c["train"]["caption_dropout"])
-        self.short_prob = float(c["train"]["short_caption_ratio"])
-        self.med_prob = float(c["train"].get("medium_caption_ratio", 0.0))
         self.rank = rank
         self.world = world
         self.start_pos = int(start_pos)
@@ -132,19 +130,13 @@ class _StepShardDataset(Dataset):
     def _read(self, entry, epoch, offset):
         rng = torch.Generator().manual_seed(self.seed + epoch * 131 + offset * 17 + 3)
         store = self._get_store()
-        u_flip, u_drop, u_short = torch.rand(3, generator=rng).tolist()
+        u_flip, u_drop = torch.rand(2, generator=rng).tolist()
         shard, row, flip_ok = entry
         repa_on = self.repa and store.has_dino(shard)
         # Keep latents unflipped whenever aligning against unflipped cached DINOv2 patch tokens.
         do_flip = (not repa_on) and self.flips and flip_ok and u_flip < 0.5 and store.has_flips(shard)
-        # 3-tier caption sampling: short_prob -> "short", next med_prob -> "medium", remainder -> "long".
-        if u_short < self.short_prob:
-            tier = "short"
-        elif u_short < self.short_prob + self.med_prob and store.has_medium(shard):
-            tier = "medium"
-        else:
-            tier = "long"
-        rec = store.get_item(shard, row, caption_tier=tier, flipped=do_flip,
+        # Single medium label per image (short & long tiers removed).
+        rec = store.get_item(shard, row, flipped=do_flip,
                              with_dino=repa_on and bool(self.read_dino))
         emb = store.empty_emb if u_drop < self.drop_prob else rec["emb"]
         out = {"mean": rec["mean"], "logvar": rec["logvar"], "emb": emb}
@@ -594,7 +586,7 @@ def train_loop(
         fields = (
             "seed", "lr", "lr_schedule", "final_lr", "warmup_steps", "weight_decay", "grad_clip",
             "loss_type", "min_snr_gamma", "time_shift",
-            "caption_dropout", "short_caption_ratio", "medium_caption_ratio",
+            "caption_dropout",
             "ema_decay", "ema_decay_fast", "ema_update_every", "ema_cpu",
             "optimizer", "optimizer_cpu", "muon_lr", "muon_momentum",
             "direction_loss_weight", "repa_weight", "repa_off_after", "autoguidance_frac", "dual_ema",

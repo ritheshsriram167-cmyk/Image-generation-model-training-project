@@ -7,10 +7,10 @@
 DATASET_PATH = "/kaggle/input/datasets/starktony45/image-dataset/train2014"
 
 PROFILE = "full"
-# full    = T4-DiT-v2 · SC-HFR Latent · WSD · AB2 · 3-Tier Labels · 10-min MEGA Sync (3h Guard)
+# full    = T4-DiT-v2 · SC-HFR Latent · WSD · AM2-PC · Medium Label Only · 10-min MEGA Sync (3h Guard)
 # lean    = CPU AdamW + CPU EMA + gradient checkpointing (lower VRAM)
 # smoke   = Quick 50-step check
-# overfit = Small learning test (16 imgs, CFG=1.0, zero dropout/short/med/flips)
+# overfit = Small learning test (16 imgs, CFG=1.0, zero dropout/flips)
 
 IMAGE_SIZE = None           # Optional fixed size: 128, 192, 256, 384, or 512 (None = config default)
 TRAIN_STEPS = None          # Optional int (overrides cycles with exact optimizer steps)
@@ -217,7 +217,7 @@ def build_runtime_config(folder: Path) -> tuple[Path, int]:
     elif PROFILE == "overfit":
         cfg["train"].update(
             cycles=None, total_steps=3000, warmup_steps=100,
-            caption_dropout=0.0, short_caption_ratio=0.0, medium_caption_ratio=0.0,
+            caption_dropout=0.0,
             checkpoint_every=250, eval_every=250, kid_every=0,
         )
         cfg["data"]["flips"] = False
@@ -286,7 +286,7 @@ def print_full_status(
         flush=True,
     )
     print(
-        f"Prep (3-tier): {prep.get('stage', 'not_started')} | "
+        f"Prep (medium label): {prep.get('stage', 'not_started')} | "
         f"found={counts.get('found', 0):,} cleaned={counts.get('cleaned', 0):,} "
         f"captioned={counts.get('captioned', 0):,} encoded={counts.get('encoded', 0):,} "
         f"kept={counts.get('kept', 0):,} rejected={counts.get('rejected', 0):,}"

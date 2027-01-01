@@ -62,8 +62,6 @@ class TrainingOptions(BaseModel):
     direction_loss_weight: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     repa_weight: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     caption_dropout: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
-    short_caption_ratio: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
-    medium_caption_ratio: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     checkpoint_minutes: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     show_results_after_training: bool | None = None
     results_every_cycles: int | None = Field(default=None, ge=0)

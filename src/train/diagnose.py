@@ -307,7 +307,7 @@ def run_diagnosis(
         ov_items = manifest["train_items"][:overfit_limit]
         if not ov_items or overfit_limit < 1 or overfit_steps < 1:
             raise ValueError("The overfit diagnostic requires training images and a positive step count")
-        ov_rows = [store.get_item(it["shard"], it["row"], use_short=False, flipped=False) for it in ov_items]
+        ov_rows = [store.get_item(it["shard"], it["row"], flipped=False) for it in ov_items]
         ov_net = build_dit(c["model"], repa=False).to(dev)
         ov_opt = torch.optim.AdamW(ov_net.parameters(), lr=1e-3 if c.get("tiny") else 3e-4)
         z_all = torch.stack([r["mean"] for r in ov_rows]).to(dev, dtype=torch.float32) * scale

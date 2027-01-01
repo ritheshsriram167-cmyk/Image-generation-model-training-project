@@ -98,7 +98,7 @@ def _verify(c, run_dir, force, progress):
                 raise ValueError(f"Missing shard file: {shard_name}")
             with safe_open(str(shard_path), framework="pt", device="cpu") as f:
                 keys = set(f.keys())
-                req = {"mean", "logvar", "flip_ok", "det_emb", "det_off", "short_emb", "short_off"}
+                req = {"mean", "logvar", "flip_ok", "med_emb", "med_off"}
                 if not req.issubset(keys):
                     raise ValueError(f"Shard {shard_name} missing required tensors: {sorted(req - keys)}")
                 shard_rows = f.get_slice("mean").get_shape()[0]
@@ -106,10 +106,8 @@ def _verify(c, run_dir, force, progress):
                     has_dino_flag = True
                 if f.get_slice("logvar").get_shape()[0] != shard_rows:
                     raise ValueError(f"Shard {shard_name} mean/logvar count mismatch.")
-                if f.get_slice("det_off").get_shape()[0] != shard_rows + 1:
-                    raise ValueError(f"Shard {shard_name} det_off mismatch.")
-                if f.get_slice("short_off").get_shape()[0] != shard_rows + 1:
-                    raise ValueError(f"Shard {shard_name} short_off mismatch.")
+                if f.get_slice("med_off").get_shape()[0] != shard_rows + 1:
+                    raise ValueError(f"Shard {shard_name} med_off mismatch.")
             shard_info[shard_name] = {
                 "rows": shard_rows,
                 "bytes": shard_path.stat().st_size,
@@ -127,14 +125,14 @@ def _verify(c, run_dir, force, progress):
             if dedup.is_duplicate(row["dhash"], row.get("thumb", "")):
                 reasons["near_duplicate"] = reasons.get("near_duplicate", 0) + 1
                 continue
+            med_text = row.get("medium") or row["caption"]
             kept_entries.append({
                 "id": row["id"],
                 "sha256": row["sha256"],
                 "source": row["source"],
                 "license": row["license"],
-                "caption": row["caption"],
-                "medium": row.get("medium", row["short"]),
-                "short": row["short"],
+                "caption": med_text,
+                "medium": med_text,
                 "flip_ok": bool(row.get("flip_ok", False)),
                 "sharpness": float(row.get("sharpness", 0.0)) if "sharpness" in row else None,
                 "shard": shard_name,
@@ -189,7 +187,7 @@ def _verify(c, run_dir, force, progress):
         if src_png.is_file():
             _link_or_copy(src_png, dst_png)
         if dst_png.is_file():
-            pairs_json.append([e["id"], e["caption"], e["source"], e.get("medium", e["short"]), e["short"]])
+            pairs_json.append([e["id"], e["medium"], e["source"]])
     write_json(pairs_dir / "pairs.json", pairs_json)
 
     sf_doc = read_json(run_dir / "scaling_factor.json", {})
@@ -211,7 +209,7 @@ def _verify(c, run_dir, force, progress):
         "subset_id": coord.get("subset_id"),
         "image_size": int(c["data"]["image_size"]),
         "split_seed": split_seed,
-        "three_tier_captions": bool(c["caption"].get("three_tier", True)),
+        "label_mode": "medium",
         "scaling_factor": scaling_factor,
         "has_dino": has_dino_flag,
         "sharpness": sharp_stats,

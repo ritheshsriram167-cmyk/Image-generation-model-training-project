@@ -51,47 +51,9 @@ def _split_sentences(text: str) -> list[str]:
     return merged
 
 
-def short_caption(text: str) -> str:
-    sents = _split_sentences(text)
-    if not sents:
-        return text.strip()
-    first = sents[0]
-    return first.rstrip(".!?").strip() if len(sents) > 1 and not _ABBREV_RE.search(first) else first
-
-
-_CLAUSE_STOP = re.compile(
-    r",|\b(?:on|in|at|with|by|near|under|over|behind|beside|against|across|between|through|from|during|"
-    r"parked|sitting|standing|walking|running|driving|flying|lying|wearing|holding|surrounded|featuring|"
-    r"looking|facing|placed|resting|next|which|that|who|where)\b",
-    re.I,
-)
-
-
-def extract_short_label(text: str) -> str:
-    """Derive concise subject label (e.g. 'red sports car') from a caption."""
-    base = short_caption(normalize_caption(text)).rstrip(".!?,;:")
-    lead = re.sub(
-        r"^(?:a|an|the|close[- ]up(?:\s+shot)?\s+of|wide(?:\s+shot)?\s+of|view\s+of|shot\s+of|scene\s+of)\s+",
-        "",
-        base,
-        flags=re.I,
-    )
-    head = _CLAUSE_STOP.split(lead, maxsplit=1)[0].strip()
-    words = [w.strip(".,;:!?'\"") for w in head.split() if w.strip(".,;:!?'\"")]
-    while words and words[0].lower() in ("a", "an", "the"):
-        words.pop(0)
-    if not words:
-        words = [w.strip(".,;:!?'\"") for w in base.split() if w.lower() not in ("a", "an", "the")][:3]
-    return " ".join(words[:4]) or base
-
-
-def medium_caption(long_text: str, native_medium: str | None = None) -> str:
-    """Concise subject + background/context caption without hard mid-clause slicing."""
-    if native_medium:
-        cand = normalize_caption(native_medium)
-        if caption_ok(cand):
-            return cand
-    norm = normalize_caption(long_text)
+def medium_caption(raw_text: str) -> str:
+    """Single medium subject + context caption per image (no short/long tiers)."""
+    norm = normalize_caption(raw_text)
     sents = _split_sentences(norm)
     if not sents:
         return norm
@@ -105,14 +67,6 @@ def medium_caption(long_text: str, native_medium: str | None = None) -> str:
         cut = max(prefix.rfind(","), prefix.rfind(";"))
         return (prefix[:cut] if cut >= len(prefix) // 2 else prefix).rstrip(",;:")
     return med
-
-
-def build_caption_tiers(long_raw: str, native_medium: str | None = None) -> tuple[str, str, str]:
-    """Return normalized (short, medium, long) caption triple for a single image."""
-    long_cap = normalize_caption(long_raw)
-    med_cap = medium_caption(long_cap, native_medium=native_medium)
-    short_cap = extract_short_label(med_cap)
-    return short_cap, med_cap, long_cap
 
 
 def external_caption_ok(text: str) -> bool:
@@ -609,8 +563,7 @@ def process_unit(
     kept_fmeans, kept_flogvars = [], []
     kept_dino_patch, kept_dino_cls = [], []
     kept_flip_ok = []
-    three_tier = bool(c["caption"].get("three_tier", True))
-    det_seqs, med_seqs, short_seqs = [], [], []
+    med_seqs = []
     min_sharp = float(c["data"].get("min_sharpness", 0.0))
     kept_png_jobs: list[tuple[str, np.ndarray]] = []
     meta_rows = []
@@ -682,7 +635,6 @@ def process_unit(
                     if (cap_mode == "florence") or (cap_mode == "hybrid") or (cap_mode == "auto" and ec is None)
                 ]
                 florence_by_idx: dict[int, str] = {}
-                native_meds: list[str | None] = [ext_caps[i] if cap_mode == "hybrid" else None for i in range(len(good))]
                 if need_florence_idxs:
                     active_cap = _ensure_captioner()
                     if active_cap is None:
@@ -724,19 +676,9 @@ def process_unit(
                         active_cap.batch_size = cap_bs
                     for idx_local, orig_i in enumerate(need_florence_idxs):
                         florence_by_idx[orig_i] = raw_caps[idx_local]
-                    if three_tier and bool(c["caption"].get("dual_florence_pass", False)) and hasattr(active_cap, "task"):
-                        med_raws, cap_bs = _run_adaptive(
-                            f_imgs, cap_bs,
-                            lambda imgs: active_cap.caption_batch(imgs, num_beams=1, task="<CAPTION>"),
-                            "Captioner-medium",
-                        )
-                        active_cap.batch_size = cap_bs
-                        for idx_local, orig_i in enumerate(need_florence_idxs):
-                            if native_meds[orig_i] is None:
-                                native_meds[orig_i] = med_raws[idx_local]
 
                 valid_entries = []
-                for gi, (entry, ext_c, nat_m) in enumerate(zip(good, ext_caps, native_meds, strict=True)):
+                for gi, (entry, ext_c) in enumerate(zip(good, ext_caps, strict=True)):
                     if cap_mode == "external_only" and ext_c is None:
                         rejected_count += 1
                         meta_rows.append({
@@ -747,8 +689,8 @@ def process_unit(
                         continue
                     used_external = (cap_mode in ("auto", "external_only") and ext_c is not None)
                     raw = ext_c if used_external else florence_by_idx.get(gi, ext_c or "")
-                    short_cap, med_cap, norm = build_caption_tiers(raw, native_medium=nat_m)
-                    is_valid = external_caption_ok(norm) if used_external else caption_ok(norm)
+                    med_cap = medium_caption(raw)
+                    is_valid = external_caption_ok(med_cap) if used_external else caption_ok(med_cap)
                     if not is_valid:
                         rejected_count += 1
                         meta_rows.append({
@@ -760,12 +702,12 @@ def process_unit(
                             "reason": "bad_caption",
                         })
                     else:
-                        flip_ok = flippable(norm) and (not flips or (flippable(med_cap) and flippable(short_cap)))
-                        valid_entries.append((entry, norm, med_cap, short_cap, flip_ok))
+                        flip_ok = flippable(med_cap)
+                        valid_entries.append((entry, med_cap, flip_ok))
 
                 if valid_entries:
                     report("image_encoding",before,decoded=processed,captioned=processed)
-                    arr = np.stack([e["vae_arr"] for e, _, _, _, _ in valid_entries])
+                    arr = np.stack([e["vae_arr"] for e, _, _ in valid_entries])
                     x = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
                     if torch.cuda.is_available() and not c.get("tiny"):
                         x = x.pin_memory()
@@ -782,7 +724,7 @@ def process_unit(
                     # Encode flipped latents ONLY for flip_ok rows (aligned per index; pre-encoding RGB flip per K4!).
                     flip_map: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
                     if flips:
-                        flip_indices = [i for i, (_, _, _, _, f_ok) in enumerate(valid_entries) if f_ok]
+                        flip_indices = [i for i, (_, _, f_ok) in enumerate(valid_entries) if f_ok]
                         if flip_indices:
                             fx = x[flip_indices].flip(-1)
                             f_out, vae_bs = _run_adaptive(
@@ -796,21 +738,16 @@ def process_unit(
                                 fm, flv = f_out[local_k]
                                 flip_map[orig_k] = (fm.to(torch.float16), flv.to(torch.float16))
 
-                    # Adaptive length-sorted, deduplicated T5 encoding for all 3 label tiers (long + medium + short).
-                    long_texts = [norm for _, norm, _, _, _ in valid_entries]
-                    med_texts = [med for _, _, med, _, _ in valid_entries]
-                    short_texts = [short for _, _, _, short, _ in valid_entries]
-                    all_texts = long_texts + (med_texts if three_tier else []) + short_texts
+                    # Adaptive length-sorted, deduplicated T5 encoding for the single medium label per image.
+                    med_texts = [med for _, med, _ in valid_entries]
                     t5_bs = getattr(text_enc, "safe_batch", max(16, cap_bs * 2))
                     report("text_encoding",before,decoded=processed,captioned=processed,latents=processed)
-                    unique = list(dict.fromkeys(all_texts))
+                    unique = list(dict.fromkeys(med_texts))
                     if c["text"].get("length_buckets"):
                         unique.sort(key=len)
                     packed, text_enc.safe_batch = _run_adaptive(unique,t5_bs,text_enc.encode,"T5")
                     by_text = dict(zip(unique,packed,strict=True))
-                    det_embs = [by_text[t] for t in long_texts]
-                    med_embs = [by_text[t] for t in med_texts] if three_tier else det_embs
-                    short_embs = [by_text[t] for t in short_texts]
+                    med_embs = [by_text[t] for t in med_texts]
 
                     dino_patches = dino_clss = None
                     if dino is not None:
@@ -828,9 +765,9 @@ def process_unit(
                         dino_patches = [p.to(torch.float16).cpu() for p, _ in d_out]
                         dino_clss = [cls.to(torch.float16).cpu() for _, cls in d_out]
 
-                    for idx, (entry, norm, med, short, f_ok) in enumerate(valid_entries):
+                    for idx, (entry, med, f_ok) in enumerate(valid_entries):
                         m, lv = means[idx], logvars[idx]
-                        de, me, se = det_embs[idx], med_embs[idx], short_embs[idx]
+                        me = med_embs[idx]
                         if not (torch.isfinite(m).all() and torch.isfinite(lv).all()):
                             rejected_count += 1
                             meta_rows.append({
@@ -839,10 +776,8 @@ def process_unit(
                                 "kept": False, "reason": "non_finite_latent",
                             })
                             continue
-                        de16 = de.to(torch.float16)
                         me16 = me.to(torch.float16)
-                        se16 = se.to(torch.float16)
-                        if not (torch.isfinite(de16).all() and torch.isfinite(me16).all() and torch.isfinite(se16).all()):
+                        if not torch.isfinite(me16).all():
                             rejected_count += 1
                             meta_rows.append({
                                 "id": entry["item"]["id"], "sha256": entry["item"]["sha256"],
@@ -875,10 +810,7 @@ def process_unit(
                             kept_dino_patch.append(dino_patches[idx])
                             kept_dino_cls.append(dino_clss[idx])
                         kept_flip_ok.append(f_ok)
-                        det_seqs.append(de16)
-                        if three_tier:
-                            med_seqs.append(me16)
-                        short_seqs.append(se16)
+                        med_seqs.append(me16)
                         img_id = entry["item"]["id"]
                         # Write candidate PNGs only for deterministic val split + bounded review sample
                         # (avoids writing 100% of raw PNGs on huge datasets).
@@ -897,9 +829,8 @@ def process_unit(
                             "dhash": entry["dhash"],
                             "thumb": entry["thumb"],
                             "sharpness": entry.get("sharpness", 0.0),
-                            "caption": norm,
+                            "caption": med,
                             "medium": med,
-                            "short": short,
                             "flip_ok": f_ok,
                             "kept": True,
                             "row": kept_count,
@@ -917,21 +848,14 @@ def process_unit(
 
     tensors: dict[str, torch.Tensor] = {}
     if kept_count > 0:
-        det_emb, det_off = pack_embeddings(det_seqs)
-        short_emb, short_off = pack_embeddings(short_seqs)
+        med_emb, med_off = pack_embeddings(med_seqs)
         tensors = {
             "mean": torch.stack(kept_means, dim=0).contiguous(),
             "logvar": torch.stack(kept_logvars, dim=0).contiguous(),
             "flip_ok": torch.tensor(kept_flip_ok, dtype=torch.bool),
-            "det_emb": det_emb,
-            "det_off": det_off,
-            "short_emb": short_emb,
-            "short_off": short_off,
+            "med_emb": med_emb,
+            "med_off": med_off,
         }
-        if three_tier and med_seqs:
-            med_emb, med_off = pack_embeddings(med_seqs)
-            tensors["med_emb"] = med_emb
-            tensors["med_off"] = med_off
         if flips and len(kept_fmeans) == len(kept_means):
             tensors["flip_mean"] = torch.stack(kept_fmeans, dim=0).contiguous()
             tensors["flip_logvar"] = torch.stack(kept_flogvars, dim=0).contiguous()
