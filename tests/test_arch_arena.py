@@ -378,6 +378,7 @@ def test_backward_pass_test_preset_modes_and_stop_rule(tmp_path: Path, monkeypat
     from src.train.system_test import PRESETS, options_from_preset
 
     assert "backward_test" in PRESETS
+    assert options_from_preset("backward_test").bw_mode == "repeat_graph"
     opts = options_from_preset("backward_test", {"bw_passes": 10, "bw_mode": "accum_fresh_noise", "bw_target_cqi": 70})
     assert opts.bw_passes == 10 and opts.bw_mode == "accum_fresh_noise" and opts.bw_target_cqi == 70.0 and opts.bw_photos == 10
     cases = build_backward_cases("nn1_dit", 10, "accum_fresh_noise", photos=10)
@@ -456,6 +457,27 @@ def test_backward_pass_test_preset_modes_and_stop_rule(tmp_path: Path, monkeypat
     s1.update(0.0)
     assert s1.step == 1 and s1.opt_steps == 1 and s1.total_backward_passes == 1 and s1.img_passes == 2
 
+    assert (s1.loss_evaluations, s1.backward_calls, s1.counter_error()) == (1, 1, None)
+
+    # Count real tensor gradients and forward calls independently of the report.
+    sg = _make_stage(10, "repeat_graph")
+    forwards, gradients = [], []
+    sg.net.register_forward_hook(lambda *_: forwards.append(1))
+    sg.net.conv.weight.register_hook(lambda grad: gradients.append(grad.detach().clone()))
+    sg.update(0.0)
+    assert (len(forwards), len(gradients), sg.opt_steps) == (1, 10, 1)
+    assert sg.loss_evaluations == 1 and sg.backward_calls == sg.accepted_passes == 10
+    assert sg.counter_error() is None
+    sg.backward_calls -= 1
+    assert "backward_calls" in sg.counter_error()
+
+    # The correction term shares each graph even on a microbatched correction cycle.
+    split = _make_stage(3, "repeat_graph")
+    split.micro_bs = 1
+    split.opt_steps = 17
+    split.update(0.0)
+    assert (split.loss_evaluations, split.backward_calls, split.opt_steps) == (2, 6, 18)
+
     sr = _make_stage(3, "repeat_same_noise")
     sr.update(0.0)
     assert sr.step == 1 and sr.opt_steps == 1 and sr.total_backward_passes == 3 and sr.img_passes == 6
@@ -467,6 +489,24 @@ def test_backward_pass_test_preset_modes_and_stop_rule(tmp_path: Path, monkeypat
     si = _make_stage(3, "inner_steps")
     si.update(0.0)
     assert si.step == 1 and si.opt_steps == 3 and si.total_backward_passes == 3 and si.img_passes == 6
+
+    for st in (sr, sa, si):
+        assert st.loss_evaluations == st.backward_calls == 3 and st.counter_error() is None
+    assert si._schedule_progress(0.0, 300) == s1._schedule_progress(0.0, 100)
+
+    # A skipped second update retries that update, preserving the first one.
+    retry = _make_stage(3, "inner_steps")
+    finish = retry._finish_opt_step
+    def skip_once(alpha, **kwargs):
+        if retry.opt_steps == 1 and not retry.skipped:
+            retry.cal.discard_pending()
+            retry.skipped += 1
+            return False
+        return finish(alpha, **kwargs)
+    monkeypatch.setattr(retry, "_finish_opt_step", skip_once)
+    retry.update(0.0)
+    assert (retry.step, retry.opt_steps, retry.backward_calls, retry.skipped) == (1, 3, 4, 1)
+    assert retry.accepted_passes == 3 and retry.counter_error() is None
 
     # Check repeat_same_noise produces the exact same gradient as 1x on the same noise!
     sa1 = _make_stage(1, "baseline")
@@ -481,6 +521,9 @@ def test_backward_pass_test_preset_modes_and_stop_rule(tmp_path: Path, monkeypat
         sa3._single_backward(z_a, h_a, m_a, d_a, scale_div=3.0, progress=0.0, alpha=0.0, do_sc=False)
     g3 = sa3.net.conv.weight.grad.detach().clone()
     assert torch.allclose(g1, g3, atol=1e-5, rtol=1e-4)
+    sa1.opt.zero_grad(set_to_none=True)
+    sa1._single_backward(z_a, h_a, m_a, d_a, scale_div=3.0, progress=0.0, alpha=0.0, do_sc=False, repeats=3)
+    assert torch.allclose(g1, sa1.net.conv.weight.grad, atol=1e-5, rtol=1e-4)
 
     # Verify summary Markdown & ranking
     rows = [
@@ -497,13 +540,16 @@ def test_backward_pass_test_preset_modes_and_stop_rule(tmp_path: Path, monkeypat
     ]
     rk = _rank_backward_rows(rows, 70.0)
     assert rk["winner"]["code"] == "B1"
+    assert _rank_backward_rows(rows[:1], 70.0)["winner"] is None
+    assert _rank_backward_rows([rows[0], dict(rows[1], counter_error="bad counts")], 70.0)["winner"] is None
+    assert _rank_backward_rows([rows[0], dict(rows[1], stop="manual")], 70.0)["winner"] is None
     md = "\n".join(arena_summary({
         "mode": "backward_test", "gpu": "Tesla T4", "archs": ["nn1_dit"], "scale": "screen",
         "resolution": "640x360", "photo_counts": [10], "backward_passes": 10, "backward_mode": "accum_fresh_noise",
         "target_cqi": 70.0, "every": 50, "max_cycles": 5000, "rows": rows, "inputs": {"vae_cqi": [65.0], "fitted_cqi": [68.98]},
     }))
     assert "SD-VAE Ceiling Note" in md
-    assert "Total Bwd Passes" in md
+    assert "Total Bwd Passes" in md and "Backward calls" in md
     assert "B1" in md and "B10" in md
 
 

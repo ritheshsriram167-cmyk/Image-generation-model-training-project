@@ -9,7 +9,8 @@ from pathlib import Path
 
 from src.config import read_json, write_json
 
-ARENA_PROTOCOL = 2
+ARENA_PROTOCOL = 3
+BW_MODES = ("repeat_graph", "accum_fresh_noise", "inner_steps", "repeat_same_noise")
 PATIENCE = 5
 DEFAULT_MAX_CYCLES = 10_000
 

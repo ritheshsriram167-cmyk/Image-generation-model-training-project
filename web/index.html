@@ -755,7 +755,7 @@ tr:last-child td{border-bottom:none}
     <div class="presetGrid" id="diagPresetGrid">
       <button type="button" class="presetBtn on" data-preset="fidelity"><strong>Fixed SC-HFR · Time to 90%</strong><small>Up to two GPUs · one and two photos · 360p and 480p · optional 160p</small></button>
       <button type="button" class="presetBtn" data-preset="arch_arena"><strong>360p Neural Network Arena (≤ 5 GB)</strong><small>From-scratch NN1 T4-DiT vs NN2 DDT-Asym vs NN3 Sana-Lin vs NN4 U-MemDiT + 5 GB blueprint</small></button>
-      <button type="button" class="presetBtn" data-preset="backward_test"><strong>1× vs X× Backward Pass Test</strong><small>10 photos at 360p · stop at 70% min CQI (or SD-VAE plateau) · compare 1× vs 10× backward passes</small></button>
+      <button type="button" class="presetBtn" data-preset="backward_test"><strong>1× vs X× Backward Pass Test</strong><small>360p · compare one backward call with repeated calls on the same loss</small></button>
       <button type="button" class="presetBtn" data-preset="all"><strong>All-in-One Kaggle T4×2</strong><small>Hardware + 2-GPU NCCL + pipeline + SC-HFR benchmarks + samplers + charts + ZIP</small></button>
       <button type="button" class="presetBtn" data-preset="gpu_pipeline"><strong>2× T4 GPU &amp; Pipeline</strong><small>P2P, TFLOPS, NCCL no_sync overlap, /dev/shm, DataLoader worker sweep &amp; paths</small></button>
       <button type="button" class="presetBtn" data-preset="research"><strong>Architecture &amp; optimizer benchmarks</strong><small>Fixed SC-HFR · compare model architectures, optimizers and memory use</small></button>
@@ -799,14 +799,19 @@ tr:last-child td{border-bottom:none}
       <div class="controls" style="margin-top:8px"><button type="button" class="btn" id="arenaRun">Run 360p Neural Network Arena</button><small id="arenaHint"></small></div>
     </div>
     <div id="bwOptions" hidden>
-      <strong>1× vs X× Backward Pass Comparison (10×360p → 70% CQI)</strong>
-      <p>Runs <strong>two fresh-weight tests</strong> on the exact same photos, prompts, SD-VAE latents, and seed: Test 1 uses <strong>1 backward pass</strong> per image per cycle; Test 2 runs <strong>X backward passes</strong> per image per cycle. Stops automatically when worst-photo CQI hits the target (or after 5 stale checks if SD-VAE caps below target).</p>
+      <strong>1× vs X× Backward Pass Comparison · 360p</strong>
+      <p>Both tests start from the same weights, photos and prompts. Test 1 calculates one loss and runs backward once per microbatch. Choose how Test 2 uses X passes.</p>
       <div class="controls">
         <label style="flex:2;min-width:180px">Scanned dataset<select id="bwSource"></select></label>
         <label>Architecture<select id="bwArch"><option value="nn1_dit" selected>NN1 Standard T4-DiT</option><option value="nn2_ddt">NN2 DDT-Asym</option><option value="nn3_sana">NN3 Sana-LinearConv</option><option value="nn4_umem">NN4 U-MemDiT</option></select></label>
         <label>Scale<select id="bwScale"><option value="screen" selected>screen (~30M)</option><option value="medium">medium (~140M)</option><option value="large">large (~345M)</option><option value="max_5gb">max_5gb (~1.08B)</option></select></label>
         <label>Test 2 passes (X)<input id="bwPasses" type="number" value="10" min="2" max="32" step="1" required></label>
-        <label>Pass mode<select id="bwMode"><option value="accum_fresh_noise" selected>Fresh-noise accum (1 step/cyc)</option><option value="inner_steps">Separate opt steps (X steps/cyc)</option><option value="repeat_same_noise">Repeat same noise (control)</option></select></label>
+        <label>Pass mode<select id="bwMode">
+          <option value="repeat_graph" selected>One loss · X backward calls · 1 update</option>
+          <option value="accum_fresh_noise">X fresh noise draws · 1 update</option>
+          <option value="inner_steps">X separate weight updates</option>
+          <option value="repeat_same_noise">Recalculate X times with identical noise · 1 update</option>
+        </select></label>
       </div>
       <div class="controls" style="margin-top:8px">
         <label>Photos<input id="bwPhotos" type="number" value="10" min="1" max="20" step="1" required></label>
@@ -816,6 +821,7 @@ tr:last-child td{border-bottom:none}
         <label>Budget/test<select id="bwMinutes"><option value="0" selected>No limit (target/plateau)</option><option value="5">5 min</option><option value="10">10 min</option><option value="20">20 min</option><option value="60">60 min</option></select></label>
         <label>Seed<input id="bwSeed" type="number" value="42" min="0" max="2147483647" step="1" required></label>
       </div>
+      <p id="bwExplanation"></p>
       <div class="controls" style="margin-top:8px"><button type="button" class="btn" id="bwRun">Run 1× vs 10× Backward Pass Test</button><small id="bwHint"></small></div>
     </div>
     <div class="diagOpts" id="diagSuiteOptions">
@@ -865,7 +871,16 @@ tr:last-child td{border-bottom:none}
     <div class="sectionTitle"><h3>360p Neural Network Arena Leaderboard</h3><small id="arenaMeta"></small></div>
     <p id="arenaStatus" role="status"></p>
     <div class="row" id="arenaWorkers" aria-live="polite"></div>
-    <div class="tableWrap"><table><thead><tr><th>Rank</th><th>ID</th><th>Architecture</th><th>Params</th><th>FP32 GB</th><th>First Min</th><th>Max Min (Mean)</th><th>Alt-Seed</th><th>cyc/s</th><th>VRAM</th><th>Score</th></tr></thead><tbody id="arenaRankRows"></tbody></table></div>
+    <div id="bwWork" hidden>
+      <h3>Measured training work</h3>
+      <div class="tableWrap"><table>
+        <thead><tr><th>Test</th><th>Cycles</th><th>Microbatches / batch</th><th>Loss calculations</th><th>Backward calls</th><th>Accepted full passes</th><th>Weight updates</th><th>FP16 retries</th></tr></thead>
+        <tbody id="bwWorkRows"></tbody>
+      </table></div>
+      <small>Calls include each microbatch and FP16 retry. Warm-up and scoring are excluded. A dash means no count is available.</small>
+      <p id="bwCheck" role="status"></p>
+    </div>
+    <div class="tableWrap"><table><thead><tr><th>Rank</th><th>ID</th><th>Architecture</th><th>Params</th><th>FP32 GB</th><th>First Min</th><th>Max Min (Mean)</th><th>Alt-Seed</th><th>cyc/s</th><th>VRAM</th><th id="arenaScoreLabel">Score</th></tr></thead><tbody id="arenaRankRows"></tbody></table></div>
     <h3 style="font-size:13.5px;margin:14px 0 6px">Stage-by-Stage Measured Results</h3>
     <div class="tableWrap"><table><thead><tr><th>Arch</th><th>Photos</th><th>Stop</th><th>Params</th><th>Cycles</th><th>Train s</th><th>ms/cyc</th><th>Best Min (Mean)</th><th>Per Photo</th><th>Sharp %</th><th>Sweep</th><th>Alt Seed</th><th>Peak GiB</th></tr></thead><tbody id="arenaStageRows"></tbody></table></div>
     <details style="margin-top:10px"><summary>5.0 GB Blueprint Simulation (exact meta-device params &amp; T4 VRAM fit)</summary>
@@ -2370,10 +2385,17 @@ function renderArena(view,activeRun){
     for(const el of $("bwOptions").querySelectorAll("input,select"))el.disabled=activeRun;
     const x=Number($("bwPasses").value||10),tgt=Number($("bwTarget").value||70);
     const err=!src.value?"Scan a dataset with at least "+need+" photos first.":!$("bwPasses").validity.valid?"X must be 2–32.":!$("bwPhotos").validity.valid?"Photos must be 1–20.":!$("bwMaxCycles").validity.valid?"Max cycles must be 100–20,000.":!$("bwTarget").validity.valid?"Target must be 40–95%.":!$("bwSeed").validity.valid?"Invalid seed.":"";
-    $("bwHint").textContent=err||("2 parallel fresh-weight tests (dual-T4 when available): 1× vs "+x+"× ("+$("bwMode").value+") · "+need+"×360p · stop at "+tgt+"% min CQI, 5 stale checks, or "+$("bwMaxCycles").value+" cyc");
+    const mode=$("bwMode").value;
+    $("bwExplanation").textContent={
+      repeat_graph:"Test 2 calculates one loss per microbatch and runs backward "+x+" times on it. The gradients are averaged for one weight update per cycle. Repeating the same gradient measures cost and should give a similar update to 1×.",
+      accum_fresh_noise:"Test 2 draws fresh noise "+x+" times, recalculates the loss each time and averages the gradients for one weight update per cycle.",
+      inner_steps:"Test 2 calculates a new loss after each weight update, with "+x+" updates per cycle.",
+      repeat_same_noise:"Test 2 recalculates the loss "+x+" times with identical noise and averages the gradients for one weight update per cycle."
+    }[mode];
+    $("bwHint").textContent=err||("1× vs "+x+"× · "+need+" photos · parallel on two available GPUs · stop at "+tgt+"% min CQI, 5 stale checks, "+$("bwMaxCycles").value+" cycles or the time limit");
     $("diagStartBtn").disabled||=!!err;
     $("bwRun").disabled=$("diagStartBtn").disabled;
-    $("bwRun").textContent=activeRun?"Test Running…":$("diagStartBtn").textContent;
+    $("bwRun").textContent=$("diagStartBtn").textContent.replace("Backward Pass Test","1× vs "+x+"× Backward Pass Test");
   }
   if(diagPreset==="arch_arena"){
     const src=$("arenaSource"),need=Number($("arenaPhotos").value||2);
@@ -2423,29 +2445,40 @@ function renderArena(view,activeRun){
   active.forEach(([slot,st],idx)=>{
     const line=panel.children[idx],btn=line.lastElementChild;
     line.firstElementChild.textContent="GPU "+slot+" · "+[st.code||st.arch_id,st.count?st.count+" photos":"",st.phase,
-      st.cycles!=null?fmt(st.cycles)+" cycles":"",st.best?format(st.best.minimum,2)+"% best":""].filter(Boolean).join(" · ");
+      st.cycles!=null?fmt(st.cycles)+" cycles":"",st.best?format(st.best.minimum,2)+"% best":"",
+      isBw&&st.backward_calls!=null?fmt(st.backward_calls)+" backward calls · "+fmt(st.opt_steps)+" updates":""].filter(Boolean).join(" · ");
     if(st.id)workerButton(btn,view,st);
     else btn.hidden=true;
   });
+  const makeRow=vals=>{const tr=node("tr");for(const v of vals)tr.append(node("td",String(v)));return tr};
+  $("bwWork").hidden=!isBw;
+  $("arenaScoreLabel").textContent=isBw?"Time to target":"Score";
+  if(isBw){
+    const rows=a.rows||[];
+    const work=rows.concat(active.map(([,st])=>st).filter(st=>st.id&&!rows.some(r=>r.id===st.id)));
+    $("bwWorkRows").replaceChildren(...work.sort((l,r)=>l.backward_passes-r.backward_passes).map(r=>
+      makeRow([r.code||r.id,fmt(r.cycles),fmt(r.microbatches),fmt(r.loss_evaluations),fmt(r.backward_calls),
+        fmt(r.accepted_passes),fmt(r.opt_steps),fmt(r.skipped)])));
+    const errors=rows.filter(r=>r.counter_error).map(r=>r.code+" · "+r.counter_error);
+    $("bwCheck").textContent=errors.length?"Count verification failed. "+errors.join(" · "):
+      !view.running&&!a.ranking?.winner?"No winner. Both tests must finish with matching starting weights and valid counts.":"";
+  }
   const rKey=JSON.stringify([view.run_id,a.mode,a.rows?.length||0,a.simulation?.length||0,a.ranking||{},(a.inputs?.fitted_cqi||[]).length]);
   if(rKey===arenaResultsKey)return;
   arenaResultsKey=rKey;
-  const makeRow=vals=>{const tr=node("tr");for(const v of vals)tr.append(node("td",String(v)));return tr};
   const pct=v=>v==null?"–":(format(v,2)+"%");
   const lb=a.ranking?.leaderboard||[];
   $("arenaRankRows").replaceChildren(...lb.map((x,i)=>makeRow([
-    "#"+(i+1),x.code,x.label+(x.incomplete?" (partial)":""),x.params_m+"M",x.fp32_gb+"G",
+    isBw&&!a.ranking?.winner?"–":"#"+(i+1),x.code,x.label+(x.incomplete?" (partial)":""),x.params_m+"M",x.fp32_gb+"G",
     pct(x.cqi_first??x.cqi_1x),
     x.cqi_multi_min==null?("unreached ("+(x.reached_count??"?")+")"):(format(x.cqi_multi_min,2)+"% ("+format(x.cqi_multi_mean,2)+"%)"),
     pct(x.alt_seed_min),x.cycles_per_s,x.peak_gib+" GiB",
-    isBw&&x.target_train_s!=null?(format(x.target_train_s,1)+"s"):x.composite_score,
+    isBw?(x.target_train_s!=null?format(x.target_train_s,1)+"s":"–"):x.composite_score,
   ])));
   $("arenaStageRows").replaceChildren(...(a.rows||[]).map(r=>{
-    if(r.stop==="oom")return makeRow([r.code+" "+r.label,r.count,"OOM","-","0","0","-","-","-","-","-","-",r.peak_gib??"-"]);
+    if(r.stop==="oom")return makeRow([r.code+" "+r.label,r.count,"OOM","-",fmt(r.cycles),format(r.train_s,1),"-","-","-","-","-","-",r.peak_gib??"-"]);
     const b=r.best||{};
-    const cycLbl=isBw?(fmt(r.cycles)+" (bwd "+fmt(r.total_backward_passes??r.cycles)+")"):fmt(r.cycles);
-    const msLbl=isBw?(format(r.mean_cycle_ms,1)+" / "+format(r.mean_pass_ms,1)+"p"):format(r.mean_cycle_ms,2);
-    return makeRow([r.code+" "+r.label,r.count,r.stop,r.params_m+"M",cycLbl,format(r.train_s,1),msLbl,
+    return makeRow([r.code+" "+r.label,r.count,r.counter_error?"Check failed":r.stop,r.params_m+"M",fmt(r.cycles),format(r.train_s,1),format(r.mean_cycle_ms,2),
       format(b.minimum,2)+"% ("+format(b.mean,2)+"%)",(b.cqi||[]).map(v=>format(v,1)).join(", "),(b.sharpness_pct||[]).map(v=>Math.round(v)).join(", "),
       (r.sweep||[]).map(s=>s.steps+":"+format(s.minimum,1)).join(" "),r.alternate_seed?format(r.alternate_seed.minimum,2)+"%":"-",r.peak_gib]);
   }));

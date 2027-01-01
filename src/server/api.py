@@ -110,7 +110,7 @@ class DiagnosticsStartBody(BaseModel):
     bw_arch: Literal["nn1_dit", "nn2_ddt", "nn3_sana", "nn4_umem"] = "nn1_dit"
     bw_scale: Literal["screen", "medium", "large", "max_5gb"] = "screen"
     bw_passes: int = Field(default=10, ge=2, le=32, strict=True)
-    bw_mode: Literal["accum_fresh_noise", "inner_steps", "repeat_same_noise"] = "accum_fresh_noise"
+    bw_mode: Literal["repeat_graph", "accum_fresh_noise", "inner_steps", "repeat_same_noise"] = "repeat_graph"
     bw_photos: int = Field(default=10, ge=1, le=20, strict=True)
     bw_target_cqi: float = Field(default=70.0, ge=40.0, le=95.0, allow_inf_nan=False)
     bw_every: Literal[1, 10, 25, 50, 100, 200] = 50

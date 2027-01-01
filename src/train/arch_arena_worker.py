@@ -24,7 +24,7 @@ import torch
 from PIL import Image, ImageOps
 
 from src.train.diagnostic_pool import (
-    ARENA_PROTOCOL, DEFAULT_MAX_CYCLES, PATIENCE, choose_photos, load_model, publish_status,
+    ARENA_PROTOCOL, BW_MODES, DEFAULT_MAX_CYCLES, PATIENCE, choose_photos, load_model, publish_status,
     refine_photos, shared_inputs, take_groups,
 )
 from src.config import pin_worker_thread, read_json, write_json
@@ -364,10 +364,14 @@ class ArenaStage:
         self.default_steps = int(cfg["eval_steps"])
         self.end = float(cfg["schedule_seconds"])
         self.max_cycles = int(cfg.get("max_cycles", DEFAULT_MAX_CYCLES))
-        self.backward_passes = max(1, int(spec.get("backward_passes") or cfg.get("backward_passes") or 1))
-        self.backward_mode = str(spec.get("backward_mode") or cfg.get("backward_mode") or "accum_fresh_noise")
+        self.backward_passes = spec.get("backward_passes", cfg.get("backward_passes", 1))
+        if type(self.backward_passes) is not int or not 1 <= self.backward_passes <= 32:
+            raise ValueError("Invalid backward pass count")
+        self.backward_mode = spec.get("backward_mode", cfg.get("backward_mode", "repeat_graph"))
         if self.backward_passes == 1:
             self.backward_mode = "baseline"
+        elif self.backward_mode not in BW_MODES:
+            raise ValueError("Invalid backward pass mode")
         # Start fast on 14.56 GiB T4: let _probe() enable grad_ckpt / shrink batches only on OOM!
         self.use_grad_ckpt = bool(self.scale == "max_5gb")
         self.offload_cpu = bool(self.scale == "max_5gb")
@@ -391,7 +395,14 @@ class ArenaStage:
         self._parent_ref = parent_state
         self.net = self.ema = self.opt = self.scaler = self.ema_updater = None
         self._init_model(parent_state)
-        self._probe()
+        # Exercise the first, intermediate and final retained-graph traversals.
+        # Warm-up never contributes to the measured model or work counters.
+        configured = self.backward_passes
+        try:
+            self.backward_passes = min(3 if self.backward_mode == "repeat_graph" else 2, configured)
+            self._probe()
+        finally:
+            self.backward_passes = configured
         self._free_models()
         self._init_model(parent_state)
         self._parent_ref = None
@@ -434,8 +445,13 @@ class ArenaStage:
         self.step = 0
         self.opt_steps = 0
         self.total_backward_passes = 0
+        self.accepted_passes = 0
+        self.backward_calls = 0
+        self.loss_evaluations = 0
+        self.pass_progress = None
         self.img_passes = 0
         self.skipped = 0
+        self.consecutive_skips = 0
         self.elapsed = 0.0
         self.rng = torch.Generator(device=DEVICE)
         self.last_loss_t: torch.Tensor | None = None
@@ -445,12 +461,9 @@ class ArenaStage:
         n = self.train_count
         z = self.latents
         st = self.step if rng_step is None else int(rng_step)
-        # Match pass_idx=0 identically across 1x baseline and Xx modes; salt retries after FP16 overflow skips.
-        salt = self.skipped * 997
-        if pass_idx == 0:
-            self.rng.manual_seed(self.seed + 1_000_003 + st + salt)
-        else:
-            self.rng.manual_seed(self.seed + 1_000_003 + st * 31 + int(pass_idx) + salt)
+        # The first draw matches the baseline. Each extra pass owns a disjoint
+        # stream, including at X=32. A scale retry repeats the original sample.
+        self.rng.manual_seed(self.seed + 1_000_003 * (pass_idx + 1) + st)
         if n > 1 and st % int(self.cfg["paired_every"]) == 0:
             noise = torch.randn(z[:1].shape, device=z.device, generator=self.rng).expand_as(z)
             draws = dict(t=z.new_full((n,), 0.999), noise=noise)
@@ -464,12 +477,16 @@ class ArenaStage:
         return z, self.h[:n], self.mask[:n], draws
 
     def _single_backward(
-        self, z_all, h_all, m_all, draws_all, *, scale_div: float, progress: float, alpha: float, do_sc: bool
+        self, z_all, h_all, m_all, draws_all, *, scale_div: float, progress: float, alpha: float, do_sc: bool,
+        repeats: int = 1,
     ) -> torch.Tensor:
         n = z_all.shape[0]
         mb = max(1, min(n, self.micro_bs))
         total_t = torch.zeros((), device=z_all.device, dtype=torch.float32)
         sc_batches = []
+        # The comparison must have exactly one combined loss graph per microbatch.
+        # Keep the memory-saving, deferred correction in the ordinary architecture arena.
+        comparison = "backward_passes" in self.spec
         for i in range(0, n, mb):
             j = min(n, i + mb)
             w = float(j - i) / (float(n) * float(scale_div))
@@ -486,12 +503,18 @@ class ArenaStage:
                     loss_type="sc_hfr_latent",
                     schfr_cal=self.cal, progress=progress, curriculum_alpha=alpha,
                     self_correct=do_sc,
-                    defer_self_correct=True,
+                    defer_self_correct=not comparison,
                     defer_reduce=True, **c_draws,
                 )
-            scaled = loss * w
-            self.scaler.scale(scaled).backward()
-            total_t = total_t + scaled.detach().float()
+            self.loss_evaluations += 1
+            scaled = self.scaler.scale(loss * w)
+            for replay in range(repeats):
+                # Keep parameters unchanged until the last traversal releases this graph.
+                scaled.backward(retain_graph=replay + 1 < repeats)
+                self.backward_calls += 1
+                if self.pass_progress is not None:
+                    self.pass_progress()
+            total_t = total_t + loss.detach().float() * (w * repeats)
             sc_b = parts.get("sc_batch")
             if sc_b is not None:
                 sc_batches.append(sc_b)
@@ -504,6 +527,7 @@ class ArenaStage:
                     amp_on=sc_b[6], amp_dtype=sc_b[7], target_sobel_cache=sc_b[5],
                 ) * sc_w
                 self.scaler.scale(l_sc).backward()
+                self.backward_calls += 1
                 total_t = total_t + l_sc.detach().float()
         return total_t
 
@@ -517,9 +541,11 @@ class ArenaStage:
         if self.grad_scale < old_scale:
             self.cal.discard_pending()
             self.skipped += 1
-            if self.skipped > max_skipped:
-                raise FloatingPointError(f"Too many skipped FP16 updates ({self.arch_id})")
+            self.consecutive_skips += 1
+            if self.consecutive_skips > max_skipped or self.grad_scale <= 0:
+                raise FloatingPointError(f"Too many consecutive skipped FP16 updates ({self.arch_id})")
             return False
+        self.consecutive_skips = 0
         self.opt_steps += 1
         self.cal.commit(curriculum_alpha=alpha)
         self.ema_updater(min(0.999, (1 + self.opt_steps) / (10 + self.opt_steps)))
@@ -530,73 +556,91 @@ class ArenaStage:
             return min(1.0, elapsed / max(1.0, self.end))
         # Cycle/step-based progress prevents slow Xx modes from decaying LR 10x earlier than 1x baseline.
         max_c = int(getattr(self, "max_cycles", 0) or self.cfg.get("max_cycles") or 0)
-        denom = max(200.0, float(max_c) if max_c else 1000.0)
-        return min(1.0, float(step_for_prog) / denom)
+        cycles = max_c or 1000
+        updates_per_cycle = self.backward_passes if self.backward_mode == "inner_steps" else 1
+        return min(1.0, step_for_prog / (cycles * updates_per_cycle))
 
     def update(self, elapsed: float):
-        k_passes = self.backward_passes
+        k = self.backward_passes
         mode = self.backward_mode
-        if k_passes > 1 and mode == "inner_steps":
-            max_sk = max(25, 4 * k_passes)
-            acc_loss = torch.zeros((), device=self.latents.device, dtype=torch.float32)
-            accepted = 0
-            for _k in range(k_passes):
-                step_idx = self.opt_steps
-                progress = self._schedule_progress(elapsed, step_idx + 1)
-                alpha = min(1.0, progress / 0.18)
-                self.lr = lr_at_step(self.cfg["schedule"], step_idx + 1, progress=progress)
-                for pg in self.opt.param_groups:
-                    pg["lr"] = self.lr
-                z_all, h_all, m_all, draws_all = self._batch(pass_idx=0, rng_step=step_idx)
-                do_sc = bool(step_idx >= 14 and (step_idx + 1) % 6 == 0)
-                self.opt.zero_grad(set_to_none=True)
-                l_t = self._single_backward(
-                    z_all, h_all, m_all, draws_all, scale_div=1.0, progress=progress, alpha=alpha, do_sc=do_sc
+        inner = mode == "inner_steps"
+        updates = k if inner else 1
+        passes = 1 if inner else k
+        replays = passes if mode == "repeat_graph" else 1
+        cycle_loss = torch.zeros((), device=self.latents.device, dtype=torch.float32)
+        schedule = self.cfg["schedule"]
+        if inner:
+            # Match the baseline warm-up and decay as fractions of a comparison cycle.
+            schedule = dict(schedule, warmup_steps=schedule["warmup_steps"] * k,
+                            total_steps=schedule["total_steps"] * k)
+        started = time.monotonic()
+        accepted = 0
+        while accepted < updates:
+            index = self.opt_steps
+            now = elapsed + (time.monotonic() - started) if inner else elapsed
+            progress = self._schedule_progress(now, index + 1)
+            alpha = min(1.0, progress / 0.18)
+            self.lr = lr_at_step(schedule, index + 1, progress=progress)
+            for group in self.opt.param_groups:
+                group["lr"] = self.lr
+            self.opt.zero_grad(set_to_none=True)
+            total = torch.zeros_like(cycle_loss)
+            for pass_idx in range(passes // replays):
+                # The recompute control resets the entire RNG stream on every pass,
+                # including timestep, noise and any stochastic self-correction.
+                draw = pass_idx if mode == "accum_fresh_noise" else 0
+                batch = self._batch(pass_idx=draw, rng_step=index)
+                total = total + self._single_backward(
+                    *batch, scale_div=float(passes), progress=progress, alpha=alpha,
+                    do_sc=index >= 14 and (index + 1) % 6 == 0, repeats=replays,
                 )
-                self.total_backward_passes += 1
-                self.img_passes += int(z_all.shape[0])
-                if self._finish_opt_step(alpha, max_skipped=max_sk):
-                    accepted += 1
-                    acc_loss = acc_loss + l_t
-            if accepted:
-                self.step += 1
-                self.last_loss_t = acc_loss / float(accepted)
-            return
-
-        progress = self._schedule_progress(elapsed, self.step + 1)
-        alpha = min(1.0, progress / 0.18)
-        self.lr = lr_at_step(self.cfg["schedule"], self.step + 1, progress=progress)
-        for pg in self.opt.param_groups:
-            pg["lr"] = self.lr
-        do_sc = bool(self.step >= 14 and (self.step + 1) % 6 == 0)
-        self.opt.zero_grad(set_to_none=True)
-        total_t = torch.zeros((), device=self.latents.device, dtype=torch.float32)
-        if k_passes > 1 and mode == "repeat_same_noise":
-            z_all, h_all, m_all, draws_all = self._batch(pass_idx=0, force_noise=True)
-            for k in range(k_passes):
-                total_t = total_t + self._single_backward(
-                    z_all, h_all, m_all, draws_all, scale_div=float(k_passes),
-                    progress=progress, alpha=alpha, do_sc=do_sc,
-                )
-                self.total_backward_passes += 1
-                self.img_passes += int(z_all.shape[0])
-        else:
-            for k in range(k_passes):
-                z_all, h_all, m_all, draws_all = self._batch(pass_idx=k)
-                total_t = total_t + self._single_backward(
-                    z_all, h_all, m_all, draws_all, scale_div=float(k_passes),
-                    progress=progress, alpha=alpha, do_sc=do_sc,
-                )
-                self.total_backward_passes += 1
-                self.img_passes += int(z_all.shape[0])
-        if not self._finish_opt_step(alpha, max_skipped=max(25, 2 * k_passes)):
-            return
+                self.total_backward_passes += replays
+                self.img_passes += int(batch[0].shape[0]) * replays
+            if not self._finish_opt_step(alpha):
+                # An overflow consumed work but did not update weights. Retry this
+                # update without repeating previously accepted inner updates.
+                continue
+            self.accepted_passes += passes
+            cycle_loss = cycle_loss + total
+            accepted += 1
         self.step += 1
-        self.last_loss_t = total_t
+        self.last_loss_t = cycle_loss / updates
+
+    def measured_work(self) -> dict:
+        return {
+            "loss_evaluations": self.loss_evaluations,
+            "backward_calls": self.backward_calls,
+            "total_backward_passes": self.total_backward_passes,
+            "accepted_passes": self.accepted_passes,
+            "opt_steps": self.opt_steps,
+            "skipped": self.skipped,
+            "img_passes": self.img_passes,
+            "microbatches": math.ceil(self.train_count / self.micro_bs),
+        }
+
+    def counter_error(self) -> str | None:
+        """Verify a completed comparison without counting warm-up or scoring."""
+        k = self.backward_passes
+        inner = self.backward_mode == "inner_steps"
+        accepted = self.step * k
+        attempted = accepted + self.skipped * (1 if inner else k)
+        calls = attempted * math.ceil(self.train_count / self.micro_bs)
+        expected = {
+            "accepted_passes": accepted,
+            "total_backward_passes": attempted,
+            "opt_steps": self.step * (k if inner else 1),
+            "img_passes": attempted * self.train_count,
+            "backward_calls": calls,
+            "loss_evaluations": calls // k if self.backward_mode == "repeat_graph" else calls,
+        }
+        actual = self.measured_work()
+        errors = [f"{key} was {actual[key]}, expected {n}" for key, n in expected.items() if actual[key] != n]
+        return ", ".join(errors) or None
 
     def _probe(self):
         # Warm up normal pass, self-correction pass, and chunked inference/VAE; adaptively enable grad_ckpt / shrink on OOM.
-        for _attempt in range(8):
+        # Each OOM strictly reduces a batch size, enables a fallback or raises.
+        while True:
             try:
                 self.update(0.0)
                 self.step = 17
@@ -619,9 +663,9 @@ class ArenaStage:
                     self.offload_cpu = True
                 else:
                     raise
-                self._free_models()
-                self._init_model(self._parent_ref)
-        raise RuntimeError(f"Unable to fit {self.arch_id} ({self.scale}) with n={self.train_count} on T4.")
+            # Release the failed graph and traceback before rebuilding on a smaller batch.
+            self._free_models()
+            self._init_model(self._parent_ref)
 
     @torch.no_grad()
     def _sample_rgb(self, steps: int) -> torch.Tensor:
@@ -661,8 +705,8 @@ class ArenaStage:
         rec = dict(
             steps=st,
             cqi=[round(float(s), 4) for s in scores],
-            minimum=round(float(min(scores)), 4),
-            mean=round(float(sum(scores) / len(scores)), 4),
+            minimum=float(min(scores)),
+            mean=float(sum(scores) / len(scores)),
             sharpness_pct=[round(float(x), 2) for x in sharp],
             ms_image=round(ms, 2),
         )
@@ -727,6 +771,13 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
     scoring_s = 0.0
     torch.cuda.reset_peak_memory_stats()
 
+    comparison = "backward_passes" in spec
+
+    def emit(phase, **fields):
+        if comparison:
+            fields.update(stage.measured_work())
+        status(phase, **fields)
+
     def _manual() -> bool:
         return stop == "manual" or read_json(advance, {}).get("reason") == "manual"
 
@@ -742,7 +793,7 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
     with (work / trace_name).open("a", encoding="utf8") as trace:
         while True:
             if stage.step:
-                status("Scoring", **spec, cycles=stage.step, train_s=stage.elapsed, best=best, stale_checks=stale)
+                emit("Scoring", **spec, cycles=stage.step, train_s=stage.elapsed, best=best, stale_checks=stale)
             t_sc = time.monotonic()
             sample, _ = _call_score(want_images=False)
             scoring_s += time.monotonic() - t_sc
@@ -761,6 +812,8 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
                 train_s=round(stage.elapsed, 4),
                 wall_s=round(time.monotonic() - start, 4),
             )
+            if comparison:
+                tp.update(stage.measured_work())
             score = sample["minimum"]
             stale, stop = eval_arena_stop(
                 score,
@@ -789,9 +842,7 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
                 milestones.setdefault(f"{tgt_key}_mean", entry)
             if sample["mean"] >= 70.0:
                 milestones.setdefault("70_mean", entry)
-            if best is None or round(entry["minimum"], 2) > round(best["minimum"], 2) or (
-                round(entry["minimum"], 2) == round(best["minimum"], 2) and entry["minimum"] > best["minimum"]
-            ):
+            if best is None or entry["minimum"] > best["minimum"]:
                 best = entry
                 if best_state is None:
                     best_state = {
@@ -806,7 +857,7 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
                     for k, v in stage.ema.state_dict().items():
                         src = v.detach().to(dtype=best_state[k].dtype) if best_state[k].dtype != v.dtype else v.detach()
                         best_state[k].copy_(src, non_blocking=False)
-            status("Checked", **spec, cycles=stage.step, train_s=stage.elapsed, last=entry, best=best, stale_checks=stale, stop=stop)
+            emit("Checked", **spec, cycles=stage.step, train_s=stage.elapsed, last=entry, best=best, stale_checks=stale, stop=stop)
             if stop is not None:
                 break
             until = stage.step + interval
@@ -814,17 +865,32 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
                 until = min(until, max_cycles)
             torch.cuda.synchronize()
             t0, e0 = time.monotonic(), stage.elapsed
+
+            def pass_progress():
+                nonlocal next_ping
+                now = time.monotonic()
+                if now >= next_ping:
+                    emit("Training", **spec, cycles=stage.step, train_s=e0 + (now - t0),
+                         last=entry, best=best, stale_checks=stale)
+                    next_ping = now + 2.0
+
             while stage.step < until:
                 if advance.is_file() or (max_cycles and stage.step >= max_cycles):
                     break
-                stage.update(stage.elapsed)
+                if comparison:
+                    stage.pass_progress = pass_progress
+                try:
+                    stage.update(stage.elapsed)
+                finally:
+                    if comparison:
+                        stage.pass_progress = None
                 now = time.monotonic()
                 stage.elapsed = e0 + (now - t0)
                 if now >= next_ping:
                     torch.cuda.synchronize()
                     now = time.monotonic()
                     stage.elapsed = e0 + (now - t0)
-                    status("Training", **spec, cycles=stage.step, train_s=stage.elapsed, last=entry, best=best, stale_checks=stale)
+                    emit("Training", **spec, cycles=stage.step, train_s=stage.elapsed, last=entry, best=best, stale_checks=stale)
                     next_ping = now + 2.0
                 if cap and (now - start) >= cap:
                     break
@@ -839,7 +905,7 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
                 break
 
     # Restore best weights, render final images once, run step sweep (4, 8, 16), and alt-seed check.
-    status("Saving", **spec, cycles=stage.step, train_s=stage.elapsed, best=best, stop=stop, saving=True)
+    emit("Saving", **spec, cycles=stage.step, train_s=stage.elapsed, best=best, stop=stop, saving=True)
     manual = _manual()
     if best_state is not None:
         ema_dev = next(stage.ema.parameters()).device
@@ -855,14 +921,14 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
                 break
             if st == stage.default_steps:
                 continue
-            status(f"Sweeping {st} steps", **spec, cycles=stage.step, train_s=stage.elapsed, best=best, stop=stop, saving=True)
+            emit(f"Sweeping {st} steps", **spec, cycles=stage.step, train_s=stage.elapsed, best=best, stop=stop, saving=True)
             rec, _ = _call_score(st, want_images=False)
             sweep.append(rec)
     sweep.sort(key=lambda r: r["steps"])
 
     alt = None
     if not manual:
-        status("Alternate seed check", **spec, cycles=stage.step, train_s=stage.elapsed, best=best, stop=stop, saving=True)
+        emit("Alternate seed check", **spec, cycles=stage.step, train_s=stage.elapsed, best=best, stop=stop, saving=True)
         og = torch.Generator(device=DEVICE).manual_seed(stage.seed + 1702)
         alt_noise = torch.randn(stage.fixed_noise[:1].shape, device=DEVICE, generator=og)
         saved_noise = stage.fixed_noise
@@ -917,6 +983,11 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
         "sweep": sweep,
         "alternate_seed": alt,
     }
+    if comparison:
+        row.update(stage.measured_work())
+        error = stage.counter_error()
+        if error:
+            row["counter_error"] = error
     write_json(work / f"row_{spec['id']}.json", row)
     if cfg.get("continue", True) and best_state is not None:
         return {k: v.detach().cpu() for k, v in best_state.items()}
@@ -1017,6 +1088,8 @@ def main():
                     "alternate_seed": None,
                     "milestones": {},
                 }
+                if stage is not None and "backward_passes" in spec:
+                    row.update(stage.measured_work(), cycles=stage.step, train_s=round(stage.elapsed, 3))
                 write_json(work / f"row_{spec['id']}.json", row)
                 stage = parent = res = None
                 gc.collect()

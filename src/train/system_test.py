@@ -37,6 +37,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from src.train.diagnostic_pool import BW_MODES
 from src.config import (
     ROOT,
     core_plan,
@@ -53,7 +54,7 @@ from src.config import (
 PRESETS: dict[str, dict[str, Any]] = {
     "backward_test": {
         "label": "1× vs X× Backward Pass Test",
-        "desc": "Trains the same 10 photos at 640×360 from scratch comparing 1 backward pass vs X backward passes per image until target CQI (default 70%) or plateau.",
+        "desc": "Compare 1× and X× backward passes at 640×360. By default both use one loss per microbatch and one averaged update per cycle.",
         "mode": "full", "include_ddp": False, "include_gpu_bench": False,
         "include_pipeline": False, "include_compile": False,
         "include_research": False, "include_generation": False,
@@ -393,7 +394,6 @@ ARENA_INTERVALS = (1, 10, 25, 50, 100, 200)
 ARENA_STEPS = (4, 8, 16)
 ARENA_PHOTOS = (2, 4, 10)
 ARENA_DEFAULT_ARCHS = ("nn1_dit", "nn2_ddt", "nn3_sana", "nn4_umem")
-BW_MODES = ("accum_fresh_noise", "inner_steps", "repeat_same_noise")
 BW_INTERVALS = (1, 10, 25, 50, 100, 200)
 BW_MINUTES = (0, 5, 10, 20, 60)
 
@@ -425,7 +425,7 @@ class DiagOptions:
     bw_arch: str = "nn1_dit"
     bw_scale: str = "screen"
     bw_passes: int = 10
-    bw_mode: str = "accum_fresh_noise"
+    bw_mode: str = "repeat_graph"
     bw_photos: int = 10
     bw_target_cqi: float = 70.0
     bw_every: int = 50

@@ -18,7 +18,7 @@ from src.data.catalog import allowed_roots, sampled_rows, validate_source
 from src.model.arch_sim import format_blueprint_markdown, simulate_blueprints
 from src.model.architectures import ARCH_META, ARCH_ORDER, FIVE_GB_BYTES, SCALE_ORDER, TARGET_360P_SIZE
 from src.train.diagnostic_pool import (
-    ARENA_PROTOCOL, DEFAULT_MAX_CYCLES, PATIENCE, _discover_gpus, _monitor_all, plan_groups,
+    ARENA_PROTOCOL, BW_MODES, DEFAULT_MAX_CYCLES, PATIENCE, _discover_gpus, _monitor_all, plan_groups,
 )
 from src.train.system_test import _kill_proc_quiet, _read_ram_info, scrub_diag
 
@@ -31,9 +31,10 @@ STOP_LABELS = {
     "oom": "VRAM OOM",
 }
 
-BACKWARD_MODES = ("accum_fresh_noise", "inner_steps", "repeat_same_noise")
+BACKWARD_MODES = BW_MODES
 BACKWARD_MODE_LABELS = {
     "baseline": "1× Baseline",
+    "repeat_graph": "One loss, repeated backward",
     "accum_fresh_noise": "Fresh-noise accum",
     "inner_steps": "Separate opt steps",
     "repeat_same_noise": "Repeat same noise",
@@ -41,10 +42,12 @@ BACKWARD_MODE_LABELS = {
 
 
 def build_backward_cases(arch_id: str, passes: int, mode: str, photos: int = 10) -> list[dict[str, Any]]:
-    aid = arch_id if arch_id in ARCH_META else "nn1_dit"
+    if arch_id not in ARCH_META or mode not in BACKWARD_MODES:
+        raise ValueError("Unknown architecture or backward comparison mode.")
+    if type(passes) is not int or not 2 <= passes <= 32 or type(photos) is not int or not 1 <= photos <= 20:
+        raise ValueError("Use 2–32 backward passes and 1–20 photos.")
+    aid, k, m = arch_id, passes, mode
     short = ARCH_META[aid]["short"]
-    k = max(2, int(passes))
-    m = mode if mode in BACKWARD_MODES else "accum_fresh_noise"
     return [
         {
             "id": f"{aid}_b1_{int(photos)}x360",
@@ -81,6 +84,11 @@ def _stop_label(stop: str | None, target_cqi: float = 90.0, max_cycles: int | No
     return STOP_LABELS.get(stop or "", str(stop or "-"))
 
 
+def _work_label(row: dict) -> str:
+    return (f" · {row.get('loss_evaluations', '-')} losses · {row.get('backward_calls', '-')} backward calls"
+            f" · {row.get('opt_steps', '-')} updates · {row.get('skipped', 0)} FP16 retries")
+
+
 def _rank_backward_rows(rows: list[dict[str, Any]], target_cqi: float) -> dict[str, Any]:
     valid = [r for r in rows if r.get("stop") != "oom"]
     tgt_key = f"{float(target_cqi):g}_min"
@@ -106,6 +114,9 @@ def _rank_backward_rows(rows: list[dict[str, Any]], target_cqi: float) -> dict[s
             "cycles": int(r.get("cycles") or 0),
             "total_backward_passes": int(r.get("total_backward_passes") or 0),
             "opt_steps": int(r.get("opt_steps") or 0),
+            "loss_evaluations": r.get("loss_evaluations"),
+            "backward_calls": r.get("backward_calls"),
+            "accepted_passes": r.get("accepted_passes"),
             "train_s": float(r.get("train_s") or 0.0),
             "mean_cycle_ms": r.get("mean_cycle_ms"),
             "mean_pass_ms": r.get("mean_pass_ms"),
@@ -128,8 +139,13 @@ def _rank_backward_rows(rows: list[dict[str, Any]], target_cqi: float) -> dict[s
         x["train_s"],
     ))
     hit_rows = [x for x in leaderboard if x["hit_target"] and x["target_train_s"] is not None]
-    winner = leaderboard[0] if leaderboard else None
-    fastest = min(hit_rows, key=lambda x: x["target_train_s"]) if hit_rows else winner
+    hashes = {r.get("initial_hash") for r in valid}
+    complete = (len(valid) == 2 and len(hashes) == 1
+                and sum(r.get("backward_passes") == 1 for r in valid) == 1
+                and not any(r.get("manual_end") or r.get("stop") == "manual" or r.get("counter_error")
+                            or r.get("parent_loaded") for r in valid))
+    winner = leaderboard[0] if complete else None
+    fastest = min(hit_rows, key=lambda x: x["target_train_s"]) if complete and hit_rows else None
     return {"winner": winner, "fastest": fastest, "leaderboard": leaderboard}
 
 
@@ -427,7 +443,7 @@ def _build_contact_sheets(
     header_h = 26
     for cnt in photo_counts:
         if mode == "backward_test":
-            row_keys = [r["id"] for r in rows if r["count"] == cnt]
+            row_keys = [r["id"] for r in sorted(rows, key=lambda r: r.get("backward_passes", 1)) if r["count"] == cnt]
             cols = ["Target"] + row_keys
         else:
             cols = ["Target"] + [a for a in archs if any(r["arch_id"] == a and r["count"] == cnt for r in rows)]
@@ -564,7 +580,7 @@ def _run_arena_cases(
                                 break
                             trace_offsets[key] = fh.tell()
                             e = json.loads(ln)
-                            extra = f" · bwd={e.get('total_backward_passes', e['cycles'])}" if mode == "backward_test" else ""
+                            extra = _work_label(e) if mode == "backward_test" else ""
                             runner.log(
                                 f"[GPU {s}] {_stage_label(e)} · cyc {e['cycles']:,}/{max_cycles:,}{extra} · "
                                 f"min {e['minimum']:.2f}% (mean {e['mean']:.2f}%) · {e['train_s']:.1f}s · stale {e['stale_checks']}/{PATIENCE}"
@@ -604,12 +620,14 @@ def _run_arena_cases(
                 report["rows"].append(row)
                 report["ranking"] = _rank()
                 runner.done_steps = 2 + len(report["rows"])
-                if row.get("stop") == "oom":
+                if row.get("counter_error"):
+                    runner.add_check("arch_arena", _stage_label(row), "FAIL", row["counter_error"], elapsed_s=row.get("wall_s"))
+                elif row.get("stop") == "oom":
                     runner.add_check("arch_arena", _stage_label(row), "WARN", row.get("error", "OOM"), elapsed_s=row.get("wall_s"))
                 else:
                     b = row["best"]
                     st_lbl = _stop_label(row["stop"], target_cqi, max_cycles)
-                    extra = f" · bwd={row.get('total_backward_passes', row['cycles'])} ({row.get('mean_pass_ms') or '-'} ms/pass)" if mode == "backward_test" else ""
+                    extra = _work_label(row) if mode == "backward_test" else ""
                     runner.add_check(
                         "arch_arena", _stage_label(row), "PASS" if b["minimum"] >= min(80.0, target_cqi) else "WARN",
                         f"{st_lbl} · {row['params_m']}M ({row['fp32_gb']}G FP32) · {row['cycles']} cyc / {row['train_s']:.1f}s "
@@ -712,6 +730,8 @@ def _run_arena_cases(
                         det = st.get("phase", "Running")
                         if "cycles" in st:
                             det += f" {st['cycles']:,} cyc"
+                        if mode == "backward_test" and "backward_calls" in st:
+                            det += _work_label(st)
                         if st.get("best"):
                             det += f" {st['best']['minimum']:.2f}%"
                         parts_txt.append(f"G{sk}:{lbl} {det}".strip())
@@ -739,9 +759,12 @@ def _run_arena_cases(
                 runner.add_check("arch_arena", "Arena completeness", "FAIL", report["interrupted"])
             if failed_slots and not report["rows"]:
                 raise RuntimeError(f"All Arena workers failed: {', '.join(failed_slots)}")
-            if failed_slots and mode == "backward_test" and len(report["rows"]) < len(cases):
-                report["interrupted"] = f"Incomplete backward test: {', '.join(failed_slots)}"
-                runner.add_check("arch_arena", "Backward test completeness", "WARN", f"Only {len(report['rows'])}/{len(cases)} arms completed ({', '.join(failed_slots)}).")
+            if (mode == "backward_test" and len(report["rows"]) < len(cases)
+                    and not runner.cancel.is_set() and not report.get("interrupted")):
+                report["interrupted"] = "Incomplete backward test"
+                details = f" ({', '.join(failed_slots)})" if failed_slots else ""
+                runner.add_check("arch_arena", "Backward test completeness", "WARN",
+                                 f"Only {len(report['rows'])}/{len(cases)} tests completed{details}.")
         finally:
             runner.fidelity_advance = None
             for p in list(procs.values()):
@@ -798,7 +821,7 @@ def _run_arena_cases(
                     summary_lbl = f"{w['code']} {w['label']} ({t_s:.1f}s to {target_cqi:g}%)" if t_s is not None else f"{w['code']} {w['label']} ({w['best_min']:.2f}% min)"
                     runner.rankings["arch_arena"] = {
                         "winner": summary_lbl,
-                        "fastest": f"{report['ranking']['fastest']['code']} ({report['ranking']['fastest']['target_train_s'] or report['ranking']['fastest']['train_s']:.1f}s)" if report["ranking"].get("fastest") else None,
+                        "fastest": f"{report['ranking']['fastest']['code']} ({report['ranking']['fastest']['target_train_s']:.1f}s)" if report["ranking"].get("fastest") else None,
                     }
                 else:
                     tag = " (partial)" if w.get("incomplete") else ""
@@ -896,7 +919,7 @@ def run_backward_test(runner) -> None:
     if not runner.context.get("trial_source") or runner.cfg.get("tiny") or not torch.cuda.is_available():
         raise ValueError("Select a scanned dataset and run on a CUDA GPU.")
     opts = runner.options
-    arch_id = opts.bw_arch if opts.bw_arch in ARCH_META else "nn1_dit"
+    arch_id = opts.bw_arch
     photos = int(opts.bw_photos)
     photo_counts = [photos]
     passes = int(opts.bw_passes)
@@ -977,14 +1000,15 @@ def arena_summary(report: dict[str, Any]) -> list[str]:
             f"GPU: `{report.get('gpu', '?')}` (workers=`{report.get('workers', 1)}`) · Arch: `{(report.get('archs') or ['nn1_dit'])[0]}` (`{report.get('scale')}`) · "
             f"Resolution: **`{report.get('resolution')}`** · Photos: **`{photos}`** · "
             f"Pass mode: **`{report.get('backward_mode')}`** · Check every `{report.get('every')}` cycles · Hard cap: `{max_cyc:,}` cyc",
-            f"Stop rule: Stop automatically when min CQI ≥ **{tgt_g}%**, after `{report.get('patience', PATIENCE)}` stale checks (SD-VAE ceiling guard), or at `{max_cyc:,}` cycles.",
+            f"Each test stops at **{tgt_g}%** minimum CQI, `{report.get('patience', PATIENCE)}` stale checks, "
+            f"`{max_cyc:,}` cycles or the configured time limit.",
             "",
         ]
         fitted = (report.get("inputs") or {}).get("fitted_cqi") or []
         if fitted and min(fitted) < target:
             lines += [
-                f"> **SD-VAE Ceiling Note:** Worst photo's fitted SD-VAE ceiling is **`{min(fitted):.2f}%` (< {tgt_g}%)**, "
-                f"so strict `min ≥ {tgt_g}%` is unreachable on those exact photos; compare `60% min`, `68% min`, and `{tgt_g}% mean` milestones below.",
+                f"> **SD-VAE Ceiling Note** — The lowest reconstruction score was **{min(fitted):.2f}%**. "
+                "This reference does not establish a hard limit on training CQI.",
                 "",
             ]
         if report.get("rows"):
@@ -999,7 +1023,9 @@ def arena_summary(report: dict[str, Any]) -> list[str]:
                 return f"cyc {m['cycles']} ({m['train_s']:.1f}s)" if m else "-"
             for r in report["rows"]:
                 if r.get("stop") == "oom":
-                    lines.append(f"| **{r['code']}** `{r['label']}` | {r.get('backward_mode')} | OOM | 0 | 0 | 0 | 0 | - | - | - | - | - | - | - | {r.get('peak_gib', '-')} | - |")
+                    lines.append(f"| **{r['code']}** `{r['label']}` | {r.get('backward_mode')} | OOM | "
+                                 f"{r['cycles']} | {r['total_backward_passes']} | {r['opt_steps']} | {r['train_s']} | "
+                                 f"- | - | - | - | - | - | - | {r.get('peak_gib', '-')} | - |")
                     continue
                 b = r["best"]
                 md = r.get("milestones") or {}
@@ -1011,6 +1037,24 @@ def arena_summary(report: dict[str, Any]) -> list[str]:
                     f"{_fmt_ms(md, f'{tgt_g}_mean')} | {_fmt_ms(md, f'{tgt_g}_min')} | "
                     f"{r['peak_gib']:.3f} | {r.get('gpu_pct') if r.get('gpu_pct') is not None else '-'} |"
                 )
+            lines += [
+                "",
+                "### Measured backward work",
+                "",
+                "| Test | Microbatches per batch | Loss evaluations | Backward calls | Accepted full passes | Optimizer updates | FP16 retries |",
+                "|---|---:|---:|---:|---:|---:|---:|",
+            ]
+            for r in report["rows"]:
+                lines.append(f"| {r['code']} | {r.get('microbatches', '-')} | {r.get('loss_evaluations', '-')} | "
+                             f"{r.get('backward_calls', '-')} | {r.get('accepted_passes', '-')} | "
+                             f"{r.get('opt_steps', '-')} | {r.get('skipped', '-')} |")
+            lines += ["", "Calls include each microbatch and FP16 retry. Warm-up and scoring are excluded."]
+            if report.get("backward_mode") == "repeat_graph":
+                lines.append("Each microbatch uses one loss for all passes. Averaging repeated gradients "
+                             "gives the same update as 1× in exact arithmetic.")
+            for r in report["rows"]:
+                if r.get("counter_error"):
+                    lines.append(f"**{r['code']} failed count verification.** {r['counter_error']}")
             lines.append("")
         if report.get("inputs"):
             inp = report["inputs"]
