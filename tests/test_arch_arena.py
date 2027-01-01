@@ -368,3 +368,140 @@ def test_arena_preset_api_and_ui(tmp_path: Path):
         assert client.post("/api/diagnostics/start", json={"preset": "arch_arena", "arena_scale": "huge"}).status_code == 422
         assert client.post("/api/diagnostics/start", json={"preset": "arch_arena", "arena_photos": 7}).status_code == 422
         assert client.post("/api/diagnostics/start", json={"preset": "arch_arena", "arena_archs": []}).status_code == 422
+
+
+def test_backward_pass_test_preset_modes_and_stop_rule(tmp_path: Path, monkeypatch):
+    import torch
+    from src.train import arch_arena_worker
+    from src.train.arch_arena import arena_summary, build_backward_cases, _rank_backward_rows
+    from src.train.arch_arena_worker import ArenaStage, eval_arena_stop
+    from src.train.system_test import PRESETS, options_from_preset
+
+    assert "backward_test" in PRESETS
+    opts = options_from_preset("backward_test", {"bw_passes": 10, "bw_mode": "accum_fresh_noise", "bw_target_cqi": 70})
+    assert opts.bw_passes == 10 and opts.bw_mode == "accum_fresh_noise" and opts.bw_target_cqi == 70.0 and opts.bw_photos == 10
+    cases = build_backward_cases("nn1_dit", 10, "accum_fresh_noise", photos=10)
+    assert [c["backward_passes"] for c in cases] == [1, 10]
+    assert [c["code"] for c in cases] == ["B1", "B10"]
+
+    # target_cqi=70 stops immediately at 70%, or falls back to plateau when SD-VAE caps < 70%
+    assert eval_arena_stop(70.0, 68.5, 0, step=100, min_cycles=0, timed_out=False, until_plateau=False, target_cqi=70.0) == (0, "target")
+    assert eval_arena_stop(68.98, 68.98, 4, step=500, min_cycles=0, timed_out=False, until_plateau=False, target_cqi=70.0) == (5, "plateau")
+    assert eval_arena_stop(65.0, 64.0, 0, step=5000, min_cycles=0, timed_out=False, until_plateau=False, target_cqi=70.0, max_cycles=5000) == (0, "max_cycles")
+
+    # CPU micro-verify ArenaStage update counters & math across baseline (1x), repeat_same_noise (3x), accum_fresh_noise (3x), inner_steps (3x)
+    monkeypatch.setattr(arch_arena_worker, "DEVICE", torch.device("cpu"))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    class _DummyScaler:
+        def __init__(self, _device="cuda", init_scale=1024.0, *_a, **_kw):
+            self._s = float(init_scale)
+        def scale(self, loss):
+            return loss
+        def unscale_(self, opt):
+            pass
+        def step(self, opt):
+            opt.step()
+        def update(self):
+            pass
+        def get_scale(self):
+            return self._s
+
+    class _TinyFlowNet(torch.nn.Module):
+        def __init__(self, text_dim):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(4, 4, 1)
+            self.t_proj = torch.nn.Linear(1, 4)
+            self.c_proj = torch.nn.Linear(text_dim, 4)
+            self.grad_checkpointing = False
+        def forward(self, z, t, h, mask=None, **_kw):
+            return self.conv(z) + self.t_proj(t[:, None])[:, :, None, None] + self.c_proj(h.mean(1))[:, :, None, None]
+
+    real_adamw = torch.optim.AdamW
+    monkeypatch.setattr(torch.amp, "GradScaler", _DummyScaler)
+    monkeypatch.setattr(torch.optim, "AdamW", lambda params, lr=1e-4, weight_decay=0.01, **_kw: real_adamw(params, lr=lr, weight_decay=weight_decay))
+    monkeypatch.setattr(arch_arena_worker, "build_architecture", lambda arch_id, scale, text_dim, latent: _TinyFlowNet(text_dim))
+
+    real_autocast = torch.autocast
+    monkeypatch.setattr(torch, "autocast", lambda device_type, dtype=None, enabled=True: real_autocast("cpu", enabled=False))
+
+    def _make_stage(k_passes, mode):
+        cfg = {
+            "seed": 42, "scale": "screen", "eval_steps": 4, "schedule_seconds": 600,
+            "paired_every": 4, "schedule": dict(lr_schedule="wsd", total_steps=1000, warmup_steps=5, lr=1e-3, final_lr=1e-5),
+            "backward_passes": k_passes, "backward_mode": mode,
+        }
+        cache = {
+            "h": torch.randn(3, 4, 8),
+            "mask": torch.ones(3, 4, dtype=torch.bool),
+            "latents": torch.randn(2, 4, 4, 4),
+            "target": torch.randint(0, 255, (2, 3, 32, 32), dtype=torch.uint8),
+            "offset": 0,
+            "vae": None,
+        }
+        spec = {"id": f"t_{k_passes}_{mode}", "arch_id": "nn1_dit", "count": 2, "backward_passes": k_passes, "backward_mode": mode}
+        st = object.__new__(ArenaStage)
+        st.cfg = cfg; st.spec = spec; st.arch_id = "nn1_dit"; st.scale = "screen"; st.seed = 42
+        st.train_count = 2; st.default_steps = 4; st.end = 600.0
+        st.backward_passes = k_passes; st.backward_mode = "baseline" if k_passes == 1 else mode
+        st.use_grad_ckpt = False; st.offload_cpu = False; st.micro_bs = 2; st.sample_chunk = 2
+        st.h = cache["h"]; st.mask = cache["mask"]; st.latents = cache["latents"]; st.target = cache["target"]
+        st.offset = 0; st.vae = None; st.text_dim = 8; st.lat_h = 4
+        st.fixed_noise = torch.randn(2, 4, 4, 4); st.parent_loaded = False; st._parent_ref = None
+        st._init_model(None)
+        return st
+
+    s1 = _make_stage(1, "baseline")
+    s1.update(0.0)
+    assert s1.step == 1 and s1.opt_steps == 1 and s1.total_backward_passes == 1 and s1.img_passes == 2
+
+    sr = _make_stage(3, "repeat_same_noise")
+    sr.update(0.0)
+    assert sr.step == 1 and sr.opt_steps == 1 and sr.total_backward_passes == 3 and sr.img_passes == 6
+
+    sa = _make_stage(3, "accum_fresh_noise")
+    sa.update(0.0)
+    assert sa.step == 1 and sa.opt_steps == 1 and sa.total_backward_passes == 3 and sa.img_passes == 6
+
+    si = _make_stage(3, "inner_steps")
+    si.update(0.0)
+    assert si.step == 1 and si.opt_steps == 3 and si.total_backward_passes == 3 and si.img_passes == 6
+
+    # Check repeat_same_noise produces the exact same gradient as 1x on the same noise!
+    sa1 = _make_stage(1, "baseline")
+    sa3 = _make_stage(3, "repeat_same_noise")
+    sa3.net.load_state_dict(sa1.net.state_dict())
+    z_a, h_a, m_a, d_a = sa1._batch(pass_idx=0, force_noise=True)
+    sa1.opt.zero_grad(set_to_none=True)
+    sa1._single_backward(z_a, h_a, m_a, d_a, scale_div=1.0, progress=0.0, alpha=0.0, do_sc=False)
+    g1 = sa1.net.conv.weight.grad.detach().clone()
+    sa3.opt.zero_grad(set_to_none=True)
+    for _ in range(3):
+        sa3._single_backward(z_a, h_a, m_a, d_a, scale_div=3.0, progress=0.0, alpha=0.0, do_sc=False)
+    g3 = sa3.net.conv.weight.grad.detach().clone()
+    assert torch.allclose(g1, g3, atol=1e-5, rtol=1e-4)
+
+    # Verify summary Markdown & ranking
+    rows = [
+        {"id": "nn1_dit_b1_10x360", "arch_id": "nn1_dit", "code": "B1", "label": "1x Baseline", "count": 10,
+         "backward_passes": 1, "backward_mode": "baseline", "stop": "target", "cycles": 400, "total_backward_passes": 400,
+         "opt_steps": 400, "train_s": 120.0, "mean_cycle_ms": 300.0, "mean_pass_ms": 300.0,
+         "params_m": 29.79, "fp32_gb": 0.119, "peak_gib": 4.2, "gpu_pct": 96.0, "cycles_per_s": 3.33,
+         "best": {"minimum": 70.1, "mean": 82.0}, "milestones": {"70_min": {"cycles": 400, "train_s": 120.0}}},
+        {"id": "nn1_dit_b10_10x360", "arch_id": "nn1_dit", "code": "B10", "label": "10x Accum", "count": 10,
+         "backward_passes": 10, "backward_mode": "accum_fresh_noise", "stop": "target", "cycles": 300, "total_backward_passes": 3000,
+         "opt_steps": 300, "train_s": 900.0, "mean_cycle_ms": 3000.0, "mean_pass_ms": 300.0,
+         "params_m": 29.79, "fp32_gb": 0.119, "peak_gib": 4.2, "gpu_pct": 98.0, "cycles_per_s": 0.33,
+         "best": {"minimum": 70.3, "mean": 82.5}, "milestones": {"70_min": {"cycles": 300, "train_s": 900.0}}},
+    ]
+    rk = _rank_backward_rows(rows, 70.0)
+    assert rk["winner"]["code"] == "B1"
+    md = "\n".join(arena_summary({
+        "mode": "backward_test", "gpu": "Tesla T4", "archs": ["nn1_dit"], "scale": "screen",
+        "resolution": "640x360", "photo_counts": [10], "backward_passes": 10, "backward_mode": "accum_fresh_noise",
+        "target_cqi": 70.0, "every": 50, "max_cycles": 5000, "rows": rows, "inputs": {"vae_cqi": [65.0], "fitted_cqi": [68.98]},
+    }))
+    assert "SD-VAE Ceiling Note" in md
+    assert "Total Bwd Passes" in md
+    assert "B1" in md and "B10" in md

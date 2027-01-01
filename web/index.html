@@ -100,9 +100,9 @@ input,textarea,select{width:100%;background:var(--field);color:var(--text);borde
 #sysTest [hidden]{display:none!important}
 #fidelityResult td,#fidelityResult th{white-space:nowrap}
 #fidelityOptions{padding:14px;border-radius:12px;background:#eef7ff;margin:12px 0}
-#arenaOptions{padding:14px;border-radius:12px;background:#f3f0ff;border:1px solid #d5c6ff;margin:12px 0}
-#arenaOptions .controls{align-items:end}
-#arenaOptions select,#arenaOptions input[type=number]{width:100%}
+#arenaOptions,#bwOptions{padding:14px;border-radius:12px;background:#f3f0ff;border:1px solid #d5c6ff;margin:12px 0}
+#arenaOptions .controls,#bwOptions .controls{align-items:end}
+#arenaOptions select,#arenaOptions input[type=number],#bwOptions select,#bwOptions input[type=number]{width:100%}
 #arenaResult td,#arenaResult th{white-space:nowrap}
 #fidelityOptions .controls{align-items:end}
 #fidelityOptions select,#fidelityOptions input[type=number]{width:100%}
@@ -755,6 +755,7 @@ tr:last-child td{border-bottom:none}
     <div class="presetGrid" id="diagPresetGrid">
       <button type="button" class="presetBtn on" data-preset="fidelity"><strong>Fixed SC-HFR · Time to 90%</strong><small>One T4 · one and two photos · 360p and 480p · optional 160p</small></button>
       <button type="button" class="presetBtn" data-preset="arch_arena"><strong>360p Neural Network Arena (≤ 5 GB)</strong><small>From-scratch NN1 T4-DiT vs NN2 DDT-Asym vs NN3 Sana-Lin vs NN4 U-MemDiT + 5 GB blueprint</small></button>
+      <button type="button" class="presetBtn" data-preset="backward_test"><strong>1× vs X× Backward Pass Test</strong><small>10 photos at 360p · stop at 70% min CQI (or SD-VAE plateau) · compare 1× vs 10× backward passes</small></button>
       <button type="button" class="presetBtn" data-preset="all"><strong>All-in-One Kaggle T4×2</strong><small>Hardware + 2-GPU NCCL + pipeline + SC-HFR benchmarks + samplers + charts + ZIP</small></button>
       <button type="button" class="presetBtn" data-preset="gpu_pipeline"><strong>2× T4 GPU &amp; Pipeline</strong><small>P2P, TFLOPS, NCCL no_sync overlap, /dev/shm, DataLoader worker sweep &amp; paths</small></button>
       <button type="button" class="presetBtn" data-preset="research"><strong>Architecture &amp; optimizer benchmarks</strong><small>Fixed SC-HFR · compare model architectures, optimizers and memory use</small></button>
@@ -796,6 +797,26 @@ tr:last-child td{border-bottom:none}
         <label class="checkRow"><input type="checkbox" id="arenaUntilPlateau" checked> Keep climbing past 90% until 5 stale checks</label>
       </div>
       <div class="controls" style="margin-top:8px"><button type="button" class="btn" id="arenaRun">Run 360p Neural Network Arena</button><small id="arenaHint"></small></div>
+    </div>
+    <div id="bwOptions" hidden>
+      <strong>1× vs X× Backward Pass Comparison (10×360p → 70% CQI)</strong>
+      <p>Runs <strong>two fresh-weight tests</strong> on the exact same photos, prompts, SD-VAE latents, and seed: Test 1 uses <strong>1 backward pass</strong> per image per cycle; Test 2 runs <strong>X backward passes</strong> per image per cycle. Stops automatically when worst-photo CQI hits the target (or after 5 stale checks if SD-VAE caps below target).</p>
+      <div class="controls">
+        <label style="flex:2;min-width:180px">Scanned dataset<select id="bwSource"></select></label>
+        <label>Architecture<select id="bwArch"><option value="nn1_dit" selected>NN1 Standard T4-DiT</option><option value="nn2_ddt">NN2 DDT-Asym</option><option value="nn3_sana">NN3 Sana-LinearConv</option><option value="nn4_umem">NN4 U-MemDiT</option></select></label>
+        <label>Scale<select id="bwScale"><option value="screen" selected>screen (~30M)</option><option value="medium">medium (~140M)</option><option value="large">large (~345M)</option><option value="max_5gb">max_5gb (~1.08B)</option></select></label>
+        <label>Test 2 passes (X)<input id="bwPasses" type="number" value="10" min="2" max="32" step="1" required></label>
+        <label>Pass mode<select id="bwMode"><option value="accum_fresh_noise" selected>Fresh-noise accum (1 step/cyc)</option><option value="inner_steps">Separate opt steps (X steps/cyc)</option><option value="repeat_same_noise">Repeat same noise (control)</option></select></label>
+      </div>
+      <div class="controls" style="margin-top:8px">
+        <label>Photos<input id="bwPhotos" type="number" value="10" min="1" max="20" step="1" required></label>
+        <label>Target min CQI %<input id="bwTarget" type="number" value="70" min="40" max="95" step="1" required></label>
+        <label>Check every<select id="bwEvery"><option value="1">1 cyc (very slow)</option><option value="10">10 cyc</option><option value="25">25 cyc</option><option value="50" selected>50 cyc (rec)</option><option value="100">100 cyc</option><option value="200">200 cyc</option></select></label>
+        <label>Max cycles<input id="bwMaxCycles" type="number" value="5000" min="100" max="20000" step="100" required></label>
+        <label>Budget/test<select id="bwMinutes"><option value="0" selected>No limit (target/plateau)</option><option value="5">5 min</option><option value="10">10 min</option><option value="20">20 min</option><option value="60">60 min</option></select></label>
+        <label>Seed<input id="bwSeed" type="number" value="42" min="0" max="2147483647" step="1" required></label>
+      </div>
+      <div class="controls" style="margin-top:8px"><button type="button" class="btn" id="bwRun">Run 1× vs 10× Backward Pass Test</button><small id="bwHint"></small></div>
     </div>
     <div class="diagOpts" id="diagSuiteOptions">
       <label class="checkRow"><input id="diagOptDdp" type="checkbox" checked> 2-GPU NCCL / DDP</label>
@@ -2163,7 +2184,7 @@ function renderDiagnostics(){
     $("diagResumeBtn").textContent="Resume "+(pj.kind==="prepare"?"Preparation":"Training");
   }
   $("diagStartBtn").disabled=!connected||activeRun||pending||!!s.resuming;
-  const presetShort={fidelity:"90% Fidelity Test",arch_arena:"360p NN Arena",all:"Full Suite",gpu_pipeline:"GPU & Pipeline",research:"Research",generation:"Gen Test",quick:"Quick Check"}[diagPreset]||"Test";
+  const presetShort={fidelity:"90% Fidelity Test",arch_arena:"360p NN Arena",backward_test:"Backward Pass Test",all:"Full Suite",gpu_pipeline:"GPU & Pipeline",research:"Research",generation:"Gen Test",quick:"Quick Check"}[diagPreset]||"Test";
   $("diagStartBtn").textContent=activeRun?"Test Running…":hasOtherJob?"Pause '"+s.job+"' & Run "+presetShort:"Run "+presetShort;
   $("diagStopBtn").disabled=!activeRun||!connected;
   const rid=view.run_id||"";
@@ -2309,8 +2330,27 @@ function renderDiagnostics(){
     if(el.textContent!==nextTxt){el.textContent=nextTxt;if(stick)el.scrollTop=el.scrollHeight}
   }
 }
-let arenaCatalogKey=null,arenaResultsKey=null;
+let arenaCatalogKey=null,arenaResultsKey=null,bwCatalogKey=null;
 function renderArena(view,activeRun){
+  if(diagPreset==="backward_test"){
+    const src=$("bwSource"),need=Math.max(1,Number($("bwPhotos").value||10));
+    const eligible=datasets.filter(d=>d.state==="ready"&&d.images>=need);
+    const key=JSON.stringify([need,eligible.map(d=>[d.id,d.images,d.version])]);
+    if(bwCatalogKey!==key){
+      bwCatalogKey=key;
+      const old=src.value;
+      src.replaceChildren(...eligible.map(d=>new Option(d.id+" · "+fmt(d.images)+" images",d.id)));
+      if(eligible.length)src.value=eligible.find(d=>d.id===old)?.id||eligible.find(d=>selected.has(d.id))?.id||eligible[0].id;
+      else src.add(new Option("Need scanned dataset with >= "+need+" images",""));
+    }
+    for(const el of $("bwOptions").querySelectorAll("input,select"))el.disabled=activeRun;
+    const x=Number($("bwPasses").value||10),tgt=Number($("bwTarget").value||70);
+    const err=!src.value?"Scan a dataset with at least "+need+" photos first.":!$("bwPasses").validity.valid?"X must be 2–32.":!$("bwTarget").validity.valid?"Target must be 40–95%.":!$("bwSeed").validity.valid?"Invalid seed.":"";
+    $("bwHint").textContent=err||("2 fresh-weight tests: 1× vs "+x+"× ("+$("bwMode").value+") · "+need+"×360p · stop at "+tgt+"% min CQI, 5 stale checks, or "+$("bwMaxCycles").value+" cyc");
+    $("diagStartBtn").disabled||=!!err;
+    $("bwRun").disabled=$("diagStartBtn").disabled;
+    $("bwRun").textContent=activeRun?"Test Running…":"Run 1× vs "+x+"× Backward Pass Test";
+  }
   if(diagPreset==="arch_arena"){
     const src=$("arenaSource"),need=Number($("arenaPhotos").value||2);
     const eligible=datasets.filter(d=>d.state==="ready"&&d.images>=need);
@@ -2338,7 +2378,7 @@ function renderArena(view,activeRun){
   const a=view.telemetry?.arch_arena;
   $("arenaResult").hidden=!a;
   if(!a)return;
-  $("arenaMeta").textContent=(a.scale||"")+" · "+(a.resolution||"640x360")+" · "+(a.rows?.length||0)+" / "+(a.cases?.length||0)+" stages · "+a.eval_steps+"-step AM2-PC";
+  $("arenaMeta").textContent=(a.mode==="backward_test"?("1× vs "+a.backward_passes+"× "+a.backward_mode+" · target "+a.target_cqi+"%"):(a.scale||""))+" · "+(a.resolution||"640x360")+" · "+(a.rows?.length||0)+" / "+(a.cases?.length||0)+" stages · "+a.eval_steps+"-step AM2-PC";
   $("arenaStatus").textContent=view.running?(view.current_check||"Running Arena…"):(a.interrupted||"Arena complete — download Full Bundle (.zip) for contact sheets & charts.");
   const rKey=JSON.stringify([view.run_id,a.rows?.length||0,a.simulation?.length||0]);
   if(rKey===arenaResultsKey)return;
@@ -2358,6 +2398,7 @@ function renderArena(view,activeRun){
 const DIAG_PRESETS={
   fidelity:{mode:"full",ddp:false,gpu:false,pipe:false,comp:false,res:false,gen:false},
   arch_arena:{mode:"full",ddp:false,gpu:false,pipe:false,comp:false,res:false,gen:false},
+  backward_test:{mode:"full",ddp:false,gpu:false,pipe:false,comp:false,res:false,gen:false},
   all:{mode:"full",ddp:true,gpu:true,pipe:true,comp:false,res:true,gen:true},
   gpu_pipeline:{mode:"full",ddp:true,gpu:true,pipe:true,comp:false,res:false,gen:false},
   research:{mode:"full",ddp:false,gpu:true,pipe:false,comp:false,res:true,gen:false},
@@ -2369,7 +2410,8 @@ function selectDiagPreset(p){
   diagPreset=p;
   $("fidelityOptions").hidden=p!=="fidelity";
   $("arenaOptions").hidden=p!=="arch_arena";
-  const experiment=p==="fidelity"||p==="arch_arena";
+  $("bwOptions").hidden=p!=="backward_test";
+  const experiment=p==="fidelity"||p==="arch_arena"||p==="backward_test";
   $("diagMode").disabled=experiment;
   for(const label of $("diagSuiteOptions").querySelectorAll("label"))label.hidden=experiment&&!label.contains($("diagOptAutoResume"));
   $("diagMode").value=cfg.mode;
@@ -2388,6 +2430,8 @@ $("fidelityRun").onclick=()=>$("diagStartBtn").click();
 $("fidelityOptions").oninput=()=>renderDiagnostics();
 $("arenaRun").onclick=()=>$("diagStartBtn").click();
 $("arenaOptions").oninput=()=>renderDiagnostics();
+$("bwRun").onclick=()=>$("diagStartBtn").click();
+$("bwOptions").oninput=()=>renderDiagnostics();
 $("diagRunSelect").onchange=()=>{
   diagSelectedRun=$("diagRunSelect").value;
   void refreshDiagnostics(diagSelectedRun);
@@ -2410,6 +2454,16 @@ $("diagStartBtn").onclick=async()=>{
     Object.assign(body,{trial_source:$("fidelitySource").value,trial_seed:Number($("fidelitySeed").value),
       fidelity_every:Number($("fidelityEvery").value),fidelity_minutes:Number($("fidelityMinutes").value),
       fidelity_160:$("fidelity160").checked,fidelity_continue:$("fidelityContinue").checked});
+  }
+  if(diagPreset==="backward_test"){
+    Object.assign(body,{
+      trial_source:$("bwSource").value,trial_seed:Number($("bwSeed").value),
+      bw_arch:$("bwArch").value,bw_scale:$("bwScale").value,
+      bw_passes:Number($("bwPasses").value),bw_mode:$("bwMode").value,
+      bw_photos:Number($("bwPhotos").value),bw_target_cqi:Number($("bwTarget").value),
+      bw_every:Number($("bwEvery").value),bw_max_cycles:Number($("bwMaxCycles").value),
+      bw_minutes:Number($("bwMinutes").value),
+    });
   }
   if(diagPreset==="arch_arena"){
     Object.assign(body,{

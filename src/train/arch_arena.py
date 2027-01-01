@@ -24,11 +24,106 @@ from src.train.system_test import _kill_proc_quiet, scrub_diag
 STOP_LABELS = {
     "target": "90% reached",
     "plateau": "No improvement",
-    "max_cycles": "Max cycles (10,000)",
+    "max_cycles": "Max cycles",
     "limit": "Time budget",
     "manual": "Stopped manually",
     "oom": "VRAM OOM",
 }
+
+BACKWARD_MODES = ("accum_fresh_noise", "inner_steps", "repeat_same_noise")
+BACKWARD_MODE_LABELS = {
+    "baseline": "1× Baseline",
+    "accum_fresh_noise": "Fresh-noise accum",
+    "inner_steps": "Separate opt steps",
+    "repeat_same_noise": "Repeat same noise",
+}
+
+
+def build_backward_cases(arch_id: str, passes: int, mode: str, photos: int = 10) -> list[dict[str, Any]]:
+    aid = arch_id if arch_id in ARCH_META else "nn1_dit"
+    short = ARCH_META[aid]["short"]
+    k = max(2, int(passes))
+    m = mode if mode in BACKWARD_MODES else "accum_fresh_noise"
+    return [
+        {
+            "id": f"{aid}_b1_{int(photos)}x360",
+            "arch_id": aid,
+            "code": "B1",
+            "label": f"1× Backward ({short} baseline)",
+            "short": "1× bwd",
+            "color": "#0360c4",
+            "count": int(photos),
+            "height": 360,
+            "backward_passes": 1,
+            "backward_mode": "baseline",
+        },
+        {
+            "id": f"{aid}_b{k}_{int(photos)}x360",
+            "arch_id": aid,
+            "code": f"B{k}",
+            "label": f"{k}× Backward ({BACKWARD_MODE_LABELS[m]}, {short})",
+            "short": f"{k}× bwd",
+            "color": "#d95f02",
+            "count": int(photos),
+            "height": 360,
+            "backward_passes": k,
+            "backward_mode": m,
+        },
+    ]
+
+
+def _stop_label(stop: str | None, target_cqi: float = 90.0, max_cycles: int | None = None) -> str:
+    if stop == "target":
+        return f"{float(target_cqi):g}% min reached"
+    if stop == "max_cycles" and max_cycles:
+        return f"Max cycles ({int(max_cycles):,})"
+    return STOP_LABELS.get(stop or "", str(stop or "-"))
+
+
+def _rank_backward_rows(rows: list[dict[str, Any]], target_cqi: float) -> dict[str, Any]:
+    valid = [r for r in rows if r.get("stop") != "oom"]
+    leaderboard = []
+    for r in valid:
+        ms = r.get("milestones") or {}
+        t_min = (ms.get(f"{float(target_cqi):g}_min") or ms.get("70_min") or ms.get("70") or {}).get("train_s")
+        hit_target = bool(r.get("stop") == "target" or float((r.get("best") or {}).get("minimum", 0.0)) >= float(target_cqi))
+        b = r.get("best") or {}
+        leaderboard.append({
+            "id": r["id"],
+            "arch_id": r["arch_id"],
+            "code": r["code"],
+            "label": r["label"],
+            "backward_passes": int(r.get("backward_passes") or 1),
+            "backward_mode": str(r.get("backward_mode") or "baseline"),
+            "hit_target": hit_target,
+            "target_train_s": round(float(t_min), 2) if t_min is not None else None,
+            "cycles": int(r.get("cycles") or 0),
+            "total_backward_passes": int(r.get("total_backward_passes") or 0),
+            "opt_steps": int(r.get("opt_steps") or 0),
+            "train_s": float(r.get("train_s") or 0.0),
+            "mean_cycle_ms": r.get("mean_cycle_ms"),
+            "mean_pass_ms": r.get("mean_pass_ms"),
+            "best_min": float(b.get("minimum") or 0.0),
+            "best_mean": float(b.get("mean") or 0.0),
+            "peak_gib": float(r.get("peak_gib") or 0.0),
+            "params_m": float(r.get("params_m") or 0.0),
+            "fp32_gb": float(r.get("fp32_gb") or 0.0),
+            "cqi_first": round(float(b.get("minimum") or 0.0), 2),
+            "cqi_multi_min": round(float(b.get("minimum") or 0.0), 2),
+            "cqi_multi_mean": round(float(b.get("mean") or 0.0), 2),
+            "alt_seed_min": round(float((r.get("alternate_seed") or {}).get("minimum", b.get("minimum") or 0.0)), 2),
+            "cycles_per_s": float(r.get("cycles_per_s") or 0.0),
+            "composite_score": round(float(b.get("minimum") or 0.0), 2),
+        })
+    leaderboard.sort(key=lambda x: (
+        not x["hit_target"],
+        x["target_train_s"] if x["target_train_s"] is not None else float("inf"),
+        -x["best_min"],
+        x["train_s"],
+    ))
+    winner = leaderboard[0] if leaderboard else None
+    fastest = min(leaderboard, key=lambda x: x["target_train_s"] if x["target_train_s"] is not None else x["train_s"]) if leaderboard else None
+    return {"winner": winner, "fastest": fastest, "leaderboard": leaderboard}
 
 
 def photo_counts_for(arena_photos: int) -> list[int]:
@@ -213,48 +308,64 @@ def generate_scaling_chart(blueprints: list[dict[str, Any]], out_path: Path) -> 
     canvas.save(out_path)
 
 
-def _plot_progress(runner, trace: Path) -> None:
+def _plot_progress(runner, trace: Path, *, mode: str = "arch_arena", target_cqi: float = 90.0) -> None:
     if not trace.is_file():
         return
     series: dict[tuple[int, str], list[tuple[float, float]]] = {}
+    meta_by_key: dict[str, dict[str, str]] = {}
     with trace.open(encoding="utf8") as fh:
         for line in fh:
             if not line.strip():
                 continue
             entry = json.loads(line)
-            series.setdefault((int(entry["count"]), entry["arch_id"]), []).append(
+            skey = entry["id"] if mode == "backward_test" else entry["arch_id"]
+            if skey not in meta_by_key:
+                m = ARCH_META.get(entry["arch_id"], ARCH_META["nn1_dit"])
+                meta_by_key[skey] = {
+                    "code": str(entry.get("code") or m["code"]),
+                    "label": str(entry.get("label") or m["label"]),
+                    "color": str(entry.get("color") or m["color"]),
+                }
+            series.setdefault((int(entry["count"]), skey), []).append(
                 (float(entry["train_s"]), float(entry["minimum"]))
             )
     if not series:
         return
     counts = sorted({c for c, _ in series})
+    keys_order = list(meta_by_key.keys()) if mode == "backward_test" else [a for a in ARCH_ORDER if a in meta_by_key]
     W, panel_h = 1040, 230
     canvas = Image.new("RGB", (W, 90 + panel_h * len(counts)), "white")
     draw = ImageDraw.Draw(canvas)
-    draw.text((18, 14), "360p Neural Network Arena — Minimum Pixel CQI (%) vs Training Seconds", fill="#12365e")
+    title = (
+        f"1× vs X× Backward Pass Test (Target {target_cqi:g}% min CQI) — Minimum Pixel CQI (%) vs Training Seconds"
+        if mode == "backward_test"
+        else "360p Neural Network Arena — Minimum Pixel CQI (%) vs Training Seconds"
+    )
+    draw.text((18, 14), title, fill="#12365e")
     lx = 18
-    for aid in ARCH_ORDER:
-        m = ARCH_META[aid]
+    for skey in keys_order:
+        m = meta_by_key[skey]
         draw.rectangle((lx, 40, lx + 14, 52), fill=m["color"])
         draw.text((lx + 20, 39), f"{m['code']} {m['label']}", fill=m["color"])
-        lx += 235
+        lx += 380 if mode == "backward_test" else 235
     for idx, cnt in enumerate(counts):
         y0 = 96 + idx * panel_h
-        sub = {aid: pts for (c, aid), pts in series.items() if c == cnt}
+        sub = {sk: pts for (c, sk), pts in series.items() if c == cnt}
         xmax = max(1.0, max(x for pts in sub.values() for x, _ in pts))
         draw.text((18, y0 - 22), f"{cnt} photo(s) at 640×360", fill="#12365e")
-        for sc in (0, 43, 70, 90, 100):
+        for sc in sorted({0, 43, 60, int(round(target_cqi)), 90, 100}):
             yy = y0 + (100 - sc) * 1.55
-            draw.line((58, yy, W - 26, yy), fill="#229950" if sc == 90 else "#dde6ed")
+            col_line = "#229950" if sc == int(round(target_cqi)) else "#dde6ed"
+            draw.line((58, yy, W - 26, yy), fill=col_line)
             draw.text((18, yy - 6), str(sc), fill="#446283")
         for t_i in range(6):
             tx = 58 + (W - 84) * t_i / 5
             draw.text((tx - 10, y0 + 162), f"{xmax * t_i / 5:.0f}s", fill="#446283")
-        for aid in ARCH_ORDER:
-            pts = sub.get(aid)
+        for skey in keys_order:
+            pts = sub.get(skey)
             if not pts:
                 continue
-            col = ARCH_META[aid]["color"]
+            col = meta_by_key[skey]["color"]
             curve = [(58 + (x / xmax) * (W - 84), y0 + (100 - y) * 1.55) for x, y in pts]
             if len(curve) > 1:
                 draw.line(curve, fill=col, width=3)
@@ -265,11 +376,17 @@ def _plot_progress(runner, trace: Path) -> None:
     runner.charts_saved.append(name)
 
 
-def _build_contact_sheets(runner, work: Path, rows: list[dict[str, Any]], photo_counts: list[int], archs: list[str]) -> None:
+def _build_contact_sheets(
+    runner, work: Path, rows: list[dict[str, Any]], photo_counts: list[int], archs: list[str], *, mode: str = "arch_arena"
+) -> None:
     tw, th = 320, 180
     header_h = 26
     for cnt in photo_counts:
-        cols = ["Target"] + [a for a in archs if any(r["arch_id"] == a and r["count"] == cnt for r in rows)]
+        if mode == "backward_test":
+            row_keys = [r["id"] for r in rows if r["count"] == cnt]
+            cols = ["Target"] + row_keys
+        else:
+            cols = ["Target"] + [a for a in archs if any(r["arch_id"] == a and r["count"] == cnt for r in rows)]
         if len(cols) < 2:
             continue
         sheet = Image.new("RGB", (tw * len(cols), (th + header_h) * cnt), "#0b192c")
@@ -282,16 +399,22 @@ def _build_contact_sheets(runner, work: Path, rows: list[dict[str, Any]], photo_
                     fp = work / f"arena_target_{p_i}.png"
                     label = f"Target 360p / #{p_i}"
                 else:
-                    row = next((r for r in rows if r["arch_id"] == key and r["count"] == cnt), None)
-                    fp = runner.out_dir / f"arena_{key}_{cnt}x360_{p_i}.png"
+                    if mode == "backward_test":
+                        row = next((r for r in rows if r["id"] == key and r["count"] == cnt), None)
+                        fp = runner.out_dir / f"arena_{key}_{p_i}.png"
+                        short = f"{row['code']} ({row.get('backward_passes', 1)}×)" if row else key
+                    else:
+                        row = next((r for r in rows if r["arch_id"] == key and r["count"] == cnt), None)
+                        fp = runner.out_dir / f"arena_{key}_{cnt}x360_{p_i}.png"
+                        short = f"{row['code']} {ARCH_META[key]['short']}" if row else ARCH_META[key]["code"]
                     if row and row.get("stop") != "oom":
                         cqi_list = (row.get("best") or {}).get("cqi") or []
                         if p_i - 1 < len(cqi_list):
-                            label = f"{row['code']} {ARCH_META[key]['short']} / {cqi_list[p_i - 1]:.1f}% / cyc {row['best']['cycles']}"
+                            label = f"{short} / {cqi_list[p_i - 1]:.1f}% / cyc {row['best']['cycles']}"
                         else:
-                            label = f"{row['code']} {ARCH_META[key]['short']} / missing"
+                            label = f"{short} / missing"
                     else:
-                        label = f"{ARCH_META[key]['code']} / OOM or skipped"
+                        label = f"{short} / OOM or skipped"
                 draw.text((x0 + 8, y0 + 6), label, fill="#e8f1fb")
                 if fp.is_file():
                     with Image.open(fp) as im:
@@ -301,81 +424,21 @@ def _build_contact_sheets(runner, work: Path, rows: list[dict[str, Any]], photo_
         runner.charts_saved.append(name)
 
 
-def run_arch_arena(runner) -> None:
-    import torch
-
-    if not runner.context.get("trial_source") or runner.cfg.get("tiny") or not torch.cuda.is_available():
-        raise ValueError("Select a scanned dataset and run on a CUDA GPU.")
-    opts = runner.options
-    archs = [a for a in opts.arena_archs if a in ARCH_META]
-    if not archs:
-        raise ValueError("Choose at least one neural network architecture.")
-    photo_counts = photo_counts_for(opts.arena_photos)
-    scale = opts.arena_scale
-    cases = build_arena_cases(archs, photo_counts)
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
-    uuid = str(getattr(torch.cuda.get_device_properties(0), "uuid", ""))
-    device = uuid if uuid.startswith("GPU-") else (visible or "0")
-
-    # Always include exact meta-device 5 GB scaling simulation inside every Arena report!
-    blueprints = simulate_blueprints(SCALE_ORDER, tuple(ARCH_ORDER))
-    scale_chart = "arena_scaling_5gb.png"
-    generate_scaling_chart(blueprints, runner.out_dir / scale_chart)
-    runner.charts_saved.append(scale_chart)
-
-    cfg = {k: dict(runner.cfg[k]) for k in ("data", "model", "caption", "text", "vae")}
-    cfg["data"].pop("sources", None)
-    cfg.update(
-        protocol=ARENA_PROTOCOL,
-        seed=int(opts.trial_seed),
-        scale=scale,
-        cases=cases,
-        every=int(opts.arena_every),
-        min_cycles=0,
-        max_cycles=DEFAULT_MAX_CYCLES,
-        limit_s=int(opts.arena_minutes) * 60,
-        until_plateau=bool(opts.arena_until_plateau),
-        eval_steps=int(opts.arena_steps),
-        paired_every=4,
-        fit_steps=12,
-        continue_weights=bool(opts.arena_continue),
-        schedule_seconds=(600 if int(opts.arena_minutes) == 0 else max(300, int(opts.arena_minutes) * 60)),
-        schedule=dict(lr_schedule="wsd", total_steps=100000, warmup_steps=25, lr=1e-4, final_lr=1e-6),
-        supervisor_pid=os.getpid(),
-        session_stop=session_budget(runner.cfg)["stop"],
-    )
-    cfg["continue"] = bool(opts.arena_continue)
-
-    report: dict[str, Any] = {
-        "protocol": ARENA_PROTOCOL,
-        "resolution": f"{TARGET_360P_SIZE[0]}x{TARGET_360P_SIZE[1]}",
-        "five_gb_cap_bytes": FIVE_GB_BYTES,
-        "scale": scale,
-        "seed": cfg["seed"],
-        "archs": archs,
-        "photo_counts": photo_counts,
-        "eval_steps": cfg["eval_steps"],
-        "every": cfg["every"],
-        "max_cycles": DEFAULT_MAX_CYCLES,
-        "limit_s": cfg["limit_s"],
-        "until_plateau": bool(opts.arena_until_plateau),
-        "patience": PATIENCE,
-        "continue": cfg["continue"],
-        "gpu": torch.cuda.get_device_name(0),
-        "cases": cases,
-        "rows": [],
-        "simulation": blueprints,
-        "ranking": {},
-    }
+def _run_arena_cases(
+    runner,
+    *,
+    mode: str,
+    cfg: dict[str, Any],
+    report: dict[str, Any],
+    cases: list[dict[str, Any]],
+    photo_counts: list[int],
+    archs: list[str],
+    device: str,
+) -> None:
+    max_cycles = int(cfg["max_cycles"])
+    target_cqi = float(cfg.get("target_cqi", 90.0))
     runner.telemetry["arch_arena"] = report
-    budget_lbl = "no limit (5 stale checks)" if int(opts.arena_minutes) == 0 else f"{opts.arena_minutes}m/stage"
-    runner.log(
-        f"360p Neural Network Arena v{ARENA_PROTOCOL} · scale={scale} · "
-        f"archs={','.join(ARCH_META[a]['code'] for a in archs)} · "
-        f"photos={photo_counts} · {budget_lbl} · hard cap={DEFAULT_MAX_CYCLES:,} cyc · {opts.arena_steps}-step AM2-PC"
-    )
     runner._emit_progress()
-
     stop_budget = session_budget(runner.cfg)["stop"]
     with tempfile.TemporaryDirectory(dir=runner.out_dir, prefix="arena-") as tmp:
         work = Path(tmp)
@@ -395,14 +458,19 @@ def run_arch_arena(runner) -> None:
                 cyc = int(cycles)
             except (TypeError, ValueError):
                 return
-            if cyc >= DEFAULT_MAX_CYCLES:
+            if max_cycles and cyc >= max_cycles:
                 marker = work / f"advance_{stage_id}.json"
                 if not marker.exists():
                     write_json(marker, {"reason": "max_cycles", "cycles": cyc})
                     runner.log(
-                        f"{stage_id} · reached {cyc:,}/{DEFAULT_MAX_CYCLES:,} cycles — "
+                        f"{stage_id} · reached {cyc:,}/{max_cycles:,} cycles — "
                         "force stopping stage and continuing to next."
                     )
+
+        def _rank():
+            if mode == "backward_test":
+                return _rank_backward_rows(report["rows"], target_cqi)
+            return _rank_rows(report["rows"], photo_counts)
 
         def _collect():
             nonlocal trace_offset
@@ -416,8 +484,9 @@ def run_arch_arena(runner) -> None:
                             break
                         trace_offset = fh.tell()
                         e = json.loads(ln)
+                        extra = f" · bwd={e.get('total_backward_passes', e['cycles'])}" if mode == "backward_test" else ""
                         runner.log(
-                            f"{_stage_label(e)} · cyc {e['cycles']:,}/{DEFAULT_MAX_CYCLES:,} · min {e['minimum']:.2f}% "
+                            f"{_stage_label(e)} · cyc {e['cycles']:,}/{max_cycles:,}{extra} · min {e['minimum']:.2f}% "
                             f"(mean {e['mean']:.2f}%) · {e['train_s']:.1f}s · stale {e['stale_checks']}/{PATIENCE}"
                         )
                         _enforce_max_cycles(e.get("id"), e.get("cycles"), e.get("stop"))
@@ -444,17 +513,18 @@ def run_arch_arena(runner) -> None:
                         (work / fn).replace(runner.out_dir / fn)
                         runner.extra_files.append(fn)
                 report["rows"].append(row)
-                report["ranking"] = _rank_rows(report["rows"], photo_counts)
+                report["ranking"] = _rank()
                 runner.done_steps = 2 + len(report["rows"])
                 if row.get("stop") == "oom":
                     runner.add_check("arch_arena", _stage_label(row), "WARN", row.get("error", "OOM"), elapsed_s=row.get("wall_s"))
                 else:
                     b = row["best"]
-                    st_lbl = STOP_LABELS.get(row["stop"], row["stop"])
+                    st_lbl = _stop_label(row["stop"], target_cqi, max_cycles)
+                    extra = f" · bwd={row.get('total_backward_passes', row['cycles'])} ({row.get('mean_pass_ms') or '-'} ms/pass)" if mode == "backward_test" else ""
                     runner.add_check(
-                        "arch_arena", _stage_label(row), "PASS" if b["minimum"] >= 80 else "WARN",
+                        "arch_arena", _stage_label(row), "PASS" if b["minimum"] >= min(80.0, target_cqi) else "WARN",
                         f"{st_lbl} · {row['params_m']}M ({row['fp32_gb']}G FP32) · {row['cycles']} cyc / {row['train_s']:.1f}s "
-                        f"({row['mean_cycle_ms']} ms/cyc) · best min {b['minimum']:.2f}% (mean {b['mean']:.2f}%) · "
+                        f"({row['mean_cycle_ms']} ms/cyc){extra} · best min {b['minimum']:.2f}% (mean {b['mean']:.2f}%) · "
                         f"VRAM {row['peak_gib']} GiB",
                         elapsed_s=row.get("wall_s"),
                     )
@@ -492,7 +562,7 @@ def run_arch_arena(runner) -> None:
                     lbl = f"{_stage_label(state)} · " if "arch_id" in state else ""
                     det = state.get("phase", "Running")
                     if "cycles" in state:
-                        det += f" · {state['cycles']:,}/{DEFAULT_MAX_CYCLES:,} cyc · {state['train_s']:.1f}s"
+                        det += f" · {state['cycles']:,}/{max_cycles:,} cyc · {state['train_s']:.1f}s"
                     if state.get("best"):
                         det += f" · best {state['best']['minimum']:.2f}%"
                     runner.current_check = lbl + det
@@ -524,23 +594,243 @@ def run_arch_arena(runner) -> None:
                             dst.write(ln)
                 runner.extra_files.append(trace.name)
                 try:
-                    _plot_progress(runner, runner.out_dir / trace.name)
+                    _plot_progress(runner, runner.out_dir / trace.name, mode=mode, target_cqi=target_cqi)
                 except (OSError, ValueError) as exc:
                     runner.add_check("arch_arena", "Progress chart", "WARN", str(exc))
             try:
-                _build_contact_sheets(runner, work, report["rows"], photo_counts, archs)
+                _build_contact_sheets(runner, work, report["rows"], photo_counts, archs, mode=mode)
             except (OSError, ValueError) as exc:
                 runner.add_check("arch_arena", "Contact sheets", "WARN", str(exc))
-            report["ranking"] = _rank_rows(report["rows"], photo_counts)
+            report["ranking"] = _rank()
             w = report["ranking"].get("winner")
             if w:
-                runner.rankings["arch_arena"] = {
-                    "winner": f"{w['code']} {w['label']} ({w['composite_score']:.2f})",
-                    "fastest": f"{report['ranking']['fastest']['code']} {report['ranking']['fastest']['label']} ({report['ranking']['fastest']['cycles_per_s']} cyc/s)" if report["ranking"].get("fastest") else None,
-                }
+                if mode == "backward_test":
+                    t_s = w.get("target_train_s")
+                    summary_lbl = f"{w['code']} {w['label']} ({t_s:.1f}s to {target_cqi:g}%)" if t_s is not None else f"{w['code']} {w['label']} ({w['best_min']:.2f}% min)"
+                    runner.rankings["arch_arena"] = {
+                        "winner": summary_lbl,
+                        "fastest": f"{report['ranking']['fastest']['code']} ({report['ranking']['fastest']['train_s']:.1f}s)" if report["ranking"].get("fastest") else None,
+                    }
+                else:
+                    runner.rankings["arch_arena"] = {
+                        "winner": f"{w['code']} {w['label']} ({w['composite_score']:.2f})",
+                        "fastest": f"{report['ranking']['fastest']['code']} {report['ranking']['fastest']['label']} ({report['ranking']['fastest']['cycles_per_s']} cyc/s)" if report["ranking"].get("fastest") else None,
+                    }
+
+
+def run_arch_arena(runner) -> None:
+    import torch
+
+    if not runner.context.get("trial_source") or runner.cfg.get("tiny") or not torch.cuda.is_available():
+        raise ValueError("Select a scanned dataset and run on a CUDA GPU.")
+    opts = runner.options
+    archs = [a for a in opts.arena_archs if a in ARCH_META]
+    if not archs:
+        raise ValueError("Choose at least one neural network architecture.")
+    photo_counts = photo_counts_for(opts.arena_photos)
+    scale = opts.arena_scale
+    cases = build_arena_cases(archs, photo_counts)
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
+    uuid = str(getattr(torch.cuda.get_device_properties(0), "uuid", ""))
+    device = uuid if uuid.startswith("GPU-") else (visible or "0")
+
+    blueprints = simulate_blueprints(SCALE_ORDER, tuple(ARCH_ORDER))
+    scale_chart = "arena_scaling_5gb.png"
+    generate_scaling_chart(blueprints, runner.out_dir / scale_chart)
+    runner.charts_saved.append(scale_chart)
+
+    cfg = {k: dict(runner.cfg[k]) for k in ("data", "model", "caption", "text", "vae")}
+    cfg["data"].pop("sources", None)
+    cfg.update(
+        protocol=ARENA_PROTOCOL,
+        seed=int(opts.trial_seed),
+        scale=scale,
+        cases=cases,
+        every=int(opts.arena_every),
+        min_cycles=0,
+        max_cycles=DEFAULT_MAX_CYCLES,
+        target_cqi=90.0,
+        patience=PATIENCE,
+        limit_s=int(opts.arena_minutes) * 60,
+        until_plateau=bool(opts.arena_until_plateau),
+        eval_steps=int(opts.arena_steps),
+        paired_every=4,
+        fit_steps=12,
+        continue_weights=bool(opts.arena_continue),
+        schedule_seconds=(600 if int(opts.arena_minutes) == 0 else max(300, int(opts.arena_minutes) * 60)),
+        schedule=dict(lr_schedule="wsd", total_steps=100000, warmup_steps=25, lr=1e-4, final_lr=1e-6),
+        supervisor_pid=os.getpid(),
+        session_stop=session_budget(runner.cfg)["stop"],
+    )
+    cfg["continue"] = bool(opts.arena_continue)
+
+    report: dict[str, Any] = {
+        "mode": "arch_arena",
+        "protocol": ARENA_PROTOCOL,
+        "resolution": f"{TARGET_360P_SIZE[0]}x{TARGET_360P_SIZE[1]}",
+        "five_gb_cap_bytes": FIVE_GB_BYTES,
+        "scale": scale,
+        "seed": cfg["seed"],
+        "archs": archs,
+        "photo_counts": photo_counts,
+        "eval_steps": cfg["eval_steps"],
+        "every": cfg["every"],
+        "max_cycles": DEFAULT_MAX_CYCLES,
+        "target_cqi": 90.0,
+        "limit_s": cfg["limit_s"],
+        "until_plateau": bool(opts.arena_until_plateau),
+        "patience": PATIENCE,
+        "continue": cfg["continue"],
+        "gpu": torch.cuda.get_device_name(0),
+        "cases": cases,
+        "rows": [],
+        "simulation": blueprints,
+        "ranking": {},
+    }
+    budget_lbl = "no limit (5 stale checks)" if int(opts.arena_minutes) == 0 else f"{opts.arena_minutes}m/stage"
+    runner.log(
+        f"360p Neural Network Arena v{ARENA_PROTOCOL} · scale={scale} · "
+        f"archs={','.join(ARCH_META[a]['code'] for a in archs)} · "
+        f"photos={photo_counts} · {budget_lbl} · hard cap={DEFAULT_MAX_CYCLES:,} cyc · {opts.arena_steps}-step AM2-PC"
+    )
+    _run_arena_cases(
+        runner, mode="arch_arena", cfg=cfg, report=report,
+        cases=cases, photo_counts=photo_counts, archs=archs, device=device,
+    )
+
+
+def run_backward_test(runner) -> None:
+    import torch
+
+    if not runner.context.get("trial_source") or runner.cfg.get("tiny") or not torch.cuda.is_available():
+        raise ValueError("Select a scanned dataset and run on a CUDA GPU.")
+    opts = runner.options
+    arch_id = opts.bw_arch if opts.bw_arch in ARCH_META else "nn1_dit"
+    photos = int(opts.bw_photos)
+    photo_counts = [photos]
+    passes = int(opts.bw_passes)
+    bw_mode = str(opts.bw_mode)
+    target_cqi = float(opts.bw_target_cqi)
+    max_cycles = int(opts.bw_max_cycles)
+    cases = build_backward_cases(arch_id, passes, bw_mode, photos=photos)
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
+    uuid = str(getattr(torch.cuda.get_device_properties(0), "uuid", ""))
+    device = uuid if uuid.startswith("GPU-") else (visible or "0")
+
+    cfg = {k: dict(runner.cfg[k]) for k in ("data", "model", "caption", "text", "vae")}
+    cfg["data"].pop("sources", None)
+    cfg.update(
+        protocol=ARENA_PROTOCOL,
+        seed=int(opts.trial_seed),
+        scale=opts.bw_scale,
+        cases=cases,
+        every=int(opts.bw_every),
+        min_cycles=0,
+        max_cycles=max_cycles,
+        target_cqi=target_cqi,
+        patience=PATIENCE,
+        limit_s=int(opts.bw_minutes) * 60,
+        until_plateau=False,
+        eval_steps=int(opts.arena_steps),
+        paired_every=4,
+        fit_steps=12,
+        continue_weights=False,
+        schedule_seconds=(600 if int(opts.bw_minutes) == 0 else max(300, int(opts.bw_minutes) * 60)),
+        schedule=dict(lr_schedule="wsd", total_steps=100000, warmup_steps=25, lr=1e-4, final_lr=1e-6),
+        supervisor_pid=os.getpid(),
+        session_stop=session_budget(runner.cfg)["stop"],
+    )
+    cfg["continue"] = False
+
+    report: dict[str, Any] = {
+        "mode": "backward_test",
+        "protocol": ARENA_PROTOCOL,
+        "resolution": f"{TARGET_360P_SIZE[0]}x{TARGET_360P_SIZE[1]}",
+        "scale": opts.bw_scale,
+        "seed": cfg["seed"],
+        "archs": [arch_id],
+        "photo_counts": photo_counts,
+        "backward_passes": passes,
+        "backward_mode": bw_mode,
+        "target_cqi": target_cqi,
+        "eval_steps": cfg["eval_steps"],
+        "every": cfg["every"],
+        "max_cycles": max_cycles,
+        "limit_s": cfg["limit_s"],
+        "until_plateau": False,
+        "patience": PATIENCE,
+        "continue": False,
+        "gpu": torch.cuda.get_device_name(0),
+        "cases": cases,
+        "rows": [],
+        "simulation": [],
+        "ranking": {},
+    }
+    runner.log(
+        f"Backward Pass Test (1× vs {passes}× {bw_mode}) · {ARCH_META[arch_id]['label']} ({opts.bw_scale}) · "
+        f"{photos}×360p · target min CQI={target_cqi:g}% (or {PATIENCE} stale checks / {max_cycles:,} cyc cap) · "
+        f"check every {opts.bw_every} cyc · {opts.arena_steps}-step AM2-PC"
+    )
+    _run_arena_cases(
+        runner, mode="backward_test", cfg=cfg, report=report,
+        cases=cases, photo_counts=photo_counts, archs=[arch_id], device=device,
+    )
 
 
 def arena_summary(report: dict[str, Any]) -> list[str]:
+    if report.get("mode") == "backward_test":
+        target = float(report.get("target_cqi", 70.0))
+        max_cyc = int(report.get("max_cycles", 5000))
+        lines = [
+            f"## 1× vs {report.get('backward_passes', 10)}× Backward Pass Test (10×360p → {target:g}% CQI)",
+            "",
+            f"GPU: `{report.get('gpu', '?')}` · Arch: `{(report.get('archs') or ['nn1_dit'])[0]}` (`{report.get('scale')}`) · "
+            f"Resolution: **`{report.get('resolution')}`** · Photos: **`{(report.get('photo_counts') or [10])[0]}`** · "
+            f"Pass mode: **`{report.get('backward_mode')}`** · Check every `{report.get('every')}` cycles · Hard cap: `{max_cyc:,}` cyc",
+            f"Stop rule: Stop automatically when min CQI ≥ **{target:g}%**, after `{report.get('patience', PATIENCE)}` stale checks (SD-VAE ceiling guard), or at `{max_cyc:,}` cycles.",
+            "",
+        ]
+        fitted = (report.get("inputs") or {}).get("fitted_cqi") or []
+        if fitted and min(fitted) < target:
+            lines += [
+                f"> **SD-VAE Ceiling Note:** Worst photo's fitted SD-VAE ceiling is **`{min(fitted):.2f}%` (< {target:g}%)**, "
+                f"so strict `min ≥ {target:g}%` is unreachable on those exact photos; compare `60% min`, `68% min`, and `70% mean` milestones below.",
+                "",
+            ]
+        if report.get("rows"):
+            lines += [
+                "### Head-to-Head Results (Fresh Weights · Shared Inputs)",
+                "",
+                f"| Test | Mode | Stop | Cycles | Total Bwd Passes | Opt Steps | Train s | ms/cyc | ms/pass | Best Min (Mean) | 60% Min (s) | 68% Min (s) | {target:g}% Mean (s) | {target:g}% Min (s) | Peak GiB | GPU % |",
+                "|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---|---|---|---:|---:|",
+            ]
+            def _fmt_ms(ms_dict: dict[str, Any], key: str) -> str:
+                m = ms_dict.get(key)
+                return f"cyc {m['cycles']} ({m['train_s']:.1f}s)" if m else "-"
+            for r in report["rows"]:
+                if r.get("stop") == "oom":
+                    lines.append(f"| **{r['code']}** `{r['label']}` | {r.get('backward_mode')} | OOM | 0 | 0 | 0 | 0 | - | - | - | - | - | - | - | {r.get('peak_gib', '-')} | - |")
+                    continue
+                b = r["best"]
+                md = r.get("milestones") or {}
+                lines.append(
+                    f"| **{r['code']}** `{r['label']}` | `{r.get('backward_mode')}` | {_stop_label(r['stop'], target, max_cyc)} | "
+                    f"{r['cycles']} | {r.get('total_backward_passes', r['cycles'])} | {r.get('opt_steps', r['cycles'])} | "
+                    f"{r['train_s']:.1f} | {r['mean_cycle_ms'] or '-'} | {r.get('mean_pass_ms') or '-'} | "
+                    f"**{b['minimum']:.2f}%** ({b['mean']:.2f}%) | {_fmt_ms(md, '60_min')} | {_fmt_ms(md, '68_min')} | "
+                    f"{_fmt_ms(md, f'{target:g}_mean')} | {_fmt_ms(md, f'{target:g}_min')} | "
+                    f"{r['peak_gib']:.3f} | {r.get('gpu_pct') if r.get('gpu_pct') is not None else '-'} |"
+                )
+            lines.append("")
+        if report.get("inputs"):
+            inp = report["inputs"]
+            lines += [
+                "### Shared 360p Inputs & SD-VAE Ceiling",
+                f"- SD-VAE round-trip CQI: `{inp['vae_cqi']}` | After latent fit: `{inp['fitted_cqi']}`",
+                "",
+            ]
+        return lines
+
     budget_txt = "No time limit (runs until 5 stale checks)" if not report.get("limit_s") else f"{report.get('limit_s', 0) // 60} min/stage"
     stop_mode = "5 consecutive non-improving checks (max accuracy, does not stop early at 90%)" if report.get("until_plateau", True) else "90% target or 5 consecutive non-improving checks"
     counts = report.get("photo_counts") or [4, 5, 6, 10]

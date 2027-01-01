@@ -91,7 +91,7 @@ class EndFidelityStageBody(BaseModel):
 
 
 class DiagnosticsStartBody(BaseModel):
-    preset: Literal["all", "gpu_pipeline", "research", "generation", "quick", "fidelity", "arch_arena"] = "all"
+    preset: Literal["all", "gpu_pipeline", "research", "generation", "quick", "fidelity", "arch_arena", "backward_test"] = "all"
     fidelity_minutes: Literal[0, 5, 10, 20, 60] = 60
     fidelity_every: Literal[1, 10, 20, 25, 50, 100, 200] = 100
     fidelity_160: bool = True
@@ -107,6 +107,15 @@ class DiagnosticsStartBody(BaseModel):
         default_factory=lambda: ["nn1_dit", "nn2_ddt", "nn3_sana", "nn4_umem"],
         min_length=1, max_length=4,
     )
+    bw_arch: Literal["nn1_dit", "nn2_ddt", "nn3_sana", "nn4_umem"] = "nn1_dit"
+    bw_scale: Literal["screen", "medium", "large", "max_5gb"] = "screen"
+    bw_passes: int = Field(default=10, ge=2, le=32, strict=True)
+    bw_mode: Literal["accum_fresh_noise", "inner_steps", "repeat_same_noise"] = "accum_fresh_noise"
+    bw_photos: int = Field(default=10, ge=1, le=20, strict=True)
+    bw_target_cqi: float = Field(default=70.0, ge=40.0, le=95.0, allow_inf_nan=False)
+    bw_every: Literal[1, 10, 25, 50, 100, 200] = 50
+    bw_max_cycles: int = Field(default=5000, ge=100, le=20000, strict=True)
+    bw_minutes: Literal[0, 5, 10, 20, 60] = 0
     trial_source: str | None = Field(default=None, max_length=1024)
     trial_seed: int = Field(default=42, ge=0, le=2147483647, strict=True)
     mode: Literal["quick", "full"] | None = None

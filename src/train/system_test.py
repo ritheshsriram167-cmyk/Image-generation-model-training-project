@@ -50,6 +50,13 @@ from src.config import (
 )
 
 PRESETS: dict[str, dict[str, Any]] = {
+    "backward_test": {
+        "label": "1× vs X× Backward Pass Test",
+        "desc": "Trains the same 10 photos at 640×360 from scratch comparing 1 backward pass vs X backward passes per image until target CQI (default 70%) or plateau.",
+        "mode": "full", "include_ddp": False, "include_gpu_bench": False,
+        "include_pipeline": False, "include_compile": False,
+        "include_research": False, "include_generation": False,
+    },
     "arch_arena": {
         "label": "360p Neural Network Arena (≤ 5 GB)",
         "desc": "Compares 4 from-scratch architectures (NN1 T4-DiT, NN2 DDT-Asym, NN3 Sana-LinearConv, NN4 U-MemDiT) at 640×360 with Fixed SC-HFR, AM2-PC & 5 GB scaling blueprint.",
@@ -372,6 +379,9 @@ ARENA_INTERVALS = (1, 10, 25, 50, 100, 200)
 ARENA_STEPS = (4, 8, 16)
 ARENA_PHOTOS = (2, 4, 10)
 ARENA_DEFAULT_ARCHS = ("nn1_dit", "nn2_ddt", "nn3_sana", "nn4_umem")
+BW_MODES = ("accum_fresh_noise", "inner_steps", "repeat_same_noise")
+BW_INTERVALS = (1, 10, 25, 50, 100, 200)
+BW_MINUTES = (0, 5, 10, 20, 60)
 
 
 @dataclass
@@ -398,6 +408,15 @@ class DiagOptions:
     arena_continue: bool = True
     arena_until_plateau: bool = True
     arena_archs: tuple[str, ...] = ARENA_DEFAULT_ARCHS
+    bw_arch: str = "nn1_dit"
+    bw_scale: str = "screen"
+    bw_passes: int = 10
+    bw_mode: str = "accum_fresh_noise"
+    bw_photos: int = 10
+    bw_target_cqi: float = 70.0
+    bw_every: int = 50
+    bw_max_cycles: int = 5000
+    bw_minutes: int = 0
 
 
 def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) -> DiagOptions:
@@ -406,6 +425,36 @@ def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) ->
         raise ValueError(f"Unknown preset '{preset}'. Choose one of: {list(PRESETS)}.")
     base = {k: v for k, v in PRESETS[p].items() if k not in ("label", "desc")}
     raw = dict(overrides or {})
+    if p == "backward_test":
+        arch = str(raw.get("bw_arch", DiagOptions.bw_arch))
+        scale = str(raw.get("bw_scale", DiagOptions.bw_scale))
+        passes = raw.get("bw_passes", DiagOptions.bw_passes)
+        bw_mode = str(raw.get("bw_mode", DiagOptions.bw_mode))
+        photos = raw.get("bw_photos", DiagOptions.bw_photos)
+        target_cqi = raw.get("bw_target_cqi", DiagOptions.bw_target_cqi)
+        every = raw.get("bw_every", DiagOptions.bw_every)
+        max_cycles = raw.get("bw_max_cycles", DiagOptions.bw_max_cycles)
+        minutes = raw.get("bw_minutes", DiagOptions.bw_minutes)
+        steps = raw.get("arena_steps", DiagOptions.arena_steps)
+        seed = raw.get("trial_seed", 42)
+        if (arch not in ARENA_DEFAULT_ARCHS or scale not in ARENA_SCALES
+                or type(passes) is not int or not 2 <= passes <= 32
+                or bw_mode not in BW_MODES
+                or type(photos) is not int or not 1 <= photos <= 20
+                or not isinstance(target_cqi, (int, float)) or isinstance(target_cqi, bool) or not 40.0 <= float(target_cqi) <= 95.0
+                or type(every) is not int or every not in BW_INTERVALS
+                or type(max_cycles) is not int or not 100 <= max_cycles <= 20000
+                or type(minutes) is not int or minutes not in BW_MINUTES
+                or type(steps) is not int or steps not in ARENA_STEPS
+                or type(seed) is not int or not 0 <= seed <= 2147483647):
+            raise ValueError("Invalid backward-pass test options.")
+        return DiagOptions(
+            preset=p, **base, trial_seed=seed, arena_steps=steps,
+            bw_arch=arch, bw_scale=scale, bw_passes=passes, bw_mode=bw_mode,
+            bw_photos=photos, bw_target_cqi=float(target_cqi), bw_every=every,
+            bw_max_cycles=max_cycles, bw_minutes=minutes,
+            auto_resume=bool(raw.get("auto_resume")),
+        )
     if p == "arch_arena":
         scale = str(raw.get("arena_scale", DiagOptions.arena_scale))
         minutes = raw.get("arena_minutes", DiagOptions.arena_minutes)
@@ -1447,6 +1496,10 @@ finally:
             from src.train.fidelity_trial import _cases, run_fidelity
             steps = [resources, devices, ("fidelity", "Time to 90% fidelity", lambda: run_fidelity(self))]
             self.total_steps = len(steps) + len(_cases(self.options.fidelity_160))
+        elif self.options.preset == "backward_test":
+            from src.train.arch_arena import run_backward_test
+            steps = [resources, devices, ("arch_arena", "1× vs X× Backward Pass Test", lambda: run_backward_test(self))]
+            self.total_steps = len(steps) + 2
         elif self.options.preset == "arch_arena":
             from src.train.arch_arena import build_arena_cases, photo_counts_for, run_arch_arena
             counts = photo_counts_for(self.options.arena_photos)
@@ -1458,7 +1511,7 @@ finally:
         for cat, name, fn in steps:
             self._step(cat, name, fn)
 
-        if self.options.preset not in ("fidelity", "arch_arena"):
+        if self.options.preset not in ("fidelity", "arch_arena", "backward_test"):
             self.charts_saved = generate_comparison_charts(self.telemetry, self.out_dir)
         counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0}
         for ch in self.checks:
@@ -1544,6 +1597,15 @@ def main() -> None:
     parser.add_argument("--arena-continue", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--arena-until-plateau", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--arena-archs", nargs="+", choices=list(ARENA_DEFAULT_ARCHS), default=list(ARENA_DEFAULT_ARCHS))
+    parser.add_argument("--bw-arch", choices=list(ARENA_DEFAULT_ARCHS), default=DiagOptions.bw_arch)
+    parser.add_argument("--bw-scale", choices=list(ARENA_SCALES), default=DiagOptions.bw_scale)
+    parser.add_argument("--bw-passes", type=int, default=DiagOptions.bw_passes)
+    parser.add_argument("--bw-mode", choices=list(BW_MODES), default=DiagOptions.bw_mode)
+    parser.add_argument("--bw-photos", type=int, default=DiagOptions.bw_photos)
+    parser.add_argument("--bw-target-cqi", type=float, default=DiagOptions.bw_target_cqi)
+    parser.add_argument("--bw-every", type=int, choices=BW_INTERVALS, default=DiagOptions.bw_every)
+    parser.add_argument("--bw-max-cycles", type=int, default=DiagOptions.bw_max_cycles)
+    parser.add_argument("--bw-minutes", type=int, choices=BW_MINUTES, default=DiagOptions.bw_minutes)
     parser.add_argument("--out", default="")
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--mode", choices=("quick", "full"), default=None)
@@ -1553,7 +1615,7 @@ def main() -> None:
     out = Path(args.out).resolve() if args.out else (resolve_scratch(cfg) / "diagnostics" / rid)
     opts = options_from_preset(args.preset, vars(args))
     context = {}
-    if opts.preset in ("fidelity", "arch_arena"):
+    if opts.preset in ("fidelity", "arch_arena", "backward_test"):
         from src.config import setup_runtime
         from src.data.catalog import Catalog
         if args.tiny or not args.trial_source:

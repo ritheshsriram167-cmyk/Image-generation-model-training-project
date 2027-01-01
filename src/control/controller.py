@@ -2473,7 +2473,7 @@ class Controller:
         with self._lock:
             ds = self._diag_state
             stage = None
-            if ds.get("running") and ds.get("preset") in ("fidelity", "arch_arena"):
+            if ds.get("running") and ds.get("preset") in ("fidelity", "arch_arena", "backward_test"):
                 key = ds.get("preset")
                 trial = (ds.get("telemetry") or {}).get(key) or {}
                 live = trial.get("live") or {}
@@ -2652,11 +2652,11 @@ class Controller:
         preset = str(raw.get("preset") or "all")
         opts = options_from_preset(preset, raw)
         trial_source = None
-        if opts.preset in ("fidelity", "arch_arena"):
+        if opts.preset in ("fidelity", "arch_arena", "backward_test"):
             if not raw.get("trial_source"):
                 raise ValueError("Select a scanned dataset for this test.")
             trial_source = self.catalog.selected([raw["trial_source"]])[0]
-            min_imgs = opts.arena_photos if opts.preset == "arch_arena" else 2
+            min_imgs = opts.bw_photos if opts.preset == "backward_test" else (opts.arena_photos if opts.preset == "arch_arena" else 2)
             if trial_source.get("images", 0) < min_imgs:
                 raise ValueError(f"Choose a dataset with at least {min_imgs} images.")
             import torch
@@ -2710,7 +2710,7 @@ class Controller:
                 "total": (
                     7 + int(opts.fidelity_160)
                     if opts.preset == "fidelity"
-                    else (3 + len(opts.arena_archs) * ({2: 2, 4: 3, 10: 4}.get(opts.arena_photos, 2)) if opts.preset == "arch_arena" else 12)
+                    else (5 if opts.preset == "backward_test" else (3 + len(opts.arena_archs) * ({2: 2, 4: 3, 10: 4}.get(opts.arena_photos, 2)) if opts.preset == "arch_arena" else 12))
                 ),
                 "current_check": (f"Pausing active {paused_job['kind']} task safely…" if paused_job else "Initializing diagnostics…"),
                 "run_id": run_id,
@@ -2746,9 +2746,10 @@ class Controller:
         with self._lock:
             ds = self._diag_state
             preset_key = ds.get("preset")
-            if preset_key not in ("fidelity", "arch_arena"):
-                raise RuntimeError("Stage stop is only supported for Fidelity or Neural Network Arena.")
-            trial = (ds.get("telemetry") or {}).get(preset_key) or {}
+            if preset_key not in ("fidelity", "arch_arena", "backward_test"):
+                raise RuntimeError("Stage stop is only supported for Fidelity, Neural Network Arena, or Backward Pass Test.")
+            tel_key = "arch_arena" if preset_key == "backward_test" else preset_key
+            trial = (ds.get("telemetry") or {}).get(tel_key) or {}
             live = trial.get("live") or {}
             if (not ds.get("running") or self._diag_stop.is_set() or ds.get("run_id") != run_id
                     or live.get("id") != stage_id

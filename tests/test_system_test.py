@@ -307,7 +307,7 @@ def test_fidelity_only_uses_fixed_resolution_sc_hfr():
 def test_all_presets_research_generation_showdowns_and_charts(tmp_path: Path):
     from src.train.system_test import PRESETS, options_from_preset
 
-    assert set(PRESETS) == {"all", "gpu_pipeline", "research", "generation", "quick", "fidelity", "arch_arena"}
+    assert set(PRESETS) == {"all", "gpu_pipeline", "research", "generation", "quick", "fidelity", "arch_arena", "backward_test"}
     assert options_from_preset("fidelity").fidelity_minutes == 60
     assert options_from_preset("fidelity").fidelity_every == 100
     assert options_from_preset("fidelity", {"fidelity_every": 200}).fidelity_every == 200
@@ -352,8 +352,9 @@ def test_diagnostics_chart_endpoint_and_presets_in_api(tmp_path: Path):
         client.cookies.set(COOKIE_NAME, token)
         home = client.get("/")
         assert home.status_code == 200
-        for p in ("all", "gpu_pipeline", "research", "generation", "quick", "fidelity", "arch_arena"):
+        for p in ("all", "gpu_pipeline", "research", "generation", "quick", "fidelity", "arch_arena", "backward_test"):
             assert f'data-preset="{p}"' in home.text
+        assert 'id="bwOptions"' in home.text
         assert 'id="fidelityEndStage"' in home.text
         assert client.get("/api/diagnostics").json()["fidelity_protocol"] == 3
         stale_request = {"run_id":"old","stage_id":"m1_1x360"}
