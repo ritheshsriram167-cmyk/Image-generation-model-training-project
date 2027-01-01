@@ -23,7 +23,7 @@ from src.train.schedule import Event, events, lr_at_step, periodic_events, trim_
 from src.data.shards import ShardStore
 from src.data.worker import RealTextEncoder, RealVAE
 from src.model.dit import build_dit, count_parameters
-from src.model.flow import SCHFRCalibration, compute_sc_loss, flow_losses, sd3_time_shift
+from src.model.flow import SCHFRCalibration, flow_losses
 from src.model.sample import image_to_data_url
 from src.tiny import TinyTextEncoder, TinyVAE
 from src.train.checkpoint import load_checkpoint, publish_verified_checkpoint, snapshot_checkpoint, unwrap_model, write_checkpoint, write_named_checkpoint
@@ -251,6 +251,7 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
                     net, z, h, mask, dino_feats=dino, schfr_cal=probe_cal,
                     curriculum_alpha=0.5,
                     self_correct=(probe_idx % 6 == 0),
+                    caption_delta_weight=float(t.get("caption_delta_weight", 0.0)),
                     defer_reduce=True,
                     loss_type=t["loss_type"], time_shift=t.get("time_shift", 0.0),
                     min_snr_gamma=t.get("min_snr_gamma", 0.0), direction_weight=t.get("direction_loss_weight", 0.0),
@@ -548,6 +549,7 @@ def train_loop(
     dual_ema = bool(t.get("dual_ema", False))
     net = build_dit(m, repa=(repa_weight > 0.0 or bool(m.get("repa", False)))).to(dev)
     net.grad_checkpointing = bool(t.get("grad_checkpointing", False))
+    delta_weight = float(t.get("caption_delta_weight", 0.0))
     raw_cycles = t.get("cycles")
     max_cycles_mode = raw_cycles == "max"
     steps_per_cycle = math.ceil(rows_per_cycle / effective)
@@ -566,9 +568,10 @@ def train_loop(
     if main:
         cyc_label = "max" if max_cycles_mode else (str(total_cycles) if total_cycles is not None else "n/a")
         print(
-            f"DiT parameters: {count_parameters(net):,} | batch_per_gpu={batch_size} | "
+            f"{type(net).__name__} parameters: {count_parameters(net):,} | batch_per_gpu={batch_size} | "
             f"world={world} | accum={accum} | effective={effective} | cycles={cyc_label} "
-            f"({steps_per_cycle} steps/cycle) | grad_ckpt={net.grad_checkpointing}",
+            f"({steps_per_cycle} steps/cycle) | grad_ckpt={net.grad_checkpointing} | "
+            f"training rows={rows_per_cycle:,} | planned steps={total_steps:,} | caption delta={delta_weight:g}",
             flush=True,
         )
 
@@ -879,7 +882,12 @@ def train_loop(
                 next_count = trained_images + (0 if replay_final else effective)
                 progress = min(1.0, next_count / (total_cycles * rows_per_cycle)) if total_cycles else None
                 lr_horizon = math.ceil(total_cycles * rows_per_cycle / schedule_batch) if total_cycles else horizon
-                lr = lr_at_step(t, local_step, eff_lr_factor, total_override=lr_horizon,
+                lr_cfg = t
+                if m.get("architecture") == "nn4_umem" and not max_cycles_mode:
+                    # Short selections should not spend half the run warming up.
+                    warm = min(t["warmup_steps"], max(1, math.ceil(0.05 * lr_horizon)))
+                    lr_cfg = dict(t, warmup_steps=warm)
+                lr = lr_at_step(lr_cfg, local_step, eff_lr_factor, total_override=lr_horizon,
                                 no_decay=max_cycles_mode, progress=progress)
                 if isinstance(optimizer, CombinedOptimizer):
                     for g in optimizer.adamw.param_groups:
@@ -892,6 +900,7 @@ def train_loop(
                     for g in optimizer.param_groups:
                         g["lr"] = lr
                 loss_acc = torch.zeros((), device=dev, dtype=torch.float32)
+                pair_count = torch.zeros((), device=dev, dtype=torch.long)
                 oom_hit = False
                 repa_end = float(t.get("repa_off_after", 0.8))
                 fraction = progress if progress is not None else local_step / max(1, horizon)
@@ -923,72 +932,26 @@ def train_loop(
                         sc_alpha = max(sc_alpha_floor, raw_alpha)
                         do_sc = (j + 1 == accum and local_step >= 15 and local_step % 6 == 0)
                         use_iw_step = local_step >= 20
-                        t_draw = None
-                        noise_draw = None
-                        if use_iw_step:
-                            t_draw = schfr_cal.sample_timesteps(latents.size(0), generator=gen, shift=t_shift)
-                        elif multi and do_sc:
-                            # Pre-draw noise & t in flow_losses' order so DDP enters no_sync() only when sc_batch is guaranteed.
-                            noise_draw = torch.randn(latents.shape, device=dev, dtype=torch.float32, generator=gen)
-                            draw = torch.randn(latents.size(0), device=dev, dtype=torch.float32, generator=gen).sigmoid()
-                            t_draw = sd3_time_shift(draw, t_shift)
-                        has_sc = bool(t_draw is not None and (t_draw <= 0.65).any().item())
-                        # When multi+do_sc+has_sc, defer self_correct backward so wrapped DDP marks every param ready once.
-                        if multi and do_sc and has_sc:
-                            with wrapped.no_sync():
-                                with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
-                                    loss, parts = flow_losses(
-                                        wrapped, latents, hidden, mask,
-                                        dino_feats=dino_feats, noise=noise_draw, rng=gen,
-                                        schfr_cal=schfr_cal, curriculum_alpha=sc_alpha,
-                                        progress=sc_frac, self_correct=True,
-                                        defer_self_correct=True, defer_reduce=True,
-                                        use_iw=use_iw_step,
-                                        t=t_draw,
-                                        loss_type=loss_type,
-                                        min_snr_gamma=min_snr_g,
-                                        time_shift=t_shift,
-                                        direction_weight=dir_weight,
-                                        repa_weight=repa_weight,
-                                        use_repa=use_repa_step,
-                                    )
-                                    loss = loss / accum
-                                loss_acc += loss.detach()
-                                sc_batch = parts.get("sc_batch")
-                                if sc_batch is not None:
-                                    scaler.scale(loss).backward()
-                            if sc_batch is not None:
-                                sc_loss = (0.20 / accum) * compute_sc_loss(
-                                    wrapped, sc_batch[0], sc_batch[1], sc_batch[2], sc_batch[3], sc_batch[4],
-                                    amp_on=sc_batch[6], amp_dtype=sc_batch[7], target_sobel_cache=sc_batch[5],
+                        t_draw = (schfr_cal.sample_timesteps(latents.size(0), generator=gen, shift=t_shift)
+                                  if use_iw_step else None)
+                        # One DDP forward boundary and one backward per microbatch.
+                        # Correction uses the same parameters inside this loss graph.
+                        with nullcontext() if sync else wrapped.no_sync():
+                            with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
+                                loss, parts = flow_losses(
+                                    wrapped, latents, hidden, mask, dino_feats=dino_feats, rng=gen,
+                                    schfr_cal=schfr_cal, curriculum_alpha=sc_alpha, progress=sc_frac,
+                                    self_correct=do_sc, sc_net=net, defer_reduce=True,
+                                    caption_delta_weight=delta_weight, use_iw=use_iw_step, t=t_draw,
+                                    loss_type=loss_type, min_snr_gamma=min_snr_g, time_shift=t_shift,
+                                    direction_weight=dir_weight, repa_weight=repa_weight, use_repa=use_repa_step,
                                 )
-                                loss_acc += sc_loss.detach()
-                                scaler.scale(sc_loss).backward()
-                            else:
-                                # Defensive: if sc_batch were ever None, still trigger DDP grad reduction outside no_sync.
-                                sc_dummy = 0.0 * wrapped(latents[:1], t_draw[:1], hidden[:1], mask[:1]).sum()
-                                scaler.scale(loss + sc_dummy).backward()
-                        else:
-                            with nullcontext() if sync else wrapped.no_sync():
-                                with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
-                                    loss, _parts = flow_losses(
-                                        wrapped, latents, hidden, mask,
-                                        dino_feats=dino_feats, noise=noise_draw, rng=gen,
-                                        schfr_cal=schfr_cal, curriculum_alpha=sc_alpha,
-                                        progress=sc_frac, self_correct=(do_sc and not multi),
-                                        defer_reduce=True,
-                                        use_iw=use_iw_step,
-                                        t=t_draw,
-                                        loss_type=loss_type,
-                                        min_snr_gamma=min_snr_g,
-                                        time_shift=t_shift,
-                                        direction_weight=dir_weight,
-                                        repa_weight=repa_weight,
-                                        use_repa=use_repa_step,
-                                    )
-                                    loss = loss / accum
-                                loss_acc += loss.detach()
-                                scaler.scale(loss).backward()
+                                loss = loss / accum
+                            if "paired_images" in parts:
+                                pair_count += parts["paired_images"]
+                            loss_acc += loss.detach()
+                            scaler.scale(loss).backward()
+                            del parts, loss
                         if (not max_cycles_mode) and step + 1 == total_steps and j + 1 == accum:
                             next_batch = None
                         else:
@@ -1538,6 +1501,11 @@ def train_loop(
                         "eta": ("Open-ended" if eta_s is None else
                                 f"{eta_s // 3600} h {(eta_s % 3600) // 60} min" if eta_s >= 3600 else
                                 f"{eta_s // 60} min {eta_s % 60} s"),
+                        "architecture": m.get("architecture", "t4_dit_v2"),
+                        "caption_delta_weight": delta_weight,
+                        "paired_images_rank0": int(pair_count.item()),
+                        "backward_calls_per_rank": accum,
+                        "warmup_steps": lr_cfg["warmup_steps"],
                         "batch_per_gpu": batch_size,
                         "effective_batch": effective,
                         "image_size": c["data"]["image_size"],

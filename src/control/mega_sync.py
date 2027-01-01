@@ -162,7 +162,7 @@ def _classify_exception(exc: Exception, *, step: str) -> MegaError:
                 step=step,
                 http_status=402,
                 kind="anti_bot_challenge",
-                hint="MEGA requires its anti-bot verification on this login (common from shared cloud IPs like Kaggle). Sign in directly on mega.nz in your browser or use an official MEGA client / alternate storage (such as Hugging Face Hub or Kaggle Output). This app does not solve or bypass anti-bot challenges.",
+                hint="MEGA requires anti-bot verification on this login (common on Kaggle IPs). Use mega.nz or an official client, or switch to HF Hub / Kaggle Output.",
             )
         if st == 429:
             hint = "MEGA or proxy returned HTTP 429 rate limit; wait 1-5 minutes before retrying."
@@ -1189,6 +1189,8 @@ class MegaSync:
         self._last_attempt_at: float | None = None
         self._last_attempt_source: str = ""
         self._last_attempt_ok: bool | None = None
+        self._auto_blocked: bool = False
+        self._auto_block_reason: str = ""
         self._last_upload_at: float | None = None
         self._last_upload_label: str | None = None
         self._connected_at: float | None = None
@@ -1306,6 +1308,8 @@ class MegaSync:
                 self._last_error = None
                 if not info["configured"]:
                     need_abort = True
+                    self._auto_blocked = True
+                    self._auto_block_reason = "MEGA secrets unavailable after initial scan."
                 else:
                     need_abort = False
                     self._connecting = True
@@ -1342,6 +1346,8 @@ class MegaSync:
                     self._last_attempt_at = attempt_at
                     self._last_attempt_source = auth_src
                     self._last_attempt_ok = True
+                    self._auto_blocked = False
+                    self._auto_block_reason = ""
                 client = None
             except Exception as exc:
                 err_obj = _classify_exception(exc, step="login")
@@ -1356,6 +1362,12 @@ class MegaSync:
                     self._last_attempt_at = attempt_at
                     self._last_attempt_source = auth_src
                     self._last_attempt_ok = False
+                    self._auto_blocked = True
+                    self._auto_block_reason = (
+                        "MEGA HTTP 402 anti-bot challenge."
+                        if err_obj.http_status == 402
+                        else f"Auto-connect failed at {err_obj.step or 'login'}."
+                    )
                     if auth_src == "manual":
                         self._manual_last_error = err_txt
                         self._manual_last_step = err_obj.step
@@ -1444,6 +1456,8 @@ class MegaSync:
                     self._last_attempt_at = attempt_at
                     self._last_attempt_source = "manual"
                     self._last_attempt_ok = True
+                    self._auto_blocked = False
+                    self._auto_block_reason = ""
                 client = None
             except Exception as exc:
                 err_obj = _classify_exception(exc, step="login")
@@ -1461,6 +1475,9 @@ class MegaSync:
                     self._last_attempt_at = attempt_at
                     self._last_attempt_source = "manual"
                     self._last_attempt_ok = False
+                    if err_obj.http_status == 402:
+                        self._auto_blocked = True
+                        self._auto_block_reason = "MEGA HTTP 402 anti-bot challenge."
                 status = self.public_status()
                 status["connected"] = False
                 status["error"] = err_txt
@@ -1490,6 +1507,8 @@ class MegaSync:
                 self._manual_last_step = None
                 self._manual_last_code = None
                 self._manual_last_kind = ""
+                self._auto_blocked = False
+                self._auto_block_reason = ""
                 if self._last_attempt_source == "manual":
                     self._last_diag = []
                     self._last_attempt_at = None
@@ -1526,6 +1545,16 @@ class MegaSync:
 
     def _require_client(self) -> MegaClient:
         if not self.is_connected():
+            with self._lock:
+                blocked = self._auto_blocked
+                reason = self._auto_block_reason
+                last_err = self._manual_last_error or self._last_error
+            if blocked:
+                raise MegaError(
+                    last_err or reason or "MEGA auto-connect is paused. Click Reconnect to try again.",
+                    step="auto_blocked",
+                    kind="auto_blocked",
+                )
             self.auto_connect()
         if not self.is_connected() or self._client is None:
             raise MegaError(self._last_error or "MEGA is not connected. Enable MEGA_EMAIL and MEGA_PASSWORD in Kaggle Secrets.")
@@ -2160,5 +2189,7 @@ class MegaSync:
                 "last_attempt_at": self._last_attempt_at,
                 "last_attempt_source": self._last_attempt_source,
                 "last_attempt_ok": self._last_attempt_ok,
+                "auto_blocked": self._auto_blocked,
+                "auto_block_reason": self._auto_block_reason,
                 "login_diag": [dict(row) for row in self._last_diag],
             }

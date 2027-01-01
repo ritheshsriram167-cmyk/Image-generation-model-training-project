@@ -19,7 +19,7 @@ from typing import Any
 
 import yaml
 
-from src.config import DEFAULT_CONFIG, ROOT, TRAINING_SIZES, core_plan, load_config, read_json, resolve_scratch, run_id, train_run_id, validate_config, with_image_size, worker_cpu_count, worker_env, write_json
+from src.config import image_wh, legacy_model, DEFAULT_CONFIG, ROOT, TRAINING_SIZES, core_plan, load_config, read_json, resolve_scratch, run_id, train_run_id, validate_config, with_image_size, worker_cpu_count, worker_env, write_json
 from src.control.backup import BackupManager, scrub
 from src.control.kaggle_guard import KaggleGuard
 from src.control.mega_sync import MegaSync
@@ -94,6 +94,8 @@ class Controller:
         if self._kaggle:
             c["storage"].update(backup="none", restore_run_id="")
         self._default_size = c["data"]["image_size"]
+        self._default_model = dict(c["model"])
+        self._delta_weight = float(c["train"].get("caption_delta_weight", 0))
         self._option_defaults = {key: c["train"].get(key) for key in ADJUSTABLE_TRAIN_KEYS if key in c["train"]}
         self._base_large_defaults = load_config(tiny=False)
         self._min_side = c["data"]["min_short_side"]
@@ -184,6 +186,17 @@ class Controller:
         if size is None:
             size = self.c["data"]["image_size"]
         return with_image_size(self.c, size, default_size=self._default_size, min_side=self._min_side)
+
+    def _project_config(self, rec):
+        # Never inherit another project's architecture when switching, restoring or importing.
+        m = rec.get("model_config")
+        if not m:
+            m = self._default_model
+            if rec.get("arch_preset") != "nn4_umem":
+                m = legacy_model(m)
+        cfg = with_image_size(dict(self.c, model=dict(m)), int(rec["image_size"]),
+                              default_size=self._default_size, min_side=self._min_side)
+        return cfg
 
     def _training_options(self, source):
         # Historical project/version records retain their original training metadata.
@@ -306,9 +319,10 @@ class Controller:
                     self.c["storage"][bk] = bool(so[bk])
         if self.c.get("requested_cycles") is not None:
             self.c["train"]["cycles"] = self.c["requested_cycles"]
-        if saved.get("image_size") is not None:
-            cfg = self._size_config(saved["image_size"])
+        if rec or saved.get("image_size") is not None:
+            cfg = self._project_config(rec) if rec else self._size_config(saved["image_size"])
             self.c.update(data=cfg["data"], model=cfg["model"])
+            self.c["train"]["caption_delta_weight"] = self._delta_weight if cfg["model"].get("architecture") == "nn4_umem" else 0.0
 
     def _claim(self):
         if self._closing:
@@ -395,7 +409,9 @@ class Controller:
         pending = set()
         retry = {"mega": 0.0, "api": 0.0}
         cycle = 0
-        delay = secret_diagnostics()["retry_in"] or 30
+        mega_auto_blocked = False
+        mega_block_logged = False
+        delay: float | None = secret_diagnostics()["retry_in"] or 30
         while not self._watchdog_stop.is_set():
             manual = self._secret_wake.wait(delay)
             self._secret_wake.clear()
@@ -408,26 +424,37 @@ class Controller:
                 if self._closing:
                     return
                 diag = secret_diagnostics()
-                delay = diag["retry_in"] or max(1, 30 - (time.monotonic() - started))
-                if any(k.startswith("MEGA") for k in changed):
+                if manual:
+                    mega_auto_blocked = False
+                    mega_block_logged = False
+                if any(k.startswith("MEGA") for k in changed) and not mega_auto_blocked:
                     pending.add("mega")
                 if changed.intersection({"KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"}):
                     pending.add("api")
                 mg = self.mega.public_status()
                 kg = self.kaggle_guard.public_status()
+                mega_402 = any(
+                    r.get("http_status") == 402 and not r.get("ok")
+                    for r in (mg.get("login_diag") or [])
+                )
+                # One-shot stop: if MEGA secrets are unavailable or MEGA blocked login (HTTP 402 / failed auto-login),
+                # never keep re-scanning or retrying MEGA in the background unless user explicitly clicks Refresh/Reconnect.
+                if not mg["connected"] and (not mg["configured"] or mg.get("auto_blocked") or mega_402):
+                    mega_auto_blocked = True
+                    pending.discard("mega")
+                    if not mega_block_logged:
+                        mega_block_logged = True
+                        why = "HTTP 402 anti-bot challenge" if mega_402 else "MEGA secrets unavailable or failed"
+                        self.log(f"MEGA auto-scan paused ({why}); will not retry automatically unless you click Refresh/Reconnect.")
                 now = time.monotonic()
                 for name, configured, connected in (
                     ("mega", mg["configured"], mg["connected"]),
                     ("api", kg["api_configured"], kg["api_verified"]),
                 ):
+                    if name == "mega" and mega_auto_blocked and not manual:
+                        continue
                     if configured and not connected and (manual or now >= retry[name]):
-                        # Do not repeatedly retry MEGA login after an HTTP 402 anti-bot block unless user manually triggers refresh.
-                        mega_402 = (name == "mega") and any(
-                            r.get("http_status") == 402 and not r.get("ok")
-                            for r in (mg.get("login_diag") or [])
-                        )
-                        if not mega_402 or manual:
-                            pending.add(name)
+                        pending.add(name)
                     if (mg["connecting"] if name == "mega" else kg["verifying"]):
                         continue
                     job = self._secret_jobs.get(name)
@@ -441,8 +468,15 @@ class Controller:
                     job.start()
                     pending.discard(name)
                     retry[name] = now + 300
+                # If MEGA auto-scan is blocked and Kaggle API isn't waiting on a retry, sleep until user wakes us.
+                api_needs_poll = bool(kg["api_configured"] and not kg["api_verified"]) or bool(diag["retry_in"])
+                if mega_auto_blocked and not api_needs_poll:
+                    delay = None
+                else:
+                    delay = diag["retry_in"] or max(1, 30 - (time.monotonic() - started))
             except Exception:
                 self.log("Secret refresh interrupted. Retrying in the background.")
+                delay = 30
 
     def _network_bootstrap_worker(self) -> None:
         if self._closing or self.c.get("offline_benchmark"):
@@ -999,12 +1033,14 @@ class Controller:
     def _activate_project(self, rec, cfg):
         st = self.state.get()
         size = int(rec["image_size"])
+        old_shape = image_wh(self.c)
         self.c.update(data=cfg["data"], model=cfg["model"], project_id=rec["id"])
+        self.c["train"]["caption_delta_weight"] = self._delta_weight if cfg["model"].get("architecture") == "nn4_umem" else 0.0
         self.c["train"].update(self._option_defaults)
         self.c["train"].update(self._training_options(rec))
         if st.get("project_id") == rec["id"]:
             return
-        reusable = (st.get("image_size") == size and st.get("data_run_id")
+        reusable = (old_shape == image_wh(cfg) and st.get("image_size") == size and st.get("data_run_id")
                     and st.get("prep", {}).get("stage") == "ready")
         changes = {} if reusable else dict(data_run_id=None, datasets=[], subset_id=None,
             prep=dict(stage="not_started", datasets=[], total=0, counts={}, reasons={}, error=None))
@@ -1013,7 +1049,7 @@ class Controller:
                           final_model_id=None, completed_step=None, export_error=None, error=None,
                           train_when_ready=False, force=False, stop_requested=False, restarts=0, **changes)
 
-    def create_project(self, name: str, *, image_size: int = 256, arch_preset: str = "t4_dit_v2", loss_type: str = "sc_hfr_latent") -> dict:
+    def create_project(self, name: str, *, image_size: int = 360, arch_preset: str = "nn4_umem", loss_type: str = "sc_hfr_latent") -> dict:
         with self._lock:
             self._claim()
             if self.is_busy():
@@ -1023,7 +1059,10 @@ class Controller:
                 raise ValueError(f"Choose a fixed image size from {ALLOWED_IMAGE_SIZES}.")
             if self.c.get("tiny"):
                 size = int(self.c["data"]["image_size"])
-            cfg = self._size_config(size)
+            if arch_preset not in ("t4_dit_v2", "nn4_umem"):
+                raise ValueError("Unsupported project architecture")
+            cfg = self._project_config({"image_size": size, "arch_preset": arch_preset})
+            arch_preset = cfg["model"].get("architecture", "t4_dit_v2")
             if loss_type != "sc_hfr_latent":
                 raise ValueError("Only Fixed SC-HFR is supported for training.")
             rec = self.projects.create_project(
@@ -1031,11 +1070,11 @@ class Controller:
                 image_size=size,
                 arch_preset=arch_preset,
                 loss_type=loss_type,
-                model_config=dict(self.c["model"], latent=size // 8),
+                model_config=dict(cfg["model"]),
                 set_active=True,
             )
             self._activate_project(rec, cfg)
-            self.log(f"Created project '{rec['name']}' (fixed size {size}x{size}, persistent single model).")
+            self.log(f"Created project '{rec['name']}' (fixed size {image_wh(cfg)[0]}x{size}, persistent single model).")
             return rec
 
     def select_project(self, project_id: str) -> dict:
@@ -1047,10 +1086,10 @@ class Controller:
             if not rec:
                 raise ValueError("Unknown project")
             size = int(rec["image_size"])
-            cfg = self._size_config(size)
+            cfg = self._project_config(rec)
             rec = self.projects.select_project(project_id)
             self._activate_project(rec, cfg)
-            self.log(f"Switched to project '{rec['name']}' (fixed size {size}x{size}).")
+            self.log(f"Switched to project '{rec['name']}' (fixed size {image_wh(cfg)[0]}x{size}).")
             return rec
 
     def _build_model_specs(self, project: dict | None, train_dir: Path, step: int, stats: dict | None = None) -> dict:
@@ -1061,7 +1100,9 @@ class Controller:
             "model_name": (project or {}).get("name") or train_dir.name,
             "project_id": (project or {}).get("id") or "",
             "image_size": int(stats.get("image_size") or (project or {}).get("image_size") or self.c["data"]["image_size"]),
-            "arch_preset": (project or {}).get("arch_preset") or "t4_dit_v2",
+            "arch_preset": (project or {}).get("arch_preset") or self.c["model"].get("architecture", "t4_dit_v2"),
+            "image_width": image_wh(self.c)[0],
+            "caption_delta_weight": self.c["train"].get("caption_delta_weight", 0),
             "loss_type": stats.get("loss_type") or (project or {}).get("loss_type") or self.c["train"].get("loss_type"),
             "lr_schedule": stats.get("lr_schedule") or self.c["train"].get("lr_schedule"),
             "optimizer": stats.get("optimizer") or self.c["train"].get("optimizer"),
@@ -1112,7 +1153,7 @@ class Controller:
                     st_now = self.state.get()
                     if (not self._closing and not self.is_busy() and self.projects.get_active() is None
                             and self.plan is None and not st_now.get("data_run_id")):
-                        cfg = self._size_config(int(rec["image_size"]))
+                        cfg = self._project_config(rec)
                         rec = self.projects.select_project(rec["id"])
                         self._activate_project(rec, cfg)
                         active = rec
@@ -1250,7 +1291,7 @@ class Controller:
         proj = self.projects.get_project(project_id) if project_id else self.projects.get_active()
         if not proj:
             raise ValueError("Create or select a project first.")
-        if not self.mega.is_connected():
+        if not self.mega.is_connected() and not self.mega.public_status().get("auto_blocked"):
             self.mega.auto_connect()
         if not self.mega.is_connected():
             raise RuntimeError(self.mega.public_status().get("error") or "MEGA is not connected. Check MEGA_EMAIL and MEGA_PASSWORD in Kaggle Secrets.")
@@ -1320,7 +1361,7 @@ class Controller:
         proj = self.projects.get_project(project_id) if project_id else self.projects.get_active()
         if not proj:
             raise ValueError("Create or select a project first.")
-        if not self.mega.is_connected():
+        if not self.mega.is_connected() and not self.mega.public_status().get("auto_blocked"):
             self.mega.auto_connect()
         if not self.mega.is_connected():
             raise RuntimeError(self.mega.public_status().get("error") or "MEGA is not connected.")
@@ -1672,8 +1713,8 @@ class Controller:
                 raise RuntimeError(backup.info()["error"])
             import torch
             gpu_count = 0 if self.c.get("tiny") else (torch.cuda.device_count() if torch.cuda.is_available() else 0)
-            side = self.c["data"]["image_size"]
-            self.log(f"Preparing {side} × {side} images from {', '.join(ids)}")
+            width, side = image_wh(self.c)
+            self.log(f"Preparing {width} × {side} images from {', '.join(ids)}")
 
             def _coord_cb(info):
                 self.state.update_prep(
@@ -3602,6 +3643,11 @@ class Controller:
             "image_size": int(self.c["data"]["image_size"]),
             "training_sizes": self._sizes,
             "default_image_size": self._default_size,
+            "image_width": image_wh(self.c)[0],
+            "architecture": self.c["model"].get("architecture", "t4_dit_v2"),
+            "landscape_360": bool(self.c["model"].get("landscape_360")),
+            "caption_delta_weight": self.c["train"].get("caption_delta_weight", 0),
+            "grad_accum": self.c["train"]["grad_accum"],
             "minimum_source_side": self._min_side,
             "default_cycles": self.c["train"].get("cycles"),
             "default_steps": int(self.c["sample"]["steps"]),
@@ -3650,6 +3696,7 @@ class Controller:
             "prep": prep,
             "perf": {
                 "images_per_sec": ips_val,
+                "paired_images_rank0": stats.get("paired_images_rank0"),
                 "batch_per_gpu": stats.get("batch_per_gpu"),
                 "effective_batch": stats.get("effective_batch"),
                 "data_wait_pct": data_wait,
@@ -3660,6 +3707,8 @@ class Controller:
             },
             "error": st.get("error"),
             "backup": bk_compat,
+            "per_source_cap": self.c["data"].get("per_source_cap"),
+            "min_per_source": self.c["data"].get("min_per_source"),
             "plan": self.plan,
             "presets": self._presets,
             "seed": self.c["data"]["sample_seed"],

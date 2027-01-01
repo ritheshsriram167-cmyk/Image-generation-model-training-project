@@ -23,8 +23,8 @@ from src.server.auth import SESSION_COOKIE, install_auth_middleware
 
 class CreateProjectBody(BaseModel):
     name: str = Field(min_length=1, max_length=80)
-    image_size: int = Field(default=256, gt=0, strict=True)
-    arch_preset: str = Field(default="t4_dit_v2", max_length=40)
+    image_size: int = Field(default=360, gt=0, strict=True)
+    arch_preset: Literal["nn4_umem", "t4_dit_v2"] = "nn4_umem"
     loss_type: Literal["sc_hfr_latent"] = "sc_hfr_latent"
 
 

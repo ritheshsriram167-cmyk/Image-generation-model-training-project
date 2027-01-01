@@ -319,3 +319,52 @@ def test_mega_diag_ui_elements_and_no_console_log():
     ):
         assert token in html, f"Missing UI element: {token}"
     assert "console.log" not in html
+
+
+def test_mega_auto_block_stops_repeated_attempts_on_missing_secrets_and_402(tmp_path, monkeypatch):
+    from src.control.mega_sync import MegaError
+
+    ss.reset_secret_cache()
+    for k in ("MEGA_EMAIL", "MEGA_PASSWORD", "MEGA", "MEGA_FOLDER"):
+        monkeypatch.delenv(k, raising=False)
+
+    scan_calls = {"n": 0}
+    real_scan = ms_mod.scan_mega_secrets
+
+    def _counting_scan(*args, **kwargs):
+        scan_calls["n"] += 1
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(ms_mod, "scan_mega_secrets", _counting_scan)
+    ms = MegaSync(tmp_path / "missing", use_kaggle_secrets=False)
+    st = ms.auto_connect(from_env=True)
+    assert st["connected"] is False
+    assert st["auto_blocked"] is True
+    calls_after_first = scan_calls["n"]
+    with pytest.raises(MegaError) as exc_info:
+        ms._require_client()
+    assert exc_info.value.kind == "auto_blocked"
+    assert scan_calls["n"] == calls_after_first
+
+    # HTTP 402 on manual connect also sets auto_blocked so background operations never retry MEGA.
+    dummy_email = "blk-user@example.com"
+    dummy_pw = "Block Dummy Pw! 1"
+
+    def _block_us(req: httpx.Request):
+        if b'"a":"us"' in req.content or b'"a": "us"' in req.content:
+            return httpx.Response(402, text="")
+        return None
+
+    fake_http, counts, _us, _sid = _make_mock_mega(dummy_email, dummy_pw, custom_handler=_block_us)
+    ms2 = MegaSync(tmp_path / "blk402", http_client=fake_http, use_kaggle_secrets=False)
+    res402 = ms2.manual_connect(dummy_email, dummy_pw)
+    assert res402["connected"] is False
+    assert res402["auto_blocked"] is True
+    us_before = counts.get("us", 0)
+    with pytest.raises(MegaError) as exc_info2:
+        ms2._require_client()
+    assert exc_info2.value.kind == "auto_blocked"
+    assert counts.get("us", 0) == us_before
+    # Clear resets auto_blocked cleanly.
+    cl = ms2.clear_manual_credentials()
+    assert cl["auto_blocked"] is False

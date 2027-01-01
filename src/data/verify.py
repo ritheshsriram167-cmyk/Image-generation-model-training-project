@@ -7,7 +7,7 @@ from pathlib import Path
 
 from safetensors import safe_open
 
-from src.config import read_json, write_json
+from src.config import image_wh, read_json, write_json
 from src.data.integrity import reconcile, seal
 
 
@@ -208,6 +208,7 @@ def _verify(c, run_dir, force, progress):
         "sources": coord.get("sources", {}),
         "subset_id": coord.get("subset_id"),
         "image_size": int(c["data"]["image_size"]),
+        "image_width": image_wh(c)[0],
         "split_seed": split_seed,
         "label_mode": "medium",
         "scaling_factor": scaling_factor,

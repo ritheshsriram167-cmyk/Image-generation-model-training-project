@@ -646,11 +646,30 @@ def _sample_indices(total, count, seed):
     return picked
 
 
+def _source_indices(sources: list[dict], seed: int, complement: bool) -> list[int]:
+    """Store only the smaller side of a selection and replay it from saved quotas."""
+    result = []
+    offset = 0
+    for row in sources:
+        n, selected = row["images"], row["selected"]
+        if not 0 <= selected <= n:
+            raise ValueError("Invalid per-source selection")
+        k = n - selected if complement else selected
+        rng = random.Random(f"{seed}/{row['id']}/{row['version']}")
+        result.extend(sorted(rng.sample(range(offset, offset + n), k)))
+        offset += n
+    return result
+
+
 def sampled_rows(c: dict, plan: dict, *, sizes_only: bool = False, with_hash: bool = False, picked=None):
     n, k = plan["total"], plan["count"]
     complement = k > n // 2
     if picked is None:
-        if plan.get("balance") == "balanced" or plan.get("per_source_cap") or plan.get("min_per_source"):
+        if plan.get("balance") == "per_source_percent":
+            picked = _source_indices(plan["sources"], plan["seed"], complement)
+            if len(picked) != min(k, n - k):
+                raise ValueError("Per-source quotas do not match the confirmed total")
+        elif plan.get("balance") == "balanced" or plan.get("per_source_cap") or plan.get("min_per_source"):
             abs_picked = _balanced_indices(
                 plan["sources"], k, plan["seed"],
                 min_per=int(plan.get("min_per_source") or 0),
@@ -740,8 +759,18 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | N
     if any(a.is_relative_to(b) for i, a in enumerate(abs_paths) for j, b in enumerate(abs_paths) if i != j):
         raise ValueError("Selected paths overlap. Pick only one level of the folder tree.")
     total = sum(r["images"] for r in rows)
+    cap_val = c["data"].get("per_source_cap") if per_source_cap is None else per_source_cap
+    min_val = int(c["data"].get("min_per_source", 0) if min_per_source is None else min_per_source)
+    sources = [{k: r[k] for k in ("id", "images", "bytes", "version", "license")} for r in rows]
+    by_source = mode == "percent" and len(sources) > 1
     if mode == "percent" and 1 <= value <= 100:
         count = total * value // 100
+        if by_source:
+            for source in sources:
+                n = source["images"]
+                cap = min(n, int(cap_val)) if cap_val else n
+                source["selected"] = min(cap, max(1, min_val, n * value // 100))
+            count = sum(r["selected"] for r in sources)
     elif mode == "count" and 1 <= value <= total:
         count = value
     elif mode == "all":
@@ -756,11 +785,9 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | N
         chosen_seed = secrets.randbelow(2**31 - 1) + 1
     else:
         chosen_seed = int(c["data"]["sample_seed"])
-    bal_mode = str(balance or c["data"].get("subset_balance", "uniform_union")).lower()
-    cap_val = c["data"].get("per_source_cap") if per_source_cap is None else per_source_cap
-    min_val = int(c["data"].get("min_per_source", 0) if min_per_source is None else min_per_source)
-    use_balanced = (bal_mode == "balanced" and len(rows) > 1) or (cap_val is not None and int(cap_val) > 0) or min_val > 0
-    if use_balanced:
+    bal_mode = "per_source_percent" if by_source else str(balance or c["data"].get("subset_balance", "uniform_union")).lower()
+    use_balanced = (bal_mode == "balanced" and len(rows) > 1) or bool(cap_val) or min_val > 0
+    if use_balanced and not by_source:
         abs_picked = _balanced_indices(rows, count, chosen_seed, min_per=min_val, cap_per=cap_val)
         count = len(abs_picked)
         if count < 2:
@@ -772,7 +799,8 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | N
             picked = abs_picked
         preview, last_idx = abs_picked[:12], abs_picked[-1]
     else:
-        picked = _sample_indices(total, count, chosen_seed)
+        picked = (_source_indices(sources, chosen_seed, count > total // 2)
+                  if by_source else _sample_indices(total, count, chosen_seed))
         if count <= total // 2:
             preview, last_idx = picked[:12], picked[-1]
         else:
@@ -792,7 +820,7 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | N
                 last_idx -= 1
     spread = dict(min_index=preview[0], max_index=last_idx, preview_indices=preview, random=count < total, balance=bal_mode)
     plan = dict(
-        sources=[{k: r[k] for k in ("id", "images", "bytes", "version", "license")} for r in rows],
+        sources=sources,
         mode=mode,
         value=value,
         count=count,
@@ -800,7 +828,7 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | N
         seed=chosen_seed,
         spread=spread,
     )
-    if use_balanced:
+    if use_balanced or by_source:
         plan["balance"] = bal_mode
         if cap_val is not None:
             plan["per_source_cap"] = int(cap_val)

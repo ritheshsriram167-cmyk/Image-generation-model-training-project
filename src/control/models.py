@@ -13,7 +13,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from src.config import check_disk, digest, read_json, resolve_output_dir, resolve_scratch
+from src.config import image_wh, check_disk, digest, read_json, resolve_output_dir, resolve_scratch
 
 
 def model_path(c, model_id):
@@ -40,7 +40,8 @@ def _read_model_info(path, model_id, inode, modified_ns, size):
     if (stat.st_ino, stat.st_mtime_ns, stat.st_size) != (inode, modified_ns, size):
         raise ValueError("Model changed while reading metadata")
     return dict(id=model_id, name=path.name, size_bytes=stat.st_size,
-                image_size=int(meta["image_size"]), step=int(meta["step"]),
+                image_size=int(meta["image_size"]), image_width=int(meta.get("image_width", meta["image_size"])),
+                architecture=meta.get("architecture", "t4_dit_v2"), step=int(meta["step"]),
                 run_id=meta["run_id"], project_id=meta.get("project_id", ""),
                 created=stat.st_mtime, tiny=meta.get("tiny") == "true")
 
@@ -124,7 +125,8 @@ def export_final(c, data_dir, train_dir, step):
                     time_shift=str(state.get("time_shift", c["train"].get("time_shift", 0.0))),
                     sampler=str(c["sample"].get("sampler", "euler")),
                     flow_convention="noise_t1_data_t0", step=str(step),
-                    image_size=str(c["data"]["image_size"]), weights=key,
+                    image_size=str(c["data"]["image_size"]), image_width=str(image_wh(c)[0]),
+                    architecture=architecture.get("architecture", "t4_dit_v2"), weights=key,
                     tiny=json.dumps(bool(c.get("tiny"))), manifest_hash=manifest["manifest_hash"],
                     scaling_factor=str(manifest["scaling_factor"]), model=json.dumps(architecture),
                     text=json.dumps(helpers["text"]), vae=json.dumps(helpers["vae"]))

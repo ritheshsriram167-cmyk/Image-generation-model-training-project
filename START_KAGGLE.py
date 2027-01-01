@@ -12,9 +12,9 @@ PROFILE = "full"
 # smoke   = Quick 50-step check
 # overfit = Small learning test (16 imgs, CFG=1.0, zero dropout/flips)
 
-IMAGE_SIZE = None           # Optional fixed size: 128, 192, 256, 384, or 512 (None = config default)
+IMAGE_SIZE = None           # Optional fixed size: 128, 192, 256, 320, 360, 384, 480, or 512 (None = config default)
 TRAIN_STEPS = None          # Optional int (overrides cycles with exact optimizer steps)
-CYCLES = None               # Optional int or "max" (overrides default cycles: 1000)
+CYCLES = None               # Optional int or "max" (overrides the default 150 cycles)
 SESSION_MAX_HOURS = 3.0     # Kaggle 3h shutdown guard (flushes checkpoint + specs + calibration before cutoff)
 USE_TUNNEL = False          # False = ZERO Cloudflare! Connect via official Kaggle Jupyter Server + START_LOCAL.bat
 POLL = 10                   # GitHub main branch only. Secrets are read once per launch.

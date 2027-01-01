@@ -64,7 +64,7 @@ button:focus-visible,.ds:focus-visible,input:focus-visible,select:focus-visible,
 .bar i{display:block;height:100%;width:0;background:var(--shine)}
 canvas.chart{width:100%;height:200px;display:block}
 #samples{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
-#samples img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px;border:1px solid var(--line);display:block}
+#samples img{width:100%;height:auto;object-fit:contain;border-radius:8px;border:1px solid var(--line);display:block}
 #samples p{color:var(--dim);grid-column:1/-1}
 #logs{height:210px;overflow:auto;font:12px/1.75 ui-monospace,Consolas,monospace;color:var(--text);white-space:pre-wrap;background:var(--field);border:1px solid var(--line);border-radius:8px;padding:12px}
 .ds{cursor:pointer;display:flex;align-items:center;gap:14px;padding:14px}
@@ -140,7 +140,7 @@ input,textarea,select{width:100%;background:var(--field);color:var(--text);borde
 .tuneGrid input,.tuneGrid select{margin:4px 0 0;padding:7px 9px;font-size:13px}
 #stages span{font-size:12.5px;color:var(--dim)}
 progress{display:block;width:100%;height:8px;accent-color:var(--blue);margin:6px 0}
-figure img{width:100%;border-radius:8px;display:block;aspect-ratio:1;object-fit:cover;border:1px solid var(--line)}
+figure img{width:100%;border-radius:8px;display:block;height:auto;object-fit:contain;border:1px solid var(--line)}
 .tierList{display:flex;flex-direction:column;gap:5px;margin-top:9px}
 .tier{font-size:12px;line-height:1.4;padding:5px 8px;border-radius:7px;background:#f4f9ff;border:1px solid #d5e6f8;overflow-wrap:anywhere}
 .tier b{display:inline-block;font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;padding:1px 6px;border-radius:4px;margin-right:6px;color:#fff}
@@ -170,7 +170,7 @@ th{background:#edf5ff;color:var(--dim);font-weight:700;font-size:11.5px;text-tra
 tr:last-child td{border-bottom:none}
 .outWrap{overflow:auto;text-align:center;background:#eef5fc;border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:12px}
 #out{width:auto;height:auto;max-width:none;border-radius:6px;border:1px solid #9cc3eb;background:#fff;display:inline-block;image-rendering:auto}
-#out.fit{width:100%;max-width:512px;aspect-ratio:1;image-rendering:auto}
+#out.fit{width:100%;max-width:640px;height:auto;image-rendering:auto}
 .checkRow{display:flex;align-items:center;gap:8px;margin:6px 0 12px}
 .checkRow input[type=checkbox]{width:auto;margin:0}
 #msg{color:var(--dim);margin-top:10px;font-size:13px}
@@ -213,7 +213,7 @@ tr:last-child td{border-bottom:none}
     <button data-p="test" disabled><svg viewBox="0 0 24 24"><path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 17v4M17 19h4"/></svg>Test Model</button>
     <button data-p="sysTest" id="sysTestNav"><svg viewBox="0 0 24 24"><path d="M9 3h6M10 3v5l-5.5 9.5A2 2 0 0 0 6.2 20h11.6a2 2 0 0 0 1.7-2.5L14 8V3M7 15h10"/></svg>Test</button>
   </nav>
-  <div class="sideFoot"><span class="badge" id="connBadge" style="margin:0 0 8px;display:inline-flex">● Connecting…</span><br><span id="coreSplitFoot">CPU core split: detecting…</span><br>T4-DiT-v2 · Fixed SC-HFR<br>Medium Label Only · Fixed Size<br>Auto MEGA Secrets Sync</div>
+  <div class="sideFoot"><span class="badge" id="connBadge" style="margin:0 0 8px;display:inline-flex">● Connecting…</span><br><span id="coreSplitFoot">CPU core split: detecting…</span><br><span id="activeArch">NN4 U-MemDiT</span> · SC-HFR<br>Medium Label Only · Fixed Size<br>Auto MEGA Secrets Sync</div>
 </aside>
 
 <main>
@@ -224,7 +224,7 @@ tr:last-child td{border-bottom:none}
       <h2>Training</h2>
       <span class="badge" id="mode">Connecting…</span>
       <span class="badge" id="state">Idle</span>
-      <span class="badge blue" id="fixedSizeBadge">Fixed 256 × 256</span>
+      <span class="badge blue" id="fixedSizeBadge">Fixed 640 × 360</span>
     </div>
     <div>
       <button class="btn" id="start" disabled>Start training</button>
@@ -265,6 +265,8 @@ tr:last-child td{border-bottom:none}
     </div>
     <span class="resolutionHint" id="sizeHint" aria-live="polite"></span>
     <small id="sizeRun" style="margin-top:4px"></small>
+    <p id="trainingBudget" style="margin-top:8px"></p>
+    <small id="pairedTraining"></small>
   </div>
 
   <div class="card compact modelFile" id="megaMiniCard">
@@ -320,7 +322,7 @@ tr:last-child td{border-bottom:none}
 
   <details class="card compact" id="tuningPanel">
     <summary style="cursor:pointer;color:var(--blue);font-weight:700;font-size:14.5px">Adjustable Hyperparameters &amp; Large-Dataset Defaults (Learning Speed, Eval &amp; 10-Model Retention)</summary>
-    <p style="font-size:12.5px;color:var(--dim);margin-top:8px">All defaults are pre-tuned for large-dataset training (<code>sc_hfr_latent</code>, <code>wsd</code>, <code>lr=1e-4</code>, <code>warmup=1000</code>, <code>cycles=1000</code>, <code>mega_keep_versions=10</code>). Eval/test counts and retention apply immediately; recipe changes apply to the next training start.</p>
+    <p style="font-size:12.5px;color:var(--dim);margin-top:8px">New projects use NN4 U-MemDiT, one backward call per microbatch and 150 full training passes. AdamW warms up for up to 5% of the scheduled steps, capped at 1,000 by default, then holds and decays the learning rate. Settings apply to the next training start.</p>
     <div class="tuneGrid">
       <label>Learning rate (lr)<input id="optLr" type="number" step="any" min="1e-8"></label>
       <label>Final LR<input id="optFinalLr" type="number" step="any" min="1e-9"></label>
@@ -330,7 +332,7 @@ tr:last-child td{border-bottom:none}
       <label>Optimizer<select id="optOptimizer"><option value="adamw">AdamW</option><option value="muon">Muon</option></select></label>
       <label>Batch per GPU<input id="optBatch" type="text" placeholder="auto"></label>
       <label>Grad accum<input id="optAccum" type="number" step="1" min="1" max="64"></label>
-      <label>Cycles (int or max)<input id="optCycles" type="text" placeholder="1000"></label>
+      <label>Passes per image (or max)<input id="optCycles" type="text" placeholder="150"></label>
       <label>Eval every cycles<input id="optEvalCycles" type="number" step="1" min="1"></label>
       <label>Time shift (α)<input id="optTimeShift" type="number" step="0.1" min="0"></label>
       <label>Min-SNR gamma<input id="optMinSnr" type="number" step="0.5" min="0"></label>
@@ -407,7 +409,7 @@ tr:last-child td{border-bottom:none}
       <select id="selectionMode" aria-label="Selection method">
         <option value="count">Image count</option>
         <option value="percent">Percentage</option>
-        <option value="all">All images</option>
+        <option value="all" selected>All images</option>
       </select>
       <input id="amount" type="number" aria-label="Number of images or percent" value="10000" min="1" step="1">
       <button class="btn ghost sm" data-percent="10">10%</button>
@@ -419,10 +421,11 @@ tr:last-child td{border-bottom:none}
     </div>
     <div class="checkRow" style="margin:6px 0 4px">
       <input id="randomEachTime" type="checkbox" checked>
-      <label for="randomEachTime" style="margin:0">Fresh random pull across the entire dataset every confirm (never takes the first 10%)</label>
+      <label for="randomEachTime" style="margin:0">Draw a fresh random sample on confirmation. Percentages apply to each dataset, with at least one image per nonempty source.</label>
     </div>
     <div id="selectionBar"><i></i></div>
     <p id="selectionText" role="status"></p>
+    <small id="sourceQuotas" style="overflow-wrap:anywhere"></small>
   </div>
   <p id="error" role="alert"></p>
   <div class="grid"><div class="card">
@@ -472,21 +475,21 @@ tr:last-child td{border-bottom:none}
     <div class="card">
       <h3 style="margin-bottom:10px">Create New Project</h3>
       <label for="projName">Project name</label>
-      <input id="projName" placeholder="e.g. Sports Cars 256">
+      <input id="projName" placeholder="e.g. Sports Cars 360p">
       <div class="row">
         <label>Fixed image size
           <select id="projSize">
             <option value="128">128 × 128</option>
             <option value="192">192 × 192</option>
-            <option value="256" selected>256 × 256</option>
+            <option value="256">256 × 256</option>
             <option value="320">320 × 320</option>
-            <option value="360">360 × 360</option>
+            <option value="360" selected>640 × 360 · Default</option>
             <option value="384">384 × 384</option>
             <option value="480">480 × 480</option>
             <option value="512">512 × 512</option>
           </select>
         </label>
-        <div><small>Training method</small><div><strong>Fixed SC-HFR</strong></div></div>
+        <div><small>New project defaults</small><div><strong>NN4 U-MemDiT · 200.5M · SC-HFR</strong></div></div>
       </div>
       <button class="btn" id="createProj">Create &amp; activate project</button>
       <p id="projMsg" role="status"></p>
@@ -655,7 +658,7 @@ tr:last-child td{border-bottom:none}
     <div>
       <h2>Test Model</h2>
       <span class="badge" id="ckpt">No checkpoint yet</span>
-      <span class="badge blue" id="testSizeLock">Locked size: 256 × 256</span>
+      <span class="badge blue" id="testSizeLock">Locked size: 640 × 360</span>
     </div>
   </div>
   <div class="grid two">
@@ -701,7 +704,7 @@ tr:last-child td{border-bottom:none}
         <small id="outputSize" style="margin:0">Output</small>
         <button class="btn ghost sm" id="nativeSize" type="button" aria-pressed="true">Native pixel size</button>
       </div>
-      <div class="outWrap"><canvas id="out" width="256" height="256"></canvas></div>
+      <div class="outWrap"><canvas id="out" width="640" height="360"></canvas></div>
       <p id="displayNote" style="font-size:12px;color:var(--dim);margin-bottom:10px">Shown at native pixel resolution without browser upscaling.</p>
       <button class="btn ghost" id="save" disabled>Download PNG</button>
     </div>
@@ -1000,7 +1003,8 @@ const phaseName=k=>labels[k]||k;
 let catalogBusy=false,catalogLoaded=false,scanTimer,previewBusy=false,pollTimer,repeatPoll=false,failures=0,authExpired=false,lastLatencyMs=null,sourceError="",actionLabel="",catalogEpoch=0;
 const testNav=document.querySelector('nav [data-p="test"]');
 let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",manualSecretKey="",megaDiagKey="",diagKey="",diagRunsKey="",diagChartKey="",diagPreset="fidelity",diagSelectedRun="",diagData=null,diagBusy=false,diagLastRunId="",settingsLoaded=false,chartsDirty=true;
-const sizeLabel=n=>n+" × "+n;
+const sizeLabel=(n,wide=s.landscape_360)=>((n===360&&wide)?640:n)+" × "+n;
+const exportSize=m=>(m.image_width||m.image_size)+" × "+m.image_size;
 const sizeControls=[$("trainSize"),$("prepSize")];
 const fmt=n=>Number.isFinite(n)?n.toLocaleString("en-US"):"–";
 function bytes(n){
@@ -1033,9 +1037,10 @@ function renderSize(busy){
   if(!sizes.includes(selectedSize))selectedSize=null;
   const size=lock??selectedSize??s.image_size;
   for(const control of sizeControls){
-    if(control.dataset.sizes!==sizes.join()){
+    const key=sizes.join()+"/"+s.landscape_360;
+    if(control.dataset.sizes!==key){
       control.replaceChildren(...sizes.map(n=>new Option(sizeLabel(n)+(n===s.default_image_size?" · Default":""),n)));
-      control.dataset.sizes=sizes.join();
+      control.dataset.sizes=key;
     }
     control.value=String(size);
     control.disabled=busy||!!lock;
@@ -1048,8 +1053,22 @@ function renderSize(busy){
     :"Dataset conversion, training and generation all use the exact fixed "+sizeLabel(size)+" px size (never random).";
   $("prepSizeHint").textContent="Center-crop & convert every image to fixed "+sizeLabel(size)+" px (min source side "+min+" px).";
   const batch=s.perf?.effective_batch?" · "+fmt(s.perf.effective_batch)+" imgs/step":"";
-  $("sizeRun").textContent=(s.data_run_id?"Run "+s.data_run_id+" · "+sizeLabel(s.image_size)+" px"+batch+". ":"")
-    +"Medium label only (1 image = 1 label).";
+  const nn4=s.architecture==="nn4_umem";
+  const arch=nn4?"NN4 U-MemDiT · 200.5M":(s.tiny?"Tiny DiT":"T4-DiT");
+  $("activeArch").textContent=arch;
+  $("sizeRun").textContent=arch+" · "+sizeLabel(size)+" · 1 backward call per microbatch"+batch;
+  const rows=s.prep?.stage==="ready"&&size===s.image_size?s.prep?.counts?.train:null;
+  const copies=s.default_cycles;
+  const estimate=rows??s.plan?.count;
+  const total=estimate*copies, effective=s.perf?.effective_batch;
+  $("trainingBudget").textContent=Number.isInteger(copies)?
+    (estimate?(rows?"Training budget · ":"Before filtering and validation · ")+fmt(estimate)+" images × "+fmt(copies)+
+      " passes = "+fmt(total)+" image presentations"+(rows&&effective?" · about "+fmt(Math.ceil(total/effective))+" updates":" · update count follows GPU batch sizing"):
+      fmt(copies)+" passes per training image · select a dataset to see the budget"):
+    copies==="max"?"Open-ended training with validation-based stopping":"Fixed update budget";
+  $("pairedTraining").textContent=nn4&&s.caption_delta_weight?
+    "Caption differences · weight "+s.caption_delta_weight+" · similar captions are paired within each GPU batch"+
+      (s.perf?.paired_images_rank0!=null?" · "+fmt(s.perf.paired_images_rank0)+" paired images in the latest reported GPU 0 update":""):"";
   $("outputSize").textContent="Model output · "+sizeLabel(s.image_size)+" px";
 }
 function selection(){
@@ -1057,13 +1076,16 @@ function selection(){
   const ready=rows.length>0&&rows.length===selected.size&&rows.every(d=>d.state==="ready"&&d.images>0);
   const total=rows.reduce((n,d)=>n+d.images,0),size=rows.reduce((n,d)=>n+d.bytes,0);
   const mode=$("selectionMode").value,value=mode==="all"?100:+$("amount").value;
-  const count=mode==="count"?value:Math.floor(total*value/100);
+  const perSource=mode==="percent"&&rows.length>1;
+  const count=mode==="count"?value:perSource?
+    rows.reduce((k,r)=>k+Math.min(r.images,s.per_source_cap||r.images,Math.max(1,s.min_per_source||0,Math.floor(r.images*value/100))),0):
+    Math.floor(total*value/100);
   const min=Math.max(2,(s.overfit||0)+1);
   const valid=ready&&Number.isSafeInteger(value)&&value>0&&count>=min&&count<=total&&(mode!=="percent"||value<=100);
   const versions=Object.fromEntries(rows.map(r=>[r.id,r.version]));
   const same=valid&&!dirty&&s.plan?.mode===mode&&s.plan.value===value&&s.plan.sources.length===rows.length&&
     s.plan.sources.every(r=>versions[r.id]===r.version);
-  return {rows,total,size,count,min,mode,value,valid,versions,same,ready};
+  return {rows,total,size,count:same?s.plan.count:count,min,mode,value,valid,versions,same,ready};
 }
 function renderSelection(busy=!!s.job||s.busy||pending||generating||!connected){
   const x=selection(),scanning=datasets.some(d=>d.state==="scanning");
@@ -1078,6 +1100,9 @@ function renderSelection(busy=!!s.job||s.busy||pending||generating||!connected){
   $("selectionText").textContent=!x.rows.length?"Select one or more sources above.":!x.ready?"Wait for scanning to finish and deselect failed or empty inputs.":
     !x.valid?"Enter a whole percentage from 1 to 100 or a count between "+fmt(x.min)+" and "+fmt(x.total)+" images.":
     (x.same?"Confirmed · ":"")+fmt(x.count)+" of "+fmt(x.total)+" images"+spreadTxt+".";
+  $("sourceQuotas").textContent=x.same&&s.plan.balance==="per_source_percent"?
+    s.plan.sources.map(r=>r.id+" · "+fmt(r.selected)+" / "+fmt(r.images)).join("  |  "):
+    x.same&&x.mode==="percent"&&x.rows.length>1?"Previously confirmed sample. Reconfirm to draw the percentage separately from each dataset.":"";
   $("seedNote").textContent=s.plan?.seed!=null?"Random seed "+s.plan.seed+($("randomEachTime").checked?" · fresh each confirm":""):$("randomEachTime").checked?"Fresh random pull each confirm":"Fixed seed";
   $("scanBox").hidden=!scanning;
   const activeScans=datasets.filter(d=>d.state==="scanning"&&d.phase!=="queued");
@@ -1351,8 +1376,8 @@ function renderProjectsAndMega(busy){
         const card=document.createElement("div");
         card.className="projCard"+(active?.id===p.id?" active":"");
         const left=document.createElement("div");
-        const method=p.loss_type&&p.loss_type!=="sc_hfr_latent"?"Saved method: "+p.loss_type:"Fixed SC-HFR";
-        left.append(node("strong",p.name),node("small",sizeLabel(p.image_size)+" px · "+method+" · "+p.version_count+" version(s) · step "+fmt(p.latest_step)));
+        const method=p.arch_preset==="nn4_umem"?"NN4 U-MemDiT · SC-HFR":(p.loss_type||"Fixed SC-HFR");
+        left.append(node("strong",p.name),node("small",sizeLabel(p.image_size,p.model_config?.landscape_360??(p.arch_preset==="nn4_umem"))+" px · "+method+" · "+p.version_count+" version(s) · step "+fmt(p.latest_step)));
         const btn=node("button",active?.id===p.id?"Active":"Switch");
         btn.className="btn sm "+(active?.id===p.id?"ghost":"");
         btn.disabled=busy||active?.id===p.id;
@@ -1417,7 +1442,7 @@ function renderModels(busy){
   $("exportAgain").disabled=busy;
   $("exportAgain").textContent=s.export_error?"Retry export":"Export final model";
   $("modelSummary").hidden=!(saving||complete||s.kaggle);
-  $("modelReady").textContent=ready?sizeLabel(current.image_size)+" px · "+bytes(current.size_bytes):
+  $("modelReady").textContent=ready?exportSize(current)+" px · "+bytes(current.size_bytes):
     saving?"Saving final weights…":s.export_error?"Export needs attention":complete?"Export available":"Exported models appear after training.";
   const key=JSON.stringify(files);
   if(modelListKey===key)return;
@@ -1430,7 +1455,7 @@ function renderModels(busy){
     link.href="/api/models/"+encodeURIComponent(m.id)+"/download";link.download=m.name;
     const size=node("strong",bytes(m.size_bytes));
     size.title=fmt(m.size_bytes)+" bytes";
-    info.append(node("small",(m.tiny?"Tiny · ":"")+sizeLabel(m.image_size)+" px · Step "+fmt(m.step)),
+    info.append(node("small",(m.tiny?"Tiny · ":"")+exportSize(m)+" px · Step "+fmt(m.step)),
       size,node("p",m.name),node("small",new Date(m.created*1000).toLocaleString()));
     card.append(info,link);return card;
   }));
@@ -1642,7 +1667,7 @@ async function poll(){
     const key=[d.plan?.id,d.data_run_id,d.run_id,d.project?.id].join("/");
     if(key!==sampleRun){
       $("save").disabled=true;$("msg").textContent="";
-      $("out").width=$("out").height=d.image_size||256;
+      $("out").width=d.image_width||d.image_size||640;$("out").height=d.image_size||360;
       $("samples").replaceChildren(node("p","Samples appear at each checkpoint."));
       $("preview").replaceChildren();sampleRun=key;reviewKey="";
       losses=[];clips=[];valLosses=[];speeds=[];chartsDirty=true;
@@ -1806,7 +1831,7 @@ $("createProj").onclick=async()=>{
   const name=$("projName").value.trim();
   if(!name){$("projMsg").textContent="Enter a project name.";return}
   const res=await action("projects",{name,image_size:Number($("projSize").value)});
-  if(res){$("projName").value="";$("projMsg").textContent="Created & activated project '"+res.name+"' (fixed "+sizeLabel(res.image_size)+" px)."}
+  if(res){$("projName").value="";$("projMsg").textContent="Created & activated project '"+res.name+"' (fixed "+sizeLabel(res.image_size,res.arch_preset==="nn4_umem")+" px)."}
   else $("projMsg").textContent=notice;
 };
 async function triggerMegaReconnect(){

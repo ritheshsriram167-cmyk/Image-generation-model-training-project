@@ -492,6 +492,23 @@ def compute_sc_loss(
         )
 
 
+@torch.no_grad()
+def _caption_pairs(hidden: Tensor, mask: Tensor) -> tuple[Tensor, Tensor]:
+    """Find disjoint, similar, distinct captions on the current GPU without a host sync."""
+    n = hidden.shape[0]
+    idx = torch.arange(n, device=hidden.device)
+    # Cached T5 rows end in EOS. Empty or classifier-free rows contain only EOS.
+    lengths = mask.long().sum(1)
+    content = mask.bool() & (torch.arange(mask.shape[1], device=mask.device)[None] < lengths[:, None] - 1)
+    text = F.normalize((hidden.float() * content.unsqueeze(-1)).sum(1), dim=-1)
+    sim = text @ text.T
+    valid = (lengths > 1)[:, None] & (lengths > 1)[None, :]
+    valid &= (idx[:, None] != idx[None, :]) & (sim >= 0.70) & (sim < 0.99999)
+    strength, other = sim.masked_fill(~valid, -1.0).max(dim=1)
+    mutual = (strength > 0) & (other[other] == idx)
+    return torch.where(mutual, other, idx), mutual
+
+
 def flow_losses(
     net,
     latent: Tensor,
@@ -504,6 +521,7 @@ def flow_losses(
     progress: float = 1.0,
     self_correct: bool = False,
     defer_self_correct: bool = False,
+    caption_delta_weight: float = 0.0,
     defer_reduce: bool = False,
     use_iw: bool = False,
     sc_net=None,
@@ -539,6 +557,13 @@ def flow_losses(
             t = sd3_time_shift(draw, time_shift)
         else:
             t = t.float().clamp(1e-3, 0.999)
+        pair = None
+        if caption_delta_weight > 0 and z.shape[0] > 1:
+            pair, paired = _caption_pairs(hidden, mask)
+            # Identical noise and time cancel the noise term in velocity differences.
+            # Unpaired examples keep their independent draws.
+            anchor = torch.minimum(pair, torch.arange(z.shape[0], device=z.device))
+            noise, t = noise[anchor], t[anchor]
         t_view = t[:, None, None, None]
         alpha = min(1.0, max(0.0, float(curriculum_alpha)))
         if alpha >= 0.995:
@@ -597,6 +622,13 @@ def flow_losses(
         struct_vec = (0.20 * loss_edge + 0.12 * loss_lap + 0.06 * loss_fft + 0.10 * loss_ssim) * (0.25 + 0.75 * s_gate)
         struct_loss = (struct_vec * iw_vec).mean() if iw_vec is not None else struct_vec.mean()
         base_loss = core_loss + struct_loss
+        if pair is not None:
+            # (v_i - v_j) should match z_j - z_i. Use both directions once on
+            # average, with most weight at high noise where the caption matters.
+            delta_err = err - err[pair]
+            penalty = F.smooth_l1_loss(delta_err, torch.zeros_like(delta_err), reduction="none")
+            delta = (penalty.flatten(1).mean(1) * t.square() * paired.float()).mean()
+            base_loss = base_loss + caption_delta_weight * delta
         # Pillar E: Reflective self-correction strictly on low/mid-noise guesses (t <= 0.65).
         if self_correct and z.size(0) >= 1:
             eligible = (t <= 0.65).nonzero(as_tuple=False).squeeze(-1)
@@ -645,6 +677,8 @@ def flow_losses(
             align = torch.zeros((), device=z.device, dtype=torch.float32)
             total = base_loss + float(direction_weight) * direction
     parts: dict[str, Any] = {"mse": mse, "base": base_loss, "direction": direction, "align": align}
+    if pair is not None:
+        parts.update(caption_delta=delta.detach(), paired_images=paired.sum())
     if sc_batch is not None:
         parts["sc_batch"] = sc_batch
     return total, parts
