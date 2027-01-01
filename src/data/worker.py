@@ -235,10 +235,17 @@ class RealCaptioner:
 
     def preprocess(self, images: list[Image.Image], *, task: str | None = None) -> dict:
         inputs = self.processor(text=[task or self.task] * len(images), images=images, padding=True, return_tensors="pt")
+        pin = self.device.type == "cuda"
         out = {}
         for k, v in inputs.items():
             if torch.is_tensor(v):
-                out[k] = v.to(torch.float16) if v.is_floating_point() else v
+                t = v.to(torch.float16) if v.is_floating_point() else v
+                if pin and t.device.type == "cpu":
+                    try:
+                        t = t.pin_memory()
+                    except RuntimeError:
+                        pass
+                out[k] = t
             else:
                 out[k] = v
         return out
@@ -941,7 +948,10 @@ def process_unit(
         return summary
 
     future = writer_pool.submit(_finish_write)
-    return {"future": future, "unit_id": unit_id, "kept": kept_count, "rejected": rejected_count}
+    return {
+        "future": future, "unit_id": unit_id, "kept": kept_count,
+        "rejected": rejected_count, "captioner": captioner,
+    }
 
 
 def run_worker(
@@ -956,6 +966,7 @@ def run_worker(
     use_tiny = bool(c.get("tiny"))
     if gpu_index is not None and torch.cuda.is_available() and not use_tiny:
         torch.cuda.set_device(gpu_index)
+        torch.backends.cudnn.benchmark = True
         device = torch.device("cuda", gpu_index)
         worker_id = f"gpu{gpu_index}"
     else:
@@ -997,7 +1008,7 @@ def run_worker(
         num_loaders = min(32, max(12, cores * 8))
         num_encoders = min(8, max(2, cores * 2))
         if device.type == "cuda":
-            torch.set_num_threads(min(torch.get_num_threads(), max(1, cores // 2)))
+            torch.set_num_threads(max(1, cores))
     # Persist VAE scaling_factor once so DDP rank 1 never needs to load SD-VAE during normal training.
     sf_path = run_dir / "scaling_factor.json"
     if not sf_path.is_file():
@@ -1038,7 +1049,7 @@ def run_worker(
                         if time.monotonic() >= next_idle_heartbeat:
                             _write_heartbeat(run_dir, worker_id, "", 0, 0, "waiting_for_unit")
                             next_idle_heartbeat = time.monotonic() + c["server"].get("heartbeat_seconds",8)
-                        time.sleep(0.25)
+                        time.sleep(0.05)
                         continue
                 next_idle_heartbeat = 0.0
                 _write_heartbeat(run_dir, worker_id, unit["unit_id"], 0, len(unit["items"]), "processing")
@@ -1049,6 +1060,9 @@ def run_worker(
                     captioner_factory=(None if cap_mode == "external_only" else captioner_factory),
                     dino=dino,
                 )
+                # Persist lazily-loaded Florence-2 across units so auto mode never reloads it on every unit!
+                if res.get("captioner") is not None:
+                    captioner = res["captioner"]
                 pending_writes.append(res["future"])
                 totals["units"] += 1
                 totals["kept"] += res["kept"]

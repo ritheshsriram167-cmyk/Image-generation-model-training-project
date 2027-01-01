@@ -284,3 +284,41 @@ def test_decode_and_crop_skip_caption_image_and_jpeg_draft(tmp_path: Path):
     assert with_cap["cap_im"] is not None
     assert max(with_cap["cap_im"].size) <= 768
     assert with_cap["vae_arr"].shape == (360, 640, 3)
+
+
+def test_run_worker_reuses_lazy_captioner_across_units(tmp_path: Path, monkeypatch):
+    """In cap_mode='auto', run_worker must keep lazily-loaded captioner instead of reloading per unit."""
+    import numpy as np
+    from PIL import Image
+    from src.config import load_config
+    from src.data import worker as wmod
+    from src.data.coordinator import coordinate
+    from src.tiny import TinyCaptioner
+
+    in_dir = tmp_path / "inputs" / "unlabeled"
+    in_dir.mkdir(parents=True)
+    for i in range(10):
+        arr = np.full((32, 32, 3), (i * 23) % 256, dtype=np.uint8)
+        arr[:, :16, i % 3] = 240
+        Image.fromarray(arr).save(in_dir / f"u_{i:02d}.png")
+
+    c = load_config(tiny=True, overrides={
+        "storage": {"scratch_dir": str(tmp_path / "scratch")},
+        "data": {"input_root": str(tmp_path / "inputs"), "use_folder_labels": False},
+        "caption": {"mode": "auto"},
+    })
+    c["data"]["work_unit_images"] = 4
+    data_dir = tmp_path / "scratch" / "data"
+    coord = coordinate(c, [str(in_dir)], data_dir)
+    assert coord["units"] >= 2
+
+    loads = {"n": 0}
+    orig_init = TinyCaptioner.__init__
+    def _counting_init(self, cfg, dev):
+        loads["n"] += 1
+        return orig_init(self, cfg, dev)
+    monkeypatch.setattr(TinyCaptioner, "__init__", _counting_init)
+
+    res = wmod.run_worker(c, data_dir)
+    assert res["units"] >= 2 and res["kept"] == 10
+    assert loads["n"] == 1

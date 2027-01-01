@@ -8,7 +8,7 @@ import time
 import zipfile
 import zlib
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from pathlib import Path
 from typing import Iterator
@@ -469,7 +469,18 @@ def coordinate(
                         in_flight.append((pool.submit(inspect_candidate, cand, c["data"], archives), raw))
                     if not in_flight:
                         break
-                    future, raw = in_flight.popleft()
+                    # Avoid FIFO head-of-line stalling when one FUSE file hangs while 47 threads finished.
+                    if not in_flight[0][0].done():
+                        done_set, _ = wait([f for f, _ in in_flight], return_when=FIRST_COMPLETED)
+                        for idx_f, (fut_cand, raw_cand) in enumerate(in_flight):
+                            if fut_cand in done_set:
+                                del in_flight[idx_f]
+                                future, raw = fut_cand, raw_cand
+                                break
+                        else:
+                            future, raw = in_flight.popleft()
+                    else:
+                        future, raw = in_flight.popleft()
                     queued_bytes -= len(raw) if raw is not None else 0
                     res = future.result()
                     sources_info[res["source"]] = res.get("license", "unknown")
