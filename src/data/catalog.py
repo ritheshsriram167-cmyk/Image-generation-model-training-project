@@ -243,7 +243,7 @@ def _cached_tree(db_path, folder=None):
         params = (len(prefix), prefix)
     with closing(sqlite3.connect(db_path)) as db:
         for filename, member, size, stamp in db.execute(sql + " ORDER BY rowid", params):
-            yield filename, member, size, stamp.hex()
+            yield filename, member, size, stamp.hex() if stamp is not None else ""
 
 
 def inventory_local(
@@ -504,8 +504,10 @@ class Catalog:
                 continue
             self.rows[name] = dict(row)
 
-    def _save_index(self) -> None:
+    def _save_index(self, extra: tuple[str, dict] | None = None) -> None:
         ready = {name: row for name, row in self.rows.items() if row.get("state") == "ready" and row.get("version")}
+        if extra is not None and extra[1].get("state") == "ready" and extra[1].get("version"):
+            ready[extra[0]] = extra[1]
         try:
             write_json(_catalog_index_path(self.c), ready)
         except OSError:
@@ -601,9 +603,10 @@ class Catalog:
                 row = dict(id=name, state="failed", error=str(exc), images=0, bytes=0, license="unknown")
             with self.lock:
                 self._active.discard(name)
-                self.rows[name] = row
                 if not self._closed:
-                    self._save_index()
+                    # Persist index.json BEFORE publishing state='ready' so restart/readers never miss it.
+                    self._save_index(extra=(name, row))
+                self.rows[name] = row
 
     def selected(self, ids: list[str]) -> list[dict]:
         with self.lock:
@@ -760,6 +763,8 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | N
     if use_balanced:
         abs_picked = _balanced_indices(rows, count, chosen_seed, min_per=min_val, cap_per=cap_val)
         count = len(abs_picked)
+        if count < 2:
+            raise ValueError("Selected caps/minimums left fewer than 2 images. Increase count or relax per_source_cap.")
         if count > total // 2:
             exc_set = set(range(total)) - set(abs_picked)
             picked = sorted(exc_set)

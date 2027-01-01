@@ -1,4 +1,4 @@
-"""Coordinate the one-T4 fidelity experiment and keep partial results on stop."""
+"""Coordinate the multi-GPU fidelity experiment and keep partial results on stop."""
 from __future__ import annotations
 
 import json
@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw
 
 from src.config import ROOT, read_json, session_budget, worker_env, write_json
 from src.data.catalog import allowed_roots, sampled_rows, validate_source
+from src.train.diagnostic_pool import _discover_gpus, _monitor_all, plan_groups
 from src.train.system_test import FIDELITY_PROTOCOL, _kill_proc_quiet, scrub_diag
 
 PATIENCE = 5
@@ -35,7 +36,7 @@ def _inputs(runner, work, cfg, *, minimum=2):
     candidates = [[path, member, digest.hex() if digest else None]
                   for _, _, path, member, _, digest in sampled_rows(runner.cfg, plan, with_hash=True)]
     random.Random(cfg["seed"]).shuffle(candidates)
-    write_json(work / "candidates.json", dict(rows=candidates,
+    write_json(work / "candidates.json", dict(rows=candidates, root=str(local_path) if local_path is not None else None,
                hf=None if local_path is not None else source["id"]))
 
 
@@ -54,21 +55,6 @@ def _launch(work, gpu, *, slot=0, world=1, prep_only=False, cache_file=None, tas
         cmd.extend(["--task-file", str(task_file)])
     with (work / f"worker_{slot}.log").open("ab") as log:
         return subprocess.Popen(cmd, cwd=ROOT, env=env, start_new_session=os.name=="posix", stdout=log, stderr=subprocess.STDOUT)
-
-
-def _monitor(device):
-    """Only attribute GPU samples to the device running this stage."""
-    try:
-        raw = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=index,uuid,utilization.gpu", "--format=csv,noheader,nounits"],
-            timeout=2, text=True, stderr=subprocess.DEVNULL)
-        for line in raw.splitlines():
-            index, uuid, util = (s.strip() for s in line.split(","))
-            if device in (index, uuid):
-                return float(util)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return None
 
 
 def check_progress(score: float, previous_best: float | None, stale: int, *, timed_out: bool,
@@ -115,6 +101,8 @@ def _request_stage_end(work, specs, stage_id, *, slots=2):
 
 
 def _accept(runner, work, report, row, usage):
+    if row.get("stop") == "oom":
+        row.update(parent_best=None, mean_cycle_ms=None, min_steps=None, manual_end=False)
     parent = next((r for r in report["rows"] if r["arm"]==row["arm"] and r["height"]==row["height"]
                    and r["count"]==1 and row["parent_best"] is not None), None)
     row["total_cycles"] = row["cycles"] + (parent["cycles"] if parent else 0)
@@ -232,11 +220,11 @@ class _CheckpointLog:
                     del recent[:-(PATIENCE+1)]
                     runner.log(f"{_describe(spec)} · cycle {cycle:,}/{MAX_CYCLES:,} · measured {score:.2f}% · "
                                f"best {record:.2f}% · checks without improvement {stale}/{PATIENCE}")
-                    if cycle >= MAX_CYCLES and not entry.get("stop"):
+                    if cycle > MAX_CYCLES and not entry.get("stop"):
                         marker = work / f"advance_{key}.json"
                         if not marker.exists():
                             write_json(marker, {"reason": "max_cycles", "cycles": cycle})
-                            runner.log(f"{_describe(spec)} · reached {cycle:,}/{MAX_CYCLES:,} cycles. Force stopping and continuing to next stage.")
+                            runner.log(f"{_describe(spec)} · overshot {cycle:,}/{MAX_CYCLES:,} cycles. Force stopping and continuing to next stage.")
                     elif stale >= PATIENCE and not entry.get("stop"):
                         marker = work / f"advance_{key}.json"
                         if not marker.exists():
@@ -245,23 +233,19 @@ class _CheckpointLog:
 
 
 def _supervise(runner, work, cfg, report, devices):
-    from src.train.arch_arena import _monitor_all
-
     stop = session_budget(runner.cfg)["stop"]
     cases = cfg["cases"]
-    # Group by resolution so continuation stays on the same GPU while 360p & 480p run simultaneously!
-    by_h: dict[int, list[dict]] = {}
-    for c in cases:
-        by_h.setdefault(int(c["height"]), []).append(c)
-    chains = []
-    if len(devices) >= 2 and len(by_h) >= 2:
-        g0 = list(by_h.get(360, [])) + list(by_h.get(160, []))
-        g1 = list(by_h.get(480, []))
-        if g0 and g1:
-            chains = [g0, g1]
-    if not chains:
-        chains = [list(cases)]
-    n_workers = min(len(devices) or 1, len(chains))
+    # Only a continued two-photo stage depends on the earlier stage at that resolution.
+    if cfg["continue"]:
+        by_height = {}
+        for spec in cases:
+            by_height.setdefault(spec["height"], []).append(spec)
+        chains = list(by_height.values())
+    else:
+        chains = [[spec] for spec in cases]
+    n_workers = min(2, len(devices) or 1, len(chains))
+    cfg["pool_size"] = n_workers
+    write_json(work / "trial.json", cfg)
     active_devs = (devices[:n_workers] if devices else ["0"])
     report["workers"] = n_workers
     report["devices"] = active_devs
@@ -282,11 +266,6 @@ def _supervise(runner, work, cfg, report, devices):
 
     def collect():
         checkpoints.collect(runner, work, report)
-        # Also pull per-slot trace files into fidelity_trace.jsonl incrementally
-        for s in range(n_workers):
-            tp = work / f"fidelity_trace_{s}.jsonl"
-            if tp.is_file():
-                pass
         if "inputs" not in report:
             meta = read_json(work/"inputs.json")
             if meta:
@@ -321,44 +300,17 @@ def _supervise(runner, work, cfg, report, devices):
 
     runner.fidelity_advance = advance
     try:
-        if n_workers >= 2:
-            runner.log(f"Dual-T4 parallel mode enabled: preparing shared cache once, then running 360p/160p & 480p simultaneously on GPUs {active_devs}.")
-            pp = _launch(work, active_devs[0], slot=0, world=1, prep_only=True, cache_file=cache_file)
-            procs[0] = pp
-            _sync_procs()
-            prep_t = time.monotonic()
-            while not runner.cancel.is_set():
-                now = time.monotonic()
-                if stop is not None and now >= stop-15:
-                    report["interrupted"] = "Session reserve reached"
-                    return
-                code = pp.poll()
-                collect()
-                st = read_json(work/"status_0.json", {})
-                if st != previous.get(0):
-                    previous[0] = st
-                    prep_t = now
-                    runner.current_check = st.get("phase", "Preparing shared photos")
-                if code is not None:
-                    if code or not cache_file.is_file():
-                        tail = (work/"worker_0.log").read_text(encoding="utf8",errors="replace")[-3500:] if (work/"worker_0.log").is_file() else ""
-                        runner.log(f"Fidelity prep failed ({code})\n{tail}")
-                        raise RuntimeError(f"Fidelity prep exited ({code}). See diagnostic log.")
-                    break
-                if now - prep_t > 900:
-                    raise TimeoutError("No progress during fidelity input preparation.")
-                runner.cancel.wait(.4)
-            procs.pop(0, None)
-            previous.clear()
-            _sync_procs()
-
+        plan_groups(work, chains, n_workers)
+        runner.log(f"Starting {n_workers} persistent GPU workers on {active_devs}. Shared inputs, {len(chains)} independent groups.")
+        runner.current_check = "Starting GPU workers and preparing shared photos"
+        runner._emit_progress()
         for s in range(n_workers):
-            tf = work / f"task_{s}.json"
-            write_json(tf, chains[s])
+            if runner.cancel.is_set():
+                break
             procs[s] = _launch(work, active_devs[s], slot=s, world=n_workers,
-                               cache_file=(cache_file if n_workers >= 2 else None), task_file=tf)
+                               cache_file=cache_file if n_workers >= 2 else None, task_file=work/f"task_{s}.json")
             slot_change[s] = time.monotonic()
-        _sync_procs()
+            _sync_procs()
 
         while not runner.cancel.is_set() and procs:
             now = time.monotonic()
@@ -381,15 +333,19 @@ def _supervise(runner, work, cfg, report, devices):
                         cur_cyc = int(state.get("cycles") or 0)
                     except (TypeError, ValueError):
                         cur_cyc = 0
-                    if cur_cyc >= MAX_CYCLES:
+                    if cur_cyc > MAX_CYCLES:
                         marker = work / f"advance_{state['id']}.json"
                         if not marker.exists():
                             write_json(marker, {"reason": "max_cycles", "cycles": cur_cyc})
-                            runner.log(f"{_describe(state)} · reached {cur_cyc:,}/{MAX_CYCLES:,} cycles. Force stopping.")
+                            runner.log(f"{_describe(state)} · overshot {cur_cyc:,}/{MAX_CYCLES:,} cycles. Force stopping.")
                 code = p.poll()
                 if code is not None:
+                    if code == 0 and state.get("phase") == "SessionReserve":
+                        report["interrupted"] = "Session reserve reached"
+                        done_slots.append(s)
+                        continue
                     if code:
-                        tail = (work/f"worker_{s}.log").read_text(encoding="utf8",errors="replace")[-3500:] if (work/f"worker_{s}.log").is_file() else ""
+                        tail = scrub_diag((work/f"worker_{s}.log").read_text(encoding="utf8",errors="replace")[-3500:], runner.secrets) if (work/f"worker_{s}.log").is_file() else ""
                         runner.log(f"[GPU {s}] Fidelity worker failed ({code})\n{tail}")
                         raise RuntimeError(f"Fidelity worker GPU {s} exited ({code}). See the diagnostic log.")
                     done_slots.append(s)
@@ -405,13 +361,22 @@ def _supervise(runner, work, cfg, report, devices):
                 previous.pop(s, None)
             _sync_procs()
             if live_slots:
-                primary = live_slots.get("0") or next(iter(live_slots.values()))
+                for slot, snapshot in live_slots.items():
+                    times = report.setdefault("worker_seconds", {}).setdefault(slot, {})
+                    elapsed = round(time.time()-runner.started_at, 2)
+                    times.setdefault("first_status", elapsed)
+                    if snapshot.get("id"):
+                        times.setdefault("first_stage", elapsed)
+                    if snapshot.get("cycles", 0):
+                        times.setdefault("first_update_observed", elapsed)
+                primary = next((v for v in live_slots.values() if v.get("id")), next(iter(live_slots.values())))
                 report["live"] = primary
                 report["live_slots"] = live_slots
                 title = _describe(primary)+" · " if "arm" in primary else ""
                 detail = primary.get("phase","Starting")
+                if any("cycles" in state for state in live_slots.values()):
+                    report.setdefault("time_to_first_check_s", round(time.time()-runner.started_at, 2))
                 if "cycles" in primary:
-                    report.setdefault("time_to_first_check_s", round(time.time()-runner.started_at,2))
                     detail += f" · {primary['cycles']} cycles · {primary['train_s']:.1f}s training"
                 if primary.get("best"):
                     detail += f" · best minimum {primary['best']['minimum']:.2f}%"
@@ -419,9 +384,15 @@ def _supervise(runner, work, cfg, report, devices):
                     detail += " · " + STOP_LABELS.get(primary["stop"], str(primary["stop"]))
                 elif "stale_checks" in primary:
                     detail += f" · checks without improvement {primary['stale_checks']}/{PATIENCE}"
-                runner.current_check = (f"G0/G1 ({len(live_slots)} active) · " if len(live_slots) > 1 else "") + title + detail
+                runner.current_check = title + detail
+                if len(live_slots) > 1:
+                    runner.current_check = " | ".join(
+                        f"GPU {slot} · " + (f"{st['height']}p · {st['count']} photo(s) · " if "height" in st else "")
+                        + str(st.get("phase", "Starting"))
+                        + (f" · {st['cycles']} cycles" if "cycles" in st else "")
+                        for slot, st in live_slots.items())
             if now >= sample_at:
-                utils = _monitor_all(active_devs)
+                utils = _monitor_all(active_devs) if any(v.get("phase") == "Training" for v in live_slots.values()) else {}
                 for s, st in live_slots.items():
                     si = int(s)
                     if st.get("phase") == "Training" and st.get("id") in usage and si < len(active_devs):
@@ -453,7 +424,9 @@ def _supervise(runner, work, cfg, report, devices):
             lp = work / f"worker_{s}.log"
             if lp.is_file() and lp.stat().st_size > 0:
                 dst = runner.out_dir / f"fidelity_worker_{s}.log"
-                dst.write_bytes(lp.read_bytes()[-262144:])
+                raw_tail = lp.read_bytes()[-262144:].decode("utf8", errors="replace")
+                scrubbed_lines = [scrub_diag(ln, runner.secrets, max_len=4096) for ln in raw_tail.splitlines()]
+                dst.write_text("\n".join(scrubbed_lines) + "\n", encoding="utf8")
                 if dst.name not in runner.extra_files:
                     runner.extra_files.append(dst.name)
         merged = []
@@ -493,7 +466,6 @@ def run_fidelity(runner):
     if not runner.context.get("trial_source") or runner.cfg.get("tiny") or not torch.cuda.is_available():
         raise ValueError("Select a scanned source with two distinct photos and one CUDA GPU.")
     opts = runner.options
-    from src.train.arch_arena import _discover_gpus
     devices = _discover_gpus()
     sizes = {"360":[640,360], "480":[854,480]}
     if opts.fidelity_160:
@@ -523,7 +495,6 @@ def run_fidelity(runner):
     runner._emit_progress()
     with tempfile.TemporaryDirectory(dir=runner.out_dir, prefix="fidelity-") as tmp:
         work = Path(tmp)
-        write_json(work/"trial.json",cfg)
         _inputs(runner,work,cfg,minimum=2)
         _supervise(runner,work,cfg,report,devices)
 
@@ -532,7 +503,7 @@ def fidelity_summary(report):
     limit = report["limit_s"]
     lines = [
         "## Time to 90% pixel CQI", "",
-        f"{report['gpu']} · one GPU · seed {report['seed']} · checks every {report['every']} cycles · "
+        f"{report['gpu']} · {report.get('workers', 1)} GPU worker(s) · seed {report['seed']} · checks every {report['every']} cycles · "
         + (f"{limit//60} min wall limit per stage." if limit else "No per-stage time limit."),
         f"Training advances after {PATIENCE} consecutive checks without a new best minimum CQI at two decimal places. "
         "The 90% target uses unrounded scores.",

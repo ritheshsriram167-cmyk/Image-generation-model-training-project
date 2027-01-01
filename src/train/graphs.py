@@ -242,6 +242,10 @@ def generate_training_graphs(
         font=f_sub,
     )
 
+    p1, p5 = res.get("prompt_top1_pct"), res.get("prompt_top5_pct")
+    r1, r5 = res.get("real_top1_pct"), res.get("real_top5_pct")
+    p_top_txt = f"{p1:.1f}% / {f'{p5:.1f}%' if isinstance(p5, (int, float)) else '–'}" if isinstance(p1, (int, float)) else "–"
+    r_top_txt = f"{r1:.1f}% / {f'{r5:.1f}%' if isinstance(r5, (int, float)) else '–'}" if isinstance(r1, (int, float)) else "–"
     tiles = [
         ("Training Loss", _fmt_num(st.get("loss"), 4), BLUE),
         ("Velocity MSE (Val)", _fmt_num(res.get("val_loss") if res.get("val_loss") is not None else st.get("val"), 4), GREEN),
@@ -249,8 +253,8 @@ def generate_training_graphs(
         ("L-CQI (Latent %)", f"{res['l_cqi']:.1f}%" if isinstance(res.get("l_cqi"), (int, float)) else "–", DEEP_BLUE),
         ("SigLIP Score", _fmt_num(st.get("clip"), 4), BLUE),
         ("KID", _fmt_num(res.get("kid") if res.get("kid") is not None else st.get("kid"), 5), AMBER),
-        ("Prompt Top-1 / Top-5", f"{res['prompt_top1_pct']:.1f}% / {res.get('prompt_top5_pct', 0):.1f}%" if isinstance(res.get("prompt_top1_pct"), (int, float)) else "–", GREEN),
-        ("Real Top-1 / Top-5", f"{res['real_top1_pct']:.1f}% / {res.get('real_top5_pct', 0):.1f}%" if isinstance(res.get("real_top1_pct"), (int, float)) else "–", GREEN),
+        ("Prompt Top-1 / Top-5", p_top_txt, GREEN),
+        ("Real Top-1 / Top-5", r_top_txt, GREEN),
         ("Sharpness Ratio", f"{res['sharpness_pct']:.1f}%" if isinstance(res.get("sharpness_pct"), (int, float)) else "–", AMBER),
         ("Training Speed", f"{st['images_per_sec']:.2f} img/s" if isinstance(st.get("images_per_sec"), (int, float)) else "–", DEEP_BLUE),
         ("Learning Rate", _fmt_num(st.get("lr"), 6), BLUE),

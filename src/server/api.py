@@ -302,10 +302,11 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.get("/api/health")
     async def health():
+        busy = await asyncio.to_thread(ctrl.is_busy)
         return {
             "ok": not bool(startup_error),
             "uptime_s": round(time.monotonic() - server_started_at, 1),
-            "busy": ctrl.is_busy(),
+            "busy": busy,
             "mega_connected": ctrl.mega.is_connected(),
             "stage": ctrl.state.get().get("stage", "not_started"),
             "error": startup_error,
@@ -356,14 +357,14 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.post("/api/datasets/refresh")
     async def refresh_datasets():
-        if ctrl.is_busy():
+        if await asyncio.to_thread(ctrl.is_busy):
             raise HTTPException(409, "Stop the active job before rescanning inputs.")
         return await asyncio.to_thread(lambda: ctrl.catalog.schedule(
             ctrl.dataset_names(discover_fn=lambda: _discover(True)), refresh=True))
 
     @app.post("/api/datasets")
     async def add_dataset(body: AddDatasetBody):
-        if ctrl.is_busy():
+        if await asyncio.to_thread(ctrl.is_busy):
             raise HTTPException(409, "Stop the active job before adding datasets.")
         try:
             return await asyncio.to_thread(ctrl.add_dataset,body.id)

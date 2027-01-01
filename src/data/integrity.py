@@ -116,7 +116,7 @@ def reconcile(c, root, coord, existing=None, progress=None):
         return ids, meta.name, meta_hash, shard_name, shard_hash, len(rows)
 
     items_sorted = sorted(expected.items())
-    n_workers = min(8, max(2, cpu_count() * 2)) if len(items_sorted) > 1 else 1
+    n_workers = min(4, max(1, cpu_count())) if len(items_sorted) > 1 else 1
     total_expected_rows = 0
     if n_workers > 1:
         with ThreadPoolExecutor(n_workers) as pool:

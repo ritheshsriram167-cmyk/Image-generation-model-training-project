@@ -123,7 +123,13 @@ def main() -> None:
             if not ctrl.is_busy() and not getattr(ctrl,"resumed_on_startup",False):
                 same = sorted(set(st.get("datasets",[]))) == sorted(set(datasets))
                 if not same:
+                    # Explicit --headless dataset override supersedes any stale confirmed UI plan.
+                    if ctrl.plan is not None:
+                        ctrl.plan = None
                     ctrl.start_prepare(datasets, train_when_ready=True, selection=None, force=args.force)
+                elif stage == "finished" and not c.get("requested_cycles"):
+                    print("Headless run already finished for the requested dataset.", flush=True)
+                    raise SystemExit(0)
                 elif stage in ("ready","finished") or (stage in ("stopped","failed") and has_manifest):
                     ctrl.start_train(datasets, force=args.force, cycles=c.get("requested_cycles"))
                 elif stage in ("not_started", "stopped", "failed"):
@@ -161,36 +167,41 @@ def main() -> None:
         "port": port, "token": token, "pid": os.getpid(),
         "ts": _time.time(), "mode": "tunnel" if args.tunnel else "local_bridge",
     })
-    for bf in bridge_files:
-        try:
-            bf.parent.mkdir(parents=True, exist_ok=True)
-            tmp_bf = bf.with_suffix(".tmp")
-            tmp_bf.write_text(bridge_payload, encoding="utf-8")
-            if os.name == "posix":
-                os.chmod(tmp_bf, 0o600)
-            tmp_bf.replace(bf)
-        except OSError:
-            pass
+    wrote_bridge_files: list[Path] = []
+    def _write_bridge_files_once() -> None:
+        for bf in bridge_files:
+            try:
+                bf.parent.mkdir(parents=True, exist_ok=True)
+                tmp_bf = bf.with_suffix(".tmp")
+                tmp_bf.write_text(bridge_payload, encoding="utf-8")
+                if os.name == "posix":
+                    os.chmod(tmp_bf, 0o600)
+                tmp_bf.replace(bf)
+                wrote_bridge_files.append(bf)
+            except OSError:
+                pass
     stop_event = threading.Event()
     tunnel_thread = None
-    if args.tunnel:
-        def _tunnel_after_bind() -> None:
-            import socket
-            deadline = threading.Event()
-            for _ in range(240):
-                if stop_event.is_set():
-                    return
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                        break
-                except OSError:
-                    deadline.wait(0.25)
-            if not stop_event.is_set():
-                start_tunnel(resolve_scratch(c), url, token, stop_event)
+    def _wait_and_publish() -> None:
+        import socket
+        deadline = threading.Event()
+        for _ in range(240):
+            if stop_event.is_set():
+                return
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    break
+            except OSError:
+                deadline.wait(0.25)
+        if stop_event.is_set():
+            return
+        _write_bridge_files_once()
+        if args.tunnel:
+            start_tunnel(resolve_scratch(c), url, token, stop_event)
 
-        tunnel_thread = threading.Thread(target=_tunnel_after_bind, daemon=True)
-        tunnel_thread.start()
-    else:
+    tunnel_thread = threading.Thread(target=_wait_and_publish, daemon=True)
+    tunnel_thread.start()
+    if not args.tunnel:
         print(f"Local bridge ready on 127.0.0.1:{port} (zero Cloudflare tunnel).", flush=True)
     try:
         print("[SERVER] v2-stable | non-blocking startup | secret-cache | /api/ping ready | keep-alive=65s", flush=True)
@@ -200,10 +211,12 @@ def main() -> None:
         )
     finally:
         stop_event.set()
-        for bf in bridge_files:
+        for bf in wrote_bridge_files:
             try:
-                bf.unlink(missing_ok=True)
-            except OSError:
+                raw_bf = _json.loads(bf.read_text(encoding="utf-8"))
+                if raw_bf.get("pid") == os.getpid() and raw_bf.get("token") == token:
+                    bf.unlink(missing_ok=True)
+            except (OSError, ValueError):
                 pass
         if tunnel_thread is not None:
             tunnel_thread.join(timeout=8)

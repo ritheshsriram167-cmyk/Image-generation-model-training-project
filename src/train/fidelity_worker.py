@@ -11,13 +11,13 @@ import math
 import os
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import torch
 from PIL import Image, ImageOps
 
+from src.train.diagnostic_pool import choose_photos, load_model, publish_status, refine_photos, shared_inputs, take_groups
 from src.config import pin_worker_thread, read_json, write_json
 from src.data.coordinator import read_raw_bytes
 from src.data.labels import clean_external_caption, read_sidecar_caption
@@ -130,40 +130,12 @@ def _prepare(cfg, work, status):
         source = ds, column
     master = tuple(cfg["sizes"]["480"])
     status("Picking two distinct source photos")
-    chosen = {}
-    rows = plan["rows"]
-    if source is None and len(rows) > 1:
-        n_threads = max(2, min(16, (os.cpu_count() or 4) * 2))
-        batch_sz = max(4, n_threads)
-        with ThreadPoolExecutor(max_workers=n_threads) as pool:
-            for start_i in range(0, len(rows), batch_sz):
-                for item in pool.map(lambda r: _read_image(r, None, cfg["data"], size=master), rows[start_i : start_i + batch_sz]):
-                    if item and item[2] not in chosen:
-                        if len(chosen) < 2:
-                            chosen[item[2]] = item
-                        elif not item[3]:
-                            del chosen[next(k for k, old in chosen.items() if old[3])]
-                            chosen[item[2]] = item
-                if sum(not r[3] for r in chosen.values()) >= 2:
-                    break
-    else:
-        for candidate in rows:
-            item = _read_image(candidate, source, cfg["data"], size=master)
-            if item and item[2] not in chosen:
-                if len(chosen) < 2:
-                    chosen[item[2]] = item
-                elif not item[3]:
-                    del chosen[next(k for k, old in chosen.items() if old[3])]
-                    chosen[item[2]] = item
-            if sum(not r[3] for r in chosen.values()) >= 2:
-                break
-    if len(chosen) < 2:
-        raise ValueError("The catalog sample contains fewer than two distinct usable images. Try a different dataset or seed.")
-    photos, captions, hashes, _, sizes = map(list, zip(*sorted(chosen.values(), key=lambda r: r[3])[:2]))
+    picked = choose_photos(plan, source, cfg["data"], master, 2, _read_image)
+    photos, captions, hashes, _, sizes = map(list, zip(*picked))
     missing = [i for i, text in enumerate(captions) if not text]
     if missing:
         status("Captioning the selected photos")
-        captioner = RealCaptioner(cfg, DEVICE)
+        captioner = load_model(RealCaptioner, cfg, "caption", DEVICE)
         for i, text in zip(missing, captioner.caption_batch([photos[i] for i in missing]), strict=True):
             captions[i] = text
         del captioner
@@ -173,7 +145,7 @@ def _prepare(cfg, work, status):
         raise ValueError("The source photos need usable captions.")
     # Shortened captions and empty prompts can assign two different photos to the same text.
     status("Encoding captions once for every stage")
-    encoder = RealTextEncoder(cfg, DEVICE)
+    encoder = load_model(RealTextEncoder, cfg, "text", DEVICE)
     h, mask = encoder.encode_padded(prompts + [""])
     tagged = prompts[0].casefold() == prompts[1].casefold() or torch.equal(h[0], h[1])
     if tagged:
@@ -185,7 +157,7 @@ def _prepare(cfg, work, status):
         raise FloatingPointError("Invalid text features")
     del encoder
     torch.cuda.empty_cache()
-    vae = RealVAE(cfg, DEVICE)
+    vae = load_model(RealVAE, cfg, "vae", DEVICE)
     scale = float(vae.config.scaling_factor)
     data, info = {}, dict(source_sizes=sizes, train_hashes=hashes, tagged=tagged,
                           prompts=prompts, resolutions={})
@@ -211,21 +183,9 @@ def _prepare(cfg, work, status):
             raise FloatingPointError("Non-finite VAE round trip")
         recon = ((reconstructed.clamp(-1,1)+1)*127.5).round().byte()[:,:,:,extra//2:extra//2+width]
         raw = [compute_cqi(r,t,round_score=False) for r,t in zip(recon,target,strict=True)]
-        fitted, fallback = raw.copy(), []
         del reconstructed, recon
-        for i, baseline in enumerate(raw):
-            status(f"Refining {height}p training latent for photo {i+1}")
-            try:
-                code, score = _fit_code(vae, latents[i:i+1], target[i:i+1],
-                                        extra//2, baseline, cfg["fit_steps"])
-                if score > baseline:
-                    latents[i:i+1].copy_(code)
-                    fitted[i] = score
-            except torch.cuda.OutOfMemoryError:
-                # A decoder backward pass can require more VRAM than training a small DiT.
-                fallback.append(i+1)
-            if i+1 in fallback:
-                torch.cuda.empty_cache()
+        fitted, fallback = refine_photos(
+            cfg, work, status, vae, _fit_code, latents, target, extra//2, raw, height)
         info["resolutions"][key] = dict(
             vae_cqi=[round(v,2) for v in raw], fitted_cqi=[round(v,2) for v in fitted],
             fit_oom_photos=fallback,
@@ -561,9 +521,10 @@ def _save_fidelity_cache(cache, path: Path) -> None:
     tmp.replace(path)
 
 
-def _load_fidelity_cache(cfg, path: Path):
+def _load_fidelity_cache(cfg, path: Path, *, vae=None):
     payload = torch.load(path, map_location="cpu", weights_only=True)
-    vae = RealVAE(cfg, DEVICE)
+    if vae is None:
+        vae = load_model(RealVAE, cfg, "vae", DEVICE)
     return {
         "vae": vae,
         "h": payload["h"].to(DEVICE),
@@ -603,9 +564,9 @@ def main():
         if os.name == "posix" and os.getppid() != cfg["supervisor_pid"]:
             raise SystemExit(0)
         if cfg["session_stop"] is not None and time.monotonic() >= cfg["session_stop"]:
-            write_json(status_path, dict(protocol=FIDELITY_PROTOCOL, slot=slot, phase="SessionReserve", **fields))
+            publish_status(status_path, dict(protocol=FIDELITY_PROTOCOL, slot=slot, phase="SessionReserve", **fields))
             raise SystemExit(0)
-        write_json(status_path, dict(protocol=FIDELITY_PROTOCOL, phase=phase, **fields))
+        publish_status(status_path, dict(protocol=FIDELITY_PROTOCOL, slot=slot, phase=phase, **fields))
 
     cache_file = Path(args.cache_file) if args.cache_file else None
     if args.prep_only:
@@ -618,40 +579,38 @@ def main():
         status("Prepared")
         return
 
-    if cache_file is not None and cache_file.is_file():
-        status("Loading shared cache")
-        cache = _load_fidelity_cache(cfg, cache_file)
-    else:
-        cache = _prepare(cfg, work, status)
-
-    assigned = read_json(Path(args.task_file), []) if (args.task_file and Path(args.task_file).is_file()) else cfg["cases"]
-    parents = {}
-    initial = None
-    for spec in assigned:
-        key = spec["height"]
-        parent, parent_best = parents.pop(key, (None,None))
-        status("Loading and warming up", **spec)
-        try:
-            stage = FidelityStage(cfg, cache, spec, parent)
-        except torch.cuda.OutOfMemoryError as exc:
-            row = dict(**spec, stop="oom", error=f"OOM on Tesla T4: {exc}", cycles=0, train_s=0.0, wall_s=0.0, stage_s=0.0,
-                       peak_gib=round(torch.cuda.max_memory_allocated()/2**30, 3),
-                       best={"minimum": 0.0, "cqi": [0.0]*spec["count"], "cycles": 0}, milestones={}, sweep=[], alternate_seed=None)
-            write_json(work / f"row_{spec['id']}.json", row)
-            gc.collect()
+    cache = shared_inputs(cfg, work, slot, cache_file, status,
+                          _prepare, _save_fidelity_cache, _load_fidelity_cache,
+                          lambda: load_model(RealVAE, cfg, "vae", DEVICE), _fit_code)
+    for assigned in take_groups(work, args.task_file, cfg["cases"], slot):
+        parents = {}
+        initial = None
+        for spec in assigned:
+            spec = dict(spec, gpu_slot=slot)
+            key = spec["height"]
+            parent, parent_best = parents.pop(key, (None,None))
+            status("Loading and warming up", **spec)
+            try:
+                stage = FidelityStage(cfg, cache, spec, parent)
+            except torch.cuda.OutOfMemoryError as exc:
+                row = dict(**spec, stop="oom", error=f"OOM on Tesla T4: {exc}", cycles=0, train_s=0.0, wall_s=0.0, stage_s=0.0,
+                           peak_gib=round(torch.cuda.max_memory_allocated()/2**30, 3),
+                           best={"minimum": 0.0, "cqi": [0.0]*spec["count"], "cycles": 0}, milestones={}, sweep=[], alternate_seed=None)
+                write_json(work / f"row_{spec['id']}.json", row)
+                gc.collect()
+                torch.cuda.empty_cache()
+                continue
+            if parent is None:
+                if initial is not None and stage.initial_hash != initial:
+                    raise RuntimeError("Fresh initializations did not match")
+                initial = stage.initial_hash
+            else:
+                del parent
+            result = _train(stage, spec, work, status, parent_best, trace_name=trace_name)
+            if result is not None:
+                parents[key] = result
+            del stage, result
             torch.cuda.empty_cache()
-            continue
-        if parent is None:
-            if initial is not None and stage.initial_hash != initial:
-                raise RuntimeError("Fresh initializations did not match")
-            initial = stage.initial_hash
-        else:
-            del parent
-        result = _train(stage, spec, work, status, parent_best, trace_name=trace_name)
-        if result is not None:
-            parents[key] = result
-        del stage, result
-        torch.cuda.empty_cache()
     status("Complete")
 
 

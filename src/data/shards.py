@@ -43,7 +43,7 @@ def claim_work_unit(run_dir: Path, worker_id: str) -> dict | None:
         dst = claimed / src.name
         try:
             src.rename(dst)
-        except FileNotFoundError:
+        except (FileNotFoundError, FileExistsError):
             continue
         data = read_json(dst)
         if not isinstance(data, dict):
@@ -269,7 +269,7 @@ class ShardStore:
         return out
 
     def close(self) -> None:
-        self._views.clear()
-        self._handles.clear()
-        self._keys_cache.clear()
-        self._offset_cache.clear()
+        for attr in ("_views", "_handles", "_keys_cache", "_offset_cache"):
+            d = getattr(self, attr, None)
+            if isinstance(d, dict):
+                d.clear()

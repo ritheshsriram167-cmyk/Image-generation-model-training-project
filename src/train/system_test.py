@@ -1,7 +1,7 @@
 """Complete Kaggle 2x T4 GPU, Pipeline, Research Methods & Generation Benchmark Suite.
 
 Presets (selectable from the UI "Test" tab or CLI `--preset`):
-  - fidelity     : Single GPU, 1 then 2 images, training cycles and time to 90% pixel CQI
+  - fidelity     : Parallel resolution groups, 1 then 2 images, training cycles and time to 90% pixel CQI
   - all          : Full Kaggle T4 x2 Suite (resources + 2-GPU NCCL/DDP + pipeline + research + generation + charts)
   - gpu_pipeline : 2x T4 GPU, NCCL/DDP (no_sync vs sync), /dev/shm, DataLoader sweep, paths & connection
   - research     : Head-to-head showdown of SC-HFR architectures, optimizers, offload, EMA-K, schedules
@@ -17,7 +17,8 @@ from __future__ import annotations
 import argparse
 import copy
 import gc
-import importlib
+import importlib.metadata
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import platform
@@ -66,7 +67,7 @@ PRESETS: dict[str, dict[str, Any]] = {
     },
     "fidelity": {
         "label": "Time to 90% fidelity",
-        "desc": "Fixed SC-HFR at each target resolution with one photo and then two photos on one GPU.",
+        "desc": "Fixed SC-HFR at each target resolution with one photo and then two photos, using up to two GPUs.",
         "mode": "full", "include_ddp": False, "include_gpu_bench": False,
         "include_pipeline": False, "include_compile": False,
         "include_research": False, "include_generation": False,
@@ -137,10 +138,10 @@ _SAFE_ENV_KEYS = (
     "KAGGLE_KERNEL_RUN_TYPE", "KAGGLE_CONTAINER_NAME",
 )
 _SECRET_ENV_RE = re.compile(r"(TOKEN|KEY|SECRET|PASSWORD|PASSWD|PWD|CRED|EMAIL|WEBHOOK|AUTH|COOKIE|JWT|PRIVATE)", re.I)
-_NON_SECRET_ENV_KEYS = {"TOKENIZERS_PARALLELISM", "TORCH_NCCL_ASYNC_ERROR_HANDLING"}
+_NON_SECRET_ENV_KEYS = {"TOKENIZERS_PARALLELISM", "TORCH_NCCL_ASYNC_ERROR_HANDLING", "PWD", "OLDPWD"}
 _NON_SECRET_SHORT_VALS = {"true", "false", "none", "null", "0", "1", "yes", "no", "auto", "off", "on"}
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_URL_RE = re.compile(r"https?://\S+")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_URL_RE = re.compile(r"(?:https?|wss?)://\S+", re.I)
 _ERROR_LINE_RE = re.compile(
     r"(traceback|runtimeerror|outofmemoryerror|cuda out of memory|\bnccl error|\btimeout\b|\bkilled\b|"
     r"bus error|sigsegv|sigterm|sigkill|\berror:|exception:|\bassertionerror|\bfailed\b(?!\s*=\s*0)|\bnan\b|\binf\b)",
@@ -175,15 +176,15 @@ def scrub_diag(text: str, extra: tuple[str, ...] = (), *, max_len: int = 4096) -
     s = re.sub(r"hf_[A-Za-z0-9_-]{8,}", "[REDACTED]", s)
     s = re.sub(r"KGAT_[A-Za-z0-9_-]+", "[REDACTED]", s)
     s = re.sub(r"/k/[^/\s]+/[^/\s]+/", "/k/[ID]/[TOKEN]/", s)
-    s = re.sub(r"([?&]token=)[^&\s]+", r"\1[REDACTED]", s)
-    s = re.sub(r"(?i)\b(bearer)\s+[^\s,;\"'}]+", r"\1 [REDACTED]", s)
+    s = re.sub(r"([?&](?:token|sig|signature|api[_-]?key)=)[^&\s]+", r"\1[REDACTED]", s, flags=re.I)
+    s = re.sub(r"(?i)\b(bearer|basic)\s+[^\s,;\"'}]+", r"\1 [REDACTED]", s)
     s = re.sub(
-        r"(?i)(authorization)([\"']?\s*[:=]\s*[\"']?(?:(?:bearer|basic)\s+)?)[^\s,;\"'}]+",
+        r"(?i)(authorization|set-cookie|cookie)(\\?[\"']?\s*[:=]\s*\\?[\"']?(?:(?:bearer|basic)\s+)?)[^,\n;\"'}]+",
         r"\1\2[REDACTED]",
         s,
     )
     s = re.sub(
-        r"(?i)(token|api[_-]?key|access[_-]?key|password|passwd|pwd|secret|\bsid)([\"']?\s*[:=]\s*)(\"[^\"]+\"|'[^']+'|[^\s,;\"'}]+)",
+        r"(?i)(?<!eos_)(?<!bos_)(?<!pad_)(?<!unk_)(token|api[_-]?key|access[_-]?key|kaggle[_-]?key|mega[_-]?pass|password|passwd|pwd|secret|\bsid)(\\?[\"']?\s*[:=]\s*)(\\[\"'](?:(?!\\?[\"']).)+\\[\"']|\"[^\"]+\"|'[^']+'|[^\s,;\"'}]+)",
         r"\1\2[REDACTED]",
         s,
     )
@@ -219,8 +220,9 @@ def _sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
 
 def _pkg_version(mod_name: str) -> str:
     try:
-        mod = importlib.import_module(mod_name)
-        return str(getattr(mod, "__version__", "installed"))
+        # A version inventory must not initialize ML runtimes or import their plugins.
+        package = {"PIL": "Pillow", "yaml": "PyYAML"}.get(mod_name, mod_name)
+        return importlib.metadata.version(package)
     except Exception as exc:
         return f"unavailable ({type(exc).__name__})"
 
@@ -318,11 +320,7 @@ def _run_nvidia_smi(secrets: tuple[str, ...]) -> tuple[str, list[dict[str, Any]]
     exe = shutil.which("nvidia-smi")
     if not exe:
         return "nvidia-smi not found on PATH (CPU-only host or driver missing).\n", []
-    try:
-        r = subprocess.run([exe], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
-        full_txt = scrub_diag(r.stdout or "", secrets, max_len=24000)
-    except Exception as exc:
-        full_txt = f"nvidia-smi failed: {type(exc).__name__}: {scrub_diag(str(exc), secrets)}\n"
+    full_txt = ""
     rows: list[dict[str, Any]] = []
     try:
         q = subprocess.run(
@@ -333,9 +331,11 @@ def _run_nvidia_smi(secrets: tuple[str, ...]) -> tuple[str, list[dict[str, Any]]
                 "pcie.link.gen.current,pcie.link.width.current",
                 "--format=csv,noheader,nounits",
             ],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3,
         )
         if q.returncode == 0:
+            header = "index,name,driver,total MiB,used MiB,free MiB,GPU %,memory %,temperature C,power W,limit W,PCIe generation,width"
+            full_txt = header + "\n" + scrub_diag(q.stdout or "", secrets, max_len=24000)
             for line in (q.stdout or "").splitlines():
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) >= 13:
@@ -346,8 +346,10 @@ def _run_nvidia_smi(secrets: tuple[str, ...]) -> tuple[str, list[dict[str, Any]]
                         "power_draw_w": parts[9], "power_limit_w": parts[10],
                         "pcie_gen": parts[11], "pcie_width": parts[12],
                     })
-    except Exception:
-        pass
+        else:
+            full_txt = scrub_diag(q.stderr or "GPU inventory unavailable", secrets)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        full_txt = f"GPU inventory unavailable: {type(exc).__name__}"
     return full_txt, rows
 
 
@@ -553,6 +555,7 @@ class _DiagRunner:
         self.charts_saved: list[str] = []
         self.extra_files: list[str] = []
         self.active_proc: subprocess.Popen | None = None
+        self.active_procs: list[subprocess.Popen] = []
         self.total_steps = 15
         self.done_steps = 0
         self.current_check = "initializing"
@@ -752,7 +755,7 @@ class _DiagRunner:
 
         count = int(torch.cuda.device_count())
         gpu_infos, p2p = [], []
-        for i in range(count):
+        def device_info(i):
             props = torch.cuda.get_device_properties(i)
             free_b, total_b = torch.cuda.mem_get_info(i)
             g = {
@@ -809,7 +812,14 @@ class _DiagRunner:
                     torch.cuda.empty_cache()
                 except Exception as exc:
                     g["bench_error"] = f"{type(exc).__name__}: {exc}"
-            gpu_infos.append(g)
+            return g
+
+        if count > 1 and self.options.include_gpu_bench:
+            # CUDA device selection and timing events are local to each benchmark thread.
+            with ThreadPoolExecutor(max_workers=min(count, 2)) as pool:
+                gpu_infos = list(pool.map(device_info, range(count)))
+        else:
+            gpu_infos = [device_info(i) for i in range(count)]
         if count >= 1:
             torch.cuda.set_device(0)
         # Simultaneous dual-T4 FP16 GEMM stress + GPU0->GPU1 copy check when >= 2 GPUs exist.
@@ -1024,6 +1034,7 @@ class _DiagRunner:
         lines: list[str] = []
         deadline = time.monotonic() + timeout_s
         timed_out = False
+        finished = threading.Event()
         def _watch():
             nonlocal timed_out
             while proc.poll() is None:
@@ -1031,7 +1042,8 @@ class _DiagRunner:
                     timed_out = time.monotonic() >= deadline and not self.cancel.is_set()
                     _kill_proc_quiet(proc)
                     break
-                time.sleep(0.3)
+                if finished.wait(.2):
+                    return
         wt = threading.Thread(target=_watch, daemon=True)
         wt.start()
         try:
@@ -1044,6 +1056,7 @@ class _DiagRunner:
             rc = proc.wait(timeout=10)
         finally:
             self.active_proc = None
+            finished.set()
             wt.join(timeout=5)
         if timed_out:
             self.log(f"[{label}] TIMED OUT after {timeout_s}s")
@@ -1146,13 +1159,15 @@ try:
                         scaler.scale(sc_l).backward()
                     else:
                         scaler.scale(loss / 2.0).backward()
-            cal.commit(sync=True)
             scaler.unscale_(opt)
             gn = torch.nn.utils.clip_grad_norm_(wrapped.parameters(), 1.0)
             old_sc = float(scaler.get_scale())
             scaler.step(opt); scaler.update(); torch.cuda.synchronize(r)
             if float(scaler.get_scale()) < old_sc:
                 skips += 1
+                cal.discard_pending()
+            else:
+                cal.commit(sync=True)
             ms_out.append(round((time.perf_counter() - ts) * 1000.0, 2))
             assert torch.isfinite(loss).item()
         return ms_out[-1], round(torch.cuda.max_memory_allocated(r) / 2**30, 2), skips
@@ -1323,6 +1338,7 @@ finally:
                                 lab += 1
                         except Exception as exc:
                             results.setdefault("caption_lookup_error", f"{type(exc).__name__}: {exc}")
+                            status = "WARN"
                     ips = round(dec / max(1e-6, time.perf_counter() - td), 1)
                     results["dataset_sample"] = {"sampled": len(found), "decoded": dec, "corrupt": cor, "pre_labeled": lab, "meta_entries": len(meta), "decode_img_per_s": ips, "index_s": round(time.perf_counter() - ts, 3)}
                     notes.append(f"sample={dec}/{len(found)} ({ips} img/s, {lab} pre-labeled, {cor} corrupt)")
@@ -1364,7 +1380,12 @@ finally:
             ds = TensorDataset(torch.randn(128, 4, 32, 32))
             sweep = []
             for nw in workers:
-                dl = DataLoader(ds, batch_size=16, num_workers=nw, persistent_workers=False)
+                if self.cancel.is_set():
+                    break
+                self.current_check = f"DataLoader IPC · {nw} workers"
+                self._emit_progress()
+                dl = DataLoader(ds, batch_size=16, num_workers=nw, persistent_workers=False,
+                                timeout=30 if nw else 0)
                 td = time.perf_counter()
                 got = sum(int(b[0].size(0)) for b in dl)
                 dt = max(1e-6, time.perf_counter() - td)
@@ -1383,7 +1404,6 @@ finally:
             self.add_check("research", "Optimizer, Offload & EMA-K Showdown", "SKIP", "Disabled in preset/options.")
             return
         import torch
-        from concurrent.futures import ThreadPoolExecutor
         from src.train.research_bench import run_arch_showdown, run_opt_and_memory_showdown
         has_2gpu = torch.cuda.is_available() and torch.cuda.device_count() >= 2 and not self.cfg.get("tiny")
         dev0 = torch.device("cuda", 0) if (torch.cuda.is_available() and not self.cfg.get("tiny")) else torch.device("cpu")
@@ -1392,13 +1412,18 @@ finally:
         if has_2gpu:
             self.current_check = "Dual-T4 Parallel: Arch Showdown (GPU 0) + Opt/Offload Showdown (GPU 1)"
             self._emit_progress()
-            t_both = time.perf_counter()
+
+            def _run_on_dev(fn, dev_obj):
+                with torch.cuda.device(dev_obj):
+                    start = time.perf_counter()
+                    value = fn(self.cfg, self._resolved_data_dir, dev_obj, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
+                    return value, time.perf_counter()-start
+
             with ThreadPoolExecutor(max_workers=2) as pool:
-                f_ar = pool.submit(run_arch_showdown, self.cfg, self._resolved_data_dir, dev0, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
-                f_op = pool.submit(run_opt_and_memory_showdown, self.cfg, self._resolved_data_dir, dev1, mode=self.options.mode, log_fn=self.log, cancel=self.cancel)
-                ar = f_ar.result()
-                opr = f_op.result()
-            t1 = t2 = time.perf_counter() - t_both
+                f_ar = pool.submit(_run_on_dev, run_arch_showdown, dev0)
+                f_op = pool.submit(_run_on_dev, run_opt_and_memory_showdown, dev1)
+                ar, t1 = f_ar.result()
+                opr, t2 = f_op.result()
         else:
             t1_s = time.perf_counter()
             self.current_check = "Architecture Showdown (T4-DiT-v2 vs Classic vs E5)"
@@ -1444,8 +1469,10 @@ finally:
             "decoder_audit": gr["decoder_audit"].get("status"),
         }
         da = gr["decoder_audit"]
-        s_ok = sum(1 for r in gr.get("samplers", []) if r.get("status") == "PASS")
-        g_status = "FAIL" if (gr.get("samplers") and s_ok == 0) else ("WARN" if (s_ok < len(gr.get("samplers", [])) or da.get("status") in ("WARN", "FAIL")) else "PASS")
+        s_list = gr.get("samplers") or []
+        s_ok = sum(1 for r in s_list if r.get("status") == "PASS")
+        g_fail = any(r.get("status") == "FAIL" for r in (gr.get("guidance_tricks") or []))
+        g_status = "FAIL" if (not s_list or s_ok == 0 or g_fail) else ("WARN" if (s_ok < len(s_list) or da.get("status") in ("WARN", "FAIL")) else "PASS")
         da_txt = f" | TAESD {da['taesd_speedup_x']}x ({da['taesd_vs_sd_psnr_db']} dB)" if "taesd_speedup_x" in da else ""
         k4_txt = f" | K4 flip={da['k4_latent_flip_loss_db']} dB" if "k4_latent_flip_loss_db" in da else ""
         self.add_check(
@@ -1538,7 +1565,7 @@ finally:
                 if r.get("status") == "PASS":
                     lines.append(f"| `{r['name']}` | {r['params_m']} | {r['allreduce_mb_2gpu']} | `{r['blk0_norm_dtype']}` | {r['img_per_s']} | {r['peak_gib']} |")
                 else:
-                    lines.append(f"| `{r['name']}` | - | - | - | - | {r.get('error', '')} |")
+                    lines.append(f"| `{r['name']}` | - | - | - | - | {scrub_diag(str(r.get('error', '')), max_len=240)} |")
             lines.append("")
         op = tel.get("opt_showdown")
         if op and op.get("rows"):
@@ -1547,7 +1574,7 @@ finally:
                 if r.get("status") == "PASS":
                     lines.append(f"| `{r['name']}` | PASS | {r['img_per_s']} | {r['step_ms']} | {r['peak_gib']} | {r['val_drop_pct']}% |")
                 else:
-                    lines.append(f"| `{r['name']}` | {r.get('status')} | - | - | - | {r.get('detail') or r.get('error', '')} |")
+                    lines.append(f"| `{r['name']}` | {r.get('status')} | - | - | - | {scrub_diag(str(r.get('detail') or r.get('error', '')), max_len=240)} |")
             lines.append("")
         gr = tel.get("generation_showdown")
         if gr and gr.get("samplers"):
@@ -1569,7 +1596,6 @@ finally:
         return "\n".join(lines) + "\n"
 
     def run(self) -> dict[str, Any]:
-        from src.train.research_bench import generate_comparison_charts
         self.log(f"Starting diagnostic suite run_id={self.run_id} preset={self.options.preset} mode={self.options.mode}")
         resources = ("resources", "Runtime & Versions", self._check_env_and_resources)
         devices = ("gpus", "CUDA GPUs & Compute Bench", self._check_gpus_and_bench)
@@ -1601,12 +1627,22 @@ finally:
             steps = [resources, devices, ("arch_arena", "360p Neural Network Arena", lambda: run_arch_arena(self))]
             self.total_steps = len(steps) + len(build_arena_cases(self.options.arena_archs, counts))
         else:
+            # Paths resolve the prepared data and checkpoint. Run the requested comparison
+            # immediately afterward, keeping the other checks and their report entries.
+            target = self.options.preset
+            if target in ("generation", "research"):
+                priority = [resources] + [step for step in steps if step[0] in ("paths", target)]
+                steps = priority + [step for step in steps if step not in priority]
             self.total_steps = len(steps)
         self.done_steps = 0
+        timings = self.telemetry["phase_seconds"] = {}
         for cat, name, fn in steps:
+            begin = time.monotonic()
             self._step(cat, name, fn)
+            timings[name] = round(time.monotonic()-begin, 3)
 
-        if self.options.preset not in ("fidelity", "arch_arena", "backward_test"):
+        if any(key in self.telemetry for key in ("arch_showdown", "opt_showdown", "generation_showdown")):
+            from src.train.research_bench import generate_comparison_charts
             self.charts_saved = generate_comparison_charts(self.telemetry, self.out_dir)
         counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0}
         for ch in self.checks:
@@ -1626,7 +1662,9 @@ finally:
             "checks": self.checks,
             "telemetry": self.telemetry,
         }
-        write_json(self.out_dir / "report.json", report)
+        self.phase = "packaging"
+        self.current_check = "Saving report and image bundle"
+        self._emit_progress()
         (self.out_dir / "summary.md").write_text(self._build_summary_md(report), encoding="utf-8")
         self.log(f"Finished ({self.options.preset}): {counts['PASS']} PASS, {counts['WARN']} WARN, {counts['FAIL']} FAIL, {counts['SKIP']} SKIP in {report['duration_s']:.2f}s.")
 
@@ -1639,14 +1677,17 @@ finally:
             *self.charts_saved, "gen_comparison_grid.png", *self.extra_files,
         ]
         seen_arc = set()
-        with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        pending_bundle = bundle_path.with_suffix(".zip.part")
+        with zipfile.ZipFile(pending_bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=2) as zf:
             for fn in bundle_files:
                 if fn in seen_arc:
                     continue
                 fp = self.out_dir / fn
                 if fp.is_file():
-                    zf.write(fp, arcname=f"{self.run_id}/{fn}")
+                    compression = zipfile.ZIP_STORED if fp.suffix.lower() in (".png", ".jpg", ".webp") else zipfile.ZIP_DEFLATED
+                    zf.write(fp, arcname=f"{self.run_id}/{fn}", compress_type=compression)
                     seen_arc.add(fn)
+        pending_bundle.replace(bundle_path)
         report["bundle_size"] = bundle_path.stat().st_size
         write_json(self.out_dir / "report.json", report)
         self.phase = "done" if not self.cancel.is_set() else "cancelled"

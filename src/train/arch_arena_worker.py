@@ -23,6 +23,10 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 
+from src.train.diagnostic_pool import (
+    ARENA_PROTOCOL, DEFAULT_MAX_CYCLES, PATIENCE, choose_photos, load_model, publish_status,
+    refine_photos, shared_inputs, take_groups,
+)
 from src.config import pin_worker_thread, read_json, write_json
 from src.data.coordinator import read_raw_bytes
 from src.data.labels import clean_external_caption, read_sidecar_caption
@@ -41,9 +45,6 @@ from src.train.optim import CPUAdamW, EMAUpdater
 from src.train.schedule import lr_at_step
 
 DEVICE = torch.device("cuda:0")
-ARENA_PROTOCOL = 2
-PATIENCE = 5
-DEFAULT_MAX_CYCLES = 10_000
 
 
 def _configure_cuda_backends() -> None:
@@ -197,42 +198,7 @@ def _prepare_shared(cfg: dict, work: Path, status):
         ds, _, column = hf_dataset(plan["hf"], cfg["data"])
         source = ds, column
     status(f"Selecting {max_photos} distinct 360p photos")
-    chosen: dict[str, tuple] = {}
-    rows = plan["rows"]
-    if source is None and len(rows) > 1:
-        # Parallelize local/zip image reads, SHA-256 checks, EXIF, and LANCZOS crops.
-        n_threads = max(2, min(16, (os.cpu_count() or 4) * 2))
-        batch_sz = max(max_photos, n_threads * 2)
-        with ThreadPoolExecutor(max_workers=n_threads) as pool:
-            for start_i in range(0, len(rows), batch_sz):
-                chunk = rows[start_i : start_i + batch_sz]
-                for item in pool.map(lambda r: _read_photo(r, None, cfg["data"], size=size), chunk):
-                    if item and item[2] not in chosen:
-                        if len(chosen) < max_photos:
-                            chosen[item[2]] = item
-                        elif not item[3]:
-                            drop_k = next((k for k, old in chosen.items() if old[3]), None)
-                            if drop_k is not None:
-                                del chosen[drop_k]
-                                chosen[item[2]] = item
-                if len(chosen) >= max_photos and sum(not r[3] for r in chosen.values()) >= max_photos:
-                    break
-    else:
-        for candidate in rows:
-            item = _read_photo(candidate, source, cfg["data"], size=size)
-            if item and item[2] not in chosen:
-                if len(chosen) < max_photos:
-                    chosen[item[2]] = item
-                elif not item[3]:
-                    drop_k = next((k for k, old in chosen.items() if old[3]), None)
-                    if drop_k is not None:
-                        del chosen[drop_k]
-                        chosen[item[2]] = item
-            if len(chosen) >= max_photos and sum(not r[3] for r in chosen.values()) >= max_photos:
-                break
-    if len(chosen) < max_photos:
-        raise ValueError(f"Need at least {max_photos} distinct usable images in the selected dataset.")
-    picked = sorted(chosen.values(), key=lambda r: r[3])[:max_photos]
+    picked = choose_photos(plan, source, cfg["data"], size, max_photos, _read_photo)
     photos, captions, hashes, upscaled, sizes = map(list, zip(*picked))
 
     # Write exact 360p reference crops concurrently for side-by-side contact sheets.
@@ -248,7 +214,7 @@ def _prepare_shared(cfg: dict, work: Path, status):
     missing = [i for i, txt in enumerate(captions) if not txt]
     if missing:
         status(f"Captioning {len(missing)} selected photo(s)")
-        captioner = RealCaptioner(cfg, DEVICE)
+        captioner = load_model(RealCaptioner, cfg, "caption", DEVICE)
         cap_bs = max(1, min(8, len(missing)))
         for s_i in range(0, len(missing), cap_bs):
             sub_idx = missing[s_i : s_i + cap_bs]
@@ -263,7 +229,7 @@ def _prepare_shared(cfg: dict, work: Path, status):
         raise ValueError("Selected photos need usable captions.")
 
     status("Encoding prompts once for all architectures")
-    encoder = RealTextEncoder(cfg, DEVICE)
+    encoder = load_model(RealTextEncoder, cfg, "text", DEVICE)
     h, mask = encoder.encode_padded(prompts + [""])
     seen_texts = set()
     tagged = False
@@ -285,7 +251,7 @@ def _prepare_shared(cfg: dict, work: Path, status):
     torch.cuda.empty_cache()
 
     status("Encoding 640x360 latents & measuring SD-VAE ceiling")
-    vae = RealVAE(cfg, DEVICE)
+    vae = load_model(RealVAE, cfg, "vae", DEVICE)
     scale = float(vae.config.scaling_factor)
     rgb = np.stack([np.asarray(im) for im in photos])
     target_cpu = torch.from_numpy(rgb).permute(0, 3, 1, 2).contiguous()
@@ -301,17 +267,8 @@ def _prepare_shared(cfg: dict, work: Path, status):
     recon = ((recon_cpu.to(DEVICE).clamp(-1, 1) + 1) * 127.5).round().byte()[:, :, :, extra // 2 : extra // 2 + width]
     vae_cqi = [compute_cqi(r, t, round_score=False) for r, t in zip(recon, target, strict=True)]
     del recon_cpu, recon
-    fitted_cqi, oom_photos = vae_cqi.copy(), []
-    for i, base_s in enumerate(vae_cqi):
-        status(f"Refining 360p latent for photo {i+1}/{max_photos}")
-        try:
-            code, sc = _fit_code(vae, latents[i : i + 1], target[i : i + 1], extra // 2, base_s, int(cfg.get("fit_steps", 12)))
-            if sc > base_s:
-                latents[i : i + 1].copy_(code)
-                fitted_cqi[i] = sc
-        except torch.cuda.OutOfMemoryError:
-            oom_photos.append(i + 1)
-            torch.cuda.empty_cache()
+    fitted_cqi, oom_photos = refine_photos(
+        cfg, work, status, vae, _fit_code, latents, target, extra // 2, vae_cqi, height)
 
     info = {
         "resolution": f"{width}x{height}",
@@ -352,9 +309,10 @@ def _save_shared_cache(cache: dict, cache_file: Path) -> None:
     tmp.replace(cache_file)
 
 
-def _load_shared_cache(cfg: dict, cache_file: Path) -> dict:
+def _load_shared_cache(cfg: dict, cache_file: Path, *, vae=None) -> dict:
     payload = torch.load(cache_file, map_location="cpu", weights_only=True)
-    vae = RealVAE(cfg, DEVICE)
+    if vae is None:
+        vae = load_model(RealVAE, cfg, "vae", DEVICE)
     return {
         "vae": vae,
         "h": payload["h"].to(DEVICE),
@@ -436,6 +394,7 @@ class ArenaStage:
         self._probe()
         self._free_models()
         self._init_model(parent_state)
+        self._parent_ref = None
         self.parent_loaded = parent_state is not None
         self.initial_hash = _hash_weights(self.net)
         self.size_info = model_size_report(self.net)
@@ -461,7 +420,11 @@ class ArenaStage:
             self.ema = build_architecture(
                 self.arch_id, self.scale, text_dim=self.text_dim, latent=self.lat_h
             ).to("cpu").eval().requires_grad_(False)
-            self.ema.load_state_dict({k: v.detach().cpu() for k, v in self.net.state_dict().items()})
+            with torch.no_grad():
+                for ep, np_ in zip(self.ema.parameters(), self.net.parameters()):
+                    ep.copy_(np_.detach(), non_blocking=False)
+                for eb, nb in zip(self.ema.buffers(), self.net.buffers()):
+                    eb.copy_(nb.detach(), non_blocking=False)
         else:
             self.ema = copy.deepcopy(self.net).eval().requires_grad_(False)
         self.ema_updater = EMAUpdater(self.net, self.ema, optimizer=self.opt)
@@ -582,7 +545,8 @@ class ArenaStage:
                 progress = self._schedule_progress(elapsed, step_idx + 1)
                 alpha = min(1.0, progress / 0.18)
                 self.lr = lr_at_step(self.cfg["schedule"], step_idx + 1, progress=progress)
-                self.opt.param_groups[0]["lr"] = self.lr
+                for pg in self.opt.param_groups:
+                    pg["lr"] = self.lr
                 z_all, h_all, m_all, draws_all = self._batch(pass_idx=0, rng_step=step_idx)
                 do_sc = bool(step_idx >= 14 and (step_idx + 1) % 6 == 0)
                 self.opt.zero_grad(set_to_none=True)
@@ -602,7 +566,8 @@ class ArenaStage:
         progress = self._schedule_progress(elapsed, self.step + 1)
         alpha = min(1.0, progress / 0.18)
         self.lr = lr_at_step(self.cfg["schedule"], self.step + 1, progress=progress)
-        self.opt.param_groups[0]["lr"] = self.lr
+        for pg in self.opt.param_groups:
+            pg["lr"] = self.lr
         do_sc = bool(self.step >= 14 and (self.step + 1) % 6 == 0)
         self.opt.zero_grad(set_to_none=True)
         total_t = torch.zeros((), device=self.latents.device, dtype=torch.float32)
@@ -635,6 +600,7 @@ class ArenaStage:
             try:
                 self.update(0.0)
                 self.step = 17
+                self.opt_steps = 17
                 self.update(self.end)
                 self.opt.zero_grad(set_to_none=True)
                 self._sample_rgb(2)
@@ -662,6 +628,8 @@ class ArenaStage:
         ema_net = self.ema
         moved = False
         if self.offload_cpu:
+            if self.opt is not None:
+                self.opt.zero_grad(set_to_none=True)
             ema_net = ema_net.to(DEVICE)
             moved = True
         try:
@@ -827,12 +795,17 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
                 best = entry
                 if best_state is None:
                     best_state = {
-                        k: v.detach().clone() if (not stage.offload_cpu) else v.detach().cpu().clone()
+                        k: (
+                            v.detach().to("cpu", dtype=(torch.bfloat16 if v.is_floating_point() else v.dtype)).clone()
+                            if stage.offload_cpu
+                            else v.detach().clone()
+                        )
                         for k, v in stage.ema.state_dict().items()
                     }
                 else:
                     for k, v in stage.ema.state_dict().items():
-                        best_state[k].copy_(v.detach(), non_blocking=False)
+                        src = v.detach().to(dtype=best_state[k].dtype) if best_state[k].dtype != v.dtype else v.detach()
+                        best_state[k].copy_(src, non_blocking=False)
             status("Checked", **spec, cycles=stage.step, train_s=stage.elapsed, last=entry, best=best, stale_checks=stale, stop=stop)
             if stop is not None:
                 break
@@ -870,7 +843,9 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
     manual = _manual()
     if best_state is not None:
         ema_dev = next(stage.ema.parameters()).device
-        stage.ema.load_state_dict({k: v.to(ema_dev) for k, v in best_state.items()})
+        ema_sd = stage.ema.state_dict()
+        stage.ema.load_state_dict({k: v.to(device=ema_dev, dtype=ema_sd[k].dtype) for k, v in best_state.items()})
+        del ema_sd
     _, best_images = _call_score(want_images=True)
     sweep = [{k: best[k] for k in ("steps", "cqi", "minimum", "mean", "sharpness_pct", "ms_image")}]
     if not manual and best_state is not None:
@@ -977,9 +952,9 @@ def main():
         if os.name == "posix" and os.getppid() != cfg["supervisor_pid"]:
             raise SystemExit(0)
         if cfg.get("session_stop") is not None and time.monotonic() >= cfg["session_stop"]:
-            write_json(status_path, {**fields, "protocol": ARENA_PROTOCOL, "slot": slot, "phase": "SessionReserve"})
+            publish_status(status_path, {**fields, "protocol": ARENA_PROTOCOL, "slot": slot, "phase": "SessionReserve"})
             raise SystemExit(0)
-        write_json(status_path, {**fields, "protocol": ARENA_PROTOCOL, "slot": slot, "phase": phase})
+        publish_status(status_path, {**fields, "protocol": ARENA_PROTOCOL, "slot": slot, "phase": phase})
 
     cache_file = Path(args.cache_file) if args.cache_file else None
     if args.prep_only:
@@ -992,64 +967,63 @@ def main():
         status("Prepared")
         return
 
-    if cache_file is not None and cache_file.is_file():
-        status("Loading shared cache")
-        cache = _load_shared_cache(cfg, cache_file)
-    else:
-        cache = _prepare_shared(cfg, work, status)
+    cache = shared_inputs(cfg, work, slot, cache_file, status,
+                          _prepare_shared, _save_shared_cache, _load_shared_cache,
+                          lambda: load_model(RealVAE, cfg, "vae", DEVICE), _fit_code)
+    for assigned in take_groups(work, args.task_file, cfg["cases"], slot):
+        # Track remaining cases per arch_id so we free CPU parent_state RAM immediately after final stage.
+        remaining: dict[str, int] = {}
+        for sp in assigned:
+            remaining[sp["arch_id"]] = remaining.get(sp["arch_id"], 0) + 1
 
-    if args.task_file and Path(args.task_file).is_file():
-        assigned = read_json(Path(args.task_file), [])
-    else:
-        assigned = cfg["cases"]
-
-    # Track remaining cases per arch_id so we free CPU parent_state RAM immediately after final stage.
-    remaining: dict[str, int] = {}
-    for sp in assigned:
-        remaining[sp["arch_id"]] = remaining.get(sp["arch_id"], 0) + 1
-
-    parents: dict[str, dict] = {}
-    for spec in assigned:
-        aid = spec["arch_id"]
-        remaining[aid] = remaining.get(aid, 1) - 1
-        parent = parents.pop(aid, None) if cfg.get("continue", True) else None
-        status("Initializing model", **spec)
-        try:
-            stage = ArenaStage(cfg, cache, spec, parent)
-            parent = None
-            res = _run_stage(stage, spec, work, status, trace_name=trace_name)
-            if res is not None and remaining.get(aid, 0) > 0:
-                parents[aid] = res
-            else:
-                res = None
-            del stage
-        except torch.cuda.OutOfMemoryError as exc:
-            meta = ARCH_META[aid]
-            row = {
-                **spec,
-                "code": spec.get("code") or meta["code"],
-                "label": spec.get("label") or meta["label"],
-                "scale": cfg["scale"],
-                "backward_passes": int(spec.get("backward_passes") or 1),
-                "backward_mode": str(spec.get("backward_mode") or "baseline"),
-                "status": "WARN",
-                "error": f"OOM on Tesla T4: {exc}",
-                "cycles": 0,
-                "total_backward_passes": 0,
-                "opt_steps": 0,
-                "img_passes": 0,
-                "train_s": 0.0,
-                "wall_s": 0.0,
-                "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 3),
-                "stop": "oom",
-                "best": {"minimum": 0.0, "mean": 0.0, "cqi": [0.0] * spec["count"], "cycles": 0},
-                "sweep": [],
-                "alternate_seed": None,
-                "milestones": {},
-            }
-            write_json(work / f"row_{spec['id']}.json", row)
-        gc.collect()
-        torch.cuda.empty_cache()
+        parents: dict[str, dict] = {}
+        for spec in assigned:
+            spec = dict(spec, gpu_slot=slot)
+            aid = spec["arch_id"]
+            remaining[aid] = remaining.get(aid, 1) - 1
+            parent = parents.pop(aid, None) if cfg.get("continue", True) else None
+            stage = res = None
+            status("Initializing model", **spec)
+            try:
+                stage = ArenaStage(cfg, cache, spec, parent)
+                parent = None
+                res = _run_stage(stage, spec, work, status, trace_name=trace_name)
+                if res is not None and remaining.get(aid, 0) > 0:
+                    parents[aid] = res
+                else:
+                    res = None
+                stage = None
+            except torch.cuda.OutOfMemoryError as exc:
+                meta = ARCH_META[aid]
+                row = {
+                    **spec,
+                    "code": spec.get("code") or meta["code"],
+                    "label": spec.get("label") or meta["label"],
+                    "scale": cfg["scale"],
+                    "backward_passes": int(spec.get("backward_passes") or 1),
+                    "backward_mode": str(spec.get("backward_mode") or "baseline"),
+                    "status": "WARN",
+                    "error": f"OOM on Tesla T4: {exc}",
+                    "cycles": 0,
+                    "total_backward_passes": 0,
+                    "opt_steps": 0,
+                    "img_passes": 0,
+                    "train_s": 0.0,
+                    "wall_s": 0.0,
+                    "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 3),
+                    "stop": "oom",
+                    "best": {"minimum": 0.0, "mean": 0.0, "cqi": [0.0] * spec["count"], "cycles": 0},
+                    "sweep": [],
+                    "alternate_seed": None,
+                    "milestones": {},
+                }
+                write_json(work / f"row_{spec['id']}.json", row)
+                stage = parent = res = None
+                gc.collect()
+            stage = parent = res = None
+            if cfg.get("scale") == "max_5gb":
+                gc.collect()
+            torch.cuda.empty_cache()
     status("Complete")
 
 

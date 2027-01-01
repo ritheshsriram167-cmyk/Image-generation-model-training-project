@@ -23,6 +23,10 @@ from __future__ import annotations
 import copy
 import gc
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from queue import Empty, SimpleQueue
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -39,6 +43,17 @@ from src.model.flow import flow_losses, shift_time
 from src.model.sample import _pad_pair, _predict_velocity, _time_grid, am2_pc_sample, decode_latents, sample_latents
 from src.train.optim import CPUAdamW, EMAUpdater, build_optimizer
 from src.train.schedule import lr_at_step
+
+
+_INIT_LOCK = threading.Lock()
+
+
+def _reference_dit(config, *, repa=False):
+    # Both benchmark threads construct modules on CPU. Isolate model initialization
+    # without resetting any other thread's CUDA generators.
+    with _INIT_LOCK, torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(42)
+        return build_dit(config, repa=repa)
 
 
 def _psnr_tensor(pred: Tensor, target: Tensor, *, data_range: float | None = None) -> float:
@@ -307,8 +322,7 @@ def run_arch_showdown(
         t_batches, v_batch, _src = batch_cache[ck]
         net = opt = scaler = None
         try:
-            torch.manual_seed(42)
-            net = build_dit(m, repa=False).to(dev)
+            net = _reference_dit(m).to(dev)
             n_params = count_parameters(net)
             opt = torch.optim.AdamW(net.parameters(), lr=1e-4, weight_decay=0.01, fused=use_cuda)
             scaler = torch.amp.GradScaler("cuda", init_scale=1024.0, enabled=amp)
@@ -401,8 +415,7 @@ def run_opt_and_memory_showdown(
     bs = (16 if mode == "quick" else 32) if use_cuda else 4
     steps = (4 if mode == "quick" else 8) if use_cuda else 5
     t_batches, v_batch, _src = _load_bench_batches(cfg, data_dir, dev, batch_size=bs, n_train_batches=steps, seq_len=seq_len, model_cfg=m)
-    torch.manual_seed(42)
-    base_sd = copy.deepcopy(build_dit(m, repa=False).state_dict())
+    base_sd = _reference_dit(m).state_dict()
 
     candidates = [
         {"name": "AdamW_GPU", "kind": "adamw", "lr": 1e-4 if use_cuda else 1e-3, "grad_ckpt": False, "ema_k": 1, "ema_cpu": False},
@@ -428,7 +441,7 @@ def run_opt_and_memory_showdown(
             log_fn(f"  Optimizer/memory showdown: {cand['name']}…")
         net = ema_net = ema_up = opt = scaler = None
         try:
-            net = build_dit(m, repa=False).to(dev)
+            net = _reference_dit(m).to(dev)
             net.load_state_dict(base_sd)
             if cand["grad_ckpt"]:
                 net.grad_checkpointing = True
@@ -441,7 +454,7 @@ def run_opt_and_memory_showdown(
             else:
                 opt = build_optimizer(net, {"optimizer": "adamw", "weight_decay": 0.01}, cand["lr"], amp=amp)
             ema_dev = torch.device("cpu") if cand["ema_cpu"] else dev
-            ema_net = build_dit(m, repa=False).to(ema_dev)
+            ema_net = _reference_dit(m).to(ema_dev)
             ema_net.load_state_dict(base_sd)
             ema_up = EMAUpdater(net, ema_net, opt)
             scaler = torch.amp.GradScaler("cuda", enabled=amp)
@@ -449,16 +462,17 @@ def run_opt_and_memory_showdown(
             _empty_cache(dev)
             _reset_peak(dev)
             step_ms = []
+            t_gen = torch.Generator(device=dev).manual_seed(1701 + steps)
             for si in range(steps):
                 z, h, mask = [x.to(dev) for x in t_batches[si]]
                 if amp:
                     h = h.to(torch.float16)
-                t_v = torch.empty((bs,), device=dev).uniform_(0.1, 0.85)
+                t_v = torch.empty((bs,), device=dev).uniform_(0.1, 0.85, generator=t_gen)
                 opt.zero_grad(set_to_none=True)
                 _sync(dev)
                 t0 = time.perf_counter()
                 with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
-                    loss, _ = flow_losses(net, z, h, mask, loss_type="sc_hfr_latent", t=t_v, self_correct=False)
+                    loss, _ = flow_losses(net, z, h, mask, loss_type="sc_hfr_latent", t=t_v, rng=t_gen, self_correct=False)
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -567,7 +581,7 @@ def run_generation_showdown(
     amp = use_cuda
     m = copy.deepcopy(cfg["model"] if use_cuda else load_config(tiny=True)["model"])
     repa = bool(m.get("repa") or float(cfg["train"].get("repa_weight", 0.0)) > 0.0)
-    net = build_dit(m, repa=repa).to(dev).eval()
+    net = _reference_dit(m, repa=repa).to(dev).eval()
     ckpt_used = "fresh_seeded_dit"
     if train_dir and train_dir.is_dir():
         from src.config import digest
@@ -580,8 +594,9 @@ def run_generation_showdown(
                     src_sd = sd.get("ema") or sd.get("model")
                     cfg_ok = (not sd.get("model_config_hash")) or sd.get("model_config_hash") == expected_hash
                     if src_sd and cfg_ok:
-                        missing, unexpected = net.load_state_dict(src_sd, strict=False)
-                        if len(missing) == 0 and len(unexpected) == 0:
+                        expected = net.state_dict()
+                        if src_sd.keys() == expected.keys() and all(src_sd[k].shape == v.shape for k, v in expected.items()):
+                            net.load_state_dict(src_sd, strict=True)
                             ckpt_used = f"{name}@step{sd.get('step', '?')}"
                             del sd
                             break
@@ -594,7 +609,8 @@ def run_generation_showdown(
     tdim = int(m["text_dim"])
     lat = int(m["latent"])
     g = torch.Generator(device="cpu").manual_seed(1701)
-    noise = torch.randn((batch, 4, lat, lat), generator=g).to(dev)
+    # Shared initial noise across batch items so prompt_diff measures prompt conditioning, not random noise deltas.
+    noise = torch.randn((1, 4, lat, lat), generator=g).expand(batch, -1, -1, -1).contiguous().to(dev)
     h_empty = torch.zeros((batch, seq_len, tdim), device=dev, dtype=torch.float32)
     h_text = (torch.randn((batch, seq_len, tdim), generator=g) * 0.4).to(dev)
     # Force distinct prompt vectors for prompt sensitivity check.
@@ -623,49 +639,6 @@ def run_generation_showdown(
     else:
         plan = [("euler", 4), ("euler", 8), ("heun", 4), ("ab2", 4), ("ab2", 8), ("am2_pc", 4), ("am2_pc", 8)]
 
-    sampler_rows = []
-    grid_rows: list[list[Image.Image]] = []
-    grid_labels: list[str] = []
-    for sampler, steps in plan:
-        if cancel is not None and cancel.is_set():
-            break
-        nfe = _nfe_count(sampler, steps, 4.0, (0.0, 1.0), shift)
-        _reset_peak(dev)
-        _sync(dev)
-        t0 = time.perf_counter()
-        try:
-            with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
-                if sampler == "am2_pc":
-                    z = am2_pc_sample(net, noise, h_empty, m_empty, h_text, m_text, steps=steps, guidance=4.0, time_shift=shift)
-                else:
-                    z = sample_latents(net, noise, h_empty, m_empty, h_text, m_text, steps=steps, guidance=4.0, sampler=sampler, time_shift=shift)
-            _sync(dev)
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            psnr_ref = _psnr_tensor(z, z_ref)
-            lcqi_ref = compute_latent_cqi(z, z_ref)
-            sharp = round(_lap_var_tensor(z), 4)
-            prompt_diff = round(float((z[0] - z[1]).abs().mean().item()), 4) if batch >= 2 else 0.0
-            sampler_rows.append({
-                "sampler": sampler,
-                "steps": steps,
-                "nfe": nfe,
-                "total_ms": round(dt_ms, 1),
-                "ms_per_img": round(dt_ms / batch, 1),
-                "ms_per_nfe": round(dt_ms / max(1, nfe), 2),
-                "peak_gib": _peak_gib(dev),
-                "psnr_vs_rk4_db": psnr_ref,
-                "lcqi_vs_rk4": lcqi_ref,
-                "sharpness": sharp,
-                "prompt_diff": prompt_diff,
-                "status": "PASS",
-            })
-            if steps in (8, 16) and len(grid_rows) < 6:
-                grid_rows.append(_latent_to_pil(z[:2]))
-                grid_labels.append(f"{sampler} s={steps} ({round(dt_ms / batch)}ms)")
-        except Exception as exc:
-            sampler_rows.append({"sampler": sampler, "steps": steps, "nfe": nfe, "status": "FAIL", "error": f"{type(exc).__name__}: {exc}"})
-
-    # 4b. Guidance & CFG tricks showdown (K1 single-pass bypass + Rescale-CFG + Limited-Interval!)
     cfg_specs = [
         ("CFG_1.0_K1_bypass", 1.0, 0.0, (0.0, 1.0)),
         ("CFG_1.5", 1.5, 0.0, (0.0, 1.0)),
@@ -677,42 +650,104 @@ def run_generation_showdown(
     if mode == "quick":
         cfg_specs = cfg_specs[:4]
     g_steps = 16 if use_cuda else 6
-    cfg_rows = []
-    cfg_latents: dict[str, torch.Tensor] = {}
-    z_cfg4 = None
-    for cname, gv, phi, iv in cfg_specs:
-        if cancel is not None and cancel.is_set():
-            break
-        nfe = _nfe_count("ab2", g_steps, gv, iv, shift)
-        _sync(dev)
-        t0 = time.perf_counter()
-        try:
-            with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
-                z = sample_latents(
-                    net, noise, h_empty, m_empty, h_text, m_text,
-                    steps=g_steps, guidance=gv, sampler="ab2",
-                    guidance_interval=iv, rescale_cfg=phi, time_shift=shift,
-                )
-            _sync(dev)
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            cfg_latents[cname] = z
-            if cname == "CFG_4.0_raw":
-                z_cfg4 = z
-            clip_frac = round(100.0 * float((z.abs() > 4.0).float().mean().item()), 2)
-            cfg_rows.append({
-                "name": cname,
-                "guidance": gv,
-                "rescale_phi": phi,
-                "interval": list(iv),
-                "nfe": nfe,
-                "ms_per_img": round(dt_ms / batch, 1),
-                "latent_std": round(float(z.std().item()), 3),
-                "clip_gt4_pct": clip_frac,
-                "lcqi_vs_cfg4": None,
-                "status": "PASS",
-            })
-        except Exception as exc:
-            cfg_rows.append({"name": cname, "status": "FAIL", "error": f"{type(exc).__name__}: {exc}"})
+    # All jobs share one reference, weights, noise, prompts and ordering. Each device
+    # owns its module, stream and timing counters for the entire sweep.
+    jobs = [(sampler, steps, 4., 0., (0., 1.), None) for sampler, steps in plan]
+    jobs += [("ab2", g_steps, gv, phi, iv, name) for name, gv, phi, iv in cfg_specs]
+    inputs = (noise, h_empty, m_empty, h_text, m_text)
+    lanes = [(dev, net, inputs, z_ref)]
+    if use_cuda and torch.cuda.device_count() > 1 and dev.index in (0, None):
+        peer = torch.device("cuda", 1)
+        if torch.cuda.get_device_name(dev) == torch.cuda.get_device_name(peer):
+            try:
+                with torch.cuda.device(peer):
+                    clone = copy.deepcopy(net).to(peer).eval()
+                    clone._rope_cache.clear()
+                    peer_inputs = tuple(t.to(peer) for t in inputs)
+                    reference = z_ref.to(peer)
+                    with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+                        sample_latents(clone, *peer_inputs, steps=1, guidance=4., sampler="euler", time_shift=shift)
+                    _sync(peer)
+                    lanes.append((peer, clone, peer_inputs, reference))
+            except (RuntimeError, MemoryError) as exc:
+                if log_fn:
+                    log_fn(f"Second sampler GPU unavailable ({type(exc).__name__}). Using GPU 0.")
+    if log_fn:
+        log_fn(f"Sampling {len(jobs)} configurations on {len(lanes)} device(s)")
+    results = [None] * len(jobs)
+    pending = SimpleQueue()
+    # Reserve one job per device, then let the next idle worker take the most expensive remaining job.
+    for index in sorted(range(len(lanes), len(jobs)), key=lambda j: -_nfe_count(
+            jobs[j][0], jobs[j][1], jobs[j][2], jobs[j][4], shift)):
+        pending.put(index)
+
+    @torch.no_grad()
+    def run_lane(index):
+        device, model, args, ref = lanes[index]
+        with torch.cuda.device(device) if use_cuda else nullcontext():
+            while cancel is None or not cancel.is_set():
+                sampler, steps, gv, phi, iv, name = jobs[index]
+                nfe = _nfe_count(sampler, steps, gv, iv, shift)
+                row = {"device": str(device), "nfe": nfe, "steps": steps}
+                if name is None:
+                    row["sampler"] = sampler
+                else:
+                    row.update(name=name, guidance=gv, rescale_phi=phi, interval=list(iv))
+                try:
+                    _reset_peak(device)
+                    _sync(device)
+                    t0 = time.perf_counter()
+                    with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
+                        if sampler == "am2_pc":
+                            z = am2_pc_sample(model, *args, steps=steps, guidance=gv, time_shift=shift)
+                        else:
+                            z = sample_latents(model, *args, steps=steps, guidance=gv, sampler=sampler,
+                                               guidance_interval=iv, rescale_cfg=phi, time_shift=shift)
+                    _sync(device)
+                    dt_ms = (time.perf_counter()-t0)*1000
+                    row.update(status="PASS", ms_per_img=round(dt_ms/batch, 1))
+                    if name is None:
+                        row.update(total_ms=round(dt_ms, 1), ms_per_nfe=round(dt_ms/max(1, nfe), 2),
+                                   peak_gib=_peak_gib(device), psnr_vs_rk4_db=_psnr_tensor(z, ref),
+                                   lcqi_vs_rk4=compute_latent_cqi(z, ref), sharpness=round(_lap_var_tensor(z), 4),
+                                   prompt_diff=round(float((z[0]-z[1]).abs().mean().item()), 4))
+                        preview = _latent_to_pil(z[:2]) if steps in (8, 16) else None
+                    else:
+                        row.update(latent_std=round(float(z.std().item()), 3),
+                                   clip_gt4_pct=round(100*float((z.abs()>4.).float().mean().item()), 2),
+                                   lcqi_vs_cfg4=None)
+                        preview = z.to(dev)
+                    results[index] = row, preview
+                except Exception as exc:
+                    row.update(status="FAIL", error=f"{type(exc).__name__}: {exc}")
+                    results[index] = row, None
+                try:
+                    index = pending.get_nowait()
+                except Empty:
+                    break
+
+    if len(lanes) == 2:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(run_lane, range(2)))
+    else:
+        run_lane(0)
+    sampler_rows, grid_rows, grid_labels, cfg_rows, cfg_latents = [], [], [], [], {}
+    for item in results:
+        if item is None:
+            continue
+        row, preview = item
+        if "sampler" in row:
+            sampler_rows.append(row)
+            if preview is not None and len(grid_rows) < 6:
+                grid_rows.append(preview)
+                grid_labels.append(f"{row['sampler']} s={row['steps']} ({round(row['ms_per_img'])}ms)")
+        else:
+            cfg_rows.append(row)
+            if preview is not None:
+                cfg_latents[row["name"]] = preview
+    z_cfg4 = cfg_latents.get("CFG_4.0_raw")
+    lanes.clear()
+    clone = peer_inputs = reference = None
     # Backfill lcqi_vs_cfg4 for ALL rows (including CFG_1.0 and CFG_1.5 run before CFG_4.0_raw!).
     if z_cfg4 is not None:
         for row in cfg_rows:

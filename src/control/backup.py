@@ -187,29 +187,25 @@ class KaggleBackup:
         return d
 
     def _connect(self):
+        from src.control.secrets_scanner import scoped_kaggle_api_env
         token = _read_secret("KAGGLE_API_TOKEN")
         user = _read_secret("KAGGLE_USERNAME")
         key = _read_secret("KAGGLE_KEY")
-        if token:
-            os.environ["KAGGLE_API_TOKEN"] = token
-            if user:
-                os.environ["KAGGLE_USERNAME"] = user
-        elif user and key:
-            os.environ["KAGGLE_USERNAME"] = user
-            os.environ["KAGGLE_KEY"] = key
-        else:
+        if not (token or (user and key)):
             raise RuntimeError("No Kaggle API secret configured.")
+        kg = {"username": user, "key": key, "api_token": token}
         from kaggle.api.kaggle_api_extended import KaggleApi
-        api = KaggleApi()
-        api.authenticate()
-        owner = api.get_config_value(api.CONFIG_NAME_USER) or user
-        if not owner:
-            items = api.dataset_list(mine=True, page_size=1)
-            lst = items if isinstance(items, list) else list(getattr(items, "datasets", None) or ())
-            if lst:
-                ref = getattr(lst[0], "ref", "") or ""
-                if "/" in ref:
-                    owner = ref.split("/", 1)[0]
+        with scoped_kaggle_api_env(kg):
+            api = KaggleApi()
+            api.authenticate()
+            owner = api.get_config_value(api.CONFIG_NAME_USER) or user
+            if not owner:
+                items = api.dataset_list(mine=True, page_size=1)
+                lst = items if isinstance(items, list) else list(getattr(items, "datasets", None) or ())
+                if lst:
+                    ref = getattr(lst[0], "ref", "") or ""
+                    if "/" in ref:
+                        owner = ref.split("/", 1)[0]
         if not owner:
             raise RuntimeError("Could not determine Kaggle username. Add KAGGLE_USERNAME secret.")
         return api, owner
@@ -272,24 +268,28 @@ class KaggleBackup:
                 mirror = self._mirror_dir(kind)
                 index_path = mirror / "backup-index.json"
                 index: dict = read_json(index_path, {"files": {}})
-                files_map: dict = dict(index.get("files", {}))
+                prev_files_map: dict = dict(index.get("files", {}))
+                new_files_map: dict = dict(prev_files_map)
+                pending_entries: list[tuple[str, Path]] = []
                 for local_path, rel in cleaned:
                     flat = _flat_name(rel)
                     digest_hex = _sha256_file(local_path)
-                    _link_or_copy(local_path, mirror / flat)
-                    files_map[flat] = {"rel": rel, "sha256": digest_hex, "size": local_path.stat().st_size, "ts": time.time()}
-                write_json(index_path, {"run_key": self.run_key, "kind": kind, "files": files_map})
+                    pending_entries.append((flat, local_path))
+                    new_files_map[flat] = {"rel": rel, "sha256": digest_hex, "size": local_path.stat().st_size, "ts": time.time()}
 
                 api, owner = self._connect()
                 slug = f"lab-v2-{kind}-{self.run_key}"
                 ref = f"{owner}/{slug}"
                 with tempfile.TemporaryDirectory(prefix=f"labv2_kg_{kind}_") as tmp_str:
                     stage = Path(tmp_str)
-                    for fname in list(files_map.keys()):
+                    for fname in list(prev_files_map.keys()):
                         src_f = mirror / fname
                         if src_f.is_file():
                             _link_or_copy(src_f, stage / fname)
-                    shutil.copyfile(index_path, stage / "backup-index.json")
+                    for flat, local_path in pending_entries:
+                        _link_or_copy(local_path, stage / flat)
+                    stage_index = stage / "backup-index.json"
+                    write_json(stage_index, {"run_key": self.run_key, "kind": kind, "files": new_files_map})
                     write_json(stage / "dataset-metadata.json", {
                         "id": ref,
                         "title": f"Lab v2 {kind.title()} {self.run_key}",
@@ -299,7 +299,7 @@ class KaggleBackup:
                     if self._exists(api, ref):
                         resp = api.dataset_create_version(
                             str(stage),
-                            version_notes=f"Backup {label} ({len(files_map)} total)",
+                            version_notes=f"Backup {label} ({len(new_files_map)} total)",
                             quiet=True,
                             convert_to_csv=False,
                             delete_old_versions=False,
@@ -316,6 +316,10 @@ class KaggleBackup:
                 status = _normalize_status(getattr(resp, "status", None))
                 if status and status != "ok":
                     raise RuntimeError(f"Kaggle upload status: {status}")
+                # Commit local mirror & backup-index.json strictly AFTER remote upload succeeds.
+                for flat, local_path in pending_entries:
+                    _link_or_copy(local_path, mirror / flat)
+                write_json(index_path, {"run_key": self.run_key, "kind": kind, "files": new_files_map})
                 return f"kaggle:{ref}/{cleaned[-1][1]}"
 
         return _with_retries(_do, f"Kaggle upload {label}")
@@ -473,8 +477,9 @@ class BackupManager:
             return info
 
     def is_pending(self, local_path):
+        target = str(Path(local_path).resolve())
         with self._lock:
-            return any(str(local_path) == r["source"] for j in self._jobs.values() for r in j["files"])
+            return any(target == str(Path(r["source"]).resolve()) for j in self._jobs.values() for r in j["files"])
 
     def prune_checkpoints(self, keep_rels, *, kind="model"):
         # Prune in the uploader after committing its replacement.
@@ -580,9 +585,21 @@ class BackupManager:
             import multiprocessing as mp
             ctx = mp.get_context("spawn")
             recv,send = ctx.Pipe(duplex=False)
-            p = ctx.Process(target=_remote_job,args=(send,self.c,self.run_key,self.spool_dir,action,value,kind,self._destination()))
+            cred_recv, cred_send = ctx.Pipe(duplex=False)
+            creds = {
+                k: _read_secret(k)
+                for k in ("HF_TOKEN", "KAGGLE_API_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY")
+                if _read_secret(k)
+            }
+            p = ctx.Process(target=_remote_job,args=(send,cred_recv,self.c,self.run_key,self.spool_dir,action,value,kind,self._destination()))
             p.start()
             send.close()
+            cred_recv.close()
+            try:
+                cred_send.send(creds)
+            finally:
+                cred_send.close()
+                creds.clear()
             try:
                 if not recv.poll(self._remaining()):
                     raise TimeoutError("Remote backup deadline exceeded")
@@ -743,8 +760,15 @@ class BackupManager:
         self.pool.shutdown(wait=False)
 
 
-def _remote_job(send,c,key,spool,action,value,kind,destination):
+def _remote_job(send, cred_recv, c, key, spool, action, value, kind, destination):
+    saved_env: dict[str, str | None] = {}
     try:
+        creds = cred_recv.recv() if cred_recv is not None else {}
+        if isinstance(creds, dict):
+            for k in ("HF_TOKEN", "KAGGLE_API_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY"):
+                if creds.get(k):
+                    saved_env[k] = os.environ.get(k)
+                    os.environ[k] = str(creds[k])
         obj = object.__new__(BackupManager)
         obj.c,obj.run_key,obj.spool_dir = c,key,spool
         obj.backend_name,obj.backend = obj._select_backend(c,key,kind=kind,mirror_root=spool.parent.parent/"kaggle_mirror")
@@ -755,4 +779,11 @@ def _remote_job(send,c,key,spool,action,value,kind,destination):
     except BaseException as exc:
         send.send((False,scrub(str(exc))))
     finally:
+        for k, old_v in saved_env.items():
+            if old_v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old_v
+        if cred_recv is not None:
+            cred_recv.close()
         send.close()

@@ -97,7 +97,7 @@ def export_final(c, data_dir, train_dir, step):
             or state.get("model_config_hash") != digest(c["model"], 20)):
         raise ValueError("Final checkpoint does not match the completed run")
     fast = ("ema_fast" in state and
-            str(state["scheduler"].get("best_ema")) == str(c["train"].get("ema_decay_fast", .999)))
+            str((state.get("scheduler") or {}).get("best_ema")) == str(c["train"].get("ema_decay_fast", .999)))
     key = "ema_fast" if fast else "ema"
     weights = {k: v.contiguous() for k, v in state[key].items()}
     if not weights or weights.keys() != state["model"].keys():

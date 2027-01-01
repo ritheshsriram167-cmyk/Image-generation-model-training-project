@@ -1,6 +1,8 @@
 """One arm, one GPU. No production app, project state, network listener or uploads."""
 import copy
 import hashlib
+import gc
+import shutil
 import math
 import os
 import sys
@@ -56,7 +58,7 @@ def atomic_save(path, state):
     os.replace(partial, path)
 
 
-def train(root, arm, count, seed):
+def train(root, arm, count, seed, shared):
     c, ready = read(root/"config.json"), read(root/"ready.json")
     out = root/f"n{count}-s{seed}-{arm}"
     out.mkdir(exist_ok=True)
@@ -68,7 +70,9 @@ def train(root, arm, count, seed):
         return
     total = c["updates"]
     checkpoints = {max(1, total//4), total//2, total}
-    torch.set_num_threads(1)
+    if shutil.disk_usage(root).free < 3*2**30:
+        raise OSError("Need at least 3 GiB scratch free for atomic research checkpoints")
+    torch.cuda.reset_peak_memory_stats()
     torch.manual_seed(seed)
     net = build_dit(DIT).cuda().train()
     net.grad_checkpointing = c["gradient_checkpointing"]
@@ -100,10 +104,9 @@ def train(root, arm, count, seed):
         step, skipped, train_s, history = (state[k] for k in ("step", "skipped", "train_s", "history"))
         del state
     device = torch.cuda.get_device_name()
-    progress(label, f"{device} · {step}/{total} updates · initializing held-out scoring")
-    cache = arrays(root, c, teacher=candidate)
+    progress(label, f"GPU {os.environ.get('CUDA_VISIBLE_DEVICES')} · {device} · {step}/{total} updates")
+    cache = shared["cache"]
     batches = Batches(c, cache, count, seed)
-    judge = Judge(root, c, cache)
     rng = torch.Generator(device="cuda")
     source = list(net.parameters())
     target = list(ema.parameters())
@@ -196,6 +199,10 @@ def train(root, arm, count, seed):
                 torch.cuda.synchronize()
                 train_s += time.monotonic()-clock
                 if step in checkpoints:
+                    if "judge" not in shared:
+                        progress(label, "Loading the decoder and evaluator for the first check")
+                        shared["judge"] = Judge(root, c, cache)
+                    judge = shared["judge"]
                     for part in (["validation", "test"] if step == total else ["validation"]):
                         result = judge.evaluate(ema, out, step, part, seed)
                         history.append(dict(step=step, split=part, train_s=train_s, lr=lr, strength=strength,
@@ -210,5 +217,27 @@ def train(root, arm, count, seed):
     progress(label, "Complete")
 
 
+def jobs(queue, slot):
+    yield read(queue/f"first_{slot}.json")
+    for job in sorted(queue.glob("job_*.json")):
+        claimed = queue/f"taken_{slot}_{job.name}"
+        try:
+            job.rename(claimed)
+        except FileNotFoundError:
+            continue
+        yield read(claimed)
+
+
 if __name__ == "__main__":
-    train(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
+    root = Path(sys.argv[1])
+    torch.set_num_threads(1)
+    shared = {"cache": arrays(root, read(root/"config.json"))}
+    assignments = (jobs(Path(sys.argv[3]), int(sys.argv[4])) if sys.argv[2] == "--queue" else
+                   [(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))])
+    for arm, count, seed in assignments:
+        if (root/"PAUSE").exists():
+            break
+        train(root, arm, count, seed, shared)
+        # The judge is frozen. No trainable model, optimizer, or calibration survives a job.
+        gc.collect()
+        torch.cuda.empty_cache()

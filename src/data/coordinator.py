@@ -22,13 +22,11 @@ from src.data.labels import clean_external_caption, index_folder_captions, index
 from src.data.shards import release_incomplete_claims, unit_dirs, write_work_unit
 
 _zip_local = threading.local()
+_zip_caches_lock = threading.Lock()
+_zip_caches: list[OrderedDict[str, zipfile.ZipFile]] = []
 
 
-def clear_zip_cache() -> None:
-    """Close only the current thread's cached ZipFile handles (never affects other threads)."""
-    cache: OrderedDict[str, zipfile.ZipFile] | None = getattr(_zip_local, "cache", None)
-    if not cache:
-        return
+def _close_zip_dict(cache: OrderedDict[str, zipfile.ZipFile]) -> None:
     for zf in list(cache.values()):
         try:
             zf.close()
@@ -37,11 +35,30 @@ def clear_zip_cache() -> None:
     cache.clear()
 
 
+def clear_zip_cache() -> None:
+    """Close only the current thread's cached ZipFile handles (never affects other threads)."""
+    cache: OrderedDict[str, zipfile.ZipFile] | None = getattr(_zip_local, "cache", None)
+    if not cache:
+        return
+    _close_zip_dict(cache)
+
+
+def close_all_zip_caches() -> None:
+    """Close all tracked thread-local ZipFile caches (call after pool shutdown at worker exit)."""
+    with _zip_caches_lock:
+        caches = list(_zip_caches)
+        _zip_caches.clear()
+    for cache in caches:
+        _close_zip_dict(cache)
+
+
 def _open_zip(path: str) -> zipfile.ZipFile:
     cache: OrderedDict[str, zipfile.ZipFile] | None = getattr(_zip_local, "cache", None)
     if cache is None:
         cache = OrderedDict()
         _zip_local.cache = cache
+        with _zip_caches_lock:
+            _zip_caches.append(cache)
     zf = cache.get(path)
     if zf is not None and zf.fp is not None:
         cache.move_to_end(path)
@@ -189,7 +206,7 @@ def _stream_candidates(
 ) -> Iterator[tuple]:
     use_folder_labels = bool(c["data"].get("use_folder_labels", True))
     folder_meta_cache: dict[str, tuple[Path | None, dict[str, str]]] = {}
-    zip_meta_cache: dict[str, tuple[dict[str, str], list[str]]] = {}
+    zip_meta_cache: OrderedDict[str, tuple[dict[str, str], list[str]]] = OrderedDict()
 
     def _local_ext_caption(source_id: str, root: Path | None, file_path: str, member: int) -> str | None:
         if member >= 0:
@@ -199,6 +216,10 @@ def _stream_candidates(
                         zip_meta_cache[file_path] = (index_zip_captions(zf), [i.filename for i in zf.infolist()])
                 except (OSError, zipfile.BadZipFile):
                     zip_meta_cache[file_path] = ({}, [])
+                while len(zip_meta_cache) > 4:
+                    zip_meta_cache.popitem(last=False)
+            else:
+                zip_meta_cache.move_to_end(file_path)
             zmap, names = zip_meta_cache[file_path]
             mname = names[member] if 0 <= member < len(names) else None
             return lookup_caption(root=root, image_path=file_path, member=member, meta_map=zmap,

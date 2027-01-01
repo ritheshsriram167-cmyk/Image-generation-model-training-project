@@ -370,7 +370,7 @@ class RealVAE:
         if self.device.type != "cuda":
             return 8
         total_gb = torch.cuda.get_device_properties(self.device).total_memory / 2**30
-        baseline = 64 if total_gb >= 12 else 16
+        baseline = 24 if total_gb >= 12 else 12
         return max(1, baseline * 256**2 // max(256, c["data"]["image_size"])**2)
 
     def to_device(self, device: torch.device) -> None:
@@ -395,8 +395,13 @@ class RealVAE:
             # Single device-to-host finiteness sync instead of two separate .all() checks.
             if bool((torch.isfinite(mean).all() & torch.isfinite(logvar).all()).item()):
                 return mean.cpu(), logvar.cpu()
-        dist = self.vae.encode(x).latent_dist
-        return dist.mean.float().cpu(), dist.logvar.float().cpu()
+        # Retry FP32 in small micro-batches so a single FP16 NaN never OOMs a large batch on T4.
+        means_out, logvars_out = [], []
+        for i in range(0, x.shape[0], 4):
+            dist = self.vae.encode(x[i : i + 4]).latent_dist
+            means_out.append(dist.mean.float().cpu())
+            logvars_out.append(dist.logvar.float().cpu())
+        return torch.cat(means_out, dim=0), torch.cat(logvars_out, dim=0)
 
     @torch.inference_mode()
     def decode(self, z: torch.Tensor) -> torch.Tensor:
@@ -528,7 +533,8 @@ def process_unit(
     val_frac = float(c["data"].get("val_fraction", 0.02))
     coord_meta = read_json(run_dir / "coordinator.json", {}) or {}
     total_est = int(coord_meta.get("accepted") or len(items))
-    png_prob = 1.0 if total_est <= 300 else min(1.0, max(0.08, val_frac * 2.0, 200.0 / max(1, total_est)))
+    # Higher safety margin so heavy filtering cannot leave verify_run() short of validation/pair PNGs.
+    png_prob = 1.0 if total_est <= 1000 else min(1.0, max(0.15, val_frac * 3.0, 500.0 / max(1, total_est)))
     cap_bs = max(1, getattr(captioner, "batch_size", 8)) if captioner is not None else 8
     vae_bs = max(1, getattr(vae, "batch_size", 8))
     chunk_sz = max(cap_bs, vae_bs, 8)
@@ -654,7 +660,11 @@ def process_unit(
             while cur_pre_fut is not None:
                 if _should_abort(run_dir,stop_event):
                     raise InterruptedError("Worker aborted cleanly.")
-                check_disk(c, run_dir)
+                try:
+                    check_disk(c, run_dir)
+                except OSError:
+                    (run_dir / "disk_full").touch()
+                    raise
                 before = processed
                 report("decoding",before)
                 loaded, pre_pairs = cur_pre_fut.result(timeout=item_timeout)
@@ -1111,7 +1121,8 @@ def run_worker(
         _write_heartbeat(run_dir,worker_id,"",0,0,"finished")
         return totals
     finally:
-        clear_zip_cache()
+        from src.data.coordinator import close_all_zip_caches
+        close_all_zip_caches()
         del captioner, vae, text_enc, dino
         gc.collect()
         if torch.cuda.is_available():

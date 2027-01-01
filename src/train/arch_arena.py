@@ -17,8 +17,10 @@ from src.config import ROOT, read_json, session_budget, worker_env, write_json
 from src.data.catalog import allowed_roots, sampled_rows, validate_source
 from src.model.arch_sim import format_blueprint_markdown, simulate_blueprints
 from src.model.architectures import ARCH_META, ARCH_ORDER, FIVE_GB_BYTES, SCALE_ORDER, TARGET_360P_SIZE
-from src.train.arch_arena_worker import ARENA_PROTOCOL, DEFAULT_MAX_CYCLES, PATIENCE
-from src.train.system_test import _kill_proc_quiet, scrub_diag
+from src.train.diagnostic_pool import (
+    ARENA_PROTOCOL, DEFAULT_MAX_CYCLES, PATIENCE, _discover_gpus, _monitor_all, plan_groups,
+)
+from src.train.system_test import _kill_proc_quiet, _read_ram_info, scrub_diag
 
 STOP_LABELS = {
     "target": "90% reached",
@@ -36,58 +38,6 @@ BACKWARD_MODE_LABELS = {
     "inner_steps": "Separate opt steps",
     "repeat_same_noise": "Repeat same noise",
 }
-
-
-def _discover_gpus() -> list[str]:
-    """Return list of CUDA device identifiers usable in CUDA_VISIBLE_DEVICES."""
-    import torch
-
-    env_vis = [tok.strip() for tok in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if tok.strip()]
-    count = int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
-    if env_vis and len(env_vis) >= count and count > 0:
-        return env_vis[:count]
-    return [str(i) for i in range(count)]
-
-
-def _norm_gpu_uuid(raw: str) -> str:
-    s = str(raw or "").strip()
-    if not s:
-        return ""
-    return s if s.startswith("GPU-") else (f"GPU-{s}" if "-" in s and len(s) >= 20 else s)
-
-
-def _monitor_all(devices: list[str]) -> dict[str, float]:
-    """One batched nvidia-smi query returning {device_token: gpu_util_pct}."""
-    out: dict[str, float] = {}
-    if not devices:
-        return out
-    try:
-        raw = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=index,uuid,utilization.gpu", "--format=csv,noheader,nounits"],
-            timeout=2, text=True, stderr=subprocess.DEVNULL,
-        )
-        by_id: dict[str, float] = {}
-        for line in raw.splitlines():
-            parts = [s.strip() for s in line.split(",")]
-            if len(parts) < 3:
-                continue
-            idx, uuid, util = parts[0], _norm_gpu_uuid(parts[1]), parts[2]
-            try:
-                val = float(util)
-            except ValueError:
-                continue
-            by_id[idx] = val
-            if uuid:
-                by_id[uuid] = val
-        for d in devices:
-            nd = _norm_gpu_uuid(d)
-            if d in by_id:
-                out[d] = by_id[d]
-            elif nd in by_id:
-                out[d] = by_id[nd]
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return out
 
 
 def build_backward_cases(arch_id: str, passes: int, mode: str, photos: int = 10) -> list[dict[str, Any]]:
@@ -226,7 +176,7 @@ def _prepare_candidates(runner, work: Path, seed: int, minimum: int) -> None:
         for _, _, path, member, _, digest in sampled_rows(runner.cfg, plan, with_hash=True)
     ]
     random.Random(seed).shuffle(candidates)
-    write_json(work / "candidates.json", dict(rows=candidates, hf=None if local_path is not None else source["id"]))
+    write_json(work / "candidates.json", dict(rows=candidates, root=str(local_path) if local_path is not None else None, hf=None if local_path is not None else source["id"]))
 
 
 def _launch_worker(
@@ -541,8 +491,14 @@ def _run_arena_cases(
     max_cycles = int(cfg["max_cycles"])
     target_cqi = float(cfg.get("target_cqi", 90.0))
     chains = _group_chains(cases, mode=mode, continue_weights=bool(cfg.get("continue", True)))
-    # Dual-T4 parallel execution whenever >=2 GPUs and >=2 independent chains (cap max_5gb to 1 worker for host RAM).
-    n_workers = 1 if cfg.get("scale") == "max_5gb" else min(2, max(1, len(devices)), max(1, len(chains)))
+    n_workers = min(2, max(1, len(devices)), len(chains))
+    if n_workers > 1 and cfg.get("scale") == "max_5gb":
+        # Each offloaded arm keeps Adam moments, EMA, staging and a best state in RAM.
+        available = _read_ram_info().get("available_gib", 0)
+        if available < 56:
+            n_workers = 1
+            runner.log(f"5 GB model · {available:g} GiB host RAM available. Serializing CPU-offloaded arms to avoid exhausting RAM.")
+    cfg["pool_size"] = n_workers
     active_devs = devices[:n_workers] if devices else ["0"]
     report["workers"] = n_workers
     report["devices"] = active_devs
@@ -564,7 +520,6 @@ def _run_arena_cases(
         collected_ids: set[str] = set()
         failed_slots: list[str] = []
         fresh_hash: str | None = None
-        last_change = time.monotonic()
         prev_snap: dict[int, dict] = {}
         sample_at = log_at = 0.0
         procs: dict[int, subprocess.Popen] = {}
@@ -581,11 +536,11 @@ def _run_arena_cases(
                 cyc = int(cycles)
             except (TypeError, ValueError):
                 return
-            if max_cycles and cyc >= max_cycles:
+            if max_cycles and cyc > max_cycles:
                 marker = work / f"advance_{stage_id}.json"
                 if not marker.exists():
                     write_json(marker, {"reason": "max_cycles", "cycles": cyc})
-                    runner.log(f"{stage_id} · reached {cyc:,}/{max_cycles:,} cycles — force stopping stage.")
+                    runner.log(f"{stage_id} · overshot {cyc:,}/{max_cycles:,} cycles — force stopping stage.")
 
         def _rank():
             if mode == "backward_test":
@@ -679,71 +634,19 @@ def _run_arena_cases(
 
         runner.fidelity_advance = advance
         try:
-            # Step 1: When using 2 GPUs, prepare shared photos/prompts/latents ONCE on GPU 0.
-            if n_workers >= 2:
-                prep_proc = _launch_worker(
-                    work, active_devs[0], slot=0, world=1, prep_only=True,
-                    cache_file=cache_file, log_path=worker_logs[0],
-                )
-                procs[0] = prep_proc
-                _sync_active_procs()
-                prep_last = time.monotonic()
-                while not runner.cancel.is_set():
-                    now = time.monotonic()
-                    if stop_budget is not None and now >= stop_budget - 15:
-                        report["interrupted"] = "Session reserve reached"
-                        return
-                    code = prep_proc.poll()
-                    st = read_json(work / "status_0.json", {})
-                    if st != prev_snap.get(0):
-                        prev_snap[0] = st
-                        prep_last = now
-                        runner.current_check = st.get("phase", "Preparing shared inputs")
-                    _collect()
-                    if code is not None:
-                        if code or not cache_file.is_file():
-                            tail = worker_logs[0].read_text(encoding="utf8", errors="replace")[-3500:] if worker_logs[0].is_file() else ""
-                            runner.log(f"Shared prep failed ({code})\n{tail}")
-                            raise RuntimeError(f"Shared prep worker exited ({code}). See diagnostic log.")
-                        break
-                    if now - prep_last > 900:
-                        raise TimeoutError("No progress during shared input preparation.")
-                    if now >= log_at:
-                        runner.log(runner.current_check)
-                        log_at = now + 20.0
-                    runner.cancel.wait(0.4)
-                procs.pop(0, None)
-                _sync_active_procs()
-                prev_snap.clear()
-
-            # Step 2: Launch worker pool across active GPUs consuming independent chains dynamically.
-            queue = list(chains)
-            slot_last_change: dict[int, float] = {}
-            slot_tasks: dict[int, list[dict[str, Any]]] = {}
-
-            def _spawn_slot(s: int) -> bool:
-                if not queue:
-                    return False
-                chain = queue.pop(0)
-                tf = work / f"task_{s}.json"
-                write_json(tf, chain)
-                slot_tasks[s] = chain
-                p = _launch_worker(
+            plan_groups(work, chains, n_workers)
+            slot_last_change = {}
+            runner.current_check = "Starting GPU workers and preparing shared photos"
+            runner._emit_progress()
+            for s in range(n_workers):
+                if runner.cancel.is_set():
+                    break
+                procs[s] = _launch_worker(
                     work, active_devs[s], slot=s, world=n_workers,
-                    cache_file=(cache_file if n_workers >= 2 else None),
-                    task_file=tf, log_path=worker_logs[s],
-                )
-                procs[s] = p
+                    cache_file=cache_file if n_workers > 1 else None,
+                    task_file=work/f"task_{s}.json", log_path=worker_logs[s])
                 slot_last_change[s] = time.monotonic()
                 _sync_active_procs()
-                return True
-
-            if n_workers == 1:
-                flat = [c for ch in queue for c in ch]
-                queue.clear()
-                queue.append(flat)
-            for s in range(n_workers):
-                _spawn_slot(s)
 
             while not runner.cancel.is_set() and procs:
                 now = time.monotonic()
@@ -761,17 +664,24 @@ def _run_arena_cases(
                         _enforce_max_cycles(state.get("id"), state.get("cycles"), state.get("stop"))
                     code = p.poll()
                     if code is not None:
+                        st_end = read_json(work / f"status_{s}.json", {})
+                        if st_end.get("phase") == "SessionReserve" and code == 0:
+                            report["interrupted"] = "Session reserve reached"
+                            done_slots.append(s)
+                            continue
                         if code:
-                            tail = worker_logs[s].read_text(encoding="utf8", errors="replace")[-3500:] if worker_logs[s].is_file() else ""
+                            tail = scrub_diag(worker_logs[s].read_text(encoding="utf8", errors="replace")[-3500:], runner.secrets) if worker_logs[s].is_file() else ""
                             runner.log(f"[GPU {s}] Arena worker failed ({code})\n{tail}")
                             failed_slots.append(f"GPU {s} (exit {code})")
-                            runner.add_check("arch_arena", f"GPU {s} worker", "WARN", f"Worker exited ({code}); remaining slots continued.")
+                            if s == 0 and not cache_file.exists() and n_workers > 1:
+                                raise RuntimeError(f"Shared image preparation failed ({code}). See GPU 0 log.")
+                            (work / "helper_failed").touch()
+                            runner.add_check("arch_arena", f"GPU {s} worker", "WARN", f"Worker exited ({code}); slot disabled.")
                         done_slots.append(s)
                         continue
                     if state != prev_snap.get(s):
                         prev_snap[s] = state
                         slot_last_change[s] = now
-                        last_change = now
                     timeout_lim = hang_s if "cycles" in state else 900
                     if now - slot_last_change.get(s, now) > timeout_lim:
                         raise TimeoutError(f"No progress from Arena worker on GPU {s}.")
@@ -780,12 +690,21 @@ def _run_arena_cases(
                 for s in done_slots:
                     procs.pop(s, None)
                     prev_snap.pop(s, None)
-                    _spawn_slot(s)
                 _sync_active_procs()
 
                 if live_slots:
+                    for slot, snapshot in live_slots.items():
+                        times = report.setdefault("worker_seconds", {}).setdefault(slot, {})
+                        elapsed = round(time.time()-runner.started_at, 2)
+                        times.setdefault("first_status", elapsed)
+                        if snapshot.get("id"):
+                            times.setdefault("first_stage", elapsed)
+                        if snapshot.get("cycles", 0):
+                            times.setdefault("first_update_observed", elapsed)
                     report["live_slots"] = live_slots
-                    primary = live_slots.get("0") or next(iter(live_slots.values()))
+                    primary = next((v for v in live_slots.values() if v.get("id")), next(iter(live_slots.values())))
+                    if any("cycles" in v for v in live_slots.values()):
+                        report.setdefault("time_to_first_check_s", round(time.time()-runner.started_at, 2))
                     report["live"] = primary
                     parts_txt = []
                     for sk, st in sorted(live_slots.items()):
@@ -799,7 +718,7 @@ def _run_arena_cases(
                     runner.current_check = " | ".join(parts_txt)
 
                 if now >= sample_at:
-                    utils = _monitor_all(active_devs)
+                    utils = _monitor_all(active_devs) if any(v.get("phase") == "Training" for v in live_slots.values()) else {}
                     for s, st in live_slots.items():
                         si = int(s)
                         if st.get("phase") == "Training" and st.get("id") in usage and si < len(active_devs):
@@ -813,8 +732,16 @@ def _run_arena_cases(
                     log_at = now + 20.0
                 if procs:
                     runner.cancel.wait(0.5)
+            _collect()
+            if (len(report["rows"]) < len(cases) and not runner.cancel.is_set() and
+                    not report.get("interrupted") and mode != "backward_test"):
+                report["interrupted"] = f"Incomplete arena: {len(report['rows'])}/{len(cases)} stages"
+                runner.add_check("arch_arena", "Arena completeness", "FAIL", report["interrupted"])
             if failed_slots and not report["rows"]:
                 raise RuntimeError(f"All Arena workers failed: {', '.join(failed_slots)}")
+            if failed_slots and mode == "backward_test" and len(report["rows"]) < len(cases):
+                report["interrupted"] = f"Incomplete backward test: {', '.join(failed_slots)}"
+                runner.add_check("arch_arena", "Backward test completeness", "WARN", f"Only {len(report['rows'])}/{len(cases)} arms completed ({', '.join(failed_slots)}).")
         finally:
             runner.fidelity_advance = None
             for p in list(procs.values()):
@@ -826,11 +753,13 @@ def _run_arena_cases(
             report.pop("live", None)
             report.pop("live_slots", None)
             _collect()
-            # Persist worker logs into bundle!
+            # Persist scrubbed worker logs into bundle (never leak raw secrets/tokens/URLs).
             for s, lp in enumerate(worker_logs):
                 if lp.is_file() and lp.stat().st_size > 0:
                     dest = runner.out_dir / f"arena_worker_{s}.log"
-                    dest.write_bytes(lp.read_bytes()[-262144:])
+                    raw_tail = lp.read_bytes()[-262144:].decode("utf8", errors="replace")
+                    scrubbed_lines = [scrub_diag(ln, runner.secrets, max_len=4096) for ln in raw_tail.splitlines()]
+                    dest.write_text("\n".join(scrubbed_lines) + "\n", encoding="utf8")
                     if dest.name not in runner.extra_files:
                         runner.extra_files.append(dest.name)
             # Merge per-slot trace JSONLs cleanly into one arena_trace.jsonl.
@@ -895,8 +824,6 @@ def run_arch_arena(runner) -> None:
 
     blueprints = simulate_blueprints(SCALE_ORDER, tuple(ARCH_ORDER))
     scale_chart = "arena_scaling_5gb.png"
-    generate_scaling_chart(blueprints, runner.out_dir / scale_chart)
-    runner.charts_saved.append(scale_chart)
 
     cfg = {k: dict(runner.cfg[k]) for k in ("data", "model", "caption", "text", "vae")}
     cfg["data"].pop("sources", None)
@@ -955,6 +882,12 @@ def run_arch_arena(runner) -> None:
         runner, mode="arch_arena", cfg=cfg, report=report,
         cases=cases, photo_counts=photo_counts, archs=archs, devices=devices,
     )
+    if not runner.cancel.is_set():
+        try:
+            generate_scaling_chart(blueprints, runner.out_dir / scale_chart)
+            runner.charts_saved.append(scale_chart)
+        except (OSError, ValueError) as exc:
+            runner.add_check("arch_arena", "Scaling chart", "WARN", str(exc))
 
 
 def run_backward_test(runner) -> None:

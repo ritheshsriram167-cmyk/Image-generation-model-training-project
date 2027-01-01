@@ -147,6 +147,7 @@ def _verify(c, run_dir, force, progress):
         raise ValueError(f"Need at least 2 usable images after verification (got {len(kept_entries)}).")
 
     # K3 fix: freeze validation split strictly on data.split_seed (independent of train.seed).
+    # Prefer entries whose candidate PNG exists so heavy filtering can never crash seal() with Missing validation image.
     val_frac = float(c["data"]["val_fraction"])
     split_seed = int(c["data"].get("split_seed", 42))
     n_kept = len(kept_entries)
@@ -154,8 +155,15 @@ def _verify(c, run_dir, force, progress):
         target_val = min(n_kept // 2, max(100, round(n_kept * val_frac)))
     else:
         target_val = min(n_kept - 1, max(1, round(n_kept * val_frac)))
-    scored = sorted(kept_entries, key=lambda e: hashlib.sha256(f"{split_seed}:{e['sha256']}".encode("utf8")).hexdigest())
-    val_ids = {e["id"] for e in scored[:target_val]}
+    with_png = [e for e in kept_entries if (cand_dir / f"{e['id']}.png").is_file()]
+    without_png = [e for e in kept_entries if not (cand_dir / f"{e['id']}.png").is_file()]
+    key_fn = lambda e: hashlib.sha256(f"{split_seed}:{e['sha256']}".encode("utf8")).hexdigest()
+    # Keep deterministic split order; when enough saved PNGs exist, sample val from them so seal() always succeeds.
+    if len(with_png) >= target_val:
+        scored_val = sorted(with_png, key=key_fn)[:target_val]
+    else:
+        scored_val = sorted(with_png, key=key_fn) + sorted(without_png, key=key_fn)[: max(0, target_val - len(with_png))]
+    val_ids = {e["id"] for e in scored_val}
     train_items = [e for e in kept_entries if e["id"] not in val_ids]
     val_items = [e for e in kept_entries if e["id"] in val_ids]
 
@@ -172,7 +180,8 @@ def _verify(c, run_dir, force, progress):
         if src_png.is_file():
             _link_or_copy(src_png, dst_png)
 
-    sample_pairs = random.Random(42).sample(kept_entries, min(50, len(kept_entries)))
+    pair_pool = with_png if len(with_png) >= min(50, len(kept_entries)) else (with_png or kept_entries)
+    sample_pairs = random.Random(42).sample(pair_pool, min(50, len(pair_pool)))
     pairs_json = []
     for e in sample_pairs:
         src_png = cand_dir / f"{e['id']}.png"

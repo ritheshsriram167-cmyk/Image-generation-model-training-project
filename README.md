@@ -2,7 +2,7 @@
 
 The lab trains with **Fixed SC-HFR** at the selected project resolution. The configuration key is `train.loss_type: sc_hfr_latent`. The training page and new projects use this method automatically.
 
-On one T4, open **Test → Fixed SC-HFR · Time to 90%**. The [fidelity guide](docs/FIDELITY.md) covers the one- and two-photo stages, the five-check stop rule, manual advance and four-step scoring. Test weights stay separate from project models.
+On one or two T4s, open **Test → Fixed SC-HFR · Time to 90%**. The [fidelity guide](docs/FIDELITY.md) covers the one- and two-photo stages, the five-check stop rule, manual advance and four-step scoring. Test weights stay separate from project models.
 
 See the [training research review](docs/RESEARCH_CHANGES.md) for scheduling and checkpoint compatibility and the [schedule forecast script](research_schedule.py) for a training time estimate.
 

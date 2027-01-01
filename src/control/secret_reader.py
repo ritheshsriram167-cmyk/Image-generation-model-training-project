@@ -127,6 +127,8 @@ class Reader:
                     raise TimeoutError
                 self.channel.settimeout(remaining)
                 packet = self.channel.recv(65536)
+                if not packet:
+                    raise ConnectionError("secret relay closed")
                 if packet[:16] != tag:
                     continue
                 data = json.loads(packet[16:])
@@ -153,9 +155,12 @@ class Reader:
         relay_state = ""
         if key in CORE and self.channel is not None and not self.relay_error:
             raw, relay_state = self._notebook(label)
-            if relay_state == "found" and clean(key, raw):
-                self.used_notebook = True
-                return clean(key, raw), "found", "notebook"
+            if relay_state == "found":
+                cleaned = clean(key, raw)
+                if cleaned:
+                    self.used_notebook = True
+                    return cleaned, "found", "notebook"
+                return "", "invalid", ""
             if relay_state == "missing":
                 return "", "missing", ""
             if relay_state == "rate_limited":

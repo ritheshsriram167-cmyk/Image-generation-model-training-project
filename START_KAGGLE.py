@@ -667,7 +667,8 @@ def launch_lab() -> None:
                         done, total = int(status.get("step", 0)), int(status.get("total", 0))
                         label = f"Training · loss={status.get('loss') if status.get('loss') is not None else '–'}"
                     elif status.get("job"):
-                        label, done, total = "Generating image", 1, 1
+                        jname = {"diagnostics": "Running diagnostics", "eval": "Running evaluation", "export": "Exporting model"}.get(str(status.get("job")), "Generating image")
+                        label, done, total = jname, 1, 1
                     elif not paths and not datasets:
                         label, done, total = "Ready · add a dataset in the UI", 1, 1
                     elif len(chosen) < len(paths) or any(item.get("state") == "failed" for item in chosen):

@@ -335,7 +335,7 @@ def reset_secret_cache():
     global _KAGGLE_CLIENT_CACHE, _checked, _completed, _client_error, _relay, _retry_after
     if STARTUP_ONLY:
         return
-    with _SCAN, _STATE:
+    with _SCAN, _STATE, _ENV_LOCK:
         for key in tuple(_exported):
             _export(key, "")
         _live.clear()
@@ -425,7 +425,7 @@ def refresh_live_secrets(*, full=False, force=True, stop=None):
         with _STATE:
             if requested < _retry_after:
                 return set()
-            if _completed and (_completed >= requested or (not force and requested - _completed < 30)):
+            if _completed and not force and (_completed > requested or requested - _completed < 30):
                 return set()
             if force or _completed:
                 _KAGGLE_CLIENT_CACHE = None

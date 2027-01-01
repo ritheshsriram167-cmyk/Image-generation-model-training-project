@@ -173,6 +173,7 @@ class Controller:
         self._prep_started_at: float | None = None
         self._prep_rate_hist: dict[str, tuple[float, int]] = {}
         self._diag_dir = self.scratch / "diagnostics"
+        self._diag_history_cache = {}
         self._diag_stop = threading.Event()
         self._diag_waiting = False
         self._diag_runner_ref: list[Any] = []
@@ -694,8 +695,11 @@ class Controller:
             self._secret_wake.set()
             self._diag_stop.set()
             for r in list(self._diag_runner_ref):
-                proc = getattr(r, "active_proc", None)
-                if proc is not None:
+                procs_to_kill = list(getattr(r, "active_procs", None) or [])
+                single_p = getattr(r, "active_proc", None)
+                if single_p is not None and single_p not in procs_to_kill:
+                    procs_to_kill.append(single_p)
+                for proc in procs_to_kill:
                     try:
                         _terminate_proc(proc, grace_s=2)
                     except Exception:
@@ -808,7 +812,7 @@ class Controller:
                     if rec.get("ts") and (not self._attempt or rec["ts"] >= self._job_started):
                         stamp = rec.get("progress_ts",rec["ts"])
                         hb_stage = str(rec.get("stage") or rec.get("phase") or "")
-                        if hb_stage in ("initializing", "checking_data", "batch_probe", "restoring") or hb_stage.startswith("loading_"):
+                        if hb_stage in ("initializing", "checking_data", "batch_probe", "restoring", "helpers") or hb_stage.startswith("loading_"):
                             stamp += self.c["server"].get("startup_timeout", 900) - timeout_s
                         stamps.append(stamp)
                         active_ids.add(hf.stem)
@@ -847,7 +851,7 @@ class Controller:
                 elif active_dir:
                     (active_dir/"worker_abort").touch()
             if kind == "train" and proc is not None and not self._watchdog_stop.wait(15):
-                if self._active_proc is proc and self._attempt == st.get("attempt"):
+                if self._active_proc is proc and self._attempt == st.get("attempt") and not self._stop_event.is_set():
                     _terminate_proc(proc,grace_s=5)
             # The stage supervisor enforces its own independent progress deadline.
 
@@ -1756,6 +1760,7 @@ class Controller:
                     if attempt > max_restarts:
                         raise RuntimeError(f"Worker failed after {max_restarts} restarts: {exc}") from exc
                     self.log(f"Worker error ({attempt}/{max_restarts}), retrying: {exc}")
+                    self._last_stall_hb = None
                     (data_dir / "worker_abort").unlink(missing_ok=True)
                     (data_dir / "stop").unlink(missing_ok=True)
                     self._stop_event.wait(2 * attempt)
@@ -1791,8 +1796,7 @@ class Controller:
                 raise RuntimeError("Inputs changed during preparation. Refresh the selection.")
             if self._stop_event.is_set() or self.expired():
                 raise InterruptedError("Stopped during final inventory check")
-            # Commit ready state BEFORE backing up state.json so remote backup never persists stale 'verifying'.
-            self.state.update(stage="ready", error=None)
+            # Commit prep counts/stage BEFORE flipping top-level stage="ready" so readers never observe kept=0.
             self.state.update_prep(
                 stage="ready",
                 datasets=manifest["datasets"],
@@ -1802,6 +1806,7 @@ class Controller:
                 counts=manifest["counts"],
                 reasons=manifest["reasons"],
             )
+            self.state.update(stage="ready", error=None)
             if backup.backend is not None:
                 self._backup_data_tree(backup, data_dir)
             self.log(f"Dataset ready: {manifest['counts']['kept']:,} kept ({manifest['counts']['train']:,} train / {manifest['counts']['validation']:,} val).")
@@ -2008,6 +2013,45 @@ class Controller:
     def _run_attempt(self,data,train,force,backup):
         import torch
         project_id = self.state.get().get("project_id")
+        pending_lock = threading.Lock()
+        pending_paths: dict[str, int] = {}
+        pending_marker = train / "mega_pending.json"
+
+        def _submit_mega_ckpt(ckpt_p: Path, step_val: int) -> None:
+            if not project_id:
+                return
+            p_key = str(Path(ckpt_p).resolve())
+            stats_now = read_json(train / "stats.json", {}) or {}
+            self.mega.add_pending_path(ckpt_p)
+            with pending_lock:
+                pending_paths[p_key] = pending_paths.get(p_key, 0) + 1
+                write_json(pending_marker, {"paths": sorted(pending_paths.keys())})
+            with self._lock:
+                self._mega_queued += 1
+
+            def _sync_and_clear(pid=project_id, tdir=train, cp=ckpt_p, pk=p_key, sv=int(step_val), stn=stats_now):
+                try:
+                    return self._sync_checkpoint_version(pid, tdir, cp, sv, stn)
+                except Exception as exc:
+                    self.log(f"MEGA checkpoint upload failed for {cp.name}: {exc}")
+                    return None
+                finally:
+                    self.mega.remove_pending_path(cp)
+                    with pending_lock:
+                        rem = pending_paths.get(pk, 1) - 1
+                        if rem <= 0:
+                            pending_paths.pop(pk, None)
+                        else:
+                            pending_paths[pk] = rem
+                        if pending_paths:
+                            write_json(pending_marker, {"paths": sorted(pending_paths.keys())})
+                        else:
+                            pending_marker.unlink(missing_ok=True)
+                    with self._lock:
+                        self._mega_queued = max(0, self._mega_queued - 1)
+
+            self._mega_pool.submit(_sync_and_clear)
+
         if self.c.get("tiny"):
             from src.train.train import train_loop
             cyc_mode = self.c["train"].get("cycles")
@@ -2017,22 +2061,7 @@ class Controller:
                     (cyc_mode is None and step_val == self.c["train"]["total_steps"])
                     or self._stop_event.is_set() or self.expired(),
                 )
-                if project_id:
-                    stats_now = read_json(train / "stats.json", {}) or {}
-                    self.mega.add_pending_path(ckpt_p)
-                    with self._lock:
-                        self._mega_queued += 1
-                    pending_marker = train / "mega_pending.json"
-                    write_json(pending_marker, {"paths": [str(ckpt_p)]})
-                    def _sync_and_clear(pid=project_id, tdir=train, cp=ckpt_p, sv=int(step_val), stn=stats_now, pm=pending_marker):
-                        try:
-                            return self._sync_checkpoint_version(pid, tdir, cp, sv, stn)
-                        finally:
-                            self.mega.remove_pending_path(cp)
-                            pm.unlink(missing_ok=True)
-                            with self._lock:
-                                self._mega_queued = max(0, self._mega_queued - 1)
-                    self._mega_pool.submit(_sync_and_clear)
+                _submit_mega_ckpt(Path(ckpt_p), int(step_val))
             res = train_loop(self.c,data,train,force=force,session_deadline=self.budget["stop"],
                              backup_cb=_on_ckpt,
                              is_pending_upload=lambda p: backup.is_pending(p) or self.mega.is_pending_path(p))
@@ -2076,7 +2105,7 @@ class Controller:
                                 except (ValueError, IndexError):
                                     pass
                                 stats_now = read_json(train / "stats.json", {}) or {}
-                                self._mega_pool.submit(self._sync_checkpoint_version, project_id, train, last, step_num or int(stats_now.get("step", 0)), stats_now)
+                                _submit_mega_ckpt(last, step_num or int(stats_now.get("step", 0)))
                 result = read_json(train/"exit_status.json",{})
                 cyc_mode = self.c["train"].get("cycles")
                 expected = int(result.get("dataset_start_step", 0)) + self.c["train"]["total_steps"]
@@ -2090,9 +2119,7 @@ class Controller:
                 if not ckpt.is_file():
                     raise RuntimeError("No final recovery point")
                 self._queue_model(backup,train,ckpt,True)
-                if project_id:
-                    stats_now = read_json(train / "stats.json", {}) or {}
-                    self._mega_pool.submit(self._sync_checkpoint_version, project_id, train, ckpt, int(result["step"]), stats_now)
+                _submit_mega_ckpt(ckpt, int(result["step"]))
                 return result
             finally:
                 _terminate_proc(proc)
@@ -2216,6 +2243,7 @@ class Controller:
                     eval_cfg["score"]["kid_images"] = ki
             validate_config(eval_cfg)
             pid = st.get("project_id")
+            self._stop_event.clear()
             self._active_kind = "eval"
             self.state.update(eval_running=True, eval_error=None)
             self._active_thread = threading.Thread(
@@ -2425,10 +2453,14 @@ class Controller:
 
     def stop(self,kind=None,attempt=None):
         with self._lock:
-            if self._active_kind == "diagnostics" or (self._diag_waiting and kind in (None, "diagnostics")):
+            if self._active_kind == "diagnostics":
                 if kind in (None, "diagnostics"):
                     self.stop_diagnostics()
                 return
+            if self._diag_waiting and kind in (None, "diagnostics"):
+                self.stop_diagnostics()
+                if kind == "diagnostics":
+                    return
             if self._active_kind in (None,"export") or (kind and kind!=self._active_kind) or (attempt and attempt!=self._attempt):
                 return
             if self._stop_event.is_set():
@@ -2472,20 +2504,25 @@ class Controller:
     def _diag_summary(self) -> dict[str, Any]:
         with self._lock:
             ds = self._diag_state
-            stage = None
+            from src.train.system_test import FIDELITY_PROTOCOL
+            stages = []
             if ds.get("running") and ds.get("preset") in ("fidelity", "arch_arena", "backward_test"):
                 key = "arch_arena" if ds.get("preset") == "backward_test" else ds.get("preset")
                 trial = (ds.get("telemetry") or {}).get(key) or {}
-                live = trial.get("live") or {}
-                cases = trial.get("cases") or []
-                match = next((c for c in cases if c["id"] == live.get("id")), None)
-                if match is not None and not any(r["id"] == match["id"] for r in (trial.get("rows") or [])):
-                    done_ids = {r["id"] for r in (trial.get("rows") or [])}
-                    stage = dict(**match, last=(len(done_ids) + 1 == len(cases)), saving=bool(live.get("saving")),
-                                 ending=ds.get("ending_stage_id") == live["id"])
+                cases = {c["id"]: c for c in trial.get("cases") or []}
+                done = {row["id"] for row in trial.get("rows") or []}
+                slots = trial.get("live_slots") or {"0": trial.get("live") or {}}
+                for slot, live in slots.items():
+                    sid = live.get("id")
+                    if sid in cases and sid not in done:
+                        stages.append(dict(cases[sid], slot=int(slot), last=len(done)+1 == len(cases),
+                                           saving=bool(live.get("saving") or live.get("stop")),
+                                           ending=sid in ds.get("ending_stage_ids", ())))
             return {
                 "running": bool(ds.get("running")),
-                "fidelity_stage": stage,
+                "fidelity_protocol": FIDELITY_PROTOCOL,
+                "fidelity_stage": stages[0] if stages else None,
+                "active_stages": stages,
                 "phase": ds.get("phase") or "idle",
                 "done": int(ds.get("done") or 0),
                 "total": int(ds.get("total") or 0),
@@ -2507,11 +2544,25 @@ class Controller:
         if not self._diag_dir.is_dir():
             return []
         runs = []
+        cache = {}
         for d in sorted(self._diag_dir.iterdir(), key=lambda p: p.name, reverse=True):
             if not d.is_dir() or not d.name.startswith("diag-"):
                 continue
-            rep = read_json(d / "report.json", None)
-            bp = d / "bundle.zip"
+            path, bp = d / "report.json", d / "bundle.zip"
+            try:
+                info = path.stat()
+                size = bp.stat().st_size if bp.is_file() else None
+            except OSError:
+                continue
+            key = (d.name, info.st_mtime_ns, info.st_size, size)
+            cached = self._diag_history_cache.get(key)
+            if cached is not None:
+                runs.append(cached)
+                cache[key] = cached
+                if len(runs) == 5:
+                    break
+                continue
+            rep = read_json(path, None)
             if isinstance(rep, dict):
                 runs.append({
                     "run_id": d.name,
@@ -2521,11 +2572,15 @@ class Controller:
                     "duration_s": rep.get("duration_s"),
                     "counts": rep.get("counts"),
                     "cancelled": bool(rep.get("cancelled")),
-                    "bundle_ready": bp.is_file(),
-                    "bundle_size": bp.stat().st_size if bp.is_file() else 0,
+                    "bundle_ready": size is not None,
+                    "bundle_size": size or 0,
                     "bundle_name": rep.get("bundle_name") or f"lab-diagnostics-{d.name}.zip",
                 })
-        return runs[:5]
+                cache[key] = runs[-1]
+                if len(runs) == 5:
+                    break
+        self._diag_history_cache = cache
+        return copy.deepcopy(runs)
 
     def _prune_old_diag_runs(self, keep: int = 5) -> None:
         if not self._diag_dir.is_dir():
@@ -2750,7 +2805,13 @@ class Controller:
                 name="system-test",
                 daemon=True,
             )
-            self._diag_thread.start()
+            try:
+                self._diag_thread.start()
+            except BaseException as exc:
+                self._diag_waiting = False
+                self._diag_thread = None
+                self._diag_state.update(running=False, phase="failed", error=f"{type(exc).__name__}: {exc}")
+                raise
             return {"ok": True, "status": self._diag_state["phase"], "run_id": run_id, "paused_job": paused_job}
 
     def end_fidelity_stage(self, run_id: str, stage_id: str) -> dict[str, Any]:
@@ -2762,10 +2823,14 @@ class Controller:
                 raise RuntimeError("Stage stop is only supported for Fidelity, Neural Network Arena, or Backward Pass Test.")
             tel_key = "arch_arena" if preset_key == "backward_test" else preset_key
             trial = (ds.get("telemetry") or {}).get(tel_key) or {}
-            live = trial.get("live") or {}
+            live_slots = trial.get("live_slots") or ({"0": trial["live"]} if trial.get("live") else {})
+            active_match = next(
+                (st_s for st_s in live_slots.values() if isinstance(st_s, dict) and st_s.get("id") == stage_id),
+                None,
+            )
             if (not ds.get("running") or self._diag_stop.is_set() or ds.get("run_id") != run_id
-                    or live.get("id") != stage_id
-                    or live.get("saving")
+                    or active_match is None
+                    or active_match.get("saving")
                     or any(row["id"] == stage_id for row in trial.get("rows", []))):
                 raise RuntimeError("That stage is no longer training. Check the current stage before trying again.")
             for runner in list(self._diag_runner_ref):
@@ -2774,12 +2839,12 @@ class Controller:
                 advance = runner.fidelity_advance
                 if advance is None:
                     break
-                if ds.get("ending_stage_id") != stage_id:
+                if stage_id not in ds.setdefault("ending_stage_ids", []):
                     try:
                         advance(stage_id)
                     except OSError as exc:
                         raise RuntimeError("Could not signal the current stage. Retry if it is still running.") from exc
-                    ds["ending_stage_id"] = stage_id
+                    ds["ending_stage_ids"].append(stage_id)
                 return {"ok": True, "run_id": run_id, "stage_id": stage_id}
         raise RuntimeError("The stage worker has already finished.")
 
@@ -2877,8 +2942,9 @@ class Controller:
                         finished_at=time.time(),
                     )
                     return
-                if self._active_kind is not None:
-                    raise RuntimeError(f"Cannot start test while '{self._active_kind}' still owns the GPUs.")
+                if self._active_kind is not None or self._generating or self._confirming:
+                    owner = self._active_kind or ("generation" if self._generating else "confirmation")
+                    raise RuntimeError(f"Cannot start test while '{owner}' still owns the GPUs.")
                 self._stop_event.clear()
                 self._diag_waiting = False
                 self._active_kind = "diagnostics"
@@ -2981,7 +3047,7 @@ class Controller:
                     bundle_name=rep.get("bundle_name"),
                     bundle_size=int(rep.get("bundle_size") or 0),
                     error=None,
-                    ending_stage_id=None,
+                    ending_stage_ids=[],
                 )
                 latest_doc = {
                     k: self._diag_state.get(k)
@@ -3011,7 +3077,7 @@ class Controller:
                     current_check="failed",
                     finished_at=time.time(),
                     error=err,
-                    ending_stage_id=None,
+                    ending_stage_ids=[],
                 )
                 fail_doc = {
                     k: self._diag_state.get(k)
@@ -3273,6 +3339,12 @@ class Controller:
                     new_samples = samples_doc.get("samples")
         ckpt_dir = (train_dir / "checkpoints") if train_dir else None
         latest_ckpt = max(ckpt_dir.glob("step-*.pt"), default=None) if ckpt_dir else None
+        if latest_ckpt is None and ckpt_dir:
+            for fallback_name in ("best.pt", "last.pt"):
+                cand = ckpt_dir / fallback_name
+                if cand.is_file():
+                    latest_ckpt = cand
+                    break
         results_doc = self._cached(train_dir / "eval" / "results.json") if train_dir else {}
         post_test_doc = self._cached(train_dir / "eval" / "post_test_report.json") if train_dir else {}
         graphs_list = self.list_graphs()
@@ -3400,7 +3472,7 @@ class Controller:
         bk_backend = bk_compat.get("backend") or self.c["storage"]["backup"]
         if bk_backend == "none":
             bk_compat["state"] = "off"
-        elif bk_backend == "working":
+        elif bk_backend == "working" and bk_compat.get("state") in ("ready", "idle", None):
             bk_compat["state"] = "working"
         elif bk_compat.get("state") in ("ready", "idle", None):
             bk_compat["state"] = "verified" if bk_compat.get("verified_at") else "configured"

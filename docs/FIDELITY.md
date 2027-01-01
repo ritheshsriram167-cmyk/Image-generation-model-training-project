@@ -1,4 +1,4 @@
-# Time to 90% fidelity on one T4
+# Time to 90% fidelity on one or two GPUs
 
 ## Fixed SC-HFR
 
@@ -8,7 +8,7 @@ The four-step 360p single-photo output in the archived run `diag-20261231-190005
 
 ## Running the fidelity test
 
-1. Use the updated server and dashboard in Kaggle. One CUDA GPU is sufficient. On a two-GPU notebook, this preset runs on GPU 0 alone.
+1. Use the updated server and dashboard in Kaggle. One CUDA GPU is sufficient. With two GPUs, independent stages run in parallel. When continuation is enabled, each resolution stays on one worker. The first free worker takes the optional 160p stage.
 2. In **Datasets**, scan a source with at least two distinct photos. Prefer images at least 854 × 480. In **Test → Fixed SC-HFR · Time to 90%**, choose this source and a seed.
 3. Choose the measurement interval. The default is **100 cycles**. With 200 cycles selected, five checks cover 1,000 cycles. Select **Cycle** to measure after each update. Generating and scoring after every cycle can consume most of the run.
 4. Select **Run 90% Fidelity Test**. Each stage stops training when all photos reach 90%, five consecutive checks fail to improve the best score, or the stage reaches its time limit. The default limit is **one hour per stage**, including routine scoring. The worker evaluates the best checkpoint and advances to the next stage automatically. Setup, warm-up, the last check and the sampling sweep can add time. **No time limit** leaves the five-check rule and session guard active.
@@ -28,7 +28,7 @@ If **Manually Stop** is disabled and the page identifies an older Kaggle worker,
 
 ## Training plan
 
-Each stage uses a single GPU. All stages share a text and latent cache. Every fresh stage checks the same initial parameter hash. The experiment uses temporary weights and leaves saved projects alone.
+Each stage uses a single GPU. The workers start together, share photo preparation and reuse their decoders. A worker claims another independent group when it finishes. Every active card shows its GPU and has a separate stop button. Manual stop affects only that stage. Every fresh stage checks the same initial parameter hash. The experiment uses temporary weights and leaves saved projects alone.
 
 | Stage | Training photos | Training and output size |
 | --- | --- | --- |

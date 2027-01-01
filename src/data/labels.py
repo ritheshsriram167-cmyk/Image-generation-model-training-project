@@ -63,6 +63,8 @@ def _norm_rel(path_str: str) -> str:
 
 def _parse_metadata_rows(rows: list[dict[str, Any]]) -> dict[str, str]:
     out: dict[str, str] = {}
+    base_map: dict[str, str] = {}
+    ambiguous: set[str] = set()
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -76,7 +78,15 @@ def _parse_metadata_rows(rows: list[dict[str, Any]]) -> dict[str, str]:
             continue
         norm = _norm_rel(str(fname))
         out[norm] = cap
-        out.setdefault(Path(norm).name, cap)
+        base = Path(norm).name
+        if base in ambiguous:
+            continue
+        if base in base_map and base_map[base] != norm:
+            ambiguous.add(base)
+            out.pop(base, None)
+        else:
+            base_map[base] = norm
+            out[base] = cap
     return out
 
 
@@ -90,6 +100,8 @@ def _parse_coco_json(obj: dict[str, Any]) -> dict[str, str]:
         if isinstance(im, dict) and im.get("id") is not None and im.get("file_name"):
             id_to_name[im["id"]] = _norm_rel(str(im["file_name"]))
     out: dict[str, str] = {}
+    base_map: dict[str, str] = {}
+    ambiguous: set[str] = set()
     for ann in annots:
         if not isinstance(ann, dict):
             continue
@@ -99,7 +111,15 @@ def _parse_coco_json(obj: dict[str, Any]) -> dict[str, str]:
             continue
         if fname not in out:
             out[fname] = cap
-        out.setdefault(Path(fname).name, cap)
+        base = Path(fname).name
+        if base in ambiguous:
+            continue
+        if base in base_map and base_map[base] != fname:
+            ambiguous.add(base)
+            out.pop(base, None)
+        elif base not in out:
+            base_map[base] = fname
+            out[base] = cap
     return out
 
 

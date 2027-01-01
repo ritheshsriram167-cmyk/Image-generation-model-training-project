@@ -102,7 +102,7 @@ def devices(env):
     return [d.strip() for d in visible.split(",")][:count] if visible else list(map(str, range(count)))
 
 
-def group(root, jobs, env):
+def group(root, jobs, env, on_progress=None):
     workers = []
     try:
         for gpu, script, *args in jobs:
@@ -113,6 +113,8 @@ def group(root, jobs, env):
             if any(code not in (0, None) for code in codes):
                 raise RuntimeError(f"Research worker stopped with codes {codes}. See its error above. "
                                    "Prior checkpoints remain available.")
+            if on_progress is not None:
+                on_progress()
             if all(code == 0 for code in codes):
                 return
             time.sleep(.5)
@@ -150,7 +152,7 @@ def run(root, args):
     progress("lab", f"{root} · {'paired GPUs' if parallel else 'sequential single GPU'} · "
              f"{len(c['sizes'])*len(c['seeds'])} comparisons · {c['updates']} updates each")
     if not (root/"ready.json").exists():
-        group(root, [(cards[0], "prepare.py")], env)
+        group(root, [(",".join(cards[:2]) if parallel else cards[0], "prepare.py")], env)
     if (root/"PAUSE").exists():
         progress("lab", "Paused during preparation. Use --resume to continue.")
         return
@@ -160,31 +162,39 @@ def run(root, args):
             raise RuntimeError("Incomplete cache. Use a new run ID.")
     if digest(read(root/"manifest.json")) != read(root/"ready.json")["fingerprint"]:
         raise RuntimeError("Cached manifest changed. Use a new run ID.")
-    # One process per card, never two models on a single card concurrently.
-    for i, n in enumerate(c["sizes"]):
-        for j, seed in enumerate(c["seeds"]):
-            if (root/"PAUSE").exists():
-                return
-            jobs = []
-            for k, arm in enumerate(ARMS):
-                if (root/f"n{n}-s{seed}-{arm}"/"complete.json").exists():
-                    continue
-                gpu = cards[(i+j+k) % 2] if parallel else cards[0]
-                progress("lab", f"{arm} · GPU {gpu} · {n} training images · seed {seed}")
-                jobs.append((gpu, "train.py", arm, n, seed))
-            if jobs and shutil.disk_usage(root).free < 3*2**30:
-                raise OSError("Need at least 3 GiB scratch free for atomic research checkpoints")
-            if parallel and jobs:
-                group(root, jobs, env)
-            else:
-                for job in jobs:
-                    if (root/"PAUSE").exists():
-                        return
-                    group(root, [job], env)
-            if (root/"PAUSE").exists():
-                progress("lab", "Paused. Resume with the same arguments and --resume.")
-                return
+    # Train independently. Only completed pairs may enter the comparison report.
+    pairs = [(n, seed) for n in c["sizes"] for seed in c["seeds"]]
+    def done(n, seed, arm):
+        return (root/f"n{n}-s{seed}-{arm}"/"complete.json").is_file()
+
+    pending = []
+    for index, (n, seed) in enumerate(pairs):
+        for arm in (ARMS if index%2 == 0 else ARMS[::-1]):
+            if not done(n, seed, arm):
+                pending.append([arm, n, seed])
+    if not pending:
+        report(root)
+        return
+    workers = min(2 if parallel else 1, len(pending))
+    written = set()
+    def update_reports():
+        complete = {(n, seed) for n, seed in pairs if all(done(n, seed, arm) for arm in ARMS)}
+        if complete != written:
             report(root)
+            written.update(complete)
+
+    with tempfile.TemporaryDirectory(dir=root, prefix="queue-") as temp:
+        queue = Path(temp)
+        for i, work in enumerate(pending):
+            name = f"first_{i}" if i < workers else f"job_{i:06d}"
+            write(queue/(name+".json"), work)
+        jobs = [(cards[i], "train.py", "--queue", queue, i) for i in range(workers)]
+        progress("lab", f"{len(pending)} jobs · {workers} persistent workers · GPUs {cards[:workers]}")
+        group(root, jobs, env, on_progress=update_reports)
+    if (root/"PAUSE").exists():
+        progress("lab", "Paused. Resume with the same arguments and --resume.")
+    elif len(written) != len(pairs):
+        raise RuntimeError("Queue finished without a result for every pair. Resume to recover missing jobs.")
 
 
 if __name__ == "__main__":

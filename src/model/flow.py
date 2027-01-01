@@ -1,5 +1,6 @@
 """Fixed SC-HFR rectified flow with t=0 at data and t=1 at noise."""
 import math
+import threading
 from typing import Any
 
 import torch
@@ -18,17 +19,20 @@ def pseudo_charbonnier(err: Tensor, delta: float = 0.5) -> Tensor:
 
 
 _LOSS_KERNEL_CACHE: dict[tuple[Any, ...], Any] = {}
+_LOSS_CACHE_LOCK = threading.Lock()
 
 
 def _get_bin_arange(bins: int, device: torch.device) -> Tensor:
     key = ("bin_arange", int(bins), str(device))
-    cached = _LOSS_KERNEL_CACHE.get(key)
-    if cached is not None:
-        return cached
+    with _LOSS_CACHE_LOCK:
+        cached = _LOSS_KERNEL_CACHE.get(key)
+        if cached is not None:
+            return cached
     ar = torch.arange(int(bins), device=device, dtype=torch.long)
-    if len(_LOSS_KERNEL_CACHE) > 64:
-        _LOSS_KERNEL_CACHE.clear()
-    _LOSS_KERNEL_CACHE[key] = ar
+    with _LOSS_CACHE_LOCK:
+        if len(_LOSS_KERNEL_CACHE) > 64:
+            _LOSS_KERNEL_CACHE.clear()
+        _LOSS_KERNEL_CACHE[key] = ar
     return ar
 
 
@@ -65,17 +69,19 @@ def sd3_time_shift(t: Tensor, shift: float) -> Tensor:
 def _get_gauss_kernel(c: int, sigma: float, device: torch.device) -> tuple[Tensor, int]:
     radius = min(2, max(1, int(math.ceil(2.0 * sigma))))
     key = ("gauss", c, radius, round(float(sigma), 3), str(device))
-    cached = _LOSS_KERNEL_CACHE.get(key)
-    if cached is not None:
-        return cached
+    with _LOSS_CACHE_LOCK:
+        cached = _LOSS_KERNEL_CACHE.get(key)
+        if cached is not None:
+            return cached
     coords = torch.arange(-radius, radius + 1, device=device, dtype=torch.float32)
     g1d = torch.exp(-(coords * coords) / (2.0 * max(sigma, 1e-4) ** 2))
     g1d = g1d / g1d.sum()
     k2d = (g1d[:, None] * g1d[None, :]).view(1, 1, 2 * radius + 1, 2 * radius + 1)
     kernel = k2d.expand(c, 1, -1, -1).contiguous()
-    if len(_LOSS_KERNEL_CACHE) > 64:
-        _LOSS_KERNEL_CACHE.clear()
-    _LOSS_KERNEL_CACHE[key] = (kernel, radius)
+    with _LOSS_CACHE_LOCK:
+        if len(_LOSS_KERNEL_CACHE) > 64:
+            _LOSS_KERNEL_CACHE.clear()
+        _LOSS_KERNEL_CACHE[key] = (kernel, radius)
     return kernel, radius
 
 
@@ -105,16 +111,18 @@ def _gaussian_blur_2d(x: Tensor, sigma: float) -> Tensor:
 
 def _get_sobel_kernel(c: int, device: torch.device) -> Tensor:
     key = ("sobel_interleaved", c, str(device))
-    k = _LOSS_KERNEL_CACHE.get(key)
-    if k is not None:
-        return k
+    with _LOSS_CACHE_LOCK:
+        k = _LOSS_KERNEL_CACHE.get(key)
+        if k is not None:
+            return k
     kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=device, dtype=torch.float32) / 8.0
     ky = kx.t().contiguous()
     # Interleaved [kx, ky] per channel lets groups=c compute both axes without sp.repeat(1, 2, 1, 1).
     k = torch.stack((kx, ky), dim=0)[:, None].repeat(c, 1, 1, 1).contiguous()
-    if len(_LOSS_KERNEL_CACHE) > 64:
-        _LOSS_KERNEL_CACHE.clear()
-    _LOSS_KERNEL_CACHE[key] = k
+    with _LOSS_CACHE_LOCK:
+        if len(_LOSS_KERNEL_CACHE) > 64:
+            _LOSS_KERNEL_CACHE.clear()
+        _LOSS_KERNEL_CACHE[key] = k
     return k
 
 
@@ -165,14 +173,16 @@ def _latent_sobel_pyramid(
 
 def _get_laplacian_kernel(c: int, device: torch.device) -> Tensor:
     key = ("lap8", c, str(device))
-    k = _LOSS_KERNEL_CACHE.get(key)
-    if k is not None:
-        return k
-    if len(_LOSS_KERNEL_CACHE) > 64:
-        _LOSS_KERNEL_CACHE.clear()
+    with _LOSS_CACHE_LOCK:
+        k = _LOSS_KERNEL_CACHE.get(key)
+        if k is not None:
+            return k
     base = torch.tensor([[1.0, 1.0, 1.0], [1.0, -8.0, 1.0], [1.0, 1.0, 1.0]], device=device, dtype=torch.float32) / 8.0
     k = base.view(1, 1, 3, 3).expand(c, 1, 3, 3).contiguous()
-    _LOSS_KERNEL_CACHE[key] = k
+    with _LOSS_CACHE_LOCK:
+        if len(_LOSS_KERNEL_CACHE) > 64:
+            _LOSS_KERNEL_CACHE.clear()
+        _LOSS_KERNEL_CACHE[key] = k
     return k
 
 
@@ -204,9 +214,10 @@ def _latent_laplacian_loss(pred: Tensor, target: Tensor, scales: int = 2, *, per
 
 def _get_fft_grid(hp: int, wp: int, device: torch.device) -> tuple[Tensor, Tensor]:
     key = ("fft_grid", hp, wp, str(device))
-    cached = _LOSS_KERNEL_CACHE.get(key)
-    if cached is not None:
-        return cached
+    with _LOSS_CACHE_LOCK:
+        cached = _LOSS_KERNEL_CACHE.get(key)
+        if cached is not None:
+            return cached
     wf = wp // 2 + 1
     mult = torch.full((hp, wf), 2.0, device=device, dtype=torch.float32)
     mult[:, 0] = 1.0
@@ -215,9 +226,10 @@ def _get_fft_grid(hp: int, wp: int, device: torch.device) -> tuple[Tensor, Tenso
     fy = torch.fft.fftfreq(hp, device=device, dtype=torch.float32).view(hp, 1) * 2.0
     fx = torch.fft.rfftfreq(wp, device=device, dtype=torch.float32).view(1, wf) * 2.0
     r_grid = (torch.sqrt(fy * fy + fx * fx) / math.sqrt(2.0)).clamp(0.0, 1.0)
-    if len(_LOSS_KERNEL_CACHE) > 64:
-        _LOSS_KERNEL_CACHE.clear()
-    _LOSS_KERNEL_CACHE[key] = (mult, r_grid)
+    with _LOSS_CACHE_LOCK:
+        if len(_LOSS_KERNEL_CACHE) > 64:
+            _LOSS_KERNEL_CACHE.clear()
+        _LOSS_KERNEL_CACHE[key] = (mult, r_grid)
     return mult, r_grid
 
 

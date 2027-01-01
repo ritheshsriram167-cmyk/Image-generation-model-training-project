@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import secrets
 import threading
@@ -39,10 +40,12 @@ class ProjectStore:
         self._lock = threading.RLock()
 
     def _index(self) -> dict[str, Any]:
-        raw = read_json(self.index_path, {}) or {}
-        if not isinstance(raw.get("projects"), dict):
-            raw = {"active_id": None, "projects": {}}
-        return raw
+        if self.index_path.is_file():
+            raw = json.loads(self.index_path.read_text(encoding="utf8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("projects"), dict):
+                raise ValueError(f"Corrupt projects index: {self.index_path}")
+            return raw
+        return {"active_id": None, "projects": {}}
 
     def _save_index(self, idx: dict[str, Any]) -> None:
         self.scratch.mkdir(parents=True, exist_ok=True)
@@ -150,12 +153,17 @@ class ProjectStore:
                     rec["model_config"] = dict(remote["model_config"])
             else:
                 size = int(remote.get("image_size") or 256)
+                if size < 16 or size > 2048 or size % 8 != 0:
+                    size = 256
+                loss_t = str(remote.get("loss_type") or "sc_hfr_latent")
+                if loss_t != "sc_hfr_latent":
+                    loss_t = "sc_hfr_latent"
                 rec = {
                     "id": pid,
                     "name": str(remote.get("name") or pid),
                     "image_size": size,
                     "arch_preset": str(remote.get("arch_preset") or "t4_dit_v2"),
-                    "loss_type": str(remote.get("loss_type") or "sc_hfr_latent"),
+                    "loss_type": loss_t,
                     "model_config": dict(remote.get("model_config") or {}),
                     "model_dir": str(mdir),
                     "mega_folder_id": remote.get("mega_folder_id"),
@@ -163,7 +171,7 @@ class ProjectStore:
                     "updated_at": float(remote.get("updated_at") or now),
                 }
             idx["projects"][pid] = rec
-            if set_active or not idx.get("active_id"):
+            if set_active:
                 idx["active_id"] = pid
             self._save_index(idx)
             write_json(self.root / pid / "project.json", rec)

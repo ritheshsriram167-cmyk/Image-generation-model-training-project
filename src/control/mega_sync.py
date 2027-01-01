@@ -234,8 +234,11 @@ def _sha256_file(path: Path) -> str:
 
 
 def _validate_upload_path(local_path: Path, *, category: str = "model") -> None:
-    ext = local_path.suffix.lower()
-    lower_parts = {p.lower() for p in local_path.parts}
+    if local_path.is_symlink():
+        raise ValueError(f"MEGA policy blocks uploading symlink '{local_path.name}'.")
+    resolved = local_path.resolve()
+    ext = resolved.suffix.lower()
+    lower_parts = {p.lower() for p in resolved.parts}
     if lower_parts & BLOCKED_DATASET_PARTS:
         raise ValueError(
             f"MEGA policy blocks uploading dataset path '{local_path}'. "
@@ -376,7 +379,8 @@ class MegaClient:
             n = p * q
             enc_sid = _mpi_to_int(_b64_url_decode(resp["csid"]))
             dec_int = pow(enc_sid, d, n)
-            dec_bytes = dec_int.to_bytes(max(1, (dec_int.bit_length() + 7) // 8), "big")
+            mod_len = max(43, (n.bit_length() + 7) // 8)
+            dec_bytes = dec_int.to_bytes(mod_len, "big")
             self.sid = _b64_url_encode(dec_bytes[:43])
         else:
             raise MegaError("MEGA login response missing session token.")
@@ -827,6 +831,7 @@ class MegaSync:
                     auth_src = "secrets"
             if info is None:
                 info = scan_mega_secrets(_use_kaggle=self._use_kaggle_secrets and not from_env, force_refresh=True)
+            old_client = None
             with self._lock:
                 if auth_src == "secrets" and override_manual:
                     self._manual_email = ""
@@ -834,15 +839,21 @@ class MegaSync:
                     self._manual_folder_name = ""
                 self._set_secret_info(info, source=auth_src)
                 self._connected = False
-                self._client = None
+                old_client, self._client = self._client, None
                 self._storage = {}
                 self._connected_at = None
                 self._last_error = None
                 if not info["configured"]:
-                    return self.public_status()
-                self._connecting = True
+                    need_abort = True
+                else:
+                    need_abort = False
+                    self._connecting = True
+            if old_client is not None:
+                old_client.close()
+            if need_abort:
+                return self.public_status()
+            client = MegaClient(http_client=self._http_client)
             try:
-                client = MegaClient(http_client=self._http_client)
                 quota = client.login(info["email"], info["password"])
                 client.ensure_folder_path([info["folder_name"]])
                 with self._lock:
@@ -851,6 +862,7 @@ class MegaSync:
                     self._storage = quota
                     self._connected_at = time.time()
                     self._last_error = None
+                client = None
             except Exception as exc:
                 err_txt = self._scrub(str(exc), extra=(info["email"], info["password"])) if isinstance(exc, MegaError) else "MEGA login failed. Check network access and retry."
                 with self._lock:
@@ -859,6 +871,8 @@ class MegaSync:
                     self._storage = {}
                     self._last_error = err_txt
             finally:
+                if client is not None:
+                    client.close()
                 with self._lock:
                     self._connecting = False
             return self.public_status()
@@ -885,8 +899,9 @@ class MegaSync:
             clean_folder = re.sub(r"[^A-Za-z0-9 _.-]", "", str(base_folder)).strip() or "ImageTrainingLab"
             with self._lock:
                 self._connecting = True
+            client = MegaClient(http_client=self._http_client)
+            old_client = None
             try:
-                client = MegaClient(http_client=self._http_client)
                 quota = client.login(clean_email, raw_pw)
                 client.ensure_folder_path([clean_folder])
                 with self._lock:
@@ -898,11 +913,12 @@ class MegaSync:
                     self._raw_password = raw_pw
                     self._masked_email = mask_email(clean_email)
                     self._auth_source = "manual"
-                    self._client = client
+                    old_client, self._client = self._client, client
                     self._connected = True
                     self._storage = quota
                     self._connected_at = time.time()
                     self._last_error = None
+                client = None
             except Exception as exc:
                 err_txt = self._scrub(str(exc), extra=(clean_email, raw_pw)) if isinstance(exc, MegaError) else "MEGA login failed. Check credentials and network access."
                 with self._lock:
@@ -914,6 +930,10 @@ class MegaSync:
                 status["error"] = err_txt
                 return status
             finally:
+                if client is not None:
+                    client.close()
+                if old_client is not None:
+                    old_client.close()
                 with self._lock:
                     self._connecting = False
             return self.public_status()
@@ -921,6 +941,7 @@ class MegaSync:
     def clear_manual_credentials(self) -> dict[str, Any]:
         """Drop session-only manual credentials from memory and disconnect manual MEGA client."""
         with self._op_lock:
+            old_client = None
             with self._lock:
                 was_manual = self._auth_source == "manual" or bool(self._manual_email or self._manual_password)
                 self._manual_email = ""
@@ -932,10 +953,12 @@ class MegaSync:
                     self._raw_password = ""
                     self._masked_email = ""
                     self._connected = False
-                    self._client = None
+                    old_client, self._client = self._client, None
                     self._storage = {}
                     self._connected_at = None
                     self._last_error = None
+            if old_client is not None:
+                old_client.close()
             return self.public_status()
 
     def refresh_storage(self) -> dict[str, Any]:
@@ -1008,10 +1031,26 @@ class MegaSync:
             model_nodes.append((int(m.group(1)), int(m.group(2)), int(node.get("ts") or 0), node))
         model_nodes.sort(key=lambda r: (r[0], r[1], r[2]), reverse=True)
         pruned: list[str] = []
-        for _v, _s, _ts, node in model_nodes[limit:]:
+        # Deduplicate by (version, step) first so duplicate uploads never evict legitimate older checkpoints.
+        seen_keys: set[tuple[int, int]] = set()
+        unique_keep: list[dict[str, Any]] = []
+        to_delete: list[dict[str, Any]] = []
+        for v, s, _ts, node in model_nodes:
+            key = (v, s)
+            if key in seen_keys:
+                to_delete.append(node)
+            else:
+                seen_keys.add(key)
+                unique_keep.append(node)
+        to_delete.extend(unique_keep[limit:])
+        for node in to_delete:
             try:
                 client.delete_node(node["id"])
                 pruned.append(str(node["name"]))
+            except MegaError as exc:
+                if "(-15)" in str(exc) or "session" in str(exc).lower():
+                    raise
+                continue
             except Exception:
                 continue
         return pruned
@@ -1239,8 +1278,11 @@ class MegaSync:
                         with log_path.open("rb") as src_fh:
                             if size > max_log_bytes:
                                 src_fh.seek(size - max_log_bytes)
-                            data = src_fh.read()
-                        snap_log.write_bytes(data)
+                                # Align to next newline to avoid slicing mid-UTF-8 char or line.
+                                src_fh.readline()
+                            raw_text = src_fh.read().decode("utf-8", errors="replace")
+                        scrubbed = "\n".join(self._scrub(ln) for ln in raw_text.splitlines())
+                        snap_log.write_text(scrubbed + ("\n" if scrubbed else ""), encoding="utf-8")
                         lname = f"train_{safe_tag}.log"
                         client.upload_file(snap_log, folders["logs"], remote_name=lname, category="log")
                         uploaded_files["logs"].append(lname)

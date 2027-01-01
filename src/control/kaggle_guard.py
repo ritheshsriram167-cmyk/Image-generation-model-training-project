@@ -82,9 +82,9 @@ class KaggleGuard:
                 with scoped_kaggle_api_env(kg):
                     api = KaggleApi()
                     api.authenticate()
-                owner = api.get_config_value(api.CONFIG_NAME_USER) or kg["username"]
-                # Loading a configured username alone cannot establish that the key works.
-                items = api.dataset_list(mine=True)
+                    owner = api.get_config_value(api.CONFIG_NAME_USER) or kg["username"]
+                    # Loading a configured username alone cannot establish that the key works.
+                    items = api.dataset_list(mine=True, page_size=1)
                 if not owner:
                     lst = items if isinstance(items, list) else list(getattr(items, "datasets", None) or ())
                     if lst:
@@ -238,8 +238,8 @@ class KaggleGuard:
             metrics=metrics,
             note=note,
         )
+        write_json(self.handoff_path, beacon)
         with self._lock:
-            write_json(self.handoff_path, beacon)
             self._last_beacon = beacon
         print(beacon["message"], flush=True)
 
@@ -283,18 +283,18 @@ class KaggleGuard:
                 with scoped_kaggle_api_env(kg):
                     api = KaggleApi()
                     api.authenticate()
-                with tempfile.TemporaryDirectory(prefix="lab-resume-") as tmp:
-                    tmp_path = Path(tmp)
-                    api.kernels_pull(slug, path=str(tmp_path), metadata=True)
-                    meta_file = tmp_path / "kernel-metadata.json"
-                    if not meta_file.is_file():
-                        raise RuntimeError("Pulled kernel metadata missing.")
-                    meta = read_json(meta_file, {}) or {}
-                    meta["id"] = slug
-                    meta["enable_gpu"] = bool(meta.get("enable_gpu", True))
-                    meta["enable_internet"] = bool(meta.get("enable_internet", True))
-                    write_json(meta_file, meta)
-                    api.kernels_push(str(tmp_path))
+                    with tempfile.TemporaryDirectory(prefix="lab-resume-") as tmp:
+                        tmp_path = Path(tmp)
+                        api.kernels_pull(slug, path=str(tmp_path), metadata=True)
+                        meta_file = tmp_path / "kernel-metadata.json"
+                        if not meta_file.is_file():
+                            raise RuntimeError("Pulled kernel metadata missing.")
+                        meta = read_json(meta_file, {}) or {}
+                        meta["id"] = slug
+                        meta["enable_gpu"] = bool(meta.get("enable_gpu", True))
+                        meta["enable_internet"] = bool(meta.get("enable_internet", True))
+                        write_json(meta_file, meta)
+                        api.kernels_push(str(tmp_path))
                 with self._lock:
                     self._resume_triggered = True
                 return {

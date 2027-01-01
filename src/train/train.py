@@ -23,7 +23,7 @@ from src.train.schedule import Event, events, lr_at_step, periodic_events, trim_
 from src.data.shards import ShardStore
 from src.data.worker import RealTextEncoder, RealVAE
 from src.model.dit import build_dit, count_parameters
-from src.model.flow import SCHFRCalibration, compute_sc_loss, flow_losses
+from src.model.flow import SCHFRCalibration, compute_sc_loss, flow_losses, sd3_time_shift
 from src.model.sample import image_to_data_url
 from src.tiny import TinyTextEncoder, TinyVAE
 from src.train.checkpoint import load_checkpoint, publish_verified_checkpoint, snapshot_checkpoint, unwrap_model, write_checkpoint, write_named_checkpoint
@@ -687,8 +687,7 @@ def train_loop(
                         write_json(prior, read_json(path, {}))
                     write_json(path, {key: [] for key in ("step", "loss", "clip", "val", "kid")} if path == history_file else {})
         previous = trim_history(read_json(history_file),step)
-        if previous:
-            write_json(history_file,previous)
+        write_json(history_file, previous or {key: [] for key in ("step", "loss", "clip", "val", "kid")})
     lr_factor = loaded["lr_factor"]
     # Replay only the final evaluation if a stop/crash interrupted its publication.
     completed = read_json(train_dir / "events.json", {})
@@ -931,20 +930,28 @@ def train_loop(
                         raw_alpha = min(1.0, max(0.0, (local_step - 1) / sc_horizon))
                         sc_alpha = max(sc_alpha_floor, raw_alpha)
                         do_sc = (j + 1 == accum and local_step >= 15 and local_step % 6 == 0)
+                        use_iw_step = local_step >= 20
                         t_draw = None
-                        if local_step >= 20:
+                        noise_draw = None
+                        if use_iw_step:
                             t_draw = schfr_cal.sample_timesteps(latents.size(0), generator=gen, shift=t_shift)
-                        # When multi+do_sc, defer self_correct backward so wrapped DDP marks every param ready once.
-                        if multi and do_sc:
+                        elif multi and do_sc:
+                            # Pre-draw noise & t in flow_losses' order so DDP enters no_sync() only when sc_batch is guaranteed.
+                            noise_draw = torch.randn(latents.shape, device=dev, dtype=torch.float32, generator=gen)
+                            draw = torch.randn(latents.size(0), device=dev, dtype=torch.float32, generator=gen).sigmoid()
+                            t_draw = sd3_time_shift(draw, t_shift)
+                        has_sc = bool(t_draw is not None and (t_draw <= 0.65).any().item())
+                        # When multi+do_sc+has_sc, defer self_correct backward so wrapped DDP marks every param ready once.
+                        if multi and do_sc and has_sc:
                             with wrapped.no_sync():
                                 with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
                                     loss, parts = flow_losses(
                                         wrapped, latents, hidden, mask,
-                                        dino_feats=dino_feats, rng=gen,
+                                        dino_feats=dino_feats, noise=noise_draw, rng=gen,
                                         schfr_cal=schfr_cal, curriculum_alpha=sc_alpha,
                                         progress=sc_frac, self_correct=True,
                                         defer_self_correct=True, defer_reduce=True,
-                                        use_iw=(t_draw is not None),
+                                        use_iw=use_iw_step,
                                         t=t_draw,
                                         loss_type=loss_type,
                                         min_snr_gamma=min_snr_g,
@@ -966,17 +973,19 @@ def train_loop(
                                 loss_acc += sc_loss.detach()
                                 scaler.scale(sc_loss).backward()
                             else:
-                                scaler.scale(loss).backward()
+                                # Defensive: if sc_batch were ever None, still trigger DDP grad reduction outside no_sync.
+                                sc_dummy = 0.0 * wrapped(latents[:1], t_draw[:1], hidden[:1], mask[:1]).sum()
+                                scaler.scale(loss + sc_dummy).backward()
                         else:
                             with nullcontext() if sync else wrapped.no_sync():
                                 with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
                                     loss, _parts = flow_losses(
                                         wrapped, latents, hidden, mask,
-                                        dino_feats=dino_feats, rng=gen,
+                                        dino_feats=dino_feats, noise=noise_draw, rng=gen,
                                         schfr_cal=schfr_cal, curriculum_alpha=sc_alpha,
-                                        progress=sc_frac, self_correct=do_sc,
+                                        progress=sc_frac, self_correct=(do_sc and not multi),
                                         defer_reduce=True,
-                                        use_iw=(t_draw is not None),
+                                        use_iw=use_iw_step,
                                         t=t_draw,
                                         loss_type=loss_type,
                                         min_snr_gamma=min_snr_g,
@@ -1047,7 +1056,12 @@ def train_loop(
                     if skipped:
                         schfr_cal.discard_pending()
                         if amp:
-                            scaler.update(new_scale=scaler.get_scale() * scaler.get_backoff_factor())
+                            if not torch.isfinite(norm):
+                                scaler.update()
+                            else:
+                                scaler.update(new_scale=max(1.0, float(scaler.get_scale()) * float(scaler.get_backoff_factor())))
+                                if getattr(scaler, "_growth_tracker", None) is not None:
+                                    scaler._growth_tracker.zero_()
                     else:
                         scaler.step(optimizer)
                         scaler.update()
@@ -1102,19 +1116,31 @@ def train_loop(
                         if main:
                             from src.train.checkpoint import list_checkpoints
                             ckpts = list_checkpoints(train_dir)
-                            ckpt_choice[0] = str(ckpts[0]) if ckpts else ""
+                            last_pt = train_dir / "checkpoints" / "last.pt"
+                            if ckpts:
+                                ckpt_choice[0] = str(ckpts[0])
+                            elif last_pt.is_file():
+                                ckpt_choice[0] = str(last_pt)
+                            else:
+                                ckpt_choice[0] = ""
                         if multi:
                             dist.broadcast_object_list(ckpt_choice, src=0)
                         chosen_path = Path(ckpt_choice[0]) if ckpt_choice[0] else None
                         if chosen_path is not None and chosen_path.is_file():
                             if main:
                                 print(f"Reloading {chosen_path.name} on all ranks with halved LR factor={lr_factor}", flush=True)
+                            backoff_scale = max(1.0, float(scaler.get_scale()) * 0.5) if amp else None
                             restored = load_checkpoint(
                                 c, train_dir, net, ema, optimizer, scaler,
                                 manifest["manifest_hash"], force=force, gen=gen,
                                 topology=topology(), ema_fast=ema_fast,
                                 allow_extend_horizon=(raw_cycles is not None),
                             )
+                            if amp and backoff_scale is not None:
+                                target_scale = max(1.0, min(float(scaler.get_scale()), backoff_scale))
+                                scaler.update(new_scale=target_scale)
+                                if getattr(scaler, "_growth_tracker", None) is not None:
+                                    scaler._growth_tracker.zero_()
                             attempts = restored["attempts"]
                             step = restored["step"]
                             data_pos = restored["data_pos"]
@@ -1154,8 +1180,7 @@ def train_loop(
                         last_ema_step = step
                         if main:
                             previous = trim_history(read_json(history_file),step)
-                            if previous:
-                                write_json(history_file,previous)
+                            write_json(history_file, previous or {key: [] for key in ("step", "loss", "clip", "val", "kid")})
                         if total_cycles is not None:
                             total_steps = step + math.ceil((total_cycles*rows_per_cycle-trained_images)/effective)
                         metrics = {}
@@ -1278,7 +1303,10 @@ def train_loop(
                     if do_eval:
                         saved_live = _swap_in_ema_across_ranks(net, ema, rank=rank, multi=multi)
                         try:
-                            val_loss = evaluator.validation_loss(unwrap_model(net), eval_store, manifest)
+                            val_loss = evaluator.validation_loss(
+                                unwrap_model(net), eval_store, manifest,
+                                heartbeat_cb=lambda: _write_heartbeat(train_dir, rank, step, total_steps, "eval"),
+                            )
                         finally:
                             _restore_live_weights(net, saved_live)
                             del saved_live
@@ -1287,7 +1315,10 @@ def train_loop(
                         if dual_ema:
                             saved_live_f = _swap_in_ema_across_ranks(net, ema_fast, rank=rank, multi=multi)
                             try:
-                                val_fast = evaluator.validation_loss(unwrap_model(net), eval_store, manifest)
+                                val_fast = evaluator.validation_loss(
+                                    unwrap_model(net), eval_store, manifest,
+                                    heartbeat_cb=lambda: _write_heartbeat(train_dir, rank, step, total_steps, "eval"),
+                                )
                             finally:
                                 _restore_live_weights(net, saved_live_f)
                                 del saved_live_f
@@ -1528,8 +1559,7 @@ def train_loop(
                     write_json(stats_path, metrics)
                     if replay_final:
                         previous = trim_history(read_json(history_file),step-1)
-                        if previous:
-                            write_json(history_file,previous)
+                        write_json(history_file, previous or {key: [] for key in ("step", "loss", "clip", "val", "kid")})
                     append_history(
                         train_dir, step, loss_item, clip_val, val_loss, kid_val,
                         lr=lr,

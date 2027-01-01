@@ -67,7 +67,7 @@ def ssim_2pass_components(
 
         lum_den = mu_p * mu_p + mu_t * mu_t + c1
         lum_err = ((mu_p - mu_t) * (mu_p - mu_t)) / lum_den
-        lum_sim = (2.0 * mu_p * mu_t + c1) / lum_den
+        lum_sim = ((2.0 * mu_p * mu_t + c1) / lum_den).clamp_min(0.0)
         cs_den = var_p + var_t + c2
         cs_err = diff_sq / cs_den
         err = (lum_err + lum_sim * cs_err).mean(dim=(1, 2, 3))

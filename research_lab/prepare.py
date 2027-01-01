@@ -175,27 +175,33 @@ def encode(root, c, pool, rows, skipped, started):
         raise OSError(f"Cache size {needed/2**30:.2f} GiB plus 4 GiB reserve, {free/2**30:.2f} GiB free.")
     cache = arrays(root, c, "r+" if saved else "w+")
     log(f"Encoding {len(rows)} images · cache {needed/2**30:.2f} GiB")
-    tok = AutoTokenizer.from_pretrained(MODELS["text"])
-    text = T5EncoderModel.from_pretrained(MODELS["text"]).eval().to("cuda")
-    captions = [r["caption"] for r in rows] + [""]
-    for i in range(0, 0 if saved else len(captions), 64):
-        batch = tok(captions[i:i+64], padding="max_length", truncation=True,
-                    max_length=TOKENS, return_tensors="pt").to("cuda")
-        h = text(**batch).last_hidden_state.half()
-        if not torch.isfinite(h).all():
-            raise FloatingPointError("Non-finite text features")
-        cache["text"][i:i+len(h)] = h.cpu().numpy()
-        cache["length"][i:i+len(h)] = batch.attention_mask.sum(-1).cpu().numpy()
-    revision = {"text": getattr(text.config, "_commit_hash", None)}
-    del text
-    torch.cuda.empty_cache()
+    if saved:
+        revision = {"text": saved["revision"]["text"]}
+    else:
+        tok = AutoTokenizer.from_pretrained(MODELS["text"])
+        text = T5EncoderModel.from_pretrained(MODELS["text"]).eval().to("cuda")
+        captions = [r["caption"] for r in rows] + [""]
+        for i in range(0, len(captions), 64):
+            batch = tok(captions[i:i+64], padding="max_length", truncation=True,
+                        max_length=TOKENS, return_tensors="pt").to("cuda")
+            h = text(**batch).last_hidden_state.half()
+            if not torch.isfinite(h).all():
+                raise FloatingPointError("Non-finite text features")
+            cache["text"][i:i+len(h)] = h.cpu().numpy()
+            cache["length"][i:i+len(h)] = batch.attention_mask.sum(-1).cpu().numpy()
+        revision = {"text": getattr(text.config, "_commit_hash", None)}
+        del text
+        torch.cuda.empty_cache()
     vae = AutoencoderKL.from_pretrained(MODELS["vae"]).eval().to("cuda")
     scale = float(vae.config.scaling_factor)
     start = time.monotonic()
-    teacher = Dinov2Model.from_pretrained(MODELS["vision"]).eval().to("cuda")
+    dual = torch.cuda.device_count() > 1
+    teacher_device = torch.device("cuda", 1 if dual else 0)
+    log(f"VAE on GPU 0 · vision teacher on GPU {teacher_device.index}")
+    teacher = Dinov2Model.from_pretrained(MODELS["vision"]).eval().to(teacher_device)
     revision["vision"] = getattr(teacher.config, "_commit_hash", None)
-    mu = torch.tensor([.485, .456, .406], device="cuda")[None, :, None, None]
-    sd = torch.tensor([.229, .224, .225], device="cuda")[None, :, None, None]
+    mu = torch.tensor([.485, .456, .406], device=teacher_device)[None, :, None, None]
+    sd = torch.tensor([.229, .224, .225], device=teacher_device)[None, :, None, None]
     teacher_s = time.monotonic() - start + (saved["teacher_seconds"] if saved else 0.)
     if saved:
         if saved["revision"] != revision or saved["scale"] != scale:
@@ -210,9 +216,33 @@ def encode(root, c, pool, rows, skipped, started):
             raise ValueError("Source photo changed since the split was created. Use a new run ID.")
         return img
 
-    for i in range(saved["next"] if saved else 0, len(rows), 4):
-        imgs = list(pool.map(retrieve, rows[i:i+4]))
-        pixels = torch.from_numpy(np.stack([np.asarray(p) for p in imgs])).to("cuda").permute(0, 3, 1, 2).float()/255
+    @torch.inference_mode()
+    def features(rgb):
+        with torch.cuda.device(teacher_device):
+            pixels = rgb.to(teacher_device).permute(0, 3, 1, 2).float()/255
+            start = time.monotonic()
+            # 10 x 18 DINO patches, pooled to 5 x 9 to keep cache and projector small.
+            resized = F.interpolate(pixels, (140, 252), mode="bicubic", antialias=True).clamp(0, 1)
+            with torch.autocast("cuda", dtype=torch.float16):
+                f = teacher(pixel_values=(resized-mu)/sd).last_hidden_state.float()
+            patches = F.adaptive_avg_pool2d(f[:, 1:].transpose(1, 2).reshape(len(rgb), 384, 10, 18), GRID)
+            targets = torch.cat((f[:, :1], patches.flatten(2).transpose(1, 2)), 1).half()
+            if not torch.isfinite(targets).all():
+                raise FloatingPointError("Non-finite teacher features")
+            output = targets.cpu().numpy()
+            return output, time.monotonic()-start
+
+    def prefetch(index):
+        return [pool.submit(retrieve, r) for r in rows[index:index+4]]
+
+    first = saved["next"] if saved else 0
+    pending = prefetch(first)
+    for i in range(first, len(rows), 4):
+        imgs = [future.result() for future in pending]
+        rgb = torch.from_numpy(np.stack([np.asarray(p) for p in imgs]))
+        aux = pool.submit(features, rgb) if dual and i >= offset else None
+        pending = prefetch(i+4)
+        pixels = rgb.to("cuda").permute(0, 3, 1, 2).float()/255
         dist = vae.encode(2*pixels-1).latent_dist
         posterior = torch.cat([dist.mean, dist.logvar], dim=1).half()
         if not torch.isfinite(posterior).all():
@@ -222,17 +252,9 @@ def encode(root, c, pool, rows, skipped, started):
             cache["reference"][i:i+len(imgs)] = np.stack([np.asarray(p.resize((224, 224), Image.Resampling.BICUBIC))
                                                          for p in imgs])
         else:
-            start = time.monotonic()
-            # 10 x 18 DINO patches, pooled to 5 x 9 to keep cache and projector small.
-            resized = F.interpolate(pixels, (140, 252), mode="bicubic", antialias=True).clamp(0, 1)
-            with torch.autocast("cuda", dtype=torch.float16):
-                f = teacher(pixel_values=(resized-mu)/sd).last_hidden_state.float()
-            patches = F.adaptive_avg_pool2d(f[:, 1:].transpose(1, 2).reshape(len(imgs), 384, 10, 18), GRID)
-            targets = torch.cat((f[:, :1], patches.flatten(2).transpose(1, 2)), 1).half()
-            if not torch.isfinite(targets).all():
-                raise FloatingPointError("Non-finite teacher features")
-            cache["teacher"][i-offset:i-offset+len(imgs)] = targets.cpu().numpy()
-            teacher_s += time.monotonic()-start
+            targets, elapsed = aux.result() if aux else features(rgb)
+            cache["teacher"][i-offset:i-offset+len(imgs)] = targets
+            teacher_s += elapsed
         if i % 128 == 0 or i+4 >= len(rows):
             log(f"Cached {i+len(imgs)}/{len(rows)}")
         paused = (root/"PAUSE").exists()

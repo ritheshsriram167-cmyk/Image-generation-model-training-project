@@ -114,10 +114,12 @@ def worker_env(base_env: dict[str, str] | None = None, *, world: int = 1) -> dic
                        "NTFY_", "DISCORD_WEBHOOK", "TELEGRAM_", "WEBHOOK_URL", "LAB_WEBHOOK_URL")
     for key in list(env.keys()):
         norm = key.strip().upper()
-        if norm in ("MEGA_EMAIL", "MEGA_MAIL", "MEGA_PASSWORD", "MEGA_PASS", "MEGA_PWD", "MEGA_FOLDER", "MEGA",
-                    "MEGA_CREDENTIALS", "KAGGLE_API_TOKEN", "KAGGLE_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY",
-                    "KAGGLE_KERNEL_SLUG", "LAB_AUTO_RESUME_KERNEL", "NTFY_TOPIC", "DISCORD_WEBHOOK_URL",
-                    "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "WEBHOOK_URL", "LAB_WEBHOOK_URL") or (
+        if norm in ("MEGA_EMAIL", "MEGA_MAIL", "MEGA_PASSWORD", "MEGA_PASS", "MEGA_PWD", "MEGA_USER", "MEGA_USERNAME",
+                    "MEGA_FOLDER", "MEGA", "MEGA_CREDENTIALS", "KAGGLE_API_TOKEN", "KAGGLE_TOKEN", "KAGGLE_USERNAME",
+                    "KAGGLE_KEY", "KAGGLE KEY", "MEGA MAIL", "MEGA PASSWORD", "KAGGLE_KERNEL_SLUG",
+                    "LAB_AUTO_RESUME_KERNEL", "LAB_NOTEBOOK_SECRET_FD", "LAB_NOTEBOOK_SECRET_PROTOCOL",
+                    "NTFY_TOPIC", "DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+                    "WEBHOOK_URL", "LAB_WEBHOOK_URL") or (
                     "LAB_SECRET_SNAPSHOT" in env and any(norm.startswith(p) for p in secret_prefixes)):
             env.pop(key, None)
     if "LAB_SECRET_SNAPSHOT" in env:
@@ -216,7 +218,13 @@ def write_json(path: Path, obj: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        tmp.write_text(json.dumps(obj, allow_nan=False, indent=None), encoding="utf8")
+        with tmp.open("w", encoding="utf8") as fh:
+            fh.write(json.dumps(obj, allow_nan=False, indent=None))
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         for attempt in range(8):
             try:
                 tmp.replace(path)
@@ -360,6 +368,9 @@ def validate_config(c: dict) -> None:
     positive(c["score"].get("prompt_accuracy_images", 100), "prompt_accuracy_images")
     if c["sample"].get("sampler", "euler") not in ("euler", "heun", "ab2", "am2_pc"):
         raise ValueError("sample.sampler must be euler, heun, ab2, or am2_pc")
+    guidance_val = float(c["sample"].get("guidance", 0.0))
+    if not math.isfinite(guidance_val) or not (0.0 <= guidance_val <= 20.0):
+        raise ValueError("sample.guidance must be finite and in [0, 20]")
     if not (0.0 <= float(c["sample"].get("rescale_cfg", 0.0)) <= 1.0):
         raise ValueError("sample.rescale_cfg must be in [0, 1]")
     if c["sample"].get("preview_decoder", "sd") not in ("sd", "taesd"):

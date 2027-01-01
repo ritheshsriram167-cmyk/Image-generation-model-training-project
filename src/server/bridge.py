@@ -706,6 +706,13 @@ class KaggleJupyterBridge:
                     self._fail_all_pending(exc)
                 return
             except asyncio.CancelledError:
+                for t in (hb_task, reader_task):
+                    if t is not None and not t.done():
+                        t.cancel()
+                        try:
+                            await t
+                        except (asyncio.CancelledError, Exception):
+                            pass
                 raise
             except Exception as exc:
                 code = _ws_http_status(exc)
@@ -1064,7 +1071,7 @@ def create_bridge_app(bridge: KaggleJupyterBridge | None = None, *, initial_url:
                         sc, _h, chunk = await br.request_meta(
                             "GET", target, timeout_s=45.0, range_hdr=f"bytes={pos}-{end_i}", attempts=4,
                         )
-                        if sc not in (200, 206) or not chunk:
+                        if sc != 206 or not chunk:
                             raise BridgeDisconnectedError(f"Download slice failed (HTTP {sc}) at byte {pos}/{total}.")
                         yield chunk
                         pos += len(chunk)
@@ -1074,7 +1081,7 @@ def create_bridge_app(bridge: KaggleJupyterBridge | None = None, *, initial_url:
             hdrs["Content-Length"] = str(len(first_raw))
             return Response(content=first_raw, status_code=status_code, media_type=resp_ct, headers=hdrs)
 
-        slow = any(k in path for k in ("generate", "download", "confirm", "mega", "secrets", "gdrive", "eval", "results", "diagnostics"))
+        slow = any(k in path for k in ("generate", "download", "confirm", "mega", "secrets", "gdrive", "eval", "results", "diagnostics", "prepare/start", "train/start"))
         timeout_s = 120.0 if slow else (15.0 if path == "ping" else 35.0)
         try:
             status_code, resp_ct, resp_cd, raw = await br.request(

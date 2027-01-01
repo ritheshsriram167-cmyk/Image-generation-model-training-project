@@ -672,7 +672,7 @@ tr:last-child td{border-bottom:none}
         <label>Rescale-CFG (φ)<input id="rescaleCfg" type="number" value="0.5" step="0.05" min="0" max="1"></label>
       </div>
       <div class="row">
-        <label>Seed<input id="seed" type="number" value="42"></label>
+        <label>Seed<input id="seed" type="number" value="42" min="0"></label>
         <label>Best-of-N
           <select id="bestOf">
             <option value="1">1 (Direct)</option>
@@ -753,7 +753,7 @@ tr:last-child td{border-bottom:none}
       </div>
     </div>
     <div class="presetGrid" id="diagPresetGrid">
-      <button type="button" class="presetBtn on" data-preset="fidelity"><strong>Fixed SC-HFR · Time to 90%</strong><small>One T4 · one and two photos · 360p and 480p · optional 160p</small></button>
+      <button type="button" class="presetBtn on" data-preset="fidelity"><strong>Fixed SC-HFR · Time to 90%</strong><small>Up to two GPUs · one and two photos · 360p and 480p · optional 160p</small></button>
       <button type="button" class="presetBtn" data-preset="arch_arena"><strong>360p Neural Network Arena (≤ 5 GB)</strong><small>From-scratch NN1 T4-DiT vs NN2 DDT-Asym vs NN3 Sana-Lin vs NN4 U-MemDiT + 5 GB blueprint</small></button>
       <button type="button" class="presetBtn" data-preset="backward_test"><strong>1× vs X× Backward Pass Test</strong><small>10 photos at 360p · stop at 70% min CQI (or SD-VAE plateau) · compare 1× vs 10× backward passes</small></button>
       <button type="button" class="presetBtn" data-preset="all"><strong>All-in-One Kaggle T4×2</strong><small>Hardware + 2-GPU NCCL + pipeline + SC-HFR benchmarks + samplers + charts + ZIP</small></button>
@@ -764,7 +764,7 @@ tr:last-child td{border-bottom:none}
     </div>
     <div id="fidelityOptions" hidden>
       <strong>Test 1 · Fixed SC-HFR</strong>
-      <p>Each stage uses GPU 0 at its selected resolution from cycle one. Each cycle trains once on every selected photo. A stage ends when every photo reaches 90% pixel CQI, after <strong>5 consecutive checks without improvement</strong>, or at the time limit. The next stage starts automatically.</p>
+      <p>Free GPUs take independent stages at their selected resolution from cycle one. Stages that continue from the same weights stay together. Each cycle trains once on every selected photo. A stage ends when every photo reaches 90% pixel CQI, after <strong>5 consecutive checks without improvement</strong>, or at the time limit. The next stage starts automatically.</p>
       <div class="controls">
         <label style="flex:2;min-width:180px">Scanned dataset<select id="fidelitySource"></select></label>
         <label>Seed<input id="fidelitySeed" type="number" value="42" min="0" max="2147483647" step="1" required></label>
@@ -864,6 +864,7 @@ tr:last-child td{border-bottom:none}
   <div class="card compact" id="arenaResult" hidden>
     <div class="sectionTitle"><h3>360p Neural Network Arena Leaderboard</h3><small id="arenaMeta"></small></div>
     <p id="arenaStatus" role="status"></p>
+    <div class="row" id="arenaWorkers" aria-live="polite"></div>
     <div class="tableWrap"><table><thead><tr><th>Rank</th><th>ID</th><th>Architecture</th><th>Params</th><th>FP32 GB</th><th>First Min</th><th>Max Min (Mean)</th><th>Alt-Seed</th><th>cyc/s</th><th>VRAM</th><th>Score</th></tr></thead><tbody id="arenaRankRows"></tbody></table></div>
     <h3 style="font-size:13.5px;margin:14px 0 6px">Stage-by-Stage Measured Results</h3>
     <div class="tableWrap"><table><thead><tr><th>Arch</th><th>Photos</th><th>Stop</th><th>Params</th><th>Cycles</th><th>Train s</th><th>ms/cyc</th><th>Best Min (Mean)</th><th>Per Photo</th><th>Sharp %</th><th>Sweep</th><th>Alt Seed</th><th>Peak GiB</th></tr></thead><tbody id="arenaStageRows"></tbody></table></div>
@@ -1289,7 +1290,7 @@ function renderProjectsAndMega(busy){
   }
   $("kgHandoffBtn").disabled=busy;
 
-  const nextProjKey=JSON.stringify([active?.id,plist.map(p=>[p.id,p.version_count,p.latest_step,p.updated_at])]);
+  const nextProjKey=JSON.stringify([busy,active?.id,plist.map(p=>[p.id,p.version_count,p.latest_step,p.updated_at])]);
   if(nextProjKey!==projKey){
     projKey=nextProjKey;
     if(!plist.length){
@@ -1619,6 +1620,7 @@ async function poll(){
       }
       if(!d.running)show("data",false);
     }
+    const prevProjId=s.project?.id;
     s=d;connected=true;failures=0;
     if(initial&&!catalogBusy){
       if(catalogLoaded){applyInitialDefaults();suggestCount();renderData()}
@@ -1626,7 +1628,7 @@ async function poll(){
     }
     log(d.logs||[]);
     if(d.samples)$("samples").replaceChildren(...d.samples.map((src,i)=>pairSample(src,d.prompts?.[i]||"EMA sample")));
-    if(d.settings&&(!settingsLoaded||d.project?.id!==s.project?.id)){
+    if(d.settings&&(!settingsLoaded||d.project?.id!==prevProjId)){
       fillSettingsForm(d.settings);settingsLoaded=true;
     }
     if(d.history){
@@ -1997,7 +1999,24 @@ async function refreshDiagnostics(runId=""){
     if($("sysTest").classList.contains("on"))$("diagMsg").textContent=e.message;
   }finally{diagBusy=false}
 }
-let fidelityCatalogKey=null,fidelityResultsKey=null,endingStage="";
+let fidelityCatalogKey=null,fidelityResultsKey=null,endingStage="",diagStarting=false;
+const pendingStages=new Set();
+function stageFor(run,id){
+  if(Array.isArray(run?.active_stages))return run.active_stages.find(x=>x.id===id);
+  return run?.running&&activeFidelityStage(run)?.id===id?activeFidelityStage(run):null;
+}
+function workerButton(btn,view,st){
+  const run=s.diagnostics||{},stage=stageFor(run,st.id);
+  const ending=stage?.ending||pendingStages.has(view.run_id+"/"+st.id);
+  btn.type="button";
+  btn.hidden=false;
+  btn.dataset.runId=view.run_id;
+  btn.dataset.stageId=st.id;
+  btn.disabled=!connected||!run.running||view.run_id!==run.run_id||!stage||stage.saving||ending||
+    st.saving||!!st.stop||run.phase==="cancelling";
+  btn.textContent=ending?"Finishing stage…":"Manually Stop";
+  btn.onclick=forceStopStage;
+}
 const fidelityProtocol=3;
 function runningFidelity(run,view=diagData){
   // Older status summaries omit the preset even when a live plan is available.
@@ -2029,12 +2048,12 @@ function renderStageControls(view,cardStop){
   cancel.classList.toggle("danger",!active);
   const hint=$("fidelityAdvanceHint");
   hint.hidden=!active||!detail;
-  const next=sameStage&&detail.cases[detail.cases.findIndex(c=>c.id===stage.id)+1];
+  const next=sameStage&&!stage.last;
   hint.textContent=legacy?"This older Kaggle worker can only cancel the entire test. When the run ends, download Full Bundle, restart the updated lab and reload this page to enable Manually Stop and the five-check rule.":
     !connected?"Waiting for the dashboard to reconnect…":run.phase==="cancelling"?"Cancelling the entire test…":
     !stage?"Waiting for a stage to become available…":!sameStage?"Updating the stage plan…":
     ending?"Saving the best available result…":
-    next?"Manually Stop saves the best score and starts Test "+next.arm+" · "+next.count+(next.count===1?" photo":" photos")+" · "+next.height+"p.":
+    next?"Manually Stop saves this stage and releases its GPU for the next available stage. Other workers continue.":
       "Manually Stop saves the best score and finishes the report.";
   $("fidelityActiveRow").hidden=!showCurrent;
   if(showCurrent){
@@ -2083,12 +2102,13 @@ function renderFidelity(view,activeRun){
   const live=f.live||f.partial;
   const stopLabel={target:"90% reached",plateau:"5 checks without improvement",max_cycles:"Max cycles (10,000)",limit:"Time limit",manual:"Completed manually"};
   const current=f.cases.findIndex(spec=>spec.id===live?.id);
+  const slots=Object.entries(f.live_slots||{});
   if(endingStage&&f.rows.some(row=>view.run_id+"/"+row.id===endingStage)){
     endingStage="";
     $("diagMsg").textContent="Stage complete. Its best measured score is in the results below.";
   }
   $("fidelityMeta").textContent=(f.protocol?"Fidelity v"+f.protocol+" · ":"")+f.gpu+" · seed "+f.seed+" · "+
-    f.rows.length+" / "+f.cases.length+" stages · check every "+f.every+" cycles"+
+    f.rows.length+" / "+f.cases.length+" stages · "+(f.workers||1)+" GPU(s) · check every "+f.every+" cycles"+
     (f.paired_every?" · full prompts · guidance "+f.guidance+"×":"");
   const latest=live?.last?" · last scores "+live.last.cqi.map(n=>format(n,2)+"%").join(" / "):"";
   $("fidelityStatus").textContent=(view.running?view.current_check||"Starting…":
@@ -2109,20 +2129,24 @@ function renderFidelity(view,activeRun){
   let cardStop=null;
   f.cases.forEach((spec,index)=>{
     const li=plan.children[index],row=f.rows.find(r=>r.id===spec.id),button=li.querySelector("button");
-    const isCurrent=view.running&&!row&&index===current&&spec.id===f.live?.id;
+    const entry=slots.find(([,st])=>st.id===spec.id);
+    const worker=entry?.[1]||(spec.id===f.live?.id?f.live:null);
+    const isCurrent=view.running&&!row&&!!worker;
     if(isCurrent){
       li.setAttribute("aria-current","step");
-      cardStop=button;
+      if(index===current)cardStop=button;
+      else workerButton(button,view,worker);
     }else{
       li.removeAttribute("aria-current");
       button.hidden=button.disabled=true;
     }
     let status=view.running?"Queued":"Not run";
     if(row)status=(row.manual_end?"Completed manually":stopLabel[row.stop])+" · best "+format(row.best.minimum,2)+"%";
-    else if(index===current){
-      status=!view.running?"Interrupted":live.stop?stopLabel[live.stop]+" · saving":live.best?
-        "Best "+format(live.best.minimum,2)+"%"+(live.stale_checks==null?"":" · "+live.stale_checks+"/"+(f.patience||5)+" without improvement"):live.phase;
-    }else if(view.running&&index===current+1)status="Next";
+    else if(worker){
+      const prefix=entry?"GPU "+entry[0]+" · ":"";
+      status=prefix+(!view.running?"Interrupted":worker.stop?(stopLabel[worker.stop]||worker.stop)+" · saving":worker.best?
+        "Best "+format(worker.best.minimum,2)+"%"+(worker.stale_checks==null?"":" · "+worker.stale_checks+"/"+(f.patience||5)+" without improvement"):worker.phase);
+    }else if(view.running&&index===current+1&&!(f.workers>1))status="Next";
     li.querySelector("small").textContent=status;
   });
   renderStageControls(view,cardStop);
@@ -2184,9 +2208,9 @@ function renderDiagnostics(){
     $("diagResumeBtn").disabled=!!s.job||pending||!connected;
     $("diagResumeBtn").textContent="Resume "+(pj.kind==="prepare"?"Preparation":"Training");
   }
-  $("diagStartBtn").disabled=!connected||activeRun||pending||!!s.resuming;
+  $("diagStartBtn").disabled=diagStarting||!connected||activeRun||pending||!!s.resuming;
   const presetShort={fidelity:"90% Fidelity Test",arch_arena:"360p NN Arena",backward_test:"Backward Pass Test",all:"Full Suite",gpu_pipeline:"GPU & Pipeline",research:"Research",generation:"Gen Test",quick:"Quick Check"}[diagPreset]||"Test";
-  $("diagStartBtn").textContent=activeRun?"Test Running…":hasOtherJob?"Pause '"+s.job+"' & Run "+presetShort:"Run "+presetShort;
+  $("diagStartBtn").textContent=diagStarting?"Starting…":activeRun?"Test Running…":hasOtherJob?"Pause '"+s.job+"' & Run "+presetShort:"Run "+presetShort;
   $("diagStopBtn").disabled=!activeRun||!connected;
   const rid=view.run_id||"";
   const ready=!!view.bundle_ready&&!!rid&&!(activeRun&&rid===live.run_id);
@@ -2385,6 +2409,24 @@ function renderArena(view,activeRun){
   if(simWrap)simWrap.hidden=!(a.simulation&&a.simulation.length);
   $("arenaMeta").textContent=(isBw?("1× vs "+a.backward_passes+"× "+a.backward_mode+" · target "+a.target_cqi+"%"):(a.scale||""))+" · "+(a.resolution||"640x360")+" · "+(a.rows?.length||0)+" / "+(a.cases?.length||0)+" stages · "+a.eval_steps+"-step AM2-PC"+(a.workers>1?" · "+a.workers+"× T4 parallel":"");
   $("arenaStatus").textContent=view.running?(view.current_check||"Running…"):(a.interrupted||"Complete — download Full Bundle (.zip) for contact sheets & charts.");
+  const panel=$("arenaWorkers");
+  const active=view.running?Object.entries(a.live_slots||(a.live?{"0":a.live}:{})):[];
+  const panelKey=JSON.stringify([view.run_id,active.map(([slot,st])=>[slot,st.id])]);
+  if(panel.dataset.key!==panelKey){
+    panel.replaceChildren(...active.map(()=>{
+      const line=node("div","","row");
+      line.append(node("span",""),node("button","Manually Stop","btn danger"));
+      return line;
+    }));
+    panel.dataset.key=panelKey;
+  }
+  active.forEach(([slot,st],idx)=>{
+    const line=panel.children[idx],btn=line.lastElementChild;
+    line.firstElementChild.textContent="GPU "+slot+" · "+[st.code||st.arch_id,st.count?st.count+" photos":"",st.phase,
+      st.cycles!=null?fmt(st.cycles)+" cycles":"",st.best?format(st.best.minimum,2)+"% best":""].filter(Boolean).join(" · ");
+    if(st.id)workerButton(btn,view,st);
+    else btn.hidden=true;
+  });
   const rKey=JSON.stringify([view.run_id,a.mode,a.rows?.length||0,a.simulation?.length||0,a.ranking||{},(a.inputs?.fitted_cqi||[]).length]);
   if(rKey===arenaResultsKey)return;
   arenaResultsKey=rKey;
@@ -2451,7 +2493,10 @@ $("diagRunSelect").onchange=()=>{
   void refreshDiagnostics(diagSelectedRun);
 };
 $("diagStartBtn").onclick=async()=>{
+  if(diagStarting||s.diagnostics?.running)return;
   diagSelectedRun="";
+  pendingStages.clear();
+  endingStage="";
   $("diagMsg").textContent="Starting preset '"+diagPreset+"' (pausing any active job safely first)…";
   const body={
     preset:diagPreset,
@@ -2489,10 +2534,12 @@ $("diagStartBtn").onclick=async()=>{
       arena_archs:[...document.querySelectorAll(".arenaArchCb:checked")].map(el=>el.value),
     });
   }
+  diagStarting=true;
+  renderDiagnostics();
   try{
     if(body.preset==="fidelity"){
-      const server=await api("/api/diagnostics");
-      if(server.fidelity_protocol!==fidelityProtocol){
+      const protocol=s.diagnostics?.fidelity_protocol??diagData?.fidelity_protocol??(await api("/api/diagnostics")).fidelity_protocol;
+      if(protocol!==fidelityProtocol){
         throw new Error("Version mismatch. Update the project on Kaggle and the local dashboard, restart the lab and reload the page before running the fidelity test.");
       }
     }
@@ -2501,17 +2548,19 @@ $("diagStartBtn").onclick=async()=>{
       ?"Pausing active '"+res.paused_job.kind+"' task safely, then running '"+diagPreset+"' ("+res.run_id+")…"
       :"Running preset '"+diagPreset+"' ("+res.run_id+")…";
     diagLastRunId="";
-    await poll();
-    await refreshDiagnostics("");
+    s.diagnostics={run_id:res.run_id,preset:body.preset,running:true,phase:res.status,current_check:"Starting diagnostic checks…"};
+    await Promise.all([poll(),refreshDiagnostics("")]);
   }catch(e){$("diagMsg").textContent=e.message}
+  finally{diagStarting=false;renderDiagnostics()}
 };
 async function forceStopStage(event){
   const btn=event.currentTarget;
   if(btn.disabled||btn.hidden)return;
   const {runId,stageId}=btn.dataset;
   if(!stageId||!s.diagnostics?.running||runId!==s.diagnostics.run_id)return;
-  const stage=activeFidelityStage(s.diagnostics);
-  if(stageId!==stage?.id||stage.ending||stage.saving||endingStage===runId+"/"+stageId)return;
+  const stage=stageFor(s.diagnostics,stageId);
+  if(!stage||stage.ending||stage.saving||pendingStages.has(runId+"/"+stageId))return;
+  pendingStages.add(runId+"/"+stageId);
   const last=stage.last;
   endingStage=runId+"/"+stageId;
   renderDiagnostics();
@@ -2522,6 +2571,7 @@ async function forceStopStage(event){
     await poll();
     await refreshDiagnostics("");
   }catch(e){
+    pendingStages.delete(runId+"/"+stageId);
     if(endingStage===runId+"/"+stageId)endingStage="";
     $("diagMsg").textContent=e.message;
     renderDiagnostics();

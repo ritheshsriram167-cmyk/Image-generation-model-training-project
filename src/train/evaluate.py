@@ -109,7 +109,7 @@ class Evaluator:
         return " | ".join(m for m in gathered if m) or "peer evaluation error"
 
     @torch.no_grad()
-    def validation_loss(self, net, store: ShardStore, manifest: dict) -> float | None:
+    def validation_loss(self, net, store: ShardStore, manifest: dict, *, heartbeat_cb=None) -> float | None:
         val_items = manifest.get("val_items", [])[: int(self.c["score"]["val_images"])]
         if not val_items:
             return None
@@ -122,6 +122,8 @@ class Evaluator:
         try:
             batch_size = max(1,int(self.c["score"].get("validation_batch",1)))
             for first in range(0,len(my_items),batch_size):
+                if heartbeat_cb is not None:
+                    heartbeat_cb()
                 rows, noises, times = [], [], []
                 for index,item in enumerate(my_items[first:first+batch_size],first):
                     rec = store.get_item(item["shard"],item["row"],use_short=False,flipped=False)
@@ -236,10 +238,10 @@ class Evaluator:
                 m_text.to(self.device, dtype=torch.bool),
                 steps=steps,
                 guidance=guidance,
-                sampler=s_cfg.get("sampler", "euler"),
+                sampler=s_cfg.get("sampler", "am2_pc"),
                 time_shift=float(self.c["train"].get("time_shift", 0.0)),
                 guidance_interval=tuple(s_cfg.get("guidance_interval", (0.0, 1.0))),
-                rescale_cfg=float(s_cfg.get("rescale_cfg", 0.0)),
+                rescale_cfg=float(s_cfg.get("rescale_cfg", 0.5)),
             )
         return decode_latents(vae, z)
 
@@ -406,7 +408,7 @@ class Evaluator:
                 vae_real_sharp.extend(laplacian_variance(im) for im in decode_latents(self.vae,z_real))
 
             # Generate 1 image per held-out prompt (best_of=1 strictly forced!).
-            rescale_val = float(self.c.get("sample", {}).get("rescale_cfg", 0.0))
+            rescale_val = float(self.c.get("sample", {}).get("rescale_cfg", 0.5))
             for start in range(0, len(prompts), sample_batch):
                 if progress:
                     progress(len(items) + start, work)

@@ -386,6 +386,8 @@ def test_secrets_scanner_and_kaggle_guard(tmp_path, monkeypatch):
     assert "super-secret-password-99" not in json.dumps(beacon)
     assert "KGAT_secret_token_value" not in json.dumps(beacon)
     assert beacon["event"] == "shutdown_warning" and beacon["step"] == 300
+    from src.control import secrets_scanner as ss
+    ss.reset_secret_cache()
 
 
 def test_mega_v2_login_upload_specs_calibration_restore_and_raw_block(tmp_path, monkeypatch):
@@ -631,7 +633,7 @@ def test_projects_mega_kaggle_api_and_no_gdrive_ui(tmp_path, monkeypatch):
     for forbidden in ("Google Drive", "Google OAuth", "driveClientId", "driveClientSecret", "Open Google Sign-In", "/api/gdrive"):
         assert forbidden not in html, f"Found leftover Google Drive UI text: {forbidden}"
     for required in (
-        "MEGA Cloud Storage", "Kaggle 3-Hour Session Guard", "SC-HFR Latent",
+        "MEGA Cloud Storage", "Kaggle 3-Hour Session Guard", "Fixed SC-HFR",
         "Re-roll random", "randomEachTime", "tuningPanel", "postTestCard",
         "runEvalBtn", "saveSettingsBtn", "resetDefaultsBtn", "optMegaKeep",
     ):
@@ -774,6 +776,8 @@ def test_kaggle_guard_status_never_blocks_during_api_verify(tmp_path, monkeypatc
             release.wait(timeout=3.0)
         def get_config_value(self, _k):
             return "alice"
+        def dataset_list(self, mine=True, page_size=1):
+            return []
 
     import sys
     from types import SimpleNamespace
@@ -1207,7 +1211,7 @@ def test_manual_kaggle_secrets_known_aliases_custom_and_no_leak(tmp_path, monkey
         def get_config_value(self, _k):
             return dummy_kg_user
 
-        def dataset_list(self, mine=True):
+        def dataset_list(self, mine=True, page_size=1):
             return []
 
     monkeypatch.setitem(sys.modules, "kaggle", SimpleNamespace())
