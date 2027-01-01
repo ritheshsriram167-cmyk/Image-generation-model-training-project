@@ -379,7 +379,10 @@ class Controller:
                     if not self._closing and not self.is_busy():
                         self.scan_and_import_mega_projects()
                 else:
-                    self.log("MEGA is disconnected. Check the credential status in Projects.")
+                    step = result.get("failed_step")
+                    detail = scrub(str(result.get("error") or "Check the credential status in Projects."))
+                    prefix = f"MEGA disconnected (step={step}): " if step else "MEGA is disconnected: "
+                    self.log(prefix + detail)
             else:
                 result = self.kaggle_guard.scan_and_verify_api(from_env=True)
                 self.log("Kaggle API verified." if result.get("api_verified")
@@ -466,7 +469,9 @@ class Controller:
                 except Exception as exc:
                     self.log(f"MEGA project scan skipped: {scrub(str(exc))}")
             elif mg_st.get("error"):
-                self.log(f"MEGA auto-connect pending: {scrub(str(mg_st['error']))}")
+                step = mg_st.get("failed_step")
+                prefix = f"MEGA auto-connect pending (step={step}): " if step else "MEGA auto-connect pending: "
+                self.log(prefix + scrub(str(mg_st["error"])))
         except Exception as exc:
             self.log(f"MEGA auto-connect skipped: {scrub(str(exc))}")
         if self._closing:

@@ -25,6 +25,7 @@ import os
 import re
 import secrets
 import shutil
+import ssl
 import struct
 import threading
 import time
@@ -38,7 +39,11 @@ from src.config import read_json, write_json
 from src.control.secrets_scanner import mask_email, scan_mega_secrets, scrub_secrets, secret_diagnostics
 
 MEGA_API_URL = "https://g.api.mega.co.nz/cs"
+LOGIN_TIMEOUT = httpx.Timeout(connect=10.0, read=25.0, write=20.0, pool=10.0)
+TRANSFER_TIMEOUT = httpx.Timeout(connect=15.0, read=180.0, write=180.0, pool=15.0)
 VERSION_RE = re.compile(r"^v(\d+)_step-(\d+)\.pt$")
+_INVISIBLE_CHARS_RE = re.compile(r"[\ufeff\u200b\u200c\u200d]")
+_MFA_CODE_RE = re.compile(r"^\d{6,8}$")
 DEFAULT_KEEP_VERSIONS = 10
 ALLOWED_UPLOAD_EXTENSIONS = {".pt", ".safetensors", ".json"}
 ALLOWED_LOG_EXTENSIONS = {".log", ".txt", ".json"}
@@ -56,6 +61,23 @@ PERMANENT_SUBFOLDERS = ("logs", "specs", "graphs", "calibration", "final")
 class MegaError(RuntimeError):
     """Raised when a MEGA API call fails or returns an error code."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        step: str = "",
+        code: int | None = None,
+        http_status: int | None = None,
+        kind: str = "mega_api",
+        hint: str = "",
+    ):
+        super().__init__(message)
+        self.step = step
+        self.code = code
+        self.http_status = http_status
+        self.kind = kind
+        self.hint = hint
+
 
 class MegaRateLimitError(MegaError):
     """Raised when too many manual login attempts occur in a short window."""
@@ -70,7 +92,7 @@ MEGA_ERROR_CODES = {
     -6: "Too many concurrent requests",
     -7: "Out of range",
     -8: "Expired",
-    -9: "Account or object not found (check MEGA_EMAIL / MEGA_PASSWORD)",
+    -9: "Account or object not found (check MEGA email / password)",
     -11: "Access denied",
     -12: "Already exists",
     -13: "Incomplete",
@@ -79,8 +101,135 @@ MEGA_ERROR_CODES = {
     -16: "Account blocked",
     -17: "Over storage quota",
     -18: "Temporarily unavailable",
-    -26: "Account requires 2FA verification (use an account or app session without blocking 2FA)",
+    -19: "Too many connections accessing this resource",
+    -20: "Write failed",
+    -21: "Over upload quota",
+    -22: "Application key blocked",
+    -23: "User blocked or suspended",
+    -24: "Account expired or deactivated",
+    -25: "Account requires email verification in MEGA",
+    -26: "2FA/MFA verification required (enter your 6-digit authenticator code)",
 }
+
+MEGA_ERROR_HINTS = {
+    -3: "MEGA is temporarily busy; wait a few seconds and retry.",
+    -4: "MEGA rate-limited login requests from this IP; wait 1-5 minutes before retrying.",
+    -9: "Double-check email spelling and account password.",
+    -11: "MEGA rejected access for this request or folder.",
+    -14: "MEGA cryptographic check failed; verify exact login details with no missing characters.",
+    -15: "MEGA session expired; sign in again.",
+    -16: "This MEGA account appears blocked — log in on mega.nz in a browser to check account status.",
+    -17: "MEGA storage quota is full.",
+    -23: "This MEGA account is suspended or blocked — check mega.nz in a browser.",
+    -24: "This MEGA account has expired or been deactivated.",
+    -25: "Verify your email address on mega.nz before signing in here.",
+    -26: "Enter your current 6-digit authenticator code in the optional 2FA/MFA field below and retry.",
+}
+
+
+def _classify_exception(exc: Exception, *, step: str) -> MegaError:
+    """Turn any low-level network/TLS/HTTP/JSON/crypto failure into a structured, scrubbed MegaError."""
+    if isinstance(exc, MegaError):
+        if not exc.step:
+            exc.step = step
+        return exc
+    if isinstance(exc, httpx.ConnectTimeout):
+        return MegaError(
+            "Timed out connecting to MEGA (g.api.mega.co.nz).",
+            step=step,
+            kind="timeout",
+            hint="Confirm Kaggle notebook Internet is ON and outbound HTTPS to g.api.mega.co.nz is not blocked.",
+        )
+    if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout)):
+        return MegaError(
+            f"MEGA request timed out ({type(exc).__name__}).",
+            step=step,
+            kind="timeout",
+            hint="MEGA responded too slowly or the connection stalled; retry in a moment.",
+        )
+    if isinstance(exc, ssl.SSLError) or "ssl" in type(exc).__name__.lower() or "certificate" in str(exc).lower():
+        return MegaError(
+            f"TLS/SSL error reaching MEGA ({type(exc).__name__}).",
+            step=step,
+            kind="tls",
+            hint="Check proxy/firewall TLS interception or system clock drift.",
+        )
+    if isinstance(exc, httpx.HTTPStatusError):
+        st = exc.response.status_code if exc.response is not None else None
+        if st == 429:
+            hint = "MEGA or proxy returned HTTP 429 rate limit; wait 1-5 minutes before retrying."
+        elif st == 403:
+            hint = "HTTP 403 blocked access to MEGA API (firewall, IP block, or Kaggle network policy)."
+        elif st in (500, 502, 503, 504):
+            hint = "MEGA gateway/server error; retry shortly."
+        else:
+            hint = "Unexpected HTTP error from MEGA API."
+        return MegaError(
+            f"MEGA HTTP error ({st})." if st is not None else "MEGA HTTP error.",
+            step=step,
+            http_status=st,
+            kind="http",
+            hint=hint,
+        )
+    if isinstance(exc, httpx.ConnectError):
+        return MegaError(
+            f"Could not connect to MEGA ({type(exc).__name__}).",
+            step=step,
+            kind="connect",
+            hint="Confirm Kaggle Internet toggle is ON and DNS/outbound access to g.api.mega.co.nz works.",
+        )
+    if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.NetworkError, OSError)):
+        return MegaError(
+            f"Network error talking to MEGA ({type(exc).__name__}).",
+            step=step,
+            kind="network",
+            hint="Transient network drop between this runtime and MEGA; retry.",
+        )
+    if isinstance(exc, (json.JSONDecodeError, ValueError)) and step in ("us0_salt", "us_auth", "fetch_nodes", "storage_quota", "ensure_folder", "api_rpc"):
+        return MegaError(
+            f"Invalid response format from MEGA ({type(exc).__name__}).",
+            step=step,
+            kind="bad_response",
+            hint="MEGA returned non-JSON or malformed data (possible proxy/captive-portal block).",
+        )
+    return MegaError(
+        f"Unexpected failure during {step or 'MEGA request'} ({type(exc).__name__}).",
+        step=step,
+        kind="internal",
+        hint="Check the diagnostic trace below for the exact failing step.",
+    )
+
+
+def _trace_step(
+    trace: list[dict[str, Any]] | None,
+    step: str,
+    ok: bool,
+    t0: float,
+    *,
+    detail: str = "",
+    kind: str = "",
+    code: int | None = None,
+    http_status: int | None = None,
+    hint: str = "",
+) -> None:
+    if trace is None:
+        return
+    entry: dict[str, Any] = {
+        "step": step,
+        "ok": bool(ok),
+        "ms": max(0, int((time.monotonic() - t0) * 1000)),
+    }
+    if detail:
+        entry["detail"] = detail
+    if kind:
+        entry["kind"] = kind
+    if code is not None:
+        entry["code"] = int(code)
+    if http_status is not None:
+        entry["http_status"] = int(http_status)
+    if hint:
+        entry["hint"] = hint
+    trace.append(entry)
 
 
 # ---------------------------------------------------------------------------
@@ -293,13 +442,14 @@ class MegaClient:
         self.root_id: str | None = None
         self.user_handle: str | None = None
         self.email: str = ""
+        self._last_nodes: dict[str, dict[str, Any]] | None = None
 
     def _http(self) -> httpx.Client:
         if self._client is not None:
             return self._client
         with self._lock:
             if self._persistent is None or self._persistent.is_closed:
-                self._persistent = httpx.Client(timeout=180.0)
+                self._persistent = httpx.Client(timeout=TRANSFER_TIMEOUT)
             return self._persistent
 
     def _owns_client(self) -> bool:
@@ -314,30 +464,115 @@ class MegaClient:
                     pass
                 self._persistent = None
 
-    def _api_request(self, payload: dict[str, Any], *, require_sid: bool = True, retries: int = 5) -> Any:
+    def _api_request(
+        self,
+        payload: dict[str, Any],
+        *,
+        require_sid: bool = True,
+        retries: int = 5,
+        timeout: httpx.Timeout | float | None = None,
+        step: str = "api_rpc",
+    ) -> Any:
         params: dict[str, str] = {"id": str(self._next_seq())}
         if require_sid:
             if not self.sid:
-                raise MegaError("Not logged into MEGA.")
+                raise MegaError("Not logged into MEGA.", step=step, kind="auth", hint="Sign in to MEGA first.")
             params["sid"] = self.sid
         client = self._http()
+        last_err: MegaError | None = None
+        max_sleep = 4.0 if retries <= 3 else 8.0
+        post_kw: dict[str, Any] = {"params": params, "json": [payload]}
+        if timeout is not None and self._client is None:
+            post_kw["timeout"] = timeout
         try:
-            for attempt in range(retries):
-                resp = client.post(self._api_url, params=params, json=[payload])
+            for attempt in range(max(1, retries)):
+                try:
+                    resp = client.post(self._api_url, **post_kw)
+                except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout,
+                        httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError,
+                        httpx.NetworkError, OSError) as exc:
+                    last_err = _classify_exception(exc, step=step)
+                    if last_err.kind != "tls" and attempt + 1 < retries:
+                        time.sleep(min(max_sleep, 0.5 * (2 ** attempt)))
+                        continue
+                    raise last_err from None
+                except Exception as exc:
+                    raise _classify_exception(exc, step=step) from None
+
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
-                    time.sleep(min(8.0, 0.5 * (2 ** attempt)))
+                    last_err = _classify_exception(
+                        httpx.HTTPStatusError("MEGA HTTP status", request=resp.request, response=resp),
+                        step=step,
+                    )
+                    time.sleep(min(max_sleep, 0.5 * (2 ** attempt)))
                     continue
-                resp.raise_for_status()
-                body = resp.json()
-                result = body[0] if isinstance(body, list) and body else body
+                if resp.status_code >= 400:
+                    raise _classify_exception(
+                        httpx.HTTPStatusError("MEGA HTTP status", request=resp.request, response=resp),
+                        step=step,
+                    )
+                ct = (resp.headers.get("content-type") or "").lower()
+                raw_text = resp.text or ""
+                if not raw_text.strip():
+                    last_err = MegaError(
+                        "MEGA returned an empty response body.",
+                        step=step,
+                        http_status=resp.status_code,
+                        kind="bad_response",
+                        hint="Check firewall/proxy access to g.api.mega.co.nz or retry.",
+                    )
+                    if attempt + 1 < retries:
+                        time.sleep(min(max_sleep, 0.5 * (2 ** attempt)))
+                        continue
+                    raise last_err
+                try:
+                    body = resp.json()
+                except ValueError:
+                    ct_note = f" (content-type={ct.split(';', 1)[0]})" if ct else ""
+                    raise MegaError(
+                        f"MEGA returned non-JSON response{ct_note}.",
+                        step=step,
+                        http_status=resp.status_code,
+                        kind="bad_response",
+                        hint="A firewall, proxy, or captive portal may be blocking g.api.mega.co.nz.",
+                    ) from None
+                if isinstance(body, list):
+                    if not body:
+                        raise MegaError(
+                            "MEGA returned an empty JSON array.",
+                            step=step,
+                            http_status=resp.status_code,
+                            kind="bad_response",
+                            hint="Retry in a moment; MEGA may have dropped the command response.",
+                        )
+                    result = body[0]
+                else:
+                    result = body
                 if result == -3 and attempt + 1 < retries:  # EAGAIN
-                    time.sleep(min(8.0, 0.5 * (2 ** attempt)))
+                    last_err = MegaError(
+                        "MEGA error (-3): Temporary congestion (retry)",
+                        step=step,
+                        code=-3,
+                        http_status=resp.status_code,
+                        kind="mega_api",
+                        hint=MEGA_ERROR_HINTS[-3],
+                    )
+                    time.sleep(min(max_sleep, 0.5 * (2 ** attempt)))
                     continue
                 if isinstance(result, int) and result < 0:
                     desc = MEGA_ERROR_CODES.get(result, f"MEGA API error {result}")
-                    raise MegaError(f"MEGA error ({result}): {desc}")
+                    raise MegaError(
+                        f"MEGA error ({result}): {desc}",
+                        step=step,
+                        code=result,
+                        http_status=resp.status_code,
+                        kind="mega_api",
+                        hint=MEGA_ERROR_HINTS.get(result, ""),
+                    )
                 return result
-            raise MegaError("MEGA API remained temporarily busy.")
+            if last_err is not None:
+                raise last_err
+            raise MegaError("MEGA API remained temporarily busy.", step=step, code=-3, kind="mega_api", hint=MEGA_ERROR_HINTS[-3])
         finally:
             if self._owns_client():
                 client.close()
@@ -347,65 +582,249 @@ class MegaClient:
             self._seq += 1
             return self._seq
 
-    def login(self, email: str, password: str) -> dict[str, Any]:
-        clean_email = email.strip().lower()
+    def login(
+        self,
+        email: str,
+        password: str,
+        *,
+        mfa: str | None = None,
+        trace: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        clean_email = _INVISIBLE_CHARS_RE.sub("", str(email or "")).strip().lower()
+        clean_mfa = re.sub(r"[\s-]+", "", str(mfa or "")) if mfa is not None else ""
         if not clean_email or not password:
-            raise MegaError("Missing MEGA email or password secret.")
-        salt_resp = self._api_request({"a": "us0", "user": clean_email}, require_sid=False)
-        if isinstance(salt_resp, dict) and salt_resp.get("s"):
-            salt_bytes = _b64_url_decode(str(salt_resp["s"]))
-            pbkdf2_key = hashlib.pbkdf2_hmac(
-                "sha512", password.encode("utf-8"), salt_bytes, 100_000, dklen=32
+            raise MegaError("Missing MEGA email or password.", step="validate", kind="validation")
+        if clean_mfa and not _MFA_CODE_RE.match(clean_mfa):
+            raise MegaError(
+                "2FA/MFA code must be 6-8 digits.",
+                step="validate",
+                kind="validation",
+                hint="Enter the current 6-digit code from your authenticator app.",
             )
-            password_aes = _str_to_a32(pbkdf2_key[:16])
-            user_hash = _b64_url_encode(pbkdf2_key[16:])
-        else:
-            password_aes = _prepare_key_v1(_str_to_a32(password.encode("utf-8")))
-            user_hash = _stringhash_v1(clean_email, password_aes)
 
-        resp = self._api_request({"a": "us", "user": clean_email, "uh": user_hash}, require_sid=False)
-        if not isinstance(resp, dict) or "k" not in resp:
-            raise MegaError("Unexpected MEGA login response.")
-        self.master_key = _decrypt_key(_base64_to_a32(resp["k"]), password_aes)
-        if "tsid" in resp:
-            tsid = _b64_url_decode(resp["tsid"])
-            expected = _a32_to_str(_encrypt_key(_str_to_a32(tsid[:16]), self.master_key))
-            if expected != tsid[-16:]:
-                raise MegaError("MEGA session key verification failed.")
-            self.sid = str(resp["tsid"])
-        elif "csid" in resp:
-            privk_raw = _a32_to_str(_decrypt_key(_base64_to_a32(resp["privk"]), self.master_key))
-            p, q, d, _u = _decode_rsa_private_key(privk_raw)
-            n = p * q
-            enc_sid = _mpi_to_int(_b64_url_decode(resp["csid"]))
-            dec_int = pow(enc_sid, d, n)
-            mod_len = max(43, (n.bit_length() + 7) // 8)
-            dec_bytes = dec_int.to_bytes(mod_len, "big")
-            self.sid = _b64_url_encode(dec_bytes[:43])
-        else:
-            raise MegaError("MEGA login response missing session token.")
+        # 1) Fetch account version & salt (us0)
+        t0 = time.monotonic()
+        try:
+            salt_resp = self._api_request(
+                {"a": "us0", "user": clean_email},
+                require_sid=False,
+                retries=3,
+                timeout=LOGIN_TIMEOUT,
+                step="us0_salt",
+            )
+            if not isinstance(salt_resp, dict):
+                raise MegaError(
+                    "Unexpected MEGA salt lookup response.",
+                    step="us0_salt",
+                    kind="bad_response",
+                    hint="Retry or verify g.api.mega.co.nz is reachable.",
+                )
+            if salt_resp.get("v") == 2 and not salt_resp.get("s"):
+                raise MegaError(
+                    "MEGA v2 account response missing salt.",
+                    step="us0_salt",
+                    kind="bad_response",
+                    hint="Retry; MEGA returned an incomplete v2 login descriptor.",
+                )
+            auth_ver = "v2" if salt_resp.get("s") else "v1"
+            _trace_step(trace, "us0_salt", True, t0, detail=f"Account auth format: {auth_ver}")
+        except Exception as exc:
+            err = _classify_exception(exc, step="us0_salt")
+            _trace_step(trace, "us0_salt", False, t0, detail=str(err), kind=err.kind, code=err.code, http_status=err.http_status, hint=err.hint)
+            raise err from None
+
+        # 2) Derive AES key & user hash (v2 PBKDF2-HMAC-SHA512 100k or v1 prepare_key/stringhash)
+        t0 = time.monotonic()
+        try:
+            if salt_resp.get("s"):
+                salt_bytes = _b64_url_decode(str(salt_resp["s"]))
+                if not salt_bytes:
+                    raise MegaError("MEGA account salt decoded to empty bytes.", step="derive_key", kind="crypto")
+                pbkdf2_key = hashlib.pbkdf2_hmac(
+                    "sha512", password.encode("utf-8"), salt_bytes, 100_000, dklen=32
+                )
+                password_aes = _str_to_a32(pbkdf2_key[:16])
+                user_hash = _b64_url_encode(pbkdf2_key[16:])
+            else:
+                password_aes = _prepare_key_v1(_str_to_a32(password.encode("utf-8")))
+                user_hash = _stringhash_v1(clean_email, password_aes)
+            _trace_step(trace, "derive_key", True, t0, detail=f"Derived {auth_ver} login key locally")
+        except Exception as exc:
+            err = exc if isinstance(exc, MegaError) else MegaError(
+                f"Failed to derive login key ({type(exc).__name__}).",
+                step="derive_key",
+                kind="crypto",
+                hint="Check that your email/password contain no corrupted encoding.",
+            )
+            _trace_step(trace, "derive_key", False, t0, detail=str(err), kind=err.kind, code=err.code, hint=err.hint)
+            raise err from None
+
+        # 3) Authenticate session (us)
+        t0 = time.monotonic()
+        us_payload: dict[str, Any] = {"a": "us", "user": clean_email, "uh": user_hash}
+        if clean_mfa:
+            us_payload["mfa"] = clean_mfa
+        try:
+            resp = self._api_request(
+                us_payload,
+                require_sid=False,
+                retries=3,
+                timeout=LOGIN_TIMEOUT,
+                step="us_auth",
+            )
+            if not isinstance(resp, dict) or "k" not in resp:
+                raise MegaError(
+                    "Unexpected MEGA login response (missing master key 'k').",
+                    step="us_auth",
+                    kind="bad_response",
+                    hint="Verify account credentials or log in once on mega.nz to check for security prompts.",
+                )
+            sid_kind = "tsid" if "tsid" in resp else ("csid" if "csid" in resp else "none")
+            _trace_step(trace, "us_auth", True, t0, detail=f"Authenticated (session mode: {sid_kind})")
+        except Exception as exc:
+            err = _classify_exception(exc, step="us_auth")
+            _trace_step(trace, "us_auth", False, t0, detail=str(err), kind=err.kind, code=err.code, http_status=err.http_status, hint=err.hint)
+            raise err from None
+
+        # 4) Decrypt master key
+        t0 = time.monotonic()
+        try:
+            enc_k = _b64_url_decode(str(resp["k"]))
+            if len(enc_k) != 16:
+                raise MegaError(
+                    f"Unexpected MEGA encrypted master key length ({len(enc_k)} bytes).",
+                    step="decrypt_master_key",
+                    kind="crypto",
+                )
+            self.master_key = _decrypt_key(_str_to_a32(enc_k), password_aes)
+            _trace_step(trace, "decrypt_master_key", True, t0, detail="Master key decrypted")
+        except Exception as exc:
+            err = exc if isinstance(exc, MegaError) else MegaError(
+                f"Failed to decrypt MEGA master key ({type(exc).__name__}).",
+                step="decrypt_master_key",
+                kind="crypto",
+                hint="Verify your MEGA login credentials.",
+            )
+            _trace_step(trace, "decrypt_master_key", False, t0, detail=str(err), kind=err.kind, hint=err.hint)
+            raise err from None
+
+        # 5) Decrypt session token (tsid or RSA csid)
+        t0 = time.monotonic()
+        try:
+            if "tsid" in resp:
+                tsid = _b64_url_decode(str(resp["tsid"]))
+                if len(tsid) < 32:
+                    raise MegaError("MEGA tsid token is too short.", step="decrypt_session", kind="crypto")
+                expected = _a32_to_str(_encrypt_key(_str_to_a32(tsid[:16]), self.master_key))
+                if expected != tsid[-16:]:
+                    raise MegaError(
+                        "MEGA session key verification failed (password/master key mismatch).",
+                        step="decrypt_session",
+                        kind="crypto",
+                        hint="Verify your exact MEGA login credentials.",
+                    )
+                self.sid = str(resp["tsid"])
+                _trace_step(trace, "decrypt_session", True, t0, detail="Verified tsid session")
+            elif "csid" in resp:
+                if not resp.get("privk"):
+                    raise MegaError("MEGA RSA login response missing privk.", step="decrypt_session", kind="bad_response")
+                enc_privk = _b64_url_decode(str(resp["privk"]))
+                if not enc_privk or len(enc_privk) % 16 != 0:
+                    raise MegaError(
+                        f"Malformed MEGA encrypted RSA key length ({len(enc_privk)} bytes).",
+                        step="decrypt_session",
+                        kind="crypto",
+                    )
+                privk_raw = _a32_to_str(_decrypt_key(_str_to_a32(enc_privk), self.master_key))
+                p, q, d, _u = _decode_rsa_private_key(privk_raw)
+                n = p * q
+                if p <= 1 or q <= 1 or d <= 0 or n.bit_length() < 344:
+                    raise MegaError(
+                        "Invalid MEGA RSA private key parameters (password mismatch or corrupt key).",
+                        step="decrypt_session",
+                        kind="crypto",
+                        hint="Verify your exact MEGA login credentials.",
+                    )
+                enc_sid = _mpi_to_int(_b64_url_decode(str(resp["csid"])))
+                dec_int = pow(enc_sid, d, n)
+                mod_len = max(43, (n.bit_length() + 7) // 8)
+                dec_bytes = dec_int.to_bytes(mod_len, "big")
+                self.sid = _b64_url_encode(dec_bytes[:43])
+                _trace_step(trace, "decrypt_session", True, t0, detail="Decrypted RSA csid session")
+            else:
+                raise MegaError(
+                    "MEGA login response missing session token (tsid/csid).",
+                    step="decrypt_session",
+                    kind="bad_response",
+                    hint="Log in to mega.nz once to check for account security verification.",
+                )
+        except Exception as exc:
+            err = exc if isinstance(exc, MegaError) else MegaError(
+                f"Failed to establish MEGA session ({type(exc).__name__}).",
+                step="decrypt_session",
+                kind="crypto",
+                hint="Check your MEGA password or try logging in on mega.nz first.",
+            )
+            _trace_step(trace, "decrypt_session", False, t0, detail=str(err), kind=err.kind, code=err.code, hint=err.hint)
+            raise err from None
 
         self.email = clean_email
         if resp.get("u"):
             self.user_handle = str(resp["u"])
-        nodes = self.fetch_nodes()
-        for nid, node in nodes.items():
-            if node["type"] == 2:
-                self.root_id = nid
-                break
+
+        # 6) Fetch account node tree once (reused by ensure_folder_path!)
+        t0 = time.monotonic()
+        try:
+            nodes = self.fetch_nodes(retries=3, timeout=LOGIN_TIMEOUT)
+            self._last_nodes = nodes
+            for nid, node in nodes.items():
+                if node["type"] == 2:
+                    self.root_id = nid
+                    break
+            if not self.root_id:
+                raise MegaError(
+                    "Could not locate MEGA Cloud Drive root node.",
+                    step="fetch_nodes",
+                    kind="bad_response",
+                    hint="Open mega.nz in a browser once to initialize Cloud Drive, then retry.",
+                )
+            _trace_step(trace, "fetch_nodes", True, t0, detail=f"Loaded {len(nodes)} node(s)")
+        except Exception as exc:
+            err = _classify_exception(exc, step="fetch_nodes")
+            _trace_step(trace, "fetch_nodes", False, t0, detail=str(err), kind=err.kind, code=err.code, http_status=err.http_status, hint=err.hint)
+            raise err from None
+
         if not self.user_handle:
             try:
-                ug = self._api_request({"a": "ug"})
+                ug = self._api_request({"a": "ug"}, retries=2, timeout=LOGIN_TIMEOUT, step="user_info")
                 if isinstance(ug, dict) and ug.get("u"):
                     self.user_handle = str(ug["u"])
             except Exception:
                 pass
-        return self.get_storage_space()
 
-    def get_storage_space(self) -> dict[str, Any]:
-        resp = self._api_request({"a": "uq", "xfer": 1, "strg": 1})
+        # 7) Fetch live storage quota
+        t0 = time.monotonic()
+        try:
+            quota = self.get_storage_space(retries=3, timeout=LOGIN_TIMEOUT)
+            _trace_step(
+                trace, "storage_quota", True, t0,
+                detail=f"{quota['used_label']} used / {quota['total_label']} total ({quota['free_label']} free)",
+            )
+            return quota
+        except Exception as exc:
+            err = _classify_exception(exc, step="storage_quota")
+            _trace_step(trace, "storage_quota", False, t0, detail=str(err), kind=err.kind, code=err.code, http_status=err.http_status, hint=err.hint)
+            raise err from None
+
+    def get_storage_space(self, *, retries: int = 5, timeout: httpx.Timeout | float | None = None) -> dict[str, Any]:
+        resp = self._api_request(
+            {"a": "uq", "xfer": 1, "strg": 1},
+            retries=retries,
+            timeout=timeout,
+            step="storage_quota",
+        )
         if not isinstance(resp, dict):
-            raise MegaError("Could not read MEGA storage quota.")
+            raise MegaError("Could not read MEGA storage quota.", step="storage_quota", kind="bad_response")
         used = int(resp.get("cstrg", 0) or 0)
         total = int(resp.get("mstrg", 0) or 0)
         free = max(0, total - used)
@@ -420,10 +839,15 @@ class MegaClient:
             "free_label": _format_bytes(free),
         }
 
-    def fetch_nodes(self) -> dict[str, dict[str, Any]]:
+    def fetch_nodes(self, *, retries: int = 5, timeout: httpx.Timeout | float | None = None) -> dict[str, dict[str, Any]]:
         if not self.master_key:
-            raise MegaError("MEGA master key unavailable.")
-        resp = self._api_request({"a": "f", "c": 1, "r": 1})
+            raise MegaError("MEGA master key unavailable.", step="fetch_nodes", kind="crypto")
+        resp = self._api_request(
+            {"a": "f", "c": 1, "r": 1},
+            retries=retries,
+            timeout=timeout,
+            step="fetch_nodes",
+        )
         raw_files = resp.get("f", []) if isinstance(resp, dict) else []
         nodes: dict[str, dict[str, Any]] = {}
         for item in raw_files:
@@ -749,9 +1173,38 @@ class MegaSync:
         self._storage: dict[str, Any] = {}
         self._connecting = False
         self._last_error: str | None = None
+        self._manual_last_error: str | None = None
+        self._manual_last_step: str | None = None
+        self._manual_last_code: int | None = None
+        self._manual_last_kind: str = ""
+        self._last_diag: list[dict[str, Any]] = []
+        self._last_attempt_at: float | None = None
+        self._last_attempt_source: str = ""
+        self._last_attempt_ok: bool | None = None
         self._last_upload_at: float | None = None
         self._last_upload_label: str | None = None
         self._connected_at: float | None = None
+
+    def _scrub_trace(self, trace: list[dict[str, Any]], extra: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for row in trace[-20:]:
+            rec: dict[str, Any] = {
+                "step": str(row.get("step", ""))[:40],
+                "ok": bool(row.get("ok")),
+                "ms": max(0, int(row.get("ms") or 0)),
+            }
+            if row.get("detail"):
+                rec["detail"] = self._scrub(str(row["detail"]), extra=extra)
+            if row.get("kind"):
+                rec["kind"] = str(row["kind"])[:24]
+            if row.get("code") is not None:
+                rec["code"] = int(row["code"])
+            if row.get("http_status") is not None:
+                rec["http_status"] = int(row["http_status"])
+            if row.get("hint"):
+                rec["hint"] = self._scrub(str(row["hint"]), extra=extra)
+            out.append(rec)
+        return out
 
     def _manual_active_locked(self) -> bool:
         return bool(self._auth_source == "manual" and self._manual_email and self._manual_password)
@@ -853,23 +1306,53 @@ class MegaSync:
             if need_abort:
                 return self.public_status()
             client = MegaClient(http_client=self._http_client)
+            trace: list[dict[str, Any]] = []
+            attempt_at = time.time()
             try:
-                quota = client.login(info["email"], info["password"])
-                client.ensure_folder_path([info["folder_name"]])
+                quota = client.login(info["email"], info["password"], trace=trace)
+                t_dir = time.monotonic()
+                try:
+                    client.ensure_folder_path([info["folder_name"]], nodes=client._last_nodes)
+                    _trace_step(trace, "ensure_folder", True, t_dir, detail=f"Verified /{info['folder_name']}/")
+                except Exception as exc:
+                    err_f = _classify_exception(exc, step="ensure_folder")
+                    _trace_step(trace, "ensure_folder", False, t_dir, detail=str(err_f), kind=err_f.kind, code=err_f.code, http_status=err_f.http_status, hint=err_f.hint)
+                    raise err_f from None
+                clean_trace = self._scrub_trace(trace, extra=(info["email"], info["password"]))
                 with self._lock:
                     self._client = client
                     self._connected = True
                     self._storage = quota
                     self._connected_at = time.time()
                     self._last_error = None
+                    if auth_src == "manual":
+                        self._manual_last_error = None
+                        self._manual_last_step = None
+                        self._manual_last_code = None
+                        self._manual_last_kind = ""
+                    self._last_diag = clean_trace
+                    self._last_attempt_at = attempt_at
+                    self._last_attempt_source = auth_src
+                    self._last_attempt_ok = True
                 client = None
             except Exception as exc:
-                err_txt = self._scrub(str(exc), extra=(info["email"], info["password"])) if isinstance(exc, MegaError) else "MEGA login failed. Check network access and retry."
+                err_obj = _classify_exception(exc, step="login")
+                err_txt = self._scrub(str(err_obj), extra=(info["email"], info["password"]))
+                clean_trace = self._scrub_trace(trace, extra=(info["email"], info["password"]))
                 with self._lock:
                     self._connected = False
                     self._client = None
                     self._storage = {}
                     self._last_error = err_txt
+                    self._last_diag = clean_trace
+                    self._last_attempt_at = attempt_at
+                    self._last_attempt_source = auth_src
+                    self._last_attempt_ok = False
+                    if auth_src == "manual":
+                        self._manual_last_error = err_txt
+                        self._manual_last_step = err_obj.step
+                        self._manual_last_code = err_obj.code
+                        self._manual_last_kind = err_obj.kind
             finally:
                 if client is not None:
                     client.close()
@@ -877,19 +1360,34 @@ class MegaSync:
                     self._connecting = False
             return self.public_status()
 
-    def manual_connect(self, email: str, password: str, *, folder_name: str | None = None) -> dict[str, Any]:
+    def manual_connect(
+        self,
+        email: str,
+        password: str,
+        *,
+        folder_name: str | None = None,
+        mfa: str | None = None,
+    ) -> dict[str, Any]:
         """Connect to MEGA using session-only in-memory credentials (never persisted or logged)."""
-        clean_email = str(email or "").strip()
+        clean_email = _INVISIBLE_CHARS_RE.sub("", str(email or "")).strip()
         raw_pw = "" if password is None else str(password)
+        clean_mfa = re.sub(r"[\s-]+", "", str(mfa or "")) if mfa is not None else ""
         if not clean_email or "@" not in clean_email or "\x00" in clean_email or "\r" in clean_email or "\n" in clean_email or len(clean_email) > 254:
             raise ValueError("Enter a valid MEGA email address.")
         if not raw_pw or not raw_pw.strip() or "\x00" in raw_pw or len(raw_pw) > 1024:
             raise ValueError("Enter a valid MEGA password.")
+        if clean_mfa and not _MFA_CODE_RE.match(clean_mfa):
+            raise ValueError("Optional 2FA/MFA code must be 6-8 digits.")
         now = time.monotonic()
         with self._lock:
             self._manual_attempts = [ts for ts in self._manual_attempts if (now - ts) < 60.0]
             if len(self._manual_attempts) >= 5:
-                raise MegaRateLimitError("Too many manual MEGA login attempts. Wait 60 seconds and try again.")
+                retry_in = max(1, math.ceil(60.0 - (now - self._manual_attempts[0])))
+                raise MegaRateLimitError(
+                    f"Too many manual MEGA login attempts. Wait {retry_in} seconds and try again.",
+                    step="rate_limit",
+                    kind="rate_limit",
+                )
             self._manual_attempts.append(now)
 
         with self._op_lock:
@@ -901,9 +1399,21 @@ class MegaSync:
                 self._connecting = True
             client = MegaClient(http_client=self._http_client)
             old_client = None
+            trace: list[dict[str, Any]] = []
+            attempt_at = time.time()
+            extra_scrub = (clean_email, raw_pw, clean_mfa)
+            _trace_step(trace, "validate", True, time.monotonic(), detail=f"Target folder /{clean_folder}/" + (" · 2FA code provided" if clean_mfa else ""))
             try:
-                quota = client.login(clean_email, raw_pw)
-                client.ensure_folder_path([clean_folder])
+                quota = client.login(clean_email, raw_pw, mfa=clean_mfa or None, trace=trace)
+                t_dir = time.monotonic()
+                try:
+                    client.ensure_folder_path([clean_folder], nodes=client._last_nodes)
+                    _trace_step(trace, "ensure_folder", True, t_dir, detail=f"Verified /{clean_folder}/")
+                except Exception as exc:
+                    err_f = _classify_exception(exc, step="ensure_folder")
+                    _trace_step(trace, "ensure_folder", False, t_dir, detail=str(err_f), kind=err_f.kind, code=err_f.code, http_status=err_f.http_status, hint=err_f.hint)
+                    raise err_f from None
+                clean_trace = self._scrub_trace(trace, extra=extra_scrub)
                 with self._lock:
                     self._manual_email = clean_email
                     self._manual_password = raw_pw
@@ -918,16 +1428,37 @@ class MegaSync:
                     self._storage = quota
                     self._connected_at = time.time()
                     self._last_error = None
+                    self._manual_last_error = None
+                    self._manual_last_step = None
+                    self._manual_last_code = None
+                    self._manual_last_kind = ""
+                    self._last_diag = clean_trace
+                    self._last_attempt_at = attempt_at
+                    self._last_attempt_source = "manual"
+                    self._last_attempt_ok = True
                 client = None
             except Exception as exc:
-                err_txt = self._scrub(str(exc), extra=(clean_email, raw_pw)) if isinstance(exc, MegaError) else "MEGA login failed. Check credentials and network access."
+                err_obj = _classify_exception(exc, step="login")
+                err_txt = self._scrub(str(err_obj), extra=extra_scrub)
+                clean_trace = self._scrub_trace(trace, extra=extra_scrub)
                 with self._lock:
-                    # Never retain a failed manual password in memory.
+                    # Never retain a failed manual password or 2FA code in memory.
                     if not self._connected:
                         self._last_error = err_txt
+                    self._manual_last_error = err_txt
+                    self._manual_last_step = err_obj.step
+                    self._manual_last_code = err_obj.code
+                    self._manual_last_kind = err_obj.kind
+                    self._last_diag = clean_trace
+                    self._last_attempt_at = attempt_at
+                    self._last_attempt_source = "manual"
+                    self._last_attempt_ok = False
                 status = self.public_status()
                 status["connected"] = False
                 status["error"] = err_txt
+                status["failed_step"] = err_obj.step
+                status["error_code"] = err_obj.code
+                status["error_kind"] = err_obj.kind
                 return status
             finally:
                 if client is not None:
@@ -947,6 +1478,15 @@ class MegaSync:
                 self._manual_email = ""
                 self._manual_password = ""
                 self._manual_folder_name = ""
+                self._manual_last_error = None
+                self._manual_last_step = None
+                self._manual_last_code = None
+                self._manual_last_kind = ""
+                if self._last_attempt_source == "manual":
+                    self._last_diag = []
+                    self._last_attempt_at = None
+                    self._last_attempt_source = ""
+                    self._last_attempt_ok = None
                 if was_manual:
                     self._auth_source = ""
                     self._raw_email = ""
@@ -1564,14 +2104,25 @@ class MegaSync:
                 configured = info["configured"]
                 folder_name = info["folder_name"]
                 error = self._last_error if current else None
+                secret_error = None
                 if not info["configured"]:
                     missing = [k for k in ("MEGA_EMAIL", "MEGA_PASSWORD") if not info["sources"][k]["found"]]
                     if diag["kaggle_env"] and not diag["last_poll"]:
-                        error = "Checking Kaggle Secrets…"
+                        secret_error = "Checking Kaggle Secrets…"
                     elif any(k in diag["failed_names"] for k in missing):
-                        error = "Could not verify " + ", ".join(missing) + ". " + diag["hint"]
+                        secret_error = "Could not verify " + ", ".join(missing) + ". " + diag["hint"]
                     else:
-                        error = "Enable " + " and ".join(missing) + " in Kaggle Secrets for this notebook."
+                        secret_error = "Enable " + " and ".join(missing) + " in Kaggle Secrets for this notebook."
+                    error = secret_error
+                # Preserve the last failed manual login error so poll() doesn't mask it behind Secrets status.
+                if not connected and self._manual_last_error and self._last_attempt_source == "manual":
+                    error = self._manual_last_error
+            failed_step = self._manual_last_step if self._last_attempt_source == "manual" else next(
+                (r["step"] for r in reversed(self._last_diag) if not r.get("ok")), None
+            )
+            error_code = self._manual_last_code if self._last_attempt_source == "manual" else next(
+                (r.get("code") for r in reversed(self._last_diag) if not r.get("ok") and r.get("code") is not None), None
+            )
             return {
                 "provider": "mega",
                 "configured": configured,
@@ -1592,4 +2143,14 @@ class MegaSync:
                 "last_upload_at": self._last_upload_at,
                 "last_upload_label": self._last_upload_label,
                 "error": error,
+                "manual_last_error": self._manual_last_error,
+                "manual_last_step": self._manual_last_step,
+                "manual_last_code": self._manual_last_code,
+                "manual_last_kind": self._manual_last_kind,
+                "failed_step": failed_step,
+                "error_code": error_code,
+                "last_attempt_at": self._last_attempt_at,
+                "last_attempt_source": self._last_attempt_source,
+                "last_attempt_ok": self._last_attempt_ok,
+                "login_diag": [dict(row) for row in self._last_diag],
             }

@@ -83,6 +83,7 @@ def scrub_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
     out = re.sub(r"hf_[A-Za-z0-9_-]{8,}", "[REDACTED]", out)
     out = re.sub(r"https?://(?:discord(?:app)?\.com/api/webhooks|api\.telegram\.org/bot)\S+", "[REDACTED_URL]", out)
     out = re.sub(r"(?i)(password|passwd|secret|token|authorization|api[_-]?key|sid)([:= ]+)[^\s,;\"']+", r"\1\2[REDACTED]", out)
+    out = re.sub(r"(?i)\b(csid|tsid|privk|mfa|totp|uh)([:=]+)[^\s,;\"']+", r"\1\2[REDACTED]", out)
     return " ".join(out.split())[:260]
 
 

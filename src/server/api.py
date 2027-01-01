@@ -146,6 +146,7 @@ class ManualMegaConnectBody(BaseModel):
     email: str = Field(min_length=3, max_length=254)
     password: str = Field(min_length=1, max_length=1024)
     folder_name: str | None = Field(default=None, max_length=100)
+    mfa: str | None = Field(default=None, max_length=16)
 
 
 class ManualSecretBody(BaseModel):
@@ -624,11 +625,13 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         from src.control.mega_sync import MegaRateLimitError
         try:
             info = await asyncio.to_thread(
-                ctrl.mega.manual_connect, body.email, body.password, folder_name=body.folder_name,
+                ctrl.mega.manual_connect, body.email, body.password, folder_name=body.folder_name, mfa=body.mfa,
             )
         except MegaRateLimitError as exc:
+            ctrl.log(f"MEGA manual connect rate-limited: {scrub(str(exc))}")
             raise HTTPException(429, str(exc)) from exc
         except ValueError as exc:
+            ctrl.log(f"MEGA manual connect validation failed: {scrub(str(exc))}")
             raise HTTPException(400, str(exc)) from exc
         if info.get("connected"):
             ctrl.log("MEGA connected via session-only manual credentials (memory only).")
@@ -636,6 +639,12 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
                 await asyncio.to_thread(ctrl.scan_and_import_mega_projects)
             except Exception as exc:
                 ctrl.log(f"MEGA scan after manual connect skipped: {scrub(str(exc))}")
+        else:
+            step = info.get("failed_step") or info.get("manual_last_step") or "login"
+            code = info.get("error_code")
+            kind = info.get("manual_last_kind") or ""
+            tag = f"step={step}" + (f", kind={kind}" if kind else "") + (f", code={code}" if code is not None else "")
+            ctrl.log(f"MEGA manual connect failed ({tag}): {scrub(str(info.get('error') or 'Unknown failure'))}")
         request.state.remember_lab = bool(info.get("connected"))
         return info
 
