@@ -2710,7 +2710,7 @@ class Controller:
                 "total": (
                     7 + int(opts.fidelity_160)
                     if opts.preset == "fidelity"
-                    else (3 + len(opts.arena_archs) * (3 if opts.arena_photos == 4 else 2) if opts.preset == "arch_arena" else 12)
+                    else (3 + len(opts.arena_archs) * ({2: 2, 4: 3, 10: 4}.get(opts.arena_photos, 2)) if opts.preset == "arch_arena" else 12)
                 ),
                 "current_check": (f"Pausing active {paused_job['kind']} task safely…" if paused_job else "Initializing diagnostics…"),
                 "run_id": run_id,

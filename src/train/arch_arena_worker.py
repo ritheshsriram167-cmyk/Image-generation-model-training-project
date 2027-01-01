@@ -197,6 +197,23 @@ def _prepare_shared(cfg: dict, work: Path, status):
     return dict(vae=vae, h=h, mask=mask, latents=latents * scale, target=target, offset=extra // 2, info=info)
 
 
+def _chunked_sample(ema_net, fixed_noise, h, mask, vae, *, steps: int, chunk: int):
+    n = fixed_noise.shape[0]
+    imgs = []
+    for i in range(0, n, chunk):
+        j = min(n, i + chunk)
+        k = j - i
+        with torch.autocast("cuda", dtype=torch.float16):
+            z = sample_latents(
+                ema_net, fixed_noise[i:j],
+                h[-1:].expand(k, -1, -1), mask[-1:].expand(k, -1),
+                h[i:j], mask[i:j],
+                sampler="am2_pc", guidance=1.0, rescale_cfg=0.0, steps=steps,
+            )
+        imgs.extend(decode_latents(vae, z))
+    return imgs
+
+
 class ArenaStage:
     """Runs one (architecture, photo_count) stage at 640x360 with fair matched settings."""
 
@@ -211,6 +228,10 @@ class ArenaStage:
         self.end = float(cfg["schedule_seconds"])
         self.use_grad_ckpt = bool(self.scale in ("large", "max_5gb"))
         self.offload_cpu = bool(self.scale == "max_5gb")
+        # Limit per-microbatch size at larger image counts/tiers so n=10 never OOMs on a 14.56 GiB T4.
+        default_mb = self.train_count if self.scale == "screen" else (4 if self.scale == "medium" else (2 if self.scale == "large" else 1))
+        self.micro_bs = max(1, min(self.train_count, int(cfg.get("micro_bs") or default_mb)))
+        self.sample_chunk = max(1, min(self.train_count, 2 if self.offload_cpu else (4 if self.scale in ("medium", "large") else 5)))
         n = self.train_count
         indices = list(range(n)) + [-1]
         self.h = cache["h"][indices]
@@ -273,18 +294,34 @@ class ArenaStage:
         progress = min(1.0, elapsed / max(1.0, self.end))
         self.lr = lr_at_step(self.cfg["schedule"], self.step + 1, progress=progress)
         self.opt.param_groups[0]["lr"] = self.lr
-        z, hidden, mask, draws = self._batch()
+        z_all, h_all, m_all, draws_all = self._batch()
+        n = z_all.shape[0]
+        mb = max(1, min(n, self.micro_bs))
         alpha = min(1.0, progress / 0.18)
+        do_sc = bool(self.step >= 14 and (self.step + 1) % 6 == 0)
         self.opt.zero_grad(set_to_none=True)
-        with torch.autocast("cuda", dtype=torch.float16):
-            loss, _ = flow_losses(
-                self.net, z, hidden, mask, rng=self.rng,
-                loss_type="sc_hfr_latent",
-                schfr_cal=self.cal, progress=progress, curriculum_alpha=alpha,
-                self_correct=bool(self.step >= 14 and (self.step + 1) % 6 == 0),
-                defer_reduce=True, **draws,
-            )
-        self.scaler.scale(loss).backward()
+        total_loss_val = 0.0
+        for i in range(0, n, mb):
+            j = min(n, i + mb)
+            w = float(j - i) / float(n)
+            c_draws: dict = {}
+            if draws_all.get("t") is not None:
+                c_draws["t"] = draws_all["t"][i:j]
+            if draws_all.get("noise") is not None:
+                c_draws["noise"] = draws_all["noise"][i:j]
+            if "use_iw" in draws_all:
+                c_draws["use_iw"] = draws_all["use_iw"]
+            with torch.autocast("cuda", dtype=torch.float16):
+                loss, _ = flow_losses(
+                    self.net, z_all[i:j], h_all[i:j], m_all[i:j], rng=self.rng,
+                    loss_type="sc_hfr_latent",
+                    schfr_cal=self.cal, progress=progress, curriculum_alpha=alpha,
+                    self_correct=(do_sc and i == 0),
+                    defer_reduce=True, **c_draws,
+                )
+            scaled = loss * w
+            self.scaler.scale(scaled).backward()
+            total_loss_val += float(scaled.detach())
         self.scaler.unscale_(self.opt)
         torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
         old_scale = self.grad_scale
@@ -300,50 +337,49 @@ class ArenaStage:
         self.step += 1
         self.cal.commit(curriculum_alpha=alpha)
         self.ema_updater(min(0.999, (1 + self.step) / (10 + self.step)))
-        self.last_loss = loss.detach()
+        self.last_loss = torch.tensor(total_loss_val)
 
     def _probe(self):
-        # Warm up normal pass, self-correction pass, and inference/VAE outside measured timing.
-        try:
-            self.update(0.0)
-            self.step = 17
-            self.update(self.end)
-            self.opt.zero_grad(set_to_none=True)
-            self._sample(2)
-            torch.cuda.synchronize()
-        except torch.cuda.OutOfMemoryError:
-            if not self.use_grad_ckpt:
-                self.use_grad_ckpt = True
-            elif not self.offload_cpu:
-                self.offload_cpu = True
-            else:
-                raise
-            torch.cuda.empty_cache()
-            self._init_model(self._parent_ref)
-            self.update(0.0)
-            self.step = 17
-            self.update(self.end)
-            self.opt.zero_grad(set_to_none=True)
-            self._sample(2)
-            torch.cuda.synchronize()
+        # Warm up normal pass, self-correction pass, and chunked inference/VAE; shrink micro-batch on OOM.
+        for _attempt in range(6):
+            try:
+                self.update(0.0)
+                self.step = 17
+                self.update(self.end)
+                self.opt.zero_grad(set_to_none=True)
+                self._sample(2)
+                torch.cuda.synchronize()
+                return
+            except torch.cuda.OutOfMemoryError:
+                if self.micro_bs > 1:
+                    self.micro_bs = max(1, self.micro_bs // 2)
+                elif self.sample_chunk > 1:
+                    self.sample_chunk = max(1, self.sample_chunk // 2)
+                elif not self.use_grad_ckpt:
+                    self.use_grad_ckpt = True
+                elif not self.offload_cpu:
+                    self.offload_cpu = True
+                else:
+                    raise
+                # Free old model/grads/optimizer BEFORE re-instantiating so VRAM does not double during OOM fallback.
+                self.net = self.ema = self.opt = self.scaler = self.ema_updater = None
+                gc.collect()
+                torch.cuda.empty_cache()
+                self._init_model(self._parent_ref)
+        raise RuntimeError(f"Unable to fit {self.arch_id} ({self.scale}) with n={self.train_count} on T4.")
 
     @torch.no_grad()
     def _sample(self, steps: int):
-        n = self.train_count
         ema_net = self.ema
         moved = False
         if self.offload_cpu:
             ema_net = ema_net.to(DEVICE)
             moved = True
         try:
-            with torch.autocast("cuda", dtype=torch.float16):
-                z = sample_latents(
-                    ema_net, self.fixed_noise,
-                    self.h[-1:].expand(n, -1, -1), self.mask[-1:].expand(n, -1),
-                    self.h[:n], self.mask[:n],
-                    sampler="am2_pc", guidance=1.0, rescale_cfg=0.0, steps=steps,
-                )
-            return decode_latents(self.vae, z)
+            return _chunked_sample(
+                ema_net, self.fixed_noise, self.h, self.mask, self.vae,
+                steps=steps, chunk=self.sample_chunk,
+            )
         finally:
             if moved:
                 ema_net.to("cpu")
@@ -374,11 +410,42 @@ class ArenaStage:
         return rec, images
 
 
+def eval_arena_stop(
+    score: float,
+    previous_best: float | None,
+    stale: int,
+    *,
+    step: int,
+    min_cycles: int,
+    timed_out: bool,
+    until_plateau: bool,
+    patience: int = PATIENCE,
+) -> tuple[int, str | None]:
+    """Check whether an Arena stage should stop.
+
+    In `until_plateau=True` mode (max-accuracy mode), crossing 90% records the milestone
+    without stopping early — training keeps climbing until `patience` consecutive checks
+    fail to improve minimum pixel CQI at two decimal places (or time cap / manual stop).
+    """
+    if not until_plateau and score >= 90.0:
+        return 0, "target"
+    if previous_best is None or round(score, 2) > round(previous_best, 2):
+        stale = 0
+    else:
+        stale += 1
+    if stale >= patience and step >= min_cycles:
+        return stale, "plateau"
+    if timed_out:
+        return stale, "limit"
+    return stale, None
+
+
 def _run_stage(stage: ArenaStage, spec: dict, work: Path, status):
     cfg = stage.cfg
     interval = int(cfg["every"])
     cap = float(cfg["limit_s"])
-    min_cycles = int(cfg.get("min_cycles", interval * 2))
+    until_plateau = bool(cfg.get("until_plateau", True))
+    min_cycles = int(cfg.get("min_cycles", 0))
     advance = work / f"advance_{spec['id']}.json"
     start = time.monotonic()
     next_ping = start
@@ -397,23 +464,20 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status):
             scoring_s += time.monotonic() - t_sc
             tp = dict(cycles=stage.step, train_s=round(stage.elapsed, 4), wall_s=round(time.monotonic() - start, 4))
             score = sample["minimum"]
-            if score >= 90.0:
-                stale, stop = 0, "target"
-            else:
-                if best is None or round(score, 2) > round(best["minimum"], 2):
-                    stale = 0
-                else:
-                    stale += 1
-                timed_out = bool(cap and (time.monotonic() - start) >= cap)
-                if stale >= PATIENCE and stage.step >= min_cycles:
-                    stop = "plateau"
-                else:
-                    stop = "limit" if timed_out else None
+            stale, stop = eval_arena_stop(
+                score,
+                best["minimum"] if best is not None else None,
+                stale,
+                step=stage.step,
+                min_cycles=min_cycles,
+                timed_out=bool(cap and (time.monotonic() - start) >= cap),
+                until_plateau=until_plateau,
+            )
             cmd = read_json(advance)
             if cmd and stop is None:
                 stop = cmd.get("reason", "manual")
-            entry = dict(**tp, **sample, stale_checks=stale, stop=stop)
-            trace.write(json.dumps(dict(**spec, **entry), allow_nan=False) + "\n")
+            entry = {**tp, **sample, "stale_checks": stale, "stop": stop}
+            trace.write(json.dumps({**spec, **entry}, allow_nan=False) + "\n")
             trace.flush()
             for th in (43, 70, 90):
                 if score >= th:
@@ -476,33 +540,36 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status):
         im.save(work / f"arena_{spec['id']}_{i}.png")
 
     meta = ARCH_META[stage.arch_id]
-    row = dict(
+    row = {
         **spec,
-        code=meta["code"],
-        label=meta["label"],
-        scale=stage.scale,
+        "code": meta["code"],
+        "label": meta["label"],
+        "scale": stage.scale,
         **stage.size_info,
-        grad_checkpointing=stage.use_grad_ckpt,
-        cpu_offload=stage.offload_cpu,
-        parent_loaded=stage.parent_loaded,
-        cycles=stage.step,
-        train_s=round(stage.elapsed, 3),
-        wall_s=round(time.monotonic() - start, 3),
-        scoring_s=round(scoring_s, 3),
-        mean_cycle_ms=round(1000.0 * stage.elapsed / stage.step, 3) if stage.step else None,
-        cycles_per_s=round(stage.step / max(1e-6, stage.elapsed), 2) if stage.step else 0.0,
-        peak_gib=round(torch.cuda.max_memory_allocated() / 2**30, 3),
-        skipped=stage.skipped,
-        stop=stop,
-        stale_checks=stale,
-        manual_end=manual,
-        best=best,
-        milestones=milestones,
-        sweep=sweep,
-        alternate_seed=alt,
-    )
+        "grad_checkpointing": stage.use_grad_ckpt,
+        "cpu_offload": stage.offload_cpu,
+        "micro_bs": stage.micro_bs,
+        "parent_loaded": stage.parent_loaded,
+        "until_plateau": until_plateau,
+        "cycles": stage.step,
+        "train_s": round(stage.elapsed, 3),
+        "wall_s": round(time.monotonic() - start, 3),
+        "stage_s": round(time.monotonic() - start, 3),
+        "scoring_s": round(scoring_s, 3),
+        "mean_cycle_ms": round(1000.0 * stage.elapsed / stage.step, 3) if stage.step else None,
+        "cycles_per_s": round(stage.step / max(1e-6, stage.elapsed), 2) if stage.step else 0.0,
+        "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 3),
+        "skipped": stage.skipped,
+        "stop": stop,
+        "stale_checks": stale,
+        "manual_end": manual,
+        "best": best,
+        "milestones": milestones,
+        "sweep": sweep,
+        "alternate_seed": alt,
+    }
     write_json(work / f"row_{spec['id']}.json", row)
-    if spec["count"] == 1 and cfg.get("continue", True) and best_state is not None:
+    if cfg.get("continue", True) and best_state is not None:
         return best_state
     return None
 
@@ -524,29 +591,39 @@ def main():
             raise SystemExit("Arena supervisor exited.")
         if cfg.get("session_stop") is not None and time.monotonic() >= cfg["session_stop"]:
             raise SystemExit("Session reserve reached.")
-        write_json(work / "status_0.json", dict(protocol=ARENA_PROTOCOL, phase=phase, **fields))
+        write_json(work / "status_0.json", {**fields, "protocol": ARENA_PROTOCOL, "phase": phase})
 
     cache = _prepare_shared(cfg, work, status)
     parents: dict[str, dict] = {}
     for spec in cfg["cases"]:
         aid = spec["arch_id"]
-        parent = parents.get(aid) if (spec["count"] > 1 and cfg.get("continue", True)) else None
+        parent = parents.get(aid) if cfg.get("continue", True) else None
         status("Initializing model", **spec)
         try:
             stage = ArenaStage(cfg, cache, spec, parent)
             res = _run_stage(stage, spec, work, status)
-            if spec["count"] == 1 and res is not None:
+            if res is not None:
                 parents[aid] = res
             del stage
         except torch.cuda.OutOfMemoryError as exc:
             meta = ARCH_META[aid]
-            row = dict(
-                **spec, code=meta["code"], label=meta["label"], scale=cfg["scale"],
-                status="WARN", error=f"OOM on Tesla T4: {exc}", cycles=0, train_s=0.0, wall_s=0.0,
-                peak_gib=round(torch.cuda.max_memory_allocated() / 2**30, 3),
-                stop="oom", best={"minimum": 0.0, "mean": 0.0, "cqi": [0.0] * spec["count"], "cycles": 0},
-                sweep=[], alternate_seed=None, milestones={},
-            )
+            row = {
+                **spec,
+                "code": meta["code"],
+                "label": meta["label"],
+                "scale": cfg["scale"],
+                "status": "WARN",
+                "error": f"OOM on Tesla T4: {exc}",
+                "cycles": 0,
+                "train_s": 0.0,
+                "wall_s": 0.0,
+                "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 3),
+                "stop": "oom",
+                "best": {"minimum": 0.0, "mean": 0.0, "cqi": [0.0] * spec["count"], "cycles": 0},
+                "sweep": [],
+                "alternate_seed": None,
+                "milestones": {},
+            }
             write_json(work / f"row_{spec['id']}.json", row)
         gc.collect()
         torch.cuda.empty_cache()

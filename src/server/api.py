@@ -97,11 +97,12 @@ class DiagnosticsStartBody(BaseModel):
     fidelity_160: bool = True
     fidelity_continue: bool = True
     arena_scale: Literal["screen", "medium", "large", "max_5gb"] = "screen"
-    arena_minutes: Literal[1, 2, 4, 6, 10, 20] = 4
-    arena_every: Literal[25, 50, 100, 200] = 50
+    arena_minutes: Literal[0, 1, 2, 4, 6, 10, 20, 60] = 0
+    arena_every: Literal[1, 10, 25, 50, 100, 200] = 100
     arena_steps: Literal[4, 8, 16] = 8
-    arena_photos: Literal[2, 4] = 2
+    arena_photos: Literal[2, 4, 10] = 10
     arena_continue: bool = True
+    arena_until_plateau: bool = True
     arena_archs: list[Literal["nn1_dit", "nn2_ddt", "nn3_sana", "nn4_umem"]] = Field(
         default_factory=lambda: ["nn1_dit", "nn2_ddt", "nn3_sana", "nn4_umem"],
         min_length=1, max_length=4,

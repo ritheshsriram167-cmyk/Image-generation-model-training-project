@@ -781,10 +781,10 @@ tr:last-child td{border-bottom:none}
       <div class="controls">
         <label style="flex:2;min-width:180px">Scanned dataset<select id="arenaSource"></select></label>
         <label>Scale tier<select id="arenaScale"><option value="screen" selected>screen (~30M · fast Kaggle)</option><option value="medium">medium (~140M · 360p prod)</option><option value="large">large (~345M · heavy)</option><option value="max_5gb">max_5gb (~1.08B · CPU offload)</option></select></label>
-        <label>Budget/stage<select id="arenaMinutes"><option value="1">1 min</option><option value="2">2 min</option><option value="4" selected>4 min</option><option value="6">6 min</option><option value="10">10 min</option><option value="20">20 min</option></select></label>
-        <label>Photos<select id="arenaPhotos"><option value="2" selected>1 &amp; 2 photos</option><option value="4">1, 2 &amp; 4 photos</option></select></label>
+        <label>Budget/stage<select id="arenaMinutes"><option value="0" selected>No limit (stop at 5 stale checks)</option><option value="1">1 min</option><option value="2">2 min</option><option value="4">4 min</option><option value="6">6 min</option><option value="10">10 min</option><option value="20">20 min</option><option value="60">60 min</option></select></label>
+        <label>Photo progression<select id="arenaPhotos"><option value="10" selected>4 → 5 → 6 → 10 photos (max test)</option><option value="4">1 → 2 → 4 photos</option><option value="2">1 → 2 photos</option></select></label>
         <label>AM2-PC steps<select id="arenaSteps"><option value="4">4 steps</option><option value="8" selected>8 steps (rec)</option><option value="16">16 steps</option></select></label>
-        <label>Check every<select id="arenaEvery"><option value="25">25 cyc</option><option value="50" selected>50 cyc</option><option value="100">100 cyc</option><option value="200">200 cyc</option></select></label>
+        <label>Check every<select id="arenaEvery"><option value="1">1 cyc (very slow)</option><option value="10">10 cyc</option><option value="25">25 cyc</option><option value="50">50 cyc</option><option value="100" selected>100 cyc (rec)</option><option value="200">200 cyc</option></select></label>
         <label>Seed<input id="arenaSeed" type="number" value="42" min="0" max="2147483647" step="1" required></label>
       </div>
       <div class="diagOpts" style="margin-top:8px">
@@ -792,7 +792,8 @@ tr:last-child td{border-bottom:none}
         <label class="checkRow"><input type="checkbox" class="arenaArchCb" value="nn2_ddt" checked> NN2 DDT-Asym</label>
         <label class="checkRow"><input type="checkbox" class="arenaArchCb" value="nn3_sana" checked> NN3 Sana-LinearConv</label>
         <label class="checkRow"><input type="checkbox" class="arenaArchCb" value="nn4_umem" checked> NN4 U-MemDiT</label>
-        <label class="checkRow"><input type="checkbox" id="arenaContinue" checked> Continue 1× → multi-photo weights</label>
+        <label class="checkRow"><input type="checkbox" id="arenaContinue" checked> Continue weights across stages (4→5→6→10)</label>
+        <label class="checkRow"><input type="checkbox" id="arenaUntilPlateau" checked> Keep climbing past 90% until 5 stale checks</label>
       </div>
       <div class="controls" style="margin-top:8px"><button type="button" class="btn" id="arenaRun">Run 360p Neural Network Arena</button><small id="arenaHint"></small></div>
     </div>
@@ -842,7 +843,7 @@ tr:last-child td{border-bottom:none}
   <div class="card compact" id="arenaResult" hidden>
     <div class="sectionTitle"><h3>360p Neural Network Arena Leaderboard</h3><small id="arenaMeta"></small></div>
     <p id="arenaStatus" role="status"></p>
-    <div class="tableWrap"><table><thead><tr><th>Rank</th><th>ID</th><th>Architecture</th><th>Params</th><th>FP32 GB</th><th>1×360p Min</th><th>Multi Min (Mean)</th><th>Alt-Seed</th><th>cyc/s</th><th>VRAM</th><th>Score</th></tr></thead><tbody id="arenaRankRows"></tbody></table></div>
+    <div class="tableWrap"><table><thead><tr><th>Rank</th><th>ID</th><th>Architecture</th><th>Params</th><th>FP32 GB</th><th>First Min</th><th>Max Min (Mean)</th><th>Alt-Seed</th><th>cyc/s</th><th>VRAM</th><th>Score</th></tr></thead><tbody id="arenaRankRows"></tbody></table></div>
     <h3 style="font-size:13.5px;margin:14px 0 6px">Stage-by-Stage Measured Results</h3>
     <div class="tableWrap"><table><thead><tr><th>Arch</th><th>Photos</th><th>Stop</th><th>Params</th><th>Cycles</th><th>Train s</th><th>ms/cyc</th><th>Best Min (Mean)</th><th>Per Photo</th><th>Sharp %</th><th>Sweep</th><th>Alt Seed</th><th>Peak GiB</th></tr></thead><tbody id="arenaStageRows"></tbody></table></div>
     <details style="margin-top:10px"><summary>5.0 GB Blueprint Simulation (exact meta-device params &amp; T4 VRAM fit)</summary>
@@ -2323,9 +2324,13 @@ function renderArena(view,activeRun){
     }
     for(const el of $("arenaOptions").querySelectorAll("input,select"))el.disabled=activeRun;
     const archs=[...document.querySelectorAll(".arenaArchCb:checked")].map(el=>el.value);
-    const stages=archs.length*(need===4?3:2);
+    const stageCount=need===10?4:(need===4?3:2);
+    const stages=archs.length*stageCount;
+    const mins=Number($("arenaMinutes").value);
+    const bTxt=mins===0?"no time limit (stops after 5 stale checks)":("up to "+(stages*mins)+" min max");
+    const patCyc=5*Number($("arenaEvery").value);
     const err=!src.value?"Scan a dataset with at least "+need+" photos first.":!archs.length?"Select at least one architecture.":!$("arenaSeed").validity.valid?"Invalid seed.":"";
-    $("arenaHint").textContent=err||(stages+" stages · up to "+(stages*Number($("arenaMinutes").value))+" min max · scale="+$("arenaScale").value+" · "+$("arenaSteps").value+"-step AM2-PC");
+    $("arenaHint").textContent=err||(stages+" stages ("+(need===10?"4→5→6→10":(need===4?"1→2→4":"1→2"))+" photos) · "+bTxt+" · stops after "+patCyc+" cycles without gain · "+$("arenaSteps").value+"-step AM2-PC");
     $("diagStartBtn").disabled||=!!err;
     $("arenaRun").disabled=$("diagStartBtn").disabled;
     $("arenaRun").textContent=$("diagStartBtn").textContent;
@@ -2340,7 +2345,7 @@ function renderArena(view,activeRun){
   arenaResultsKey=rKey;
   const makeRow=vals=>{const tr=node("tr");for(const v of vals)tr.append(node("td",String(v)));return tr};
   const lb=a.ranking?.leaderboard||[];
-  $("arenaRankRows").replaceChildren(...lb.map((x,i)=>makeRow(["#"+(i+1),x.code,x.label,x.params_m+"M",x.fp32_gb+"G",x.cqi_1x+"%",x.cqi_multi_min+"% ("+x.cqi_multi_mean+"%)",x.alt_seed_min+"%",x.cycles_per_s,x.peak_gib+" GiB",x.composite_score])));
+  $("arenaRankRows").replaceChildren(...lb.map((x,i)=>makeRow(["#"+(i+1),x.code,x.label,x.params_m+"M",x.fp32_gb+"G",(x.cqi_first??x.cqi_1x)+"%",x.cqi_multi_min+"% ("+x.cqi_multi_mean+"%)",x.alt_seed_min+"%",x.cycles_per_s,x.peak_gib+" GiB",x.composite_score])));
   $("arenaStageRows").replaceChildren(...(a.rows||[]).map(r=>{
     if(r.stop==="oom")return makeRow([r.code+" "+r.label,r.count,"OOM","-","0","0","-","-","-","-","-","-",r.peak_gib??"-"]);
     const b=r.best||{};
@@ -2412,6 +2417,7 @@ $("diagStartBtn").onclick=async()=>{
       arena_scale:$("arenaScale").value,arena_minutes:Number($("arenaMinutes").value),
       arena_every:Number($("arenaEvery").value),arena_steps:Number($("arenaSteps").value),
       arena_photos:Number($("arenaPhotos").value),arena_continue:$("arenaContinue").checked,
+      arena_until_plateau:$("arenaUntilPlateau").checked,
       arena_archs:[...document.querySelectorAll(".arenaArchCb:checked")].map(el=>el.value),
     });
   }

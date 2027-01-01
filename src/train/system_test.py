@@ -367,10 +367,10 @@ FIDELITY_MINUTES = (0, 5, 10, 20, 60)
 FIDELITY_INTERVALS = (1, 10, 20, 25, 50, 100, 200)
 FIDELITY_PROTOCOL = 3
 ARENA_SCALES = ("screen", "medium", "large", "max_5gb")
-ARENA_MINUTES = (1, 2, 4, 6, 10, 20)
-ARENA_INTERVALS = (25, 50, 100, 200)
+ARENA_MINUTES = (0, 1, 2, 4, 6, 10, 20, 60)
+ARENA_INTERVALS = (1, 10, 25, 50, 100, 200)
 ARENA_STEPS = (4, 8, 16)
-ARENA_PHOTOS = (2, 4)
+ARENA_PHOTOS = (2, 4, 10)
 ARENA_DEFAULT_ARCHS = ("nn1_dit", "nn2_ddt", "nn3_sana", "nn4_umem")
 
 
@@ -391,11 +391,12 @@ class DiagOptions:
     fidelity_160: bool = True
     fidelity_continue: bool = True
     arena_scale: str = "screen"
-    arena_minutes: int = 4
-    arena_every: int = 50
+    arena_minutes: int = 0
+    arena_every: int = 100
     arena_steps: int = 8
-    arena_photos: int = 2
+    arena_photos: int = 10
     arena_continue: bool = True
+    arena_until_plateau: bool = True
     arena_archs: tuple[str, ...] = ARENA_DEFAULT_ARCHS
 
 
@@ -428,6 +429,7 @@ def options_from_preset(preset: str, overrides: dict[str, Any] | None = None) ->
             arena_scale=scale, arena_minutes=minutes, arena_every=every,
             arena_steps=steps, arena_photos=photos,
             arena_continue=bool(raw.get("arena_continue", True)),
+            arena_until_plateau=bool(raw.get("arena_until_plateau", True)),
             arena_archs=archs,
             auto_resume=bool(raw.get("auto_resume")),
         )
@@ -1446,8 +1448,8 @@ finally:
             steps = [resources, devices, ("fidelity", "Time to 90% fidelity", lambda: run_fidelity(self))]
             self.total_steps = len(steps) + len(_cases(self.options.fidelity_160))
         elif self.options.preset == "arch_arena":
-            from src.train.arch_arena import build_arena_cases, run_arch_arena
-            counts = [1, 2, 4] if self.options.arena_photos == 4 else [1, 2]
+            from src.train.arch_arena import build_arena_cases, photo_counts_for, run_arch_arena
+            counts = photo_counts_for(self.options.arena_photos)
             steps = [resources, devices, ("arch_arena", "360p Neural Network Arena", lambda: run_arch_arena(self))]
             self.total_steps = len(steps) + len(build_arena_cases(self.options.arena_archs, counts))
         else:
@@ -1540,6 +1542,7 @@ def main() -> None:
     parser.add_argument("--arena-steps", type=int, choices=ARENA_STEPS, default=DiagOptions.arena_steps)
     parser.add_argument("--arena-photos", type=int, choices=ARENA_PHOTOS, default=DiagOptions.arena_photos)
     parser.add_argument("--arena-continue", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--arena-until-plateau", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--arena-archs", nargs="+", choices=list(ARENA_DEFAULT_ARCHS), default=list(ARENA_DEFAULT_ARCHS))
     parser.add_argument("--out", default="")
     parser.add_argument("--tiny", action="store_true")

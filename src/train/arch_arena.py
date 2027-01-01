@@ -30,6 +30,14 @@ STOP_LABELS = {
 }
 
 
+def photo_counts_for(arena_photos: int) -> list[int]:
+    if int(arena_photos) == 10:
+        return [4, 5, 6, 10]
+    if int(arena_photos) == 4:
+        return [1, 2, 4]
+    return [1, 2]
+
+
 def build_arena_cases(archs: list[str] | tuple[str, ...], photo_counts: list[int] | tuple[int, ...]) -> list[dict[str, Any]]:
     cases = []
     for aid in archs:
@@ -84,33 +92,40 @@ def _launch_worker(work: Path, gpu: str) -> subprocess.Popen:
 
 
 def _rank_rows(rows: list[dict[str, Any]], photo_counts: list[int]) -> dict[str, Any]:
-    """Compute transparent winner across architectures prioritizing multi-photo recall + 1x sharpness."""
+    """Compute transparent winner prioritizing max-count accuracy + stability + starting stage."""
     by_arch: dict[str, dict[int, dict[str, Any]]] = {}
     for r in rows:
         if r.get("stop") == "oom":
             continue
         by_arch.setdefault(r["arch_id"], {})[int(r["count"])] = r
+    first_cnt = min(photo_counts)
+    max_cnt = max(photo_counts)
     leaderboard = []
     for aid, stages in by_arch.items():
-        r1 = stages.get(1)
-        rm = stages.get(max(photo_counts)) if len(photo_counts) > 1 else r1
-        c1 = float(r1["best"]["minimum"]) if r1 else 0.0
+        r_first = stages.get(first_cnt)
+        rm = stages.get(max_cnt) or max(stages.values(), key=lambda x: int(x["count"]))
+        c_first = float(r_first["best"]["minimum"]) if r_first else 0.0
         cm = float(rm["best"]["minimum"]) if rm else 0.0
-        cm_mean = float(rm["best"]["mean"]) if rm else c1
+        cm_mean = float(rm["best"]["mean"]) if rm else c_first
         alt_m = float((rm.get("alternate_seed") or {}).get("minimum", cm)) if rm else cm
         spd = float(rm.get("cycles_per_s") or 0.0) if rm else 0.0
         peak = max(float(s.get("peak_gib") or 0.0) for s in stages.values())
         params_m = float(next(iter(stages.values())).get("params_m") or 0.0)
         fp32_gb = float(next(iter(stages.values())).get("fp32_gb") or 0.0)
-        # Weighted score: 50% hardest multi-photo min CQI, 25% alternate-seed stability, 25% 1-photo CQI
-        composite = 0.50 * cm + 0.25 * alt_m + 0.25 * c1
+        if first_cnt == max_cnt or r_first is None:
+            composite = 0.70 * cm + 0.30 * alt_m
+        else:
+            composite = 0.50 * cm + 0.25 * alt_m + 0.25 * c_first
         leaderboard.append({
             "arch_id": aid,
             "code": ARCH_META[aid]["code"],
             "label": ARCH_META[aid]["label"],
+            "first_count": first_cnt,
+            "max_count": max_cnt,
             "params_m": params_m,
             "fp32_gb": fp32_gb,
-            "cqi_1x": round(c1, 2),
+            "cqi_1x": round(c_first, 2),
+            "cqi_first": round(c_first, 2),
             "cqi_multi_min": round(cm, 2),
             "cqi_multi_mean": round(cm_mean, 2),
             "alt_seed_min": round(alt_m, 2),
@@ -269,8 +284,11 @@ def _build_contact_sheets(runner, work: Path, rows: list[dict[str, Any]], photo_
                     row = next((r for r in rows if r["arch_id"] == key and r["count"] == cnt), None)
                     fp = runner.out_dir / f"arena_{key}_{cnt}x360_{p_i}.png"
                     if row and row.get("stop") != "oom":
-                        sc = row["best"]["cqi"][p_i - 1]
-                        label = f"{row['code']} {ARCH_META[key]['short']} / {sc:.1f}% / cyc {row['best']['cycles']}"
+                        cqi_list = (row.get("best") or {}).get("cqi") or []
+                        if p_i - 1 < len(cqi_list):
+                            label = f"{row['code']} {ARCH_META[key]['short']} / {cqi_list[p_i - 1]:.1f}% / cyc {row['best']['cycles']}"
+                        else:
+                            label = f"{row['code']} {ARCH_META[key]['short']} / missing"
                     else:
                         label = f"{ARCH_META[key]['code']} / OOM or skipped"
                 draw.text((x0 + 8, y0 + 6), label, fill="#e8f1fb")
@@ -291,7 +309,7 @@ def run_arch_arena(runner) -> None:
     archs = [a for a in opts.arena_archs if a in ARCH_META]
     if not archs:
         raise ValueError("Choose at least one neural network architecture.")
-    photo_counts = [1, 2, 4] if opts.arena_photos == 4 else [1, 2]
+    photo_counts = photo_counts_for(opts.arena_photos)
     scale = opts.arena_scale
     cases = build_arena_cases(archs, photo_counts)
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
@@ -312,13 +330,14 @@ def run_arch_arena(runner) -> None:
         scale=scale,
         cases=cases,
         every=int(opts.arena_every),
-        min_cycles=int(opts.arena_every) * 2,
+        min_cycles=0,
         limit_s=int(opts.arena_minutes) * 60,
+        until_plateau=bool(opts.arena_until_plateau),
         eval_steps=int(opts.arena_steps),
         paired_every=4,
         fit_steps=12,
-        continue_weights=True,
-        schedule_seconds=max(120, int(opts.arena_minutes) * 60),
+        continue_weights=bool(opts.arena_continue),
+        schedule_seconds=(600 if int(opts.arena_minutes) == 0 else max(300, int(opts.arena_minutes) * 60)),
         schedule=dict(lr_schedule="wsd", total_steps=100000, warmup_steps=25, lr=1e-4, final_lr=1e-6),
         supervisor_pid=os.getpid(),
         session_stop=session_budget(runner.cfg)["stop"],
@@ -336,6 +355,8 @@ def run_arch_arena(runner) -> None:
         "eval_steps": cfg["eval_steps"],
         "every": cfg["every"],
         "limit_s": cfg["limit_s"],
+        "until_plateau": bool(opts.arena_until_plateau),
+        "patience": PATIENCE,
         "continue": cfg["continue"],
         "gpu": torch.cuda.get_device_name(0),
         "cases": cases,
@@ -344,10 +365,11 @@ def run_arch_arena(runner) -> None:
         "ranking": {},
     }
     runner.telemetry["arch_arena"] = report
+    budget_lbl = "no limit (5 stale checks)" if int(opts.arena_minutes) == 0 else f"{opts.arena_minutes}m/stage"
     runner.log(
         f"360p Neural Network Arena v{ARENA_PROTOCOL} · scale={scale} · "
         f"archs={','.join(ARCH_META[a]['code'] for a in archs)} · "
-        f"photos={photo_counts} · {opts.arena_minutes}m/stage · {opts.arena_steps}-step AM2-PC"
+        f"photos={photo_counts} · {budget_lbl} · {opts.arena_steps}-step AM2-PC"
     )
     runner._emit_progress()
 
@@ -420,6 +442,9 @@ def run_arch_arena(runner) -> None:
         def advance(stage_id: str) -> None:
             if runner.cancel.is_set() or proc.poll() is not None:
                 raise RuntimeError("Arena test is no longer running.")
+            cur = read_json(work / "status_0.json", {})
+            if cur.get("id") != stage_id or cur.get("saving") or (work / f"row_{stage_id}.json").is_file():
+                raise RuntimeError("This stage has already ended.")
             write_json(work / f"advance_{stage_id}.json", {"reason": "manual"})
             runner.log(f"{stage_id} · manual stop requested, keeping best result.")
 
@@ -449,7 +474,7 @@ def run_arch_arena(runner) -> None:
                     if state.get("best"):
                         det += f" · best {state['best']['minimum']:.2f}%"
                     runner.current_check = lbl + det
-                if now - last_change > (240 if "cycles" in state else 900):
+                if now - last_change > (600 if "cycles" in state else 900):
                     raise TimeoutError("No progress from Arena worker.")
                 if now >= sample_at:
                     if state.get("phase") == "Training" and state.get("id") in usage:
@@ -494,27 +519,33 @@ def run_arch_arena(runner) -> None:
 
 
 def arena_summary(report: dict[str, Any]) -> list[str]:
+    budget_txt = "No time limit (runs until 5 stale checks)" if not report.get("limit_s") else f"{report.get('limit_s', 0) // 60} min/stage"
+    stop_mode = "5 consecutive non-improving checks (max accuracy, does not stop early at 90%)" if report.get("until_plateau", True) else "90% target or 5 consecutive non-improving checks"
+    counts = report.get("photo_counts") or [4, 5, 6, 10]
+    first_c, max_c = min(counts), max(counts)
     lines = [
         "## 360p Neural Network Arena (From-Scratch NN1–NN4 · ≤ 5.0 GB Cap)",
         "",
         f"GPU: `{report.get('gpu', '?')}` · Scale: **`{report.get('scale')}`** · Resolution: **`{report.get('resolution')}`** · "
-        f"Sampler: `am2_pc` (`{report.get('eval_steps')}` steps) · Check every `{report.get('every')}` cycles · "
-        f"Budget: `{report.get('limit_s', 0) // 60} min`/stage · Continue 1×→multi: `{report.get('continue')}`",
+        f"Stages: **`{' → '.join(str(c) for c in counts)} photos`** · Sampler: `am2_pc` (`{report.get('eval_steps')}` steps) · "
+        f"Check every `{report.get('every')}` cycles · Budget: **{budget_txt}** · Continue weights: `{report.get('continue')}`",
+        f"Stop rule: {stop_mode}",
         "",
     ]
     rk = (report.get("ranking") or {}).get("leaderboard") or []
     if rk:
         lines += [
             "### Overall Winner Leaderboard",
-            "Composite score = `50% multi-photo min CQI + 25% alternate-seed min CQI + 25% 1-photo min CQI`.",
+            f"Composite score = `50% {max_c}-photo min CQI + 25% alternate-seed min CQI + 25% {first_c}-photo min CQI`.",
             "",
-            "| Rank | ID | Architecture | Params (M) | FP32 GB | 1×360p Min | Multi Min (Mean) | Alt-Seed Min | cyc/s | Peak VRAM | Score |",
+            f"| Rank | ID | Architecture | Params (M) | FP32 GB | {first_c}×360p Min | {max_c}×360p Min (Mean) | Alt-Seed Min | cyc/s | Peak VRAM | Score |",
             "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for i, x in enumerate(rk, 1):
+            c_first = x.get("cqi_first", x.get("cqi_1x", 0.0))
             lines.append(
                 f"| #{i} | **{x['code']}** | `{x['label']}` | {x['params_m']:.2f} | {x['fp32_gb']:.3f} | "
-                f"{x['cqi_1x']:.2f}% | {x['cqi_multi_min']:.2f}% ({x['cqi_multi_mean']:.2f}%) | "
+                f"{c_first:.2f}% | {x['cqi_multi_min']:.2f}% ({x['cqi_multi_mean']:.2f}%) | "
                 f"{x['alt_seed_min']:.2f}% | {x['cycles_per_s']:.2f} | {x['peak_gib']:.3f} GiB | **{x['composite_score']:.2f}** |"
             )
         lines.append("")

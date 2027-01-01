@@ -29,23 +29,27 @@ Reproduce anytime locally:
 python -m src.model.arch_sim --smoke
 ```
 
-## How to Run on Kaggle (Round 1 Screening)
+## How to Run on Kaggle (Max-Accuracy 4 → 5 → 6 → 10 Test)
 
 1. Push the updated code to your GitHub repo and restart the Kaggle lab launcher.
-2. In **Datasets**, scan a dataset with at least **2** (or **4**) sharp photos (`≥ 640×360`).
+2. In **Datasets**, scan a dataset with at least **10** sharp photos (`≥ 640×360`).
 3. Open **Test → 360p Neural Network Arena (≤ 5 GB)**.
-4. Recommended **Round 1** settings:
-   - **Scale tier:** `screen (~30M · fast Kaggle)` *(fastest fair comparison; then promote top 2 to `medium` / `large`!)*
-   - **Budget/stage:** `4 min` *(8 stages total × ≤4 min = ≤32 min max)*
-   - **Photos:** `1 & 2 photos` *(or `1, 2 & 4 photos` to stress-test multi-image memory)*
-   - **AM2-PC steps:** `8 steps (rec)` *(also automatically sweeps `4 / 8 / 16` steps + alternate seed `seed + 1702`)*
-   - **Check every:** `50 cyc`
+4. Default settings (pre-configured for max quality up to 10 images):
+   - **Scale tier:** `screen (~30M · fast Kaggle)` *(pick `medium ~140M` if you want to test larger capacity)*
+   - **Budget/stage:** `No limit (stop at 5 stale checks)` *(keeps climbing until 5 consecutive checks show no improvement at 2 decimal places)*
+   - **Photo progression:** `4 → 5 → 6 → 10 photos (max test)` *(exact order: 4, then 5, then 6, then 10)*
+   - **Continue weights across stages (4→5→6→10):** checked *(warm-starts each larger set from the previous best EMA)*
+   - **Keep climbing past 90% until 5 stale checks:** checked *(logs `90%` milestone without stopping early)*
+   - **AM2-PC steps:** `8 steps (rec)` *(also sweeps `4 / 8 / 16` steps + alternate seed `seed + 1702`)*
+   - **Check every:** `100 cyc (rec)` *(5 checks = 500 cycles without improvement; pick `1 cyc` only if you want literal 5-cycle stopping — very slow at 10 photos)*
 5. Download **Full Bundle (`.zip`)** when done and upload it here.
+
+*VRAM safety:* `ArenaStage` automatically micro-batches training (`micro_bs`) and chunks `AM2-PC`/SD-VAE evaluation (`sample_chunk`) so 10-photo `360p` stages stay OOM-free on a single `14.56 GiB` Tesla T4 while keeping 1 cycle mathematically equal to all 10 images.
 
 ## What Comes Back in `bundle.zip`
 
-- `summary.md` — Winner leaderboard (50% multi-photo min CQI + 25% alt-seed + 25% 1-photo CQI), stage table, VAE ceiling & 5.0 GB blueprint
-- `arena_progress.png` — Pixel CQI vs training time curves for all 4 architectures side by side
+- `summary.md` — Winner leaderboard (50% 10-photo min CQI + 25% alt-seed + 25% 4-photo CQI), stage table, VAE ceiling & 5.0 GB blueprint
+- `arena_progress.png` — Pixel CQI vs training time curves for all 4 architectures across `4`, `5`, `6`, and `10` photos
 - `arena_scaling_5gb.png` — FP32 size vs 5.0 GB cap + `360p → 480p → 720p` GFLOPs scaling chart
-- `arena_paired_1x360.png` & `arena_paired_2x360.png` (and `4x360`) — Side-by-side contact sheets (`Target | NN1 | NN2 | NN3 | NN4`)
+- `arena_paired_4x360.png`, `arena_paired_5x360.png`, `arena_paired_6x360.png`, `arena_paired_10x360.png` — Side-by-side contact sheets (`Target | NN1 | NN2 | NN3 | NN4`)
 - `arena_trace.jsonl` & `report.json` — Complete per-check history, 4/8/16 step sweeps, VRAM & GPU utilization

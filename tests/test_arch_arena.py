@@ -147,11 +147,136 @@ def test_arena_charts_ranking_summary_and_contact_sheets(tmp_path: Path):
     assert "5.0 GB Cap" in md
 
 
+def test_arena_4_5_6_10_progression_and_plateau_past_90():
+    from src.train.arch_arena import photo_counts_for
+    from src.train.arch_arena_worker import eval_arena_stop
+
+    assert photo_counts_for(2) == [1, 2]
+    assert photo_counts_for(4) == [1, 2, 4]
+    assert photo_counts_for(10) == [4, 5, 6, 10]
+    cases = build_arena_cases(("nn1_dit", "nn4_umem"), photo_counts_for(10))
+    assert [c["count"] for c in cases] == [4, 5, 6, 10, 4, 5, 6, 10]
+    assert [c["id"] for c in cases[:4]] == ["nn1_dit_4x360", "nn1_dit_5x360", "nn1_dit_6x360", "nn1_dit_10x360"]
+
+    # In until_plateau=True mode, crossing 90% MUST NOT stop early — keeps climbing until 5 stale checks!
+    stale, stop = eval_arena_stop(90.5, 89.0, 4, step=100, min_cycles=0, timed_out=False, until_plateau=True)
+    assert (stale, stop) == (0, None)
+    stale, stop = eval_arena_stop(92.15, 90.5, stale, step=200, min_cycles=0, timed_out=False, until_plateau=True)
+    assert (stale, stop) == (0, None)
+    for n, val in enumerate([92.15, 92.00, 92.154, 91.90, 92.15], 1):
+        stale, stop = eval_arena_stop(val, 92.15, stale, step=200 + n * 100, min_cycles=0, timed_out=False, until_plateau=True)
+        assert (stale, stop) == (n, "plateau" if n == 5 else None)
+    # In until_plateau=False mode, 90% stops immediately.
+    assert eval_arena_stop(90.0, 88.0, 0, step=100, min_cycles=0, timed_out=False, until_plateau=False) == (0, "target")
+
+    # Ranking must handle [4, 5, 6, 10] cleanly (using 4 as first stage, 10 as max stage).
+    rows = [
+        {"id": "nn1_dit_4x360", "arch_id": "nn1_dit", "code": "NN1", "label": "T4-DiT", "count": 4, "stop": "plateau",
+         "params_m": 29.8, "fp32_gb": 0.12, "cycles_per_s": 5.0, "peak_gib": 3.0,
+         "best": {"minimum": 70.0, "mean": 75.0, "cqi": [70.0] * 4}},
+        {"id": "nn1_dit_10x360", "arch_id": "nn1_dit", "code": "NN1", "label": "T4-DiT", "count": 10, "stop": "plateau",
+         "params_m": 29.8, "fp32_gb": 0.12, "cycles_per_s": 2.5, "peak_gib": 5.0,
+         "best": {"minimum": 55.0, "mean": 62.0, "cqi": [55.0] * 10}, "alternate_seed": {"minimum": 52.0}},
+    ]
+    rk = _rank_rows(rows, [4, 5, 6, 10])
+    w = rk["winner"]
+    assert w["first_count"] == 4 and w["max_count"] == 10
+    assert w["composite_score"] == round(0.50 * 55.0 + 0.25 * 52.0 + 0.25 * 70.0, 2)
+
+
+def test_arena_run_stage_end_to_end_no_duplicate_keys_and_grad_ckpt(tmp_path: Path, monkeypatch):
+    """Regression test for TypeError: dict() got multiple values for keyword argument 'code',
+    plus grad_checkpointing=True forward/backward verification across NN1-NN4."""
+    from src.train import arch_arena_worker
+    from src.train.arch_arena_worker import _run_stage
+
+    for name in ("reset_peak_memory_stats", "synchronize", "max_memory_allocated"):
+        monkeypatch.setattr(torch.cuda, name, lambda: 0)
+    monkeypatch.setattr(arch_arena_worker, "DEVICE", torch.device("cpu"))
+
+    # 1. Run real _run_stage() with real spec from build_arena_cases() (which contains 'code' & 'label'!).
+    cases = build_arena_cases(("nn1_dit", "nn4_umem"), [4])
+    spec = cases[0]
+    assert "code" in spec and "label" in spec
+    statuses = []
+    tiny_net = torch.nn.Linear(2, 2)
+
+    class _FakeStage:
+        def __init__(self):
+            self.cfg = {"every": 2, "limit_s": 0, "min_cycles": 0, "until_plateau": True}
+            self.arch_id = spec["arch_id"]
+            self.scale = "screen"
+            self.seed = 42
+            self.train_count = spec["count"]
+            self.default_steps = 8
+            self.use_grad_ckpt = False
+            self.offload_cpu = False
+            self.micro_bs = 4
+            self.parent_loaded = False
+            self.size_info = model_size_report(tiny_net)
+            self.ema = tiny_net
+            self.step = 0
+            self.elapsed = 0.0
+            self.skipped = 0
+            self.last_loss = torch.tensor(0.5)
+            self.fixed_noise = torch.zeros((4, 4, 8, 8))
+            self._scores = [10.0, 45.0, 91.0, 91.0, 91.0, 91.0, 91.0, 91.0]
+            self._i = 0
+
+        def update(self, _elapsed):
+            self.step += 1
+            self.elapsed += 0.1
+
+        def score(self, steps=None):
+            st = int(steps or self.default_steps)
+            val = self._scores[min(self._i, len(self._scores) - 1)]
+            if steps is None:
+                self._i += 1
+            rec = {
+                "steps": st, "cqi": [val] * self.train_count, "minimum": val,
+                "mean": val, "sharpness_pct": [95.0] * self.train_count, "ms_image": 5.0,
+            }
+            return rec, [Image.new("RGB", (32, 18)) for _ in range(self.train_count)]
+
+    stage = _FakeStage()
+    out_state = _run_stage(stage, spec, tmp_path, lambda phase, **fields: statuses.append({"phase": phase, **fields}))
+    assert out_state is not None
+    row = json.loads((tmp_path / f"row_{spec['id']}.json").read_text(encoding="utf8"))
+    assert row["code"] == "NN1"
+    assert row["label"] == "Standard T4-DiT"
+    assert row["stop"] == "plateau"
+    assert row["best"]["minimum"] == 91.0
+    assert "90" in row["milestones"]
+    assert [s["steps"] for s in row["sweep"]] == [4, 8, 16]
+    assert row["alternate_seed"]["seed"] == 42 + 1702
+    assert (tmp_path / f"arena_{spec['id']}_4.png").is_file()
+    assert (tmp_path / "arena_trace.jsonl").is_file()
+
+    # 2. Verify all 4 architectures run forward+backward cleanly with grad_checkpointing=True.
+    overrides = {
+        "nn1_dit": dict(width=64, depth=4, heads=4, patch=2, registers=2),
+        "nn2_ddt": dict(width=64, enc_depth=3, dec_depth=2, heads=4, patch=2, registers=2),
+        "nn3_sana": dict(width=64, depth=4, heads=4, patch=2, registers=2, mlp_ratio=2.0),
+        "nn4_umem": dict(width=64, depth=4, heads=4, patch=2, registers=2, mem_slots=8, conv_ch=16, mlp_ratio=2.0),
+    }
+    g = torch.Generator().manual_seed(11)
+    z = torch.randn((2, 4, 15, 24), generator=g)
+    h = torch.randn((2, 12, 32), generator=g)
+    m = torch.ones((2, 12), dtype=torch.bool)
+    for aid, ov in overrides.items():
+        net = build_architecture(aid, "screen", text_dim=32, latent=15, overrides=ov).train()
+        net.grad_checkpointing = True
+        loss, _ = flow_losses(net, z, h, m, loss_type="sc_hfr_latent", rng=g)
+        assert torch.isfinite(loss), f"{aid} grad_ckpt loss non-finite"
+        loss.backward()
+        assert all(p.grad is None or torch.isfinite(p.grad).all() for p in net.parameters()), f"{aid} grad_ckpt non-finite grad"
+
+
 def test_arena_preset_api_and_ui(tmp_path: Path):
     assert "arch_arena" in PRESETS
-    opts = options_from_preset("arch_arena", {"arena_scale": "medium", "arena_minutes": 6, "arena_photos": 4, "arena_steps": 8})
-    assert opts.arena_scale == "medium" and opts.arena_photos == 4 and opts.arena_steps == 8
-    assert len(build_arena_cases(opts.arena_archs, [1, 2, 4])) == 12
+    opts = options_from_preset("arch_arena", {"arena_scale": "medium", "arena_minutes": 0, "arena_photos": 10, "arena_every": 100, "arena_steps": 8, "arena_until_plateau": True})
+    assert opts.arena_scale == "medium" and opts.arena_minutes == 0 and opts.arena_photos == 10 and opts.arena_until_plateau is True
+    assert len(build_arena_cases(opts.arena_archs, [4, 5, 6, 10])) == 16
 
     cfg = load_config(tiny=True)
     cfg["storage"].update(scratch_dir=str(tmp_path / "scratch"), output_dir=str(tmp_path / "out"), backup="none")
@@ -164,8 +289,11 @@ def test_arena_preset_api_and_ui(tmp_path: Path):
         assert 'data-preset="arch_arena"' in home.text
         assert 'id="arenaOptions"' in home.text
         assert 'id="arenaResult"' in home.text
+        assert 'id="arenaUntilPlateau"' in home.text
+        assert "4 → 5 → 6 → 10" in home.text
         assert "NN4 U-MemDiT" in home.text
         # Requires a real dataset + CUDA GPU
-        assert client.post("/api/diagnostics/start", json={"preset": "arch_arena"}).status_code == 409
+        assert client.post("/api/diagnostics/start", json={"preset": "arch_arena", "arena_photos": 10, "arena_minutes": 0}).status_code == 409
         assert client.post("/api/diagnostics/start", json={"preset": "arch_arena", "arena_scale": "huge"}).status_code == 422
+        assert client.post("/api/diagnostics/start", json={"preset": "arch_arena", "arena_photos": 7}).status_code == 422
         assert client.post("/api/diagnostics/start", json={"preset": "arch_arena", "arena_archs": []}).status_code == 422
