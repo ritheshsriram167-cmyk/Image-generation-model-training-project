@@ -151,7 +151,7 @@ def _classify_exception(exc: Exception, *, step: str) -> HfSyncError:
         hint = (
             "Private storage quota may be full (100 GiB free limit)."
             if "storage limit" in msg_low or "quota" in msg_low
-            else "Create a Hugging Face token with Write permission (not Read-only) for this repo."
+            else "Grant Write / Create-repo permission (not Read-only) at huggingface.co/settings/tokens."
         )
         return HfSyncError(
             "Hugging Face denied access (HTTP 403 Forbidden).",
@@ -308,25 +308,50 @@ class HfHubClient:
 
         # 1) Validate token & fetch account handle
         t0 = time.monotonic()
+        tok_role = ""
         try:
             who = api.whoami(token=self.token)
             if not isinstance(who, dict) or not who.get("name"):
                 raise HfSyncError("Unexpected Hugging Face whoami response.", step="whoami", kind="bad_response")
             self.username = str(who["name"])
-            _trace_step(trace, "whoami", True, t0, detail=f"Authenticated as {_mask_user(self.username)}")
+            tok_info = ((who.get("auth") or {}).get("accessToken") or {})
+            tok_role = str(tok_info.get("role") or "")
+            role_note = f" (role: {tok_role})" if tok_role else ""
+            _trace_step(trace, "whoami", True, t0, detail=f"Authenticated as {_mask_user(self.username)}{role_note}")
         except Exception as exc:
             err = _classify_exception(exc, step="whoami")
             _trace_step(trace, "whoami", False, t0, detail=str(err), kind=err.kind, http_status=err.http_status, hint=err.hint)
             raise err from None
 
-        # 2) Ensure private model repository exists
+        # 2) Ensure private model repository exists (handle fine-grained tokens scoped to an already-existing repo)
         t0 = time.monotonic()
         try:
             target = _sanitize_repo_id(self.requested_repo_id, self.username)
-            api.create_repo(repo_id=target, repo_type="model", private=True, exist_ok=True, token=self.token)
+            if tok_role == "read":
+                raise HfSyncError(
+                    "Read-only Hugging Face access (HTTP 403; Write permission required for repo creation/uploads).",
+                    step="ensure_repo",
+                    http_status=403,
+                    kind="permission",
+                    hint="Enable Write access (or Fine-grained repo Write + Create permissions) at huggingface.co/settings/tokens.",
+                )
+            try:
+                api.create_repo(repo_id=target, repo_type="model", private=True, exist_ok=True, token=self.token)
+                created_note = "Verified private repo"
+            except Exception as create_exc:
+                if _extract_http_status(create_exc) != 403:
+                    raise
+                # A fine-grained token scoped to one existing repo gets 403 on create_repo even when the repo exists.
+                try:
+                    existing = api.repo_info(repo_id=target, repo_type="model", files_metadata=False, token=self.token)
+                    self.private = bool(getattr(existing, "private", True))
+                    created_note = "Found existing repo (scoped token)"
+                except Exception:
+                    raise create_exc
             self.repo_id = target
-            self.private = True
-            _trace_step(trace, "ensure_repo", True, t0, detail=f"Verified private repo {self.repo_id}")
+            if created_note == "Verified private repo":
+                self.private = True
+            _trace_step(trace, "ensure_repo", True, t0, detail=f"{created_note} {self.repo_id}")
         except Exception as exc:
             err = _classify_exception(exc, step="ensure_repo")
             _trace_step(trace, "ensure_repo", False, t0, detail=str(err), kind=err.kind, http_status=err.http_status, hint=err.hint)
@@ -1097,25 +1122,8 @@ class HfSync:
         project_id: str,
     ) -> list[dict[str, Any]]:
         proj_prefix = f"{self._project_prefix(project_id)}/"
-        specs_by_v: dict[int, dict[str, Any]] = {}
-        latest_meta: dict[str, Any] = {}
         cal_by_v: dict[int, str] = {}
-        model_rows: list[dict[str, Any]] = []
-
-        spec_files = [f for f in files if f["path"].startswith(proj_prefix + "specs/") and f["name"].endswith(".json")]
-        spec_files.sort(key=lambda r: (r["ts"], r["name"]), reverse=True)
-        for sf in spec_files:
-            m = re.match(r"^v(\d+)_.*_specs\.json$", sf["name"])
-            if m:
-                vnum = int(m.group(1))
-                if vnum not in specs_by_v:
-                    doc = client.download_json(sf["path"])
-                    if doc:
-                        specs_by_v[vnum] = doc
-            elif sf["name"].startswith("project_meta_v") and not latest_meta:
-                doc = client.download_json(sf["path"])
-                if doc:
-                    latest_meta = doc
+        model_entries: list[tuple[dict[str, Any], int, int]] = []
 
         for f in files:
             if f["path"].startswith(proj_prefix + "calibration/"):
@@ -1125,23 +1133,52 @@ class HfSync:
             elif f["path"].startswith(proj_prefix + "models/"):
                 m = VERSION_RE.match(f["name"])
                 if m:
-                    vnum, step = int(m.group(1)), int(m.group(2))
-                    sp = specs_by_v.get(vnum, {})
-                    model_rows.append({
-                        "hf_file_id": f["path"],
-                        "path": f["path"],
-                        "name": f["name"],
-                        "project_id": project_id,
-                        "version": vnum,
-                        "label": f"v{vnum:04d}",
-                        "step": step,
-                        "sha256": sp.get("sha256"),
-                        "size_bytes": int(f.get("size") or sp.get("size_bytes") or 0),
-                        "uploaded_at": sp.get("uploaded_at") or f.get("ts"),
-                        "specs": sp.get("specs") or {},
-                        "project_meta": sp.get("project") or latest_meta.get("project") or {},
-                        "calibration_path": cal_by_v.get(vnum),
-                    })
+                    model_entries.append((f, int(m.group(1)), int(m.group(2))))
+
+        if not model_entries:
+            return []
+
+        # Only fetch specs for live models (rolling window) instead of all permanent archived specs.
+        active_vnums = {vnum for _, vnum, _ in model_entries}
+        specs_by_v: dict[int, dict[str, Any]] = {}
+        latest_meta: dict[str, Any] = {}
+        meta_candidates: list[dict[str, Any]] = []
+        spec_files = [f for f in files if f["path"].startswith(proj_prefix + "specs/") and f["name"].endswith(".json")]
+        spec_files.sort(key=lambda r: (r["ts"], r["name"]), reverse=True)
+        for sf in spec_files:
+            m = re.match(r"^v(\d+)_.*_specs\.json$", sf["name"])
+            if m:
+                vnum = int(m.group(1))
+                if vnum in active_vnums and vnum not in specs_by_v:
+                    doc = client.download_json(sf["path"])
+                    if doc:
+                        specs_by_v[vnum] = doc
+            elif sf["name"].startswith("project_meta_v"):
+                meta_candidates.append(sf)
+
+        if meta_candidates and any(not specs_by_v.get(v, {}).get("project") for v in active_vnums):
+            doc = client.download_json(meta_candidates[0]["path"])
+            if doc:
+                latest_meta = doc
+
+        model_rows: list[dict[str, Any]] = []
+        for f, vnum, step in model_entries:
+            sp = specs_by_v.get(vnum, {})
+            model_rows.append({
+                "hf_file_id": f["path"],
+                "path": f["path"],
+                "name": f["name"],
+                "project_id": project_id,
+                "version": vnum,
+                "label": f"v{vnum:04d}",
+                "step": step,
+                "sha256": sp.get("sha256"),
+                "size_bytes": int(f.get("size") or sp.get("size_bytes") or 0),
+                "uploaded_at": sp.get("uploaded_at") or f.get("ts"),
+                "specs": sp.get("specs") or {},
+                "project_meta": sp.get("project") or latest_meta.get("project") or {},
+                "calibration_path": cal_by_v.get(vnum),
+            })
         model_rows.sort(key=lambda r: (r["version"], r["step"], r["uploaded_at"] or 0), reverse=True)
         return model_rows
 
@@ -1223,6 +1260,9 @@ class HfSync:
                         last_tmp.replace(last_pt)
                     finally:
                         last_tmp.unlink(missing_ok=True)
+                    # Remove temporary version-prefixed download once step-*.pt and last.pt are committed.
+                    if out != step_name:
+                        out.unlink(missing_ok=True)
                     cal_saved = False
                     if calibration_dest is not None and item.get("calibration_path"):
                         cal_doc = client.download_json(item["calibration_path"])

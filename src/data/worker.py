@@ -645,24 +645,26 @@ def process_unit(
                     f_imgs = [good[i]["cap_im"] for i in need_florence_idxs]
                     raw_caps = []
                     if pre_pairs is not None and len(f_imgs) == sum(len(ci) for ci, _ in pre_pairs):
-                        oom_fallback = False
+                        hit_oom = False
+                        stale_batch = False
                         for chunk_imgs, chunk_inputs in pre_pairs:
                             if len(chunk_imgs) > cap_bs:
-                                oom_fallback = True
+                                stale_batch = True
                                 break
                             try:
                                 raw_caps.extend(active_cap.caption_inputs(chunk_inputs, num_beams=beams))
                             except Exception as exc:
                                 if _is_oom(exc) and len(chunk_imgs) > 1:
-                                    oom_fallback = True
+                                    hit_oom = True
                                     break
                                 raise
-                        if oom_fallback:
-                            if torch.cuda.is_available():
+                        if hit_oom or stale_batch:
+                            if torch.cuda.is_available() and hit_oom:
                                 gc.collect()
                                 torch.cuda.empty_cache()
                             done_n = len(raw_caps)
-                            cap_bs = _shrink_batch(max(1, min(cap_bs, len(chunk_imgs))))
+                            if hit_oom:
+                                cap_bs = _shrink_batch(max(1, min(cap_bs, len(chunk_imgs))))
                             tail_caps, cap_bs = _run_adaptive(
                                 f_imgs[done_n:], cap_bs,
                                 lambda imgs: active_cap.caption_batch(imgs, num_beams=beams),

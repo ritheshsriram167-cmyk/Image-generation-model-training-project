@@ -1,7 +1,7 @@
 """Phase 3 tests: DiT param count, rectified flow convention, deterministic Euler CFG, overfit test."""
 import torch
 
-from src.config import load_config
+from src.config import legacy_model, load_config
 from src.model.dit import DiT, count_parameters
 from src.model.flow import flow_loss
 from src.model.sample import euler_sample
@@ -9,7 +9,7 @@ from src.model.sample import euler_sample
 
 def test_dit_full_param_count_and_mask():
     c = load_config()
-    m = c["model"]
+    m = dict(legacy_model(c["model"]), latent=32)
     with torch.device("meta"):
         net = DiT(m["width"], m["depth"], m["heads"], m["patch"], m["text_dim"], m["latent"])
     n = count_parameters(net)

@@ -156,3 +156,65 @@ def test_arena_worker_updates_all_param_groups_lr_and_zero_grads_on_offload(monk
     st.update(0.0)
     assert st.opt.param_groups[0]["lr"] == pytest.approx(st.lr)
     assert st.opt.param_groups[1]["lr"] == pytest.approx(st.lr)
+
+
+def test_worker_stale_pre_pairs_does_not_shrink_cap_bs(tmp_path: Path):
+    """A prefetched batch larger than current cap_bs (without OOM) must NOT cascade-shrink cap_bs."""
+    from concurrent.futures import ThreadPoolExecutor
+    import numpy as np
+    from PIL import Image
+    from src.config import load_config
+    from src.data import worker as wmod
+    from src.data.coordinator import coordinate
+    from src.data.shards import claim_work_unit, save_empty_embedding
+    from src.tiny import TinyTextEncoder, TinyVAE
+
+    in_dir = tmp_path / "inputs" / "imgs"
+    in_dir.mkdir(parents=True)
+    for i in range(14):
+        arr = np.full((32, 32, 3), (i * 17) % 256, dtype=np.uint8)
+        arr[:, :16, i % 3] = 220
+        Image.fromarray(arr).save(in_dir / f"im_{i:02d}.png")
+
+    c = load_config(tiny=True, overrides={
+        "storage": {"scratch_dir": str(tmp_path / "scratch")},
+        "data": {"input_root": str(tmp_path / "inputs"), "work_unit_images": 24, "prefetch_batches": 2},
+        "caption": {"mode": "florence", "batch_size": 4},
+        "vae": {"batch_size": 4},
+    })
+    data_dir = tmp_path / "scratch" / "data"
+    coordinate(c, [str(in_dir)], data_dir)
+    save_empty_embedding(data_dir, torch.ones((2, c["model"]["text_dim"]), dtype=torch.float32))
+    unit = claim_work_unit(data_dir, "w")
+
+    class _OomOnceCaptioner:
+        def __init__(self):
+            self.batch_size = 4
+            self.first_inputs_call = True
+            self.pre_sizes = []
+            self.seen_sizes = []
+        def preprocess(self, imgs):
+            self.pre_sizes.append(len(imgs))
+            return {"n": len(imgs)}
+        def caption_inputs(self, inputs, *, num_beams=1):
+            if self.first_inputs_call:
+                self.first_inputs_call = False
+                raise RuntimeError("CUDA out of memory")
+            return ["a test photo"] * inputs["n"]
+        def caption_batch(self, imgs, *, num_beams=1):
+            self.seen_sizes.append(len(imgs))
+            return ["a test photo"] * len(imgs)
+
+    cap = _OomOnceCaptioner()
+    with ThreadPoolExecutor(2) as dp, ThreadPoolExecutor(1) as wp, ThreadPoolExecutor(1) as pp:
+        res = wmod.process_unit(
+            c, data_dir, unit, cap,
+            TinyVAE(c, torch.device("cpu")), TinyTextEncoder(c, torch.device("cpu")),
+            dp, wp, pre_pool=pp, worker_id="w",
+        )
+        summary = res["future"].result()
+    assert summary["kept"] == 14
+    # Confirm a second batch was prefetched at size 4 before/after OOM shrink and hit the stale_batch branch.
+    assert cap.pre_sizes.count(4) >= 2
+    assert cap.batch_size == 3
+    assert max(cap.seen_sizes) == 3

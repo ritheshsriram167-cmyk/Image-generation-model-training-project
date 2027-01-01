@@ -44,6 +44,7 @@ def test_authenticated_lifecycle(tmp_path,monkeypatch):
       try{
         await wait(()=>connected&&!polling&&datasets[0]?.state==="ready");
         if(!sessionStorage.getItem("refresh")){
+          $("selectionMode").value="count";$("selectionMode").onchange();
           $("amount").value=12;$("amount").oninput();
           await $("confirm").onclick();
           if(s.plan?.count!==12)throw Error("confirmation failed");

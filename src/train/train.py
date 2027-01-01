@@ -1142,7 +1142,10 @@ def train_loop(
                             trained_images = int(r_sched.get("trained_images", min(data_pos, step * saved_batch)))
                             cycle = trained_images // rows_per_cycle
                             last_completed = dict(r_sched.get("completed",{}))
-                            last_ckpt_time = time.monotonic() - max(0.,time.time()-restored["path"].stat().st_mtime)
+                            last_ckpt_time = (
+                                time.monotonic() - max(0., time.time() - restored["path"].stat().st_mtime)
+                                if restored["path"] is not None else time.monotonic()
+                            )
                         else:
                             if main:
                                 print(f"No checkpoint yet; re-initializing weights with halved LR factor={lr_factor}", flush=True)

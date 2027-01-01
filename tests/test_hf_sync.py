@@ -172,11 +172,26 @@ def test_hf_sync_upload_rolling_ten_retention_restore_and_raw_block(tmp_path, mo
     with pytest.raises(ValueError):
         hs.upload_model_version(pid, raw_img, version=13, step=1300)
 
-    # Restore newest valid checkpoint + calibration JSON.
+    # Restore newest valid checkpoint + calibration JSON (and leave no orphaned v*_step-*.pt duplicate).
     restored = hs.restore_latest_version(pid, tmp_path / "restored", calibration_dest=tmp_path / "cal.json")
     assert restored is not None and restored["version"] == 12 and restored["calibration_restored"] is True
     assert (tmp_path / "restored" / "last.pt").read_bytes() == b"weights-v12"
+    assert (tmp_path / "restored" / "step-000001200.pt").read_bytes() == b"weights-v12"
+    assert not list((tmp_path / "restored").glob("v*_step-*.pt"))
     assert json.loads((tmp_path / "cal.json").read_text(encoding="utf-8"))["updates"] == 12
+
+    # Listing versions must only fetch specs for live models (10), never pruned archived specs (v1, v2).
+    dl_paths: list[str] = []
+    orig_dl = fake.make_downloader()
+    def _spy_dl(**kw):
+        dl_paths.append(kw["filename"])
+        return orig_dl(**kw)
+    hs_spy = HfSync(tmp_path / "spy", api=fake, downloader=_spy_dl, use_kaggle_secrets=False, keep_versions=10)
+    hs_spy.manual_connect(tok, repo_id="studio-dev/my-lab-private")
+    vers = hs_spy.list_versions(pid)
+    assert len(vers) == 10
+    assert len([p for p in dl_paths if p.endswith("_specs.json")]) == 10
+    assert not any("/v0001_" in p or "/v0002_" in p for p in dl_paths)
 
     # Scan remote projects discovers project cleanly.
     discovered = hs.scan_remote_projects()
@@ -232,3 +247,28 @@ def test_hf_api_endpoints_diagnostics_security_and_no_mega_ui(tmp_path, monkeypa
     assert "console.log" not in html
     for marker in ('id="hfManualForm"', 'id="hfManualToken"', 'id="hfDiagWrap"', 'id="hfDiagLog"', 'action("hf/manual-connect"'):
         assert marker in html
+
+
+def test_hf_scoped_token_403_on_create_falls_back_to_existing_repo_and_read_only_rejected(tmp_path):
+    ss.reset_secret_cache()
+    tok = "hf_ScopedExistingRepo_123"
+    # Existing repo succeeds via repo_info fallback when create_repo returns 403.
+    fake_scoped = _FakeHfApi(tok, username="scoped-user", fail_create_status=403)
+    fake_scoped.repos["scoped-user/image-training-lab"] = {}
+    hs = HfSync(tmp_path / "scoped", api=fake_scoped, downloader=fake_scoped.make_downloader(), use_kaggle_secrets=False)
+    st = hs.manual_connect(tok)
+    assert st["connected"] is True
+    assert st["repo_id"] == "scoped-user/image-training-lab"
+
+    # Read-only role fails fast with clean non-redacted hint.
+    class _ReadOnlyApi(_FakeHfApi):
+        def whoami(self, *, token: str):
+            return {"name": "ro-user", "auth": {"accessToken": {"role": "read"}}}
+
+    ro_hs = HfSync(tmp_path / "ro", api=_ReadOnlyApi(tok), use_kaggle_secrets=False)
+    ro_st = ro_hs.manual_connect(tok)
+    assert ro_st["connected"] is False
+    assert ro_st["failed_step"] == "ensure_repo"
+    assert "[REDACTED]" not in ro_st["error"]
+    hint = [r for r in ro_st["login_diag"] if r["step"] == "ensure_repo"][0].get("hint", "")
+    assert "[REDACTED]" not in hint

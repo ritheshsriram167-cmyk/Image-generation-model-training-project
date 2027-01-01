@@ -111,7 +111,7 @@ def _ordered_inputs(root, manifest):
     for path in (root / "shards").glob("*.meta.json"):
         for row in read_json(path, []):
             if row.get("kept"):
-                sources[row["id"]] = (row["sha256"], row["caption"], row.get("medium"), row["short"])
+                sources[row["id"]] = (row["sha256"], row["caption"], row.get("medium"))
     return tuple([sources[r["id"]] for r in manifest[split]] for split in ("train_items", "val_items"))
 
 
@@ -197,7 +197,7 @@ def run_experiment(name: str, base_cfg: dict, data_dir: Path, out_root: Path, st
             verify_run(c, shared_dino)
         alternate = read_json(shared_dino / "manifest.json", {})
         if _ordered_inputs(shared_dino, alternate) != _ordered_inputs(data_dir, base_manifest):
-            raise ValueError("DINO preparation changed the images, caption tiers, order or validation split")
+            raise ValueError("DINO preparation changed the images, caption, order or validation split")
         exp_data = shared_dino
     t0 = time.monotonic()
     res = train_loop(c, exp_data, run_dir)

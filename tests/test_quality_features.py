@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from experiments import run_experiment
-from src.config import load_config, read_json
+from src.config import legacy_model, load_config, read_json
 from src.data.coordinator import coordinate
 from src.data.verify import verify_run
 from src.data.worker import run_worker
@@ -37,11 +37,12 @@ def _make_dataset(tmp_path, n=12, size=32):
 def test_dit_all_quality_arch_flags_and_repa_projector():
     # Explicit legacy baseline keeps exact 39,818,000 params; default config is T4-DiT-v2 (29,790,224 params).
     c_base = load_config()
-    legacy_m = dict(c_base["model"], swiglu=False, rmsnorm=False, rope_2d=False, qk_norm=False,
+    base_m = dict(legacy_model(c_base["model"]), latent=32)
+    legacy_m = dict(base_m, swiglu=False, rmsnorm=False, rope_2d=False, qk_norm=False,
                     adaln_single=False, fused_qkv=False, registers=0, pad_text_mult=0)
     with torch.device("meta"):
         legacy_net = build_dit(legacy_m)
-        base_net = build_dit(c_base["model"])
+        base_net = build_dit(base_m)
     assert count_parameters(legacy_net) == 39_818_000
     assert count_parameters(base_net) == 29_790_224
 

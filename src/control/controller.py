@@ -1872,9 +1872,10 @@ class Controller:
             if image_size is not None and self._size_config(image_size)["data"]["image_size"] != self.c["data"]["image_size"]:
                 raise ValueError("Prepare the dataset at the selected resolution before training.")
             if active_proj and int(active_proj["image_size"]) != int(self.c["data"]["image_size"]):
+                pw, ph = image_wh(self._project_config(active_proj))
                 raise ValueError(
-                    f"Project '{active_proj['name']}' is locked to {active_proj['image_size']}x{active_proj['image_size']}. "
-                    f"Prepare the dataset at {active_proj['image_size']}x{active_proj['image_size']} or switch projects."
+                    f"Project '{active_proj['name']}' is locked to {pw}x{ph}. "
+                    f"Prepare the dataset at {pw}x{ph} or switch projects."
                 )
             allowed = ("training",) if _recover else ("ready","stopped","finished","failed")
             if st["stage"] not in allowed:
@@ -2136,14 +2137,7 @@ class Controller:
             saved = dict(self.state.get().get("model_exports", {}))
             saved[info["id"]] = info
             pid = self.state.get().get("project_id")
-            try:
-                self._generate_and_archive_metrics(
-                    pid, train_dir, step,
-                    tag=f"final_step-{int(step):09d}",
-                    upload_hf=False,
-                )
-            except Exception:
-                pass
+            metrics_done = False
             if pid and self.hf.is_connected():
                 try:
                     proj = self.projects.get_project(pid)
@@ -2160,12 +2154,22 @@ class Controller:
                             "model_config": (proj or {}).get("model_config") or dict(self.c["model"]),
                         },
                     )
+                    metrics_done = True
                     self._generate_and_archive_metrics(
                         pid, train_dir, step, tag=f"final_step-{int(step):09d}", specs=specs, upload_hf=True,
                     )
                     self.log(f"HF Hub uploaded final model {info['name']} + permanent logs/metrics/graphs.")
                 except Exception as exc:
                     self.log(f"HF Hub final model upload warning: {scrub(str(exc))}")
+            if not metrics_done:
+                try:
+                    self._generate_and_archive_metrics(
+                        pid, train_dir, step,
+                        tag=f"final_step-{int(step):09d}",
+                        upload_hf=False,
+                    )
+                except Exception:
+                    pass
             self.state.update(stage="finished", completed_step=step, model_exports=saved,
                               final_model_id=info["id"], export_error=None)
             self.log(f"Final model ready: {info['name']} ({info['size_bytes']:,} bytes)")
@@ -2294,8 +2298,9 @@ class Controller:
             non_fp32 = [k for k, v in net.state_dict().items() if v.is_floating_point() and v.dtype != torch.float32]
             non_finite = [k for k, v in net.state_dict().items() if v.is_floating_point() and not torch.isfinite(v).all()]
 
-            text_enc = TinyTextEncoder(eval_cfg, dev) if eval_cfg.get("tiny") else RealTextEncoder(eval_cfg, dev)
-            vae = TinyVAE(eval_cfg, dev) if eval_cfg.get("tiny") else RealVAE(eval_cfg, dev)
+            cpu = torch.device("cpu")
+            text_enc = TinyTextEncoder(eval_cfg, dev) if eval_cfg.get("tiny") else RealTextEncoder(eval_cfg, cpu)
+            vae = TinyVAE(eval_cfg, dev) if eval_cfg.get("tiny") else RealVAE(eval_cfg, cpu)
             ev = Evaluator(eval_cfg, text_enc, vae, dev, scaling_factor=float(manifest.get("scaling_factor", vae.config.scaling_factor)))
             val_loss = ev.validation_loss(net, store, manifest)
             if self._stop_event.is_set():
