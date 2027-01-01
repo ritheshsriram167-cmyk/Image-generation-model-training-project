@@ -17,9 +17,10 @@ from src.data.catalog import allowed_roots, sampled_rows, validate_source
 from src.train.system_test import FIDELITY_PROTOCOL, _kill_proc_quiet, scrub_diag
 
 PATIENCE = 5
+MAX_CYCLES = 10_000
 FIDELITY_TRAINING = dict(guidance=1., rescale_cfg=0., paired_every=4, fit_steps=12)
-STOP_LABELS = {"target": "90% reached", "plateau": "No improvement", "limit": "Time limit",
-               "manual": "Completed manually"}
+STOP_LABELS = {"target": "90% reached", "plateau": "No improvement", "max_cycles": "Max cycles (10,000)",
+               "limit": "Time limit", "manual": "Completed manually"}
 
 
 def _inputs(runner, work, cfg, *, minimum=2):
@@ -64,7 +65,8 @@ def _monitor(device):
     return None
 
 
-def check_progress(score: float, previous_best: float | None, stale: int, *, timed_out: bool):
+def check_progress(score: float, previous_best: float | None, stale: int, *, timed_out: bool,
+                   cycles: int = 0, max_cycles: int = MAX_CYCLES):
     """Compare the displayed minimum CQI with the stage record. Only raw CQI can pass."""
     if score >= 90:
         return 0, "target"
@@ -72,6 +74,8 @@ def check_progress(score: float, previous_best: float | None, stale: int, *, tim
         stale = 0
     else:
         stale += 1
+    if max_cycles and cycles >= max_cycles:
+        return stale, "max_cycles"
     if stale >= PATIENCE:
         return stale, "plateau"
     return stale, "limit" if timed_out else None
@@ -205,9 +209,14 @@ class _CheckpointLog:
                     recent.clear()
                 recent.append(dict(id=key, cycles=cycle, score=score, best=record, stale=stale))
                 del recent[:-(PATIENCE+1)]
-                runner.log(f"{_describe(spec)} · cycle {cycle} · measured {score:.2f}% · "
+                runner.log(f"{_describe(spec)} · cycle {cycle:,}/{MAX_CYCLES:,} · measured {score:.2f}% · "
                            f"best {record:.2f}% · checks without improvement {stale}/{PATIENCE}")
-                if stale >= PATIENCE and not entry.get("stop"):
+                if cycle >= MAX_CYCLES and not entry.get("stop"):
+                    marker = work / f"advance_{key}.json"
+                    if not marker.exists():
+                        write_json(marker, {"reason": "max_cycles", "cycles": cycle})
+                        runner.log(f"{_describe(spec)} · reached {cycle:,}/{MAX_CYCLES:,} cycles. Force stopping and continuing to next stage.")
+                elif stale >= PATIENCE and not entry.get("stop"):
                     marker = work / f"advance_{key}.json"
                     if not marker.exists():
                         write_json(marker, {"reason":"plateau", "stale_checks":stale})
@@ -267,6 +276,16 @@ def _supervise(runner, work, cfg, report, device):
             state = read_json(work/"status_0.json", {})
             if state and state.get("protocol") != FIDELITY_PROTOCOL:
                 raise RuntimeError("The fidelity worker is out of date. Restart the lab on Kaggle with the updated repository.")
+            if state and state.get("id") and not state.get("stop") and not state.get("saving"):
+                try:
+                    cur_cyc = int(state.get("cycles") or 0)
+                except (TypeError, ValueError):
+                    cur_cyc = 0
+                if cur_cyc >= MAX_CYCLES:
+                    marker = work / f"advance_{state['id']}.json"
+                    if not marker.exists():
+                        write_json(marker, {"reason": "max_cycles", "cycles": cur_cyc})
+                        runner.log(f"{_describe(state)} · reached {cur_cyc:,}/{MAX_CYCLES:,} cycles. Force stopping and continuing to next stage.")
             completed = len(report["rows"])
             collect()
             if len(report["rows"]) != completed or state.get("id") != (previous or {}).get("id"):
@@ -350,7 +369,7 @@ def run_fidelity(runner):
     cfg = {k:dict(runner.cfg[k]) for k in ("data","model","caption","text","vae")}
     cfg["data"].pop("sources",None)
     cfg["model"].update(rope_2d=True, repa=False)
-    cfg.update(seed=opts.trial_seed, sizes=sizes, cases=cases, every=opts.fidelity_every, protocol=FIDELITY_PROTOCOL,
+    cfg.update(seed=opts.trial_seed, sizes=sizes, cases=cases, every=opts.fidelity_every, max_cycles=MAX_CYCLES, protocol=FIDELITY_PROTOCOL,
                supervisor_pid=os.getpid(), session_stop=session_budget(runner.cfg)["stop"],
                limit_s=opts.fidelity_minutes*60, schedule_seconds=300,
                schedule=dict(lr_schedule="wsd",total_steps=100000,warmup_steps=25,lr=.0001,final_lr=.000001))

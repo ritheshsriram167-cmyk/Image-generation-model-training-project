@@ -2059,7 +2059,7 @@ function renderFidelity(view,activeRun){
   $("fidelityResult").hidden=!f;
   if(!f){renderStageControls(view);return}
   const live=f.live||f.partial;
-  const stopLabel={target:"90% reached",plateau:"5 checks without improvement",limit:"Time limit",manual:"Completed manually"};
+  const stopLabel={target:"90% reached",plateau:"5 checks without improvement",max_cycles:"Max cycles (10,000)",limit:"Time limit",manual:"Completed manually"};
   const current=f.cases.findIndex(spec=>spec.id===live?.id);
   if(endingStage&&f.rows.some(row=>view.run_id+"/"+row.id===endingStage)){
     endingStage="";
@@ -2330,7 +2330,7 @@ function renderArena(view,activeRun){
     const bTxt=mins===0?"no time limit (stops after 5 stale checks)":("up to "+(stages*mins)+" min max");
     const patCyc=5*Number($("arenaEvery").value);
     const err=!src.value?"Scan a dataset with at least "+need+" photos first.":!archs.length?"Select at least one architecture.":!$("arenaSeed").validity.valid?"Invalid seed.":"";
-    $("arenaHint").textContent=err||(stages+" stages ("+(need===10?"4→5→6→10":(need===4?"1→2→4":"1→2"))+" photos) · "+bTxt+" · stops after "+patCyc+" cycles without gain · "+$("arenaSteps").value+"-step AM2-PC");
+    $("arenaHint").textContent=err||(stages+" stages ("+(need===10?"4→5→6→10":(need===4?"1→2→4":"1→2"))+" photos) · "+bTxt+" · hard cap 10,000 cyc/stage · stops after "+patCyc+" cycles without gain · "+$("arenaSteps").value+"-step AM2-PC");
     $("diagStartBtn").disabled||=!!err;
     $("arenaRun").disabled=$("diagStartBtn").disabled;
     $("arenaRun").textContent=$("diagStartBtn").textContent;

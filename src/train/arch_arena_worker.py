@@ -41,6 +41,7 @@ from src.train.schedule import lr_at_step
 DEVICE = torch.device("cuda:0")
 ARENA_PROTOCOL = 1
 PATIENCE = 5
+DEFAULT_MAX_CYCLES = 10_000
 
 
 def _read_photo(row, source, data, *, size: tuple[int, int]):
@@ -420,12 +421,14 @@ def eval_arena_stop(
     timed_out: bool,
     until_plateau: bool,
     patience: int = PATIENCE,
+    max_cycles: int = DEFAULT_MAX_CYCLES,
 ) -> tuple[int, str | None]:
     """Check whether an Arena stage should stop.
 
     In `until_plateau=True` mode (max-accuracy mode), crossing 90% records the milestone
     without stopping early — training keeps climbing until `patience` consecutive checks
-    fail to improve minimum pixel CQI at two decimal places (or time cap / manual stop).
+    fail to improve minimum pixel CQI at two decimal places, or `max_cycles` (default
+    10,000), time cap, or manual stop triggers.
     """
     if not until_plateau and score >= 90.0:
         return 0, "target"
@@ -433,6 +436,8 @@ def eval_arena_stop(
         stale = 0
     else:
         stale += 1
+    if max_cycles and step >= max_cycles:
+        return stale, "max_cycles"
     if stale >= patience and step >= min_cycles:
         return stale, "plateau"
     if timed_out:
@@ -444,6 +449,7 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status):
     cfg = stage.cfg
     interval = int(cfg["every"])
     cap = float(cfg["limit_s"])
+    max_cycles = int(cfg.get("max_cycles", DEFAULT_MAX_CYCLES))
     until_plateau = bool(cfg.get("until_plateau", True))
     min_cycles = int(cfg.get("min_cycles", 0))
     advance = work / f"advance_{spec['id']}.json"
@@ -472,6 +478,7 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status):
                 min_cycles=min_cycles,
                 timed_out=bool(cap and (time.monotonic() - start) >= cap),
                 until_plateau=until_plateau,
+                max_cycles=max_cycles,
             )
             cmd = read_json(advance)
             if cmd and stop is None:
@@ -492,11 +499,14 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status):
             status("Checked", **spec, cycles=stage.step, train_s=stage.elapsed, last=entry, best=best, stale_checks=stale, stop=stop)
             if stop is not None:
                 break
+            prev_step = stage.step
             until = stage.step + interval
+            if max_cycles:
+                until = min(until, max_cycles)
             torch.cuda.synchronize()
             t0, e0 = time.monotonic(), stage.elapsed
             while stage.step < until:
-                if advance.is_file():
+                if advance.is_file() or (max_cycles and stage.step >= max_cycles):
                     break
                 stage.update(stage.elapsed)
                 torch.cuda.synchronize()

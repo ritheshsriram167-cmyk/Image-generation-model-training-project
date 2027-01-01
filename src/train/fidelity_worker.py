@@ -23,7 +23,7 @@ from src.metrics import compute_cqi
 from src.model.dit import build_dit
 from src.model.flow import SCHFRCalibration, flow_losses
 from src.model.sample import decode_latents, sample_latents
-from src.train.fidelity_trial import FIDELITY_TRAINING, check_progress
+from src.train.fidelity_trial import FIDELITY_TRAINING, MAX_CYCLES, check_progress
 from src.train.optim import EMAUpdater
 from src.train.schedule import lr_at_step
 from src.train.system_test import FIDELITY_PROTOCOL
@@ -337,6 +337,7 @@ def _hash_weights(net):
 def _train(stage, spec, work, status, parent_best):
     cfg = stage.cfg
     interval, cap = cfg["every"], cfg["limit_s"]
+    max_cycles = int(cfg.get("max_cycles", MAX_CYCLES))
     advance = work / f"advance_{spec['id']}.json"
     start = time.monotonic()
     next_ping = start
@@ -363,6 +364,7 @@ def _train(stage, spec, work, status, parent_best):
             stale_checks, stop = check_progress(
                 sample["minimum"], best["minimum"] if best is not None else None, stale_checks,
                 timed_out=bool(cap and time.monotonic()-start >= cap),
+                cycles=stage.step, max_cycles=max_cycles,
             )
             command = read_json(advance)
             if command and stop is None:
@@ -392,11 +394,11 @@ def _train(stage, spec, work, status, parent_best):
             if stop is not None:
                 break
             prev_step = stage.step
-            until = stage.step + interval
+            until = min(stage.step + interval, max_cycles) if max_cycles else (stage.step + interval)
             torch.cuda.synchronize()
             t0, elapsed0 = time.monotonic(), stage.elapsed
             while stage.step < until:
-                if advance.is_file():
+                if advance.is_file() or (max_cycles and stage.step >= max_cycles):
                     break
                 stage._update(stage.elapsed)
                 torch.cuda.synchronize()

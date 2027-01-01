@@ -36,7 +36,7 @@ python -m src.model.arch_sim --smoke
 3. Open **Test → 360p Neural Network Arena (≤ 5 GB)**.
 4. Default settings (pre-configured for max quality up to 10 images):
    - **Scale tier:** `screen (~30M · fast Kaggle)` *(pick `medium ~140M` if you want to test larger capacity)*
-   - **Budget/stage:** `No limit (stop at 5 stale checks)` *(keeps climbing until 5 consecutive checks show no improvement at 2 decimal places)*
+   - **Budget/stage:** `No limit (stop at 5 stale checks)` *(keeps climbing until 5 consecutive checks show no improvement at 2 decimal places — with a hard **10,000-cycle automatic force-stop** per stage so it never runs forever, then automatically advances to the next stage)*
    - **Photo progression:** `4 → 5 → 6 → 10 photos (max test)` *(exact order: 4, then 5, then 6, then 10)*
    - **Continue weights across stages (4→5→6→10):** checked *(warm-starts each larger set from the previous best EMA)*
    - **Keep climbing past 90% until 5 stale checks:** checked *(logs `90%` milestone without stopping early)*

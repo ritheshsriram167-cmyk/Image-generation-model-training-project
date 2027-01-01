@@ -17,13 +17,14 @@ from src.config import ROOT, read_json, session_budget, worker_env, write_json
 from src.data.catalog import allowed_roots, sampled_rows, validate_source
 from src.model.arch_sim import format_blueprint_markdown, simulate_blueprints
 from src.model.architectures import ARCH_META, ARCH_ORDER, FIVE_GB_BYTES, SCALE_ORDER, TARGET_360P_SIZE
-from src.train.arch_arena_worker import ARENA_PROTOCOL, PATIENCE
+from src.train.arch_arena_worker import ARENA_PROTOCOL, DEFAULT_MAX_CYCLES, PATIENCE
 from src.train.fidelity_trial import _monitor
 from src.train.system_test import _kill_proc_quiet, scrub_diag
 
 STOP_LABELS = {
     "target": "90% reached",
     "plateau": "No improvement",
+    "max_cycles": "Max cycles (10,000)",
     "limit": "Time budget",
     "manual": "Stopped manually",
     "oom": "VRAM OOM",
@@ -331,6 +332,7 @@ def run_arch_arena(runner) -> None:
         cases=cases,
         every=int(opts.arena_every),
         min_cycles=0,
+        max_cycles=DEFAULT_MAX_CYCLES,
         limit_s=int(opts.arena_minutes) * 60,
         until_plateau=bool(opts.arena_until_plateau),
         eval_steps=int(opts.arena_steps),
@@ -354,6 +356,7 @@ def run_arch_arena(runner) -> None:
         "photo_counts": photo_counts,
         "eval_steps": cfg["eval_steps"],
         "every": cfg["every"],
+        "max_cycles": DEFAULT_MAX_CYCLES,
         "limit_s": cfg["limit_s"],
         "until_plateau": bool(opts.arena_until_plateau),
         "patience": PATIENCE,
@@ -369,7 +372,7 @@ def run_arch_arena(runner) -> None:
     runner.log(
         f"360p Neural Network Arena v{ARENA_PROTOCOL} · scale={scale} · "
         f"archs={','.join(ARCH_META[a]['code'] for a in archs)} · "
-        f"photos={photo_counts} · {budget_lbl} · {opts.arena_steps}-step AM2-PC"
+        f"photos={photo_counts} · {budget_lbl} · hard cap={DEFAULT_MAX_CYCLES:,} cyc · {opts.arena_steps}-step AM2-PC"
     )
     runner._emit_progress()
 
@@ -385,6 +388,22 @@ def run_arch_arena(runner) -> None:
         sample_at = log_at = 0.0
         trace_offset = 0
 
+        def _enforce_max_cycles(stage_id: str | None, cycles: Any, stop_already: Any = None) -> None:
+            if not stage_id or stop_already or cycles is None:
+                return
+            try:
+                cyc = int(cycles)
+            except (TypeError, ValueError):
+                return
+            if cyc >= DEFAULT_MAX_CYCLES:
+                marker = work / f"advance_{stage_id}.json"
+                if not marker.exists():
+                    write_json(marker, {"reason": "max_cycles", "cycles": cyc})
+                    runner.log(
+                        f"{stage_id} · reached {cyc:,}/{DEFAULT_MAX_CYCLES:,} cycles — "
+                        "force stopping stage and continuing to next."
+                    )
+
         def _collect():
             nonlocal trace_offset
             tp = work / "arena_trace.jsonl"
@@ -398,9 +417,10 @@ def run_arch_arena(runner) -> None:
                         trace_offset = fh.tell()
                         e = json.loads(ln)
                         runner.log(
-                            f"{_stage_label(e)} · cyc {e['cycles']} · min {e['minimum']:.2f}% "
+                            f"{_stage_label(e)} · cyc {e['cycles']:,}/{DEFAULT_MAX_CYCLES:,} · min {e['minimum']:.2f}% "
                             f"(mean {e['mean']:.2f}%) · {e['train_s']:.1f}s · stale {e['stale_checks']}/{PATIENCE}"
                         )
+                        _enforce_max_cycles(e.get("id"), e.get("cycles"), e.get("stop"))
             if "inputs" not in report:
                 meta = read_json(work / "inputs.json")
                 if meta:
@@ -457,6 +477,8 @@ def run_arch_arena(runner) -> None:
                     break
                 code = proc.poll()
                 state = read_json(work / "status_0.json", {})
+                if state and state.get("phase") not in ("Saving", "Complete"):
+                    _enforce_max_cycles(state.get("id"), state.get("cycles"), state.get("stop"))
                 _collect()
                 if code is not None:
                     if code:
@@ -470,7 +492,7 @@ def run_arch_arena(runner) -> None:
                     lbl = f"{_stage_label(state)} · " if "arch_id" in state else ""
                     det = state.get("phase", "Running")
                     if "cycles" in state:
-                        det += f" · {state['cycles']} cyc · {state['train_s']:.1f}s"
+                        det += f" · {state['cycles']:,}/{DEFAULT_MAX_CYCLES:,} cyc · {state['train_s']:.1f}s"
                     if state.get("best"):
                         det += f" · best {state['best']['minimum']:.2f}%"
                     runner.current_check = lbl + det

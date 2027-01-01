@@ -272,6 +272,77 @@ def test_arena_run_stage_end_to_end_no_duplicate_keys_and_grad_ckpt(tmp_path: Pa
         assert all(p.grad is None or torch.isfinite(p.grad).all() for p in net.parameters()), f"{aid} grad_ckpt non-finite grad"
 
 
+def test_max_cycles_force_stop_and_advance_in_arena_and_fidelity(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    from src.train import arch_arena_worker
+    from src.train.arch_arena_worker import DEFAULT_MAX_CYCLES, _run_stage, eval_arena_stop
+    from src.train.fidelity_trial import MAX_CYCLES, _CheckpointLog, _cases, check_progress
+
+    assert DEFAULT_MAX_CYCLES == 10_000
+    assert MAX_CYCLES == 10_000
+    # Even if accuracy is still improving, hitting 10,000 cycles force-stops cleanly.
+    assert eval_arena_stop(85.0, 80.0, 0, step=9999, min_cycles=0, timed_out=False, until_plateau=True) == (0, None)
+    assert eval_arena_stop(85.5, 85.0, 0, step=10_000, min_cycles=0, timed_out=False, until_plateau=True) == (0, "max_cycles")
+    assert check_progress(85.0, 80.0, 0, timed_out=False, cycles=9999) == (0, None)
+    assert check_progress(85.5, 85.0, 0, timed_out=False, cycles=10_000) == (0, "max_cycles")
+
+    # Fidelity supervisor _CheckpointLog independently writes max_cycles marker if a worker passes 10,000.
+    f_cases = _cases(False)
+    logger = _CheckpointLog(f_cases)
+    trace = tmp_path / "fidelity_trace.jsonl"
+    trace.write_text(json.dumps({**f_cases[0], "cycles": 10_050, "minimum": 82.0}) + "\n", encoding="utf8")
+    logger.collect(SimpleNamespace(log=lambda _m: None), tmp_path, {})
+    marker = tmp_path / f"advance_{f_cases[0]['id']}.json"
+    assert json.loads(marker.read_text(encoding="utf8")) == {"reason": "max_cycles", "cycles": 10_050}
+
+    # Arena _run_stage inner loop stops strictly at max_cycles and returns best_state for next stage.
+    for name in ("reset_peak_memory_stats", "synchronize", "max_memory_allocated"):
+        monkeypatch.setattr(torch.cuda, name, lambda: 0)
+    monkeypatch.setattr(arch_arena_worker, "DEVICE", torch.device("cpu"))
+    spec = build_arena_cases(("nn1_dit",), [2])[0]
+    tiny_net = torch.nn.Linear(2, 2)
+
+    class _ClimbingStage:
+        def __init__(self):
+            self.cfg = {"every": 4, "limit_s": 0, "min_cycles": 0, "max_cycles": 5, "until_plateau": True}
+            self.arch_id = spec["arch_id"]
+            self.scale = "screen"
+            self.seed = 42
+            self.train_count = 2
+            self.default_steps = 8
+            self.use_grad_ckpt = False
+            self.offload_cpu = False
+            self.micro_bs = 2
+            self.parent_loaded = False
+            self.size_info = model_size_report(tiny_net)
+            self.ema = tiny_net
+            self.step = 0
+            self.elapsed = 0.0
+            self.skipped = 0
+            self.last_loss = torch.tensor(0.2)
+            self.fixed_noise = torch.zeros((2, 4, 8, 8))
+
+        def update(self, _elapsed):
+            self.step += 1
+            self.elapsed += 0.05
+
+        def score(self, steps=None):
+            val = min(99.0, 20.0 + self.step * 5.0)
+            return (
+                {"steps": int(steps or 8), "cqi": [val, val], "minimum": val, "mean": val, "sharpness_pct": [90.0, 90.0], "ms_image": 1.0},
+                [Image.new("RGB", (16, 16)), Image.new("RGB", (16, 16))],
+            )
+
+    out_dir = tmp_path / "arena_cap"
+    out_dir.mkdir()
+    st = _ClimbingStage()
+    parent_state = _run_stage(st, spec, out_dir, lambda *_a, **_k: None)
+    assert parent_state is not None
+    assert st.step == 5
+    row = json.loads((out_dir / f"row_{spec['id']}.json").read_text(encoding="utf8"))
+    assert row["stop"] == "max_cycles" and row["cycles"] == 5 and row["best"]["minimum"] == 45.0
+
+
 def test_arena_preset_api_and_ui(tmp_path: Path):
     assert "arch_arena" in PRESETS
     opts = options_from_preset("arch_arena", {"arena_scale": "medium", "arena_minutes": 0, "arena_photos": 10, "arena_every": 100, "arena_steps": 8, "arena_until_plateau": True})
