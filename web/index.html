@@ -176,7 +176,7 @@ tr:last-child td{border-bottom:none}
 #hfMsg.err{color:#932935}
 #hfMsg.ok{color:#0f6c4f}
 #hfDiagWrap{margin-top:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#f7fbff}
-#hfDiagLog{margin:6px 0 0;padding:8px 10px;border-radius:8px;border:1px solid #d5e6f8;background:#fff;color:#0b2545;font:11.5px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto}
+#hfDiagLog,#hfRetentionLog{margin:6px 0 0;padding:8px 10px;border-radius:8px;border:1px solid #d5e6f8;background:#fff;color:#0b2545;font:11.5px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto}
 .projCard{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px;border-radius:12px;border:1px solid var(--line);background:#f7fbff}
 .projCard.active{border-color:var(--blue);background:#eaf4ff;box-shadow:0 8px 22px #2a6fb824}
 .codeBox{font:12px/1.5 ui-monospace,Consolas,monospace;background:#eef5ff;border:1px solid var(--line);border-radius:7px;padding:7px 10px;word-break:break-all;margin:6px 0 10px}
@@ -277,6 +277,7 @@ tr:last-child td{border-bottom:none}
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button class="btn ghost sm" id="hfReconnectTop">Reconnect</button>
+      <button class="btn ghost sm" id="hfPruneTop" disabled>Manual Scan &gt;3</button>
       <button class="btn ghost sm" id="hfSyncTop" disabled>Sync Now</button>
       <button class="btn ghost sm" id="hfRestoreTop" disabled>Restore Latest</button>
     </div>
@@ -544,6 +545,13 @@ tr:last-child td{border-bottom:none}
           <button class="btn ghost sm" id="hfDiagCopyBtn" type="button" style="padding:3px 9px;font-size:11.5px">Copy diagnostic log</button>
         </div>
         <pre id="hfDiagLog" aria-live="polite"></pre>
+      </div>
+      <div id="hfRetentionWrap" hidden style="margin-top:10px">
+        <div class="sectionTitle" style="margin-bottom:4px">
+          <small id="hfRetentionSummary" style="margin:0;font-weight:700;color:var(--blue-deep)">HF &amp; Local Retention Scan</small>
+          <button class="btn ghost sm" id="hfRetentionCopyBtn" type="button" style="padding:3px 9px;font-size:11.5px">Copy scan log</button>
+        </div>
+        <pre id="hfRetentionLog" aria-live="polite"></pre>
       </div>
     </div>
   </div>
@@ -990,7 +998,7 @@ const labels={
 const phaseName=k=>labels[k]||k;
 let catalogBusy=false,catalogLoaded=false,scanTimer,previewBusy=false,pollTimer,repeatPoll=false,failures=0,authExpired=false,lastLatencyMs=null,sourceError="",actionLabel="",catalogEpoch=0;
 const testNav=document.querySelector('nav [data-p="test"]');
-let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",manualSecretKey="",hfDiagKey="",diagKey="",diagRunsKey="",diagChartKey="",diagPreset="fidelity",diagSelectedRun="",diagData=null,diagBusy=false,diagLastRunId="",settingsLoaded=false,chartsDirty=true;
+let dirty=false,notice="",preset=true,selectedSize=null,fitPanel=false,modelListKey="",verKey="",projKey="",stageKey="",graphKey="",evalKey="",manualSecretKey="",hfDiagKey="",hfRetKey="",diagKey="",diagRunsKey="",diagChartKey="",diagPreset="fidelity",diagSelectedRun="",diagData=null,diagBusy=false,diagLastRunId="",settingsLoaded=false,chartsDirty=true;
 const sizeLabel=(n,wide=s.landscape_360)=>((n===360&&wide)?640:n)+" × "+n;
 const exportSize=m=>(m.image_width||m.image_size)+" × "+m.image_size;
 const sizeControls=[$("trainSize"),$("prepSize")];
@@ -1267,11 +1275,51 @@ function renderProjectsAndHf(busy){
   $("hfMiniStatus").textContent=checking?hfLabel:hf.connected
     ?"HF Hub Connected · "+(st.free_label||"–")+" free of "+(st.total_label||"100 GiB")+" · keep last "+(hf.keep_versions||3)+" models"
     :(hf.manual_last_error&&hf.last_attempt_source==="manual"?"Manual HF login failed: "+hf.manual_last_error:(hf.error||hfLabel));
-  $("hfMiniMeta").textContent=hf.last_retention_scan?.total_pruned
-    ?"Retention scan pruned "+hf.last_retention_scan.total_pruned+" older model(s) across "+hf.last_retention_scan.projects_pruned+" project(s) (keep last "+(hf.keep_versions||3)+")."
+  const rScan=hf.last_retention_scan||null;
+  const lScan=hf.last_local_retention_scan||null;
+  $("hfMiniMeta").textContent=rScan
+    ?(rScan.verified_clean===false
+      ?"CANNOT DELETE: "+rScan.total_still_present+" old model(s) still on HF! Open Projects & HF Hub scan log."
+      :"Last "+((rScan.mode||"scan").replace("_"," "))+" scan verified clean · pruned "+(rScan.total_pruned||0)+" older model(s) (keep last "+(hf.keep_versions||3)+").")
     :(hf.last_upload_at
       ?"Last uploaded: "+new Date(hf.last_upload_at*1000).toLocaleString()+" · "+(hf.last_upload_label||"")+" (permanent progress/logs/specs/graphs · zero raw images)"
-      :"Rolling last "+(hf.keep_versions||3)+" .pt models (older auto-deleted + LFS squashed). Progress/resume state, logs, specs, calibration & graph PNGs stored permanently; raw datasets blocked.");
+      :"Rolling last "+(hf.keep_versions||3)+" .pt models (older auto-deleted + verified + LFS squashed). Progress, logs, specs, calibration & graphs kept permanently; raw datasets blocked.");
+  const hasRet=!!(rScan||lScan);
+  $("hfRetentionWrap").hidden=!hasRet;
+  const nextRetKey=JSON.stringify([rScan?.scanned_at,rScan?.mode,rScan?.total_pruned,rScan?.total_still_present,rScan?.verified_clean,lScan]);
+  if(hasRet&&nextRetKey!==hfRetKey){
+    hfRetKey=nextRetKey;
+    const lines=[];
+    if(rScan){
+      const when=rScan.scanned_at?new Date(rScan.scanned_at*1000).toLocaleTimeString():"";
+      const okTxt=rScan.verified_clean===false?"CANNOT DELETE / LEFTOVER":"VERIFIED CLEAN";
+      $("hfRetentionSummary").textContent="Retention Verification · "+(rScan.mode||"scan")+" · "+okTxt+(when?" · "+when:"");
+      lines.push("HF Hub Scan ("+(rScan.mode||"scan")+") · "+okTxt+" · keep="+rScan.keep_versions+" · pruned="+(rScan.total_pruned||0)+" · still_on_hf="+(rScan.total_still_present||0));
+      for(const [pid,inf] of Object.entries(rScan.per_project||{})){
+        lines.push("  ["+pid+"] before="+(inf.before??0)+" keep="+(inf.expected_keep?.length??0)+" to_delete="+(inf.expected_delete?.length??0)+" deleted="+(inf.deleted_ok?.length??0)+" after="+(inf.after??0));
+        if(inf.before_models?.length)lines.push("    BEFORE: "+inf.before_models.join(", "));
+        if(inf.expected_keep?.length)lines.push("    KEEP: "+inf.expected_keep.join(", "));
+        if(inf.expected_delete?.length)lines.push("    TO DELETE: "+inf.expected_delete.join(", "));
+        if(inf.deleted_ok?.length)lines.push("    DELETED OK: "+inf.deleted_ok.join(", "));
+        if(inf.still_present?.length)lines.push("    CANNOT DELETE (STILL ON HF): "+inf.still_present.join(", "));
+        if(inf.actual_after?.length)lines.push("    AFTER ON HF: "+inf.actual_after.join(", "));
+        for(const er of inf.prune_errors||[])lines.push("    ERROR: "+er);
+      }
+      if(rScan.history_squashed)lines.push("  LFS history squash: OK");
+      if(rScan.squash_warning)lines.push("  LFS history squash warning: "+rScan.squash_warning);
+    }
+    if(lScan){
+      lines.push("Local Project Files (keep="+lScan.keep_versions+"):");
+      for(const [pid,inf] of Object.entries(lScan.per_project||{})){
+        lines.push("  ["+pid+"] before="+(inf.before_files?.length??0)+" deleted="+(inf.deleted_files?.length??0)+" protected="+(inf.protected_kept?.length??0)+" still_present="+(inf.still_present?.length??0)+" after="+(inf.after_files?.length??0));
+        if(inf.deleted_files?.length)lines.push("    DELETED LOCAL: "+inf.deleted_files.join(", "));
+        if(inf.protected_kept?.length)lines.push("    PROTECTED (PENDING UPLOAD): "+inf.protected_kept.join(", "));
+        if(inf.still_present?.length)lines.push("    CANNOT DELETE LOCAL: "+inf.still_present.join(", "));
+        for(const er of inf.errors||[])lines.push("    LOCAL ERROR: "+er);
+      }
+    }
+    $("hfRetentionLog").textContent=lines.join("\n")||"No scan log yet.";
+  }
   if($("hfKeepLabel"))$("hfKeepLabel").textContent=String(hf.keep_versions||3);
   const repoLabel=hf.repo_id||"<user>/image-training-lab";
   $("hfRepoDisplay").textContent="Private Repo: "+repoLabel+"/"+(active?"project-"+active.id+"/":"")+"  {models/ (last "+(hf.keep_versions||3)+") · progress/ · logs/ · specs/ · graphs/ · calibration/ · final/}";
@@ -1307,8 +1355,9 @@ function renderProjectsAndHf(busy){
   $("hfReconnectBtn").disabled=$("hfReconnectTop").disabled=pending||!connected||!!hf.connecting||!hasHfCreds;
   $("hfReconnectBtn").textContent=hasHfCreds?"Reconnect":"No token saved";
   $("hfScanBtn").disabled=busy||!hasHfCreds;
-  $("hfPruneBtn").disabled=busy;
-  $("hfPruneBtn").textContent="Scan & Clean >"+(hf.keep_versions||3);
+  $("hfPruneBtn").disabled=$("hfPruneTop").disabled=busy;
+  $("hfPruneBtn").textContent="Manual Scan & Verify >"+(hf.keep_versions||3);
+  $("hfPruneTop").textContent="Manual Scan >"+(hf.keep_versions||3);
   $("hfManualConnectBtn").disabled=pending||!connected||!!hf.connecting;
   $("hfManualClearBtn").hidden=!(hf.manual_active||hf.has_saved_token);
   $("hfManualClearBtn").disabled=pending||!connected;
@@ -1902,17 +1951,22 @@ async function triggerRestore(){
 }
 async function triggerHfPrune(){
   $("hfMsg").className="";
-  $("hfMsg").textContent="Scanning HF Hub & local project files to enforce rolling limit…";
+  $("hfMsg").textContent="Scanning HF Hub & local project files to verify & delete older models…";
   const res=await action("hf/enforce-retention",{});
   if(res){
-    const rPr=res.hf?.total_pruned||0,lPr=res.local?.total_deleted_local||0;
-    $("hfMsg").className="ok";
-    $("hfMsg").textContent="Retention scan complete (keep last "+res.keep_versions+"): deleted "+rPr+" older HF model(s), "+lPr+" older local file(s).";
+    const rPr=res.hf?.total_pruned||0,lPr=res.local?.total_deleted_local||0,left=res.hf?.total_still_present||0;
+    if(left>0||res.hf?.verified_clean===false){
+      $("hfMsg").className="err";
+      $("hfMsg").textContent="CANNOT DELETE "+left+" old model(s) on HF Hub (check Retention Scan log below for exact filenames & error).";
+    }else{
+      $("hfMsg").className="ok";
+      $("hfMsg").textContent="Verified clean (keep last "+res.keep_versions+"): deleted "+rPr+" older HF model(s), "+lPr+" older local file(s).";
+    }
   }else $("hfMsg").textContent=notice;
 }
 $("hfReconnectBtn").onclick=$("hfReconnectTop").onclick=triggerHfReconnect;
 $("hfScanBtn").onclick=triggerHfScan;
-$("hfPruneBtn").onclick=triggerHfPrune;
+$("hfPruneBtn").onclick=$("hfPruneTop").onclick=triggerHfPrune;
 $("hfSyncBtn").onclick=$("hfSyncTop").onclick=triggerSync;
 $("hfRestoreBtn").onclick=$("hfRestoreTop").onclick=triggerRestore;
 $("hfManualForm").onsubmit=async e=>{
@@ -1946,6 +2000,16 @@ $("hfManualClearBtn").onclick=async()=>{
   $("hfManualToken").value="";
   $("hfManualRepo").value="";
   $("hfMsg").textContent=res?"Manual HF Hub token cleared from memory and saved vault.":notice;
+};
+$("hfRetentionCopyBtn").onclick=async()=>{
+  const text=($("hfRetentionSummary").textContent+"\n"+$("hfRetentionLog").textContent).trim();
+  if(!text)return;
+  try{
+    if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text)}
+    else{const ta=document.createElement("textarea");ta.value=text;ta.style.position="fixed";ta.style.opacity="0";document.body.append(ta);ta.select();document.execCommand("copy");ta.remove()}
+    $("hfRetentionCopyBtn").textContent="Copied!";
+    setTimeout(()=>{$("hfRetentionCopyBtn").textContent="Copy scan log"},1500);
+  }catch(_e){$("hfRetentionCopyBtn").textContent="Select & copy manually";setTimeout(()=>{$("hfRetentionCopyBtn").textContent="Copy scan log"},2000)}
 };
 $("hfDiagCopyBtn").onclick=async()=>{
   const text=($("hfDiagSummary").textContent+"\n"+$("hfDiagLog").textContent).trim();

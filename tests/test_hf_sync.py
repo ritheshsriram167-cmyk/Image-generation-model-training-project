@@ -596,3 +596,95 @@ def test_retention_scanner_hf_and_local_projects_and_api(tmp_path, monkeypatch):
         # UI button & handler present
         html = Path("web/index.html").read_text(encoding="utf-8")
         assert 'id="hfPruneBtn"' in html and 'action("hf/enforce-retention"' in html
+
+
+def test_hf_one_time_scan_latch_post_upload_verify_and_silent_delete_failure_logs(tmp_path, monkeypatch):
+    """Startup scan latches once; post-upload & manual scans re-list HF and log CANNOT DELETE even on silent no-op deletes."""
+    from src.control import controller as ctrl_mod
+    from src.control.controller import Controller
+
+    ss.reset_secret_cache()
+    tok = "hf_SilentDeleteTrap_888"
+    repo = "verify-user/trap-repo"
+    pid = "trap-proj-123"
+
+    class _SilentNoOpDeleteApi(_FakeHfApi):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.block_delete: set[str] = set()
+            self.list_calls = 0
+
+        def list_repo_tree(self, **kw):
+            self.list_calls += 1
+            return super().list_repo_tree(**kw)
+
+        def delete_file(self, *, path_in_repo: str, repo_id: str, repo_type: str, commit_message: str, token: str):
+            self._check_tok(token)
+            if path_in_repo in self.block_delete:
+                # Simulate remote backend returning 200 OK while leaving the file on HF!
+                return
+            return super().delete_file(
+                path_in_repo=path_in_repo, repo_id=repo_id, repo_type=repo_type,
+                commit_message=commit_message, token=token,
+            )
+
+    fake = _SilentNoOpDeleteApi(tok, username="verify-user")
+    fake.repos[repo] = {
+        f"project-{pid}/models/v{v:04d}_step-{v * 100:09d}.pt": f"w-{v}".encode()
+        for v in range(1, 6)
+    }
+    fake.block_delete.add(f"project-{pid}/models/v0001_step-000000100.pt")
+
+    monkeypatch.setattr(ctrl_mod, "HfSync", lambda *a, **kw: HfSync(*a, api=fake, downloader=fake.make_downloader(), **kw))
+    c = load_config(tiny=True, overrides={"storage": {"scratch_dir": str(tmp_path / "trap_ctrl"), "backup": "none"}})
+    ctrl = Controller(c)
+    try:
+        ctrl.hf.manual_connect(tok, repo_id=repo)
+        # 1st scan_and_import_hf_projects runs ONE-TIME startup retention scan, detects silent no-op delete of v0001!
+        ctrl.scan_and_import_hf_projects()
+        assert ctrl._startup_retention_scan_done is True
+        st_scan = ctrl.hf.public_status()["last_retention_scan"]
+        assert st_scan["mode"] == "startup"
+        assert st_scan["verified_clean"] is False
+        assert st_scan["total_still_present"] == 1
+        p_inf = st_scan["per_project"][pid]
+        assert "v0001_step-000000100.pt" in p_inf["still_present"]
+        assert "v0002_step-000000200.pt" in p_inf["deleted_ok"]
+        log_text = ctrl.log_file.read_text(encoding="utf-8")
+        assert "CANNOT DELETE" in log_text and "v0001_step-000000100.pt" in log_text
+
+        # 2nd scan_and_import_hf_projects MUST NOT re-run automatic retention scan (one-time latch!).
+        calls_before = fake.list_calls
+        ctrl.scan_and_import_hf_projects()
+        assert ctrl.hf.public_status()["last_retention_scan"]["scanned_at"] == st_scan["scanned_at"]
+        assert fake.list_calls - calls_before == 1  # only scan_remote_projects()
+
+        # Manual scan ALWAYS runs on demand — now unblock v0001 and verify it becomes VERIFIED CLEAN!
+        fake.block_delete.clear()
+        mres = ctrl.enforce_retention()
+        assert mres["mode"] == "manual"
+        assert mres["hf"]["verified_clean"] is True
+        assert mres["hf"]["total_pruned"] == 1
+        assert mres["hf"]["total_still_present"] == 0
+        assert sorted(mres["hf"]["per_project"][pid]["actual_after"]) == [
+            "v0003_step-000000300.pt",
+            "v0004_step-000000400.pt",
+            "v0005_step-000000500.pt",
+        ]
+
+        # Post-upload verification scan runs after every upload and updates last_retention_scan to mode='post_upload'.
+        ckpt6 = tmp_path / "step-000000600.pt"
+        ckpt6.write_bytes(b"w-6")
+        spec6 = ctrl.hf.upload_model_version(pid, ckpt6, version=6, step=600)
+        assert spec6["verified_clean"] is True
+        assert spec6["still_present"] == []
+        assert spec6["retention_check"]["deleted_ok"] == ["v0003_step-000000300.pt"]
+        assert ctrl.hf.public_status()["last_retention_scan"]["mode"] == "post_upload"
+        assert ctrl.status("s1")["hf"]["startup_retention_scan_done"] is True
+
+        # UI includes manual scan buttons in BOTH upload cards and dedicated retention diff log box.
+        html = Path("web/index.html").read_text(encoding="utf-8")
+        for marker in ('id="hfPruneTop"', 'id="hfPruneBtn"', 'id="hfRetentionWrap"', 'id="hfRetentionLog"', 'id="hfRetentionCopyBtn"'):
+            assert marker in html
+    finally:
+        ctrl.shutdown()

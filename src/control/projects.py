@@ -341,6 +341,12 @@ class ProjectStore:
                     keep_filenames.add(str(fn))
             deleted_files: list[str] = []
             deleted_versions: list[int] = []
+            protected_kept: list[str] = []
+            failed_delete: list[str] = []
+            before_files: list[str] = []
+            expected_keep: list[str] = []
+            expected_delete: list[str] = []
+            after_files: list[str] = []
             errors: list[str] = []
             now = time.time()
 
@@ -358,7 +364,10 @@ class ProjectStore:
                         continue
                     disk_steps.append((step_num, fp))
                 disk_steps.sort(key=lambda pair: (pair[0], pair[1].name), reverse=True)
+                before_files = [fp.name for _, fp in disk_steps]
                 keep_disk_names = {fp.name for _, fp in disk_steps[:limit]} | keep_filenames | reserved_names
+                expected_keep = sorted(name for name in before_files if name in keep_disk_names)
+                expected_delete = [name for name in before_files if name not in keep_disk_names]
 
                 for _step_num, fp in disk_steps:
                     if fp.name in keep_disk_names:
@@ -368,11 +377,21 @@ class ProjectStore:
                         if resolved.parent != dir_res or not resolved.is_relative_to(root_res):
                             continue
                         if str(resolved) in protected:
+                            protected_kept.append(fp.name)
                             continue
                         fp.unlink(missing_ok=True)
-                        deleted_files.append(fp.name)
+                        if fp.exists():
+                            failed_delete.append(fp.name)
+                            errors.append(f"{fp.name}: CANNOT DELETE (still exists on disk)")
+                        else:
+                            deleted_files.append(fp.name)
                     except OSError as exc:
-                        errors.append(f"{fp.name}: {exc}")
+                        failed_delete.append(fp.name)
+                        errors.append(f"{fp.name}: CANNOT DELETE ({exc})")
+                after_files = sorted(
+                    fp.name for fp in ckpt_dir.glob("step-*.pt")
+                    if not fp.is_symlink() and fp.is_file()
+                )
 
             # Update versions.json metadata (keep version history, flag deleted local/remote weights cleanly).
             changed = False
@@ -395,8 +414,15 @@ class ProjectStore:
             return {
                 "project_id": project_id,
                 "keep_versions": limit,
+                "before_files": before_files,
+                "expected_keep": expected_keep,
+                "expected_delete": expected_delete,
                 "deleted_files": deleted_files,
                 "deleted_versions": deleted_versions,
+                "protected_kept": protected_kept,
+                "still_present": failed_delete,
+                "after_files": after_files,
+                "verified_clean": bool(not failed_delete and len(after_files) <= max(limit, len(expected_keep) + len(protected_kept))),
                 "errors": errors,
             }
 

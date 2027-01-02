@@ -202,6 +202,8 @@ class Controller:
         self._diag_dir = self.scratch / "diagnostics"
         self._diag_history_cache = {}
         self._best_step_cache: dict[str, tuple[tuple[int, int, int], int]] = {}
+        self._startup_retention_scan_done = False
+        self._last_local_retention_scan: dict[str, Any] | None = None
         self._diag_stop = threading.Event()
         self._diag_waiting = False
         self._diag_runner_ref: list[Any] = []
@@ -1250,51 +1252,78 @@ class Controller:
         with self.hf._lock:
             return set(self.hf._pending_paths)
 
-    def enforce_retention(self) -> dict:
-        """Scan BOTH Hugging Face Hub and all local project folders; enforce rolling max-3 model retention."""
+    def _log_retention_diff(self, mode: str, remote_res: dict | None, local_res: dict | None) -> None:
+        if isinstance(remote_res, dict):
+            keep = int(remote_res.get("keep_versions") or 3)
+            st_lbl = "VERIFIED CLEAN" if remote_res.get("verified_clean") else "CANNOT DELETE — LEFTOVER MODELS ON HF"
+            self.log(
+                f"HF retention scan ({mode}) [{st_lbl}] keep={keep} scanned={remote_res.get('projects_scanned', 0)} "
+                f"deleted={remote_res.get('total_pruned', 0)} still_present={remote_res.get('total_still_present', 0)}."
+            )
+            for pid, info in (remote_res.get("per_project") or {}).items():
+                d_req = info.get("expected_delete") or []
+                d_ok = info.get("deleted_ok") or []
+                left = info.get("still_present") or []
+                after = info.get("actual_after") or []
+                if d_req or left or mode == "manual":
+                    self.log(
+                        f"  HF {pid}: before={info.get('before', 0)} to_delete={d_req or 'none'} "
+                        f"deleted={d_ok or 'none'} still_on_hf={left or 'none'} after={after or 'none'}"
+                    )
+                for err in info.get("prune_errors") or []:
+                    self.log(f"  HF CANNOT DELETE {pid}: {scrub(err)}")
+            if remote_res.get("squash_warning"):
+                self.log(f"  HF LFS squash warning: {scrub(remote_res['squash_warning'])}")
+        if isinstance(local_res, dict):
+            for pid, info in (local_res.get("per_project") or {}).items():
+                if info.get("deleted_files") or info.get("still_present") or mode == "manual":
+                    self.log(
+                        f"  LOCAL {pid}: before={len(info.get('before_files') or [])} "
+                        f"deleted={info.get('deleted_files') or 'none'} "
+                        f"protected={info.get('protected_kept') or 'none'} "
+                        f"cannot_delete={info.get('still_present') or 'none'} "
+                        f"after={info.get('after_files') or 'none'}"
+                    )
+                for err in info.get("errors") or []:
+                    self.log(f"  LOCAL CANNOT DELETE {pid}: {scrub(err)}")
+
+    def enforce_retention(self, *, mode: str = "manual") -> dict:
+        """Scan BOTH Hugging Face Hub and all local project folders; delete & verify max-3 model retention."""
         keep_v = int(self.c["storage"].get("hf_keep_versions", 3))
         remote_res: dict | None = None
         remote_live: dict[str, set[str]] = {}
         with self._hf_sync_lock:
             if self.hf.has_credentials() and self.hf.ensure_connected():
-                remote_res = self.hf.scan_and_enforce_retention(keep_versions=keep_v)
+                remote_res = self.hf.scan_and_enforce_retention(keep_versions=keep_v, mode=mode)
                 for pid, info in (remote_res.get("per_project") or {}).items():
                     remote_live[pid] = set(info.get("live_models") or ())
-                if remote_res.get("total_pruned"):
-                    sq = " + LFS squashed" if remote_res.get("history_squashed") else ""
-                    self.log(
-                        f"HF retention scan deleted {remote_res['total_pruned']} older model(s) across "
-                        f"{remote_res['projects_pruned']} project(s) (keep last {keep_v}{sq})."
-                    )
-                if remote_res.get("errors"):
-                    self.log(f"HF retention scan warnings: {scrub('; '.join(remote_res['errors']))}")
             local_res = self.projects.enforce_all_projects_retention(
                 keep_versions=keep_v,
                 protected_fn=self._protected_ckpt_paths,
                 remote_live_by_project=remote_live if remote_res is not None else None,
             )
-            if local_res.get("total_deleted_local"):
-                self.log(
-                    f"Local project retention scan deleted {local_res['total_deleted_local']} older checkpoint file(s) "
-                    f"(keep last {keep_v})."
-                )
-        return {"keep_versions": keep_v, "hf": remote_res, "local": local_res}
+            with self._lock:
+                self._last_local_retention_scan = local_res
+            self._log_retention_diff(mode, remote_res, local_res)
+        return {"keep_versions": keep_v, "mode": mode, "hf": remote_res, "local": local_res}
 
     def scan_and_import_hf_projects(self) -> list[dict]:
-        """Scan Hugging Face Hub private repo, enforce rolling model retention, and import projects locally."""
+        """Scan Hugging Face Hub private repo; run automatic retention enforcement ONCE per session."""
         with self._startup_restore_lock:
             keep_v = int(self.c["storage"].get("hf_keep_versions", 3))
             remote_live: dict[str, set[str]] = {}
-            try:
-                ret = self.hf.scan_and_enforce_retention(keep_versions=keep_v)
-                for pid, info in (ret.get("per_project") or {}).items():
-                    remote_live[pid] = set(info.get("live_models") or ())
-                if ret.get("total_pruned"):
-                    self.log(f"HF retention scan pruned {ret['total_pruned']} older model(s) (keep last {keep_v}).")
-                if ret.get("errors"):
-                    self.log(f"HF retention scan warnings: {scrub('; '.join(ret['errors']))}")
-            except Exception as exc:
-                self.log(f"HF retention scan skipped: {scrub(str(exc))}")
+            with self._lock:
+                do_once_scan = not self._startup_retention_scan_done
+            if do_once_scan:
+                try:
+                    ret = self.hf.scan_and_enforce_retention(keep_versions=keep_v, mode="startup")
+                    for pid, info in (ret.get("per_project") or {}).items():
+                        remote_live[pid] = set(info.get("live_models") or ())
+                    with self._lock:
+                        self._startup_retention_scan_done = True
+                    self._log_retention_diff("startup", ret, None)
+                except Exception as exc:
+                    self.log(f"HF one-time retention scan skipped: {scrub(str(exc))}")
             remote_projects = self.hf.scan_remote_projects()
             imported = []
             active = self.projects.get_active()
@@ -1314,11 +1343,15 @@ class Controller:
                             self._activate_project(rec, cfg)
                             active = rec
                 imported.append(rec)
-            self.projects.enforce_all_projects_retention(
-                keep_versions=keep_v,
-                protected_fn=self._protected_ckpt_paths,
-                remote_live_by_project=remote_live or None,
-            )
+            if do_once_scan:
+                local_res = self.projects.enforce_all_projects_retention(
+                    keep_versions=keep_v,
+                    protected_fn=self._protected_ckpt_paths,
+                    remote_live_by_project=remote_live or None,
+                )
+                with self._lock:
+                    self._last_local_retention_scan = local_res
+                self._log_retention_diff("startup", None, local_res)
             return imported
 
     def _generate_and_archive_metrics(
@@ -1458,15 +1491,33 @@ class Controller:
                     sq_note = ", LFS squashed" if uploaded.get("history_squashed") else ""
                     prune_note = f", pruned {pruned_n} older model(s){sq_note}" if pruned_n else ""
                     self.log(f"HF Hub synced {entry['label']} (step {step:,}, keep last {keep_v}{prune_note}, permanent progress/logs/specs/graphs).")
-                if uploaded.get("prune_errors"):
-                    self.log(f"HF Hub prune warning for {entry['label']}: {scrub('; '.join(uploaded['prune_errors']))}")
+                if uploaded.get("prune_errors") or uploaded.get("still_present"):
+                    self.log(
+                        f"HF Hub CANNOT DELETE warning after {entry['label']}: "
+                        f"still_on_hf={uploaded.get('still_present') or 'none'} "
+                        f"errors={scrub('; '.join(uploaded.get('prune_errors') or []))}"
+                    )
+                ret_chk = uploaded.get("retention_check") or {}
+                if ret_chk.get("expected_delete") or ret_chk.get("still_present"):
+                    self.log(
+                        f"HF post-upload verify {project_id}: "
+                        f"to_delete={ret_chk.get('expected_delete') or 'none'} "
+                        f"deleted={ret_chk.get('deleted_ok') or 'none'} "
+                        f"still_on_hf={ret_chk.get('still_present') or 'none'} "
+                        f"after={ret_chk.get('actual_after') or 'none'} "
+                        f"clean={bool(ret_chk.get('verified_clean'))}"
+                    )
                 live_set = set(uploaded["live_models"]) if isinstance(uploaded.get("live_models"), list) else None
-                self.projects.enforce_model_retention(
+                local_ret = self.projects.enforce_model_retention(
                     project_id,
                     keep_versions=keep_v,
                     protected_paths=self._protected_ckpt_paths(project_id),
                     live_remote_names=live_set,
                 )
+                with self._lock:
+                    self._last_local_retention_scan = {"keep_versions": keep_v, "per_project": {project_id: local_ret}}
+                if local_ret.get("still_present") or local_ret.get("deleted_files"):
+                    self._log_retention_diff("post_upload", None, {"per_project": {project_id: local_ret}})
                 self._generate_and_archive_metrics(
                     project_id, train_dir, int(step),
                     tag=f"{entry['label']}_step-{int(step):09d}",
@@ -4154,6 +4205,8 @@ class Controller:
         hf_pub = self.hf.public_status()
         with self._lock:
             hf_queued = self._hf_queued
+            hf_pub["startup_retention_scan_done"] = bool(self._startup_retention_scan_done)
+            hf_pub["last_local_retention_scan"] = dict(self._last_local_retention_scan) if self._last_local_retention_scan else None
         hf_pub["sync_busy"] = self._hf_sync_lock.locked() or hf_queued > 0 or hf_pub.get("pending_uploads", 0) > 0
         hf_pub["version_count"] = len(proj_versions)
         hf_pub["latest_version"] = proj_versions[0]["label"] if proj_versions else None

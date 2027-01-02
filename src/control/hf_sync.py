@@ -36,6 +36,11 @@ from src.config import read_json, write_json
 from src.control.secrets_scanner import scan_hf_secrets, scrub_secrets, secret_diagnostics
 
 DEFAULT_KEEP_VERSIONS = 3
+MODEL_WEIGHT_EXTENSIONS = (".pt", ".safetensors", ".ckpt", ".bin")
+
+
+def _is_model_weight_name(name: str) -> bool:
+    return str(name or "").lower().endswith(MODEL_WEIGHT_EXTENSIONS)
 DEFAULT_REPO_NAME = "image-training-lab"
 FREE_PRIVATE_LIMIT_BYTES = 100 * 1024**3  # 100 GiB free private storage tier
 VERSION_RE = re.compile(r"^v(\d+)_step-(\d+)\.pt$")
@@ -1111,25 +1116,31 @@ class HfSync:
         errors_out: list[str] | None = None,
         live_out: list[str] | None = None,
         squash_info: dict[str, Any] | None = None,
+        detail_out: dict[str, Any] | None = None,
         squash: bool = True,
+        verify_after: bool = True,
     ) -> list[str]:
-        """Prune older versioned, duplicate, and stray/nested `.pt` files from an already-listed `models/` file list."""
+        """Prune older versioned, duplicate, and stray/nested weights under `models/`, then re-scan to verify deletion."""
         limit = max(1, int(keep_versions))
         prefix = f"{self._project_prefix(project_id)}/models"
         model_rows = []
         stray_rows: list[dict[str, Any]] = []
+        before_entries: list[dict[str, Any]] = []
         for f in files:
             if not f["path"].startswith(prefix + "/"):
                 continue
+            rel = f["path"][len(prefix) + 1 :]
+            if _is_model_weight_name(f["name"]):
+                before_entries.append({"name": rel, "path": f["path"], "size_bytes": int(f.get("size") or 0)})
             m = VERSION_RE.match(f["name"]) if f["path"] == f"{prefix}/{f['name']}" else None
             if not m:
-                if str(f["name"]).lower().endswith(".pt"):
-                    stray_rows.append(f)
+                if _is_model_weight_name(f["name"]):
+                    stray_rows.append({**f, "_rel": rel})
                 else:
                     print(f"[HF] Warning: ignoring unexpected non-model file in {prefix}: {f['path']}", flush=True)
                 continue
             is_canonical = 1 if _CANONICAL_MODEL_RE.match(f["name"]) else 0
-            model_rows.append((int(m.group(1)), int(m.group(2)), is_canonical, float(f.get("ts") or 0.0), f["name"], f))
+            model_rows.append((int(m.group(1)), int(m.group(2)), is_canonical, float(f.get("ts") or 0.0), f["name"], {**f, "_rel": rel}))
         model_rows.sort(key=lambda r: (r[0], r[1], r[2], r[3], r[4]), reverse=True)
         seen_keys: set[tuple[int, int]] = set()
         unique_keep: list[dict[str, Any]] = []
@@ -1144,15 +1155,19 @@ class HfSync:
         keep_rows = unique_keep[:limit]
         to_delete.extend(unique_keep[limit:])
         to_delete.extend(stray_rows)
-        pruned: list[str] = []
-        failed_paths: set[str] = set()
+        expected_keep_rel = [r["_rel"] for r in keep_rows]
+        expected_delete_rel = [r["_rel"] for r in to_delete]
+        expected_delete_paths = {r["path"]: r["_rel"] for r in to_delete}
+        attempted_deleted: list[str] = []
+        failed_paths: dict[str, str] = {}
+        local_errors: list[str] = []
         for row in to_delete:
             deleted = False
             last_exc: Exception | None = None
             for attempt in range(2):
                 try:
-                    client.delete_file(row["path"], commit_message=f"Prune {row['name']} (keep last {limit})")
-                    pruned.append(row["name"])
+                    client.delete_file(row["path"], commit_message=f"Prune {row['_rel']} (keep last {limit})")
+                    attempted_deleted.append(row["_rel"])
                     deleted = True
                     break
                 except Exception as exc:
@@ -1160,24 +1175,62 @@ class HfSync:
                     err_obj = _classify_exception(exc, step="delete_file")
                     if err_obj.http_status in (401, 403, 404):
                         if err_obj.http_status == 404:
-                            pruned.append(row["name"])
+                            attempted_deleted.append(row["_rel"])
                             deleted = True
                         break
                     if attempt == 0:
                         time.sleep(0.5)
             if not deleted:
-                failed_paths.add(row["path"])
-                if errors_out is not None and last_exc is not None:
-                    errors_out.append(f"{row['name']}: {self._scrub(str(last_exc))}")
+                err_txt = self._scrub(str(last_exc)) if last_exc is not None else "unknown delete failure"
+                failed_paths[row["path"]] = err_txt
+                msg = f"{row['_rel']}: CANNOT DELETE ({err_txt})"
+                local_errors.append(msg)
+                if errors_out is not None:
+                    errors_out.append(msg)
+
+        # Re-list HF Hub after deletions to verify that old weights are genuinely gone.
+        actual_after_rel: list[str] = []
+        verify_error = ""
+        if verify_after:
+            try:
+                after_files = client.list_files(prefix)
+                actual_after_rel = sorted(
+                    f["path"][len(prefix) + 1 :]
+                    for f in after_files
+                    if f["path"].startswith(prefix + "/") and _is_model_weight_name(f["name"])
+                )
+            except Exception as v_exc:
+                verify_error = self._scrub(str(v_exc))
+                msg = f"verify_rescan: {verify_error}"
+                local_errors.append(msg)
+                if errors_out is not None:
+                    errors_out.append(msg)
+                actual_after_rel = sorted(expected_keep_rel + [expected_delete_paths[p] for p in failed_paths])
+        else:
+            actual_after_rel = sorted(expected_keep_rel + [expected_delete_paths[p] for p in failed_paths])
+
+        actual_after_set = set(actual_after_rel)
+        expected_keep_set = set(expected_keep_rel)
+        deleted_ok = [rel for rel in expected_delete_rel if rel not in actual_after_set]
+        still_present = [rel for rel in expected_delete_rel if rel in actual_after_set]
+        unexpected_after = [rel for rel in actual_after_rel if rel not in expected_keep_set and rel not in set(still_present)]
+        for rel in still_present:
+            if not any(rel in e for e in local_errors):
+                msg = f"{rel}: STILL EXISTS ON HF AFTER DELETE CALL"
+                local_errors.append(msg)
+                if errors_out is not None:
+                    errors_out.append(msg)
+        verified_clean = bool(len(actual_after_rel) <= limit and not still_present and not unexpected_after and not verify_error)
+
         if live_out is not None:
-            remaining = [r["name"] for r in keep_rows] + [r["name"] for r in to_delete if r["path"] in failed_paths]
-            live_out[:] = remaining
+            live_out[:] = actual_after_rel
+
         squashed = False
         squash_warn = ""
-        if squash and pruned:
+        if squash and deleted_ok:
             try:
                 squashed = bool(client.squash_history(
-                    commit_message=f"Reclaim LFS quota after pruning {len(pruned)} checkpoint(s) in {project_id}",
+                    commit_message=f"Reclaim LFS quota after pruning {len(deleted_ok)} checkpoint(s) in {project_id}",
                 ))
             except Exception as sq_exc:
                 squash_warn = self._scrub(str(sq_exc))
@@ -1187,7 +1240,27 @@ class HfSync:
             squash_info["history_squashed"] = squashed
             if squash_warn:
                 squash_info["squash_warning"] = squash_warn
-        return pruned
+        if detail_out is not None:
+            detail_out.update({
+                "before": len(before_entries),
+                "before_models": sorted(e["name"] for e in before_entries),
+                "before_sizes": {e["name"]: e["size_bytes"] for e in before_entries},
+                "expected_keep": expected_keep_rel,
+                "expected_delete": expected_delete_rel,
+                "deleted_ok": deleted_ok,
+                "pruned_versions": deleted_ok,
+                "still_present": still_present,
+                "unexpected_after": unexpected_after,
+                "actual_after": actual_after_rel,
+                "after": len(actual_after_rel),
+                "live_models": actual_after_rel,
+                "prune_errors": local_errors,
+                "verify_error": verify_error or None,
+                "verified_clean": verified_clean,
+                "history_squashed": squashed,
+                "squash_warning": squash_warn or None,
+            })
+        return deleted_ok
 
     def _prune_old_model_versions(
         self,
@@ -1198,13 +1271,9 @@ class HfSync:
         errors_out: list[str] | None = None,
         live_out: list[str] | None = None,
         squash_info: dict[str, Any] | None = None,
+        detail_out: dict[str, Any] | None = None,
     ) -> list[str]:
-        """Keep ONLY newest `keep_versions` `.pt` files inside `project-<id>/models/`.
-
-        Deletes older versioned checkpoints, duplicate `(version, step)` files, AND any stray/nested `.pt`
-        files under `models/` so storage can never overfill. Calls `super_squash_history` after deletions
-        to reclaim Git LFS quota while keeping HEAD (live models + all permanent folders) intact.
-        """
+        """Keep ONLY newest `keep_versions` model weights inside `project-<id>/models/` and verify deletion via re-scan."""
         prefix = f"{self._project_prefix(project_id)}/models"
         files = client.list_files(prefix)
         return self._prune_models_from_files(
@@ -1213,11 +1282,13 @@ class HfSync:
             errors_out=errors_out,
             live_out=live_out,
             squash_info=squash_info,
+            detail_out=detail_out,
             squash=True,
+            verify_after=True,
         )
 
-    def scan_and_enforce_retention(self, *, keep_versions: int | None = None) -> dict[str, Any]:
-        """Scan ALL project folders in the HF Hub repo and delete any models exceeding `keep_versions` (default 3)."""
+    def scan_and_enforce_retention(self, *, keep_versions: int | None = None, mode: str = "manual") -> dict[str, Any]:
+        """Scan ALL project folders in the HF Hub repo, delete models exceeding `keep_versions`, and verify via re-scan."""
         retention = max(1, int(self.get_keep_versions() if keep_versions is None else keep_versions))
 
         def _do(client: HfHubClient) -> dict[str, Any]:
@@ -1230,33 +1301,31 @@ class HfSync:
             })
             per_project: dict[str, dict[str, Any]] = {}
             total_pruned = 0
+            total_still_present = 0
             projects_pruned = 0
             all_errors: list[str] = []
             for pid in project_ids:
                 pfx = f"{self._project_prefix(pid)}/models/"
                 mfiles = [f for f in files if f["path"].startswith(pfx)]
-                pt_before = sum(1 for f in mfiles if str(f["name"]).lower().endswith(".pt"))
                 errs: list[str] = []
                 live: list[str] = []
+                detail: dict[str, Any] = {}
                 pruned = self._prune_models_from_files(
                     client, pid, mfiles,
                     keep_versions=retention,
                     errors_out=errs,
                     live_out=live,
+                    detail_out=detail,
                     squash=False,
+                    verify_after=True,
                 )
                 if pruned:
                     projects_pruned += 1
                     total_pruned += len(pruned)
+                total_still_present += len(detail.get("still_present") or [])
                 if errs:
                     all_errors.extend(f"{pid}/{e}" for e in errs)
-                per_project[pid] = {
-                    "before": pt_before,
-                    "after": len(live),
-                    "live_models": live,
-                    "pruned_versions": pruned,
-                    "prune_errors": errs,
-                }
+                per_project[pid] = detail
             squashed = False
             squash_warn = ""
             if total_pruned > 0:
@@ -1274,12 +1343,16 @@ class HfSync:
                 except Exception:
                     pass
             now = time.time()
+            verified_clean = all(bool(d.get("verified_clean")) for d in per_project.values()) and total_still_present == 0
             summary = {
                 "scanned_at": now,
+                "mode": mode,
                 "keep_versions": retention,
                 "projects_scanned": len(project_ids),
                 "projects_pruned": projects_pruned,
                 "total_pruned": total_pruned,
+                "total_still_present": total_still_present,
+                "verified_clean": verified_clean,
                 "history_squashed": squashed,
                 "squash_warning": squash_warn or None,
                 "errors": all_errors,
@@ -1353,11 +1426,27 @@ class HfSync:
                 prune_errors: list[str] = []
                 live_models: list[str] = []
                 sq_info: dict[str, Any] = {}
+                ret_detail: dict[str, Any] = {}
                 pruned = self._prune_old_model_versions(
                     client, project_id, keep_versions=retention,
                     errors_out=prune_errors, live_out=live_models, squash_info=sq_info,
+                    detail_out=ret_detail,
                 )
                 now = time.time()
+                post_scan_summary = {
+                    "scanned_at": now,
+                    "mode": "post_upload",
+                    "keep_versions": retention,
+                    "projects_scanned": 1,
+                    "projects_pruned": 1 if pruned else 0,
+                    "total_pruned": len(pruned),
+                    "total_still_present": len(ret_detail.get("still_present") or []),
+                    "verified_clean": bool(ret_detail.get("verified_clean")),
+                    "history_squashed": bool(sq_info.get("history_squashed")),
+                    "squash_warning": sq_info.get("squash_warning"),
+                    "errors": list(prune_errors),
+                    "per_project": {project_id: ret_detail},
+                }
                 spec_doc = {
                     "schema": 1,
                     "kind": "checkpoint",
@@ -1377,6 +1466,9 @@ class HfSync:
                     "keep_versions": retention,
                     "live_models": live_models,
                     "pruned_versions": pruned,
+                    "still_present": ret_detail.get("still_present") or [],
+                    "verified_clean": bool(ret_detail.get("verified_clean")),
+                    "retention_check": ret_detail,
                     "history_squashed": bool(sq_info.get("history_squashed")),
                 }
                 if prune_errors:
@@ -1425,6 +1517,7 @@ class HfSync:
                 with self._lock:
                     self._last_upload_at = now
                     self._last_upload_label = f"{project_id}/{remote_name}"
+                    self._last_retention_scan = post_scan_summary
                     self._last_error = None
                     if usage is not None:
                         self._storage = usage
