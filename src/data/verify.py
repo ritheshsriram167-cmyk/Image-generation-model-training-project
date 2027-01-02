@@ -163,11 +163,10 @@ def _verify(c, run_dir, force, progress):
     target_val = min(n_kept // 2, max(1, round(n_kept * val_frac)))
     cand_exists = cand_dir.is_dir()
     with_png = [e for e in kept_entries if cand_exists and (cand_dir / f"{e['id']}.png").is_file()]
-    without_png = [e for e in kept_entries if not (cand_exists and (cand_dir / f"{e['id']}.png").is_file())]
     key_fn = lambda e: hashlib.sha256(f"{split_seed}:{e['sha256']}".encode("utf8")).hexdigest()
 
     # Preserve committed val_items & pairs.json when re-verifying after candidates/ was already deleted.
-    preserving_committed = bool(existing and not with_png and existing.get("val_items"))
+    preserving_committed = bool(existing and existing.get("val_items"))
     if preserving_committed:
         kept_by_id = {e["id"]: e for e in kept_entries}
         existing_val_ids = {e["id"] for e in existing["val_items"] if isinstance(e, dict) and e.get("id")}
@@ -175,12 +174,11 @@ def _verify(c, run_dir, force, progress):
             val_ids = existing_val_ids
         else:
             raise ValueError("Committed validation split no longer matches rebuilt entries or val_images/.")
-    elif len(with_png) >= target_val:
+    elif with_png:
         scored_val = sorted(with_png, key=key_fn)[:target_val]
         val_ids = {e["id"] for e in scored_val}
     else:
-        scored_val = sorted(with_png, key=key_fn) + sorted(without_png, key=key_fn)[: max(0, target_val - len(with_png))]
-        val_ids = {e["id"] for e in scored_val}
+        raise ValueError("No usable validation previews were saved. Prepare the data again.")
     train_items = [e for e in kept_entries if e["id"] not in val_ids]
     val_items = [e for e in kept_entries if e["id"] in val_ids]
 
@@ -213,11 +211,10 @@ def _verify(c, run_dir, force, progress):
             for row in existing_pairs
         )
     )
-    if not keep_existing_pairs:
-        if preserving_committed:
-            pair_pool = [e for e in kept_entries if (pairs_dir / f"{e['id']}.png").is_file()]
-        else:
-            pair_pool = with_png if len(with_png) >= min(50, len(kept_entries)) else (with_png or kept_entries)
+    if preserving_committed and not keep_existing_pairs and existing_pairs != []:
+        raise ValueError("Committed preview index is missing or invalid")
+    if not preserving_committed:
+        pair_pool = with_png
         sample_pairs = random.Random(42).sample(pair_pool, min(50, len(pair_pool)))
         pairs_json = []
         for e in sample_pairs:
@@ -272,7 +269,7 @@ def _verify(c, run_dir, force, progress):
         "val_items": [{"id": e["id"], "shard": e["shard"], "row": e["row"], "caption": e["caption"]} for e in val_items],
         "flips": bool(c["data"]["flips"]),
     }
-    manifest = seal(run_dir,manifest,hashes,c)
+    manifest = seal(run_dir, manifest, hashes, c, include_pairs=not existing or "pair_hashes" in existing)
     if existing and manifest != existing:
         raise ValueError("Rebuilt manifest differs")
     summary = {k:manifest[k] for k in ("counts","manifest_hash","reasons","datasets","subset_id")}

@@ -540,11 +540,9 @@ class ArenaStage:
             noise = torch.randn(z[:1].shape, device=z.device, generator=self.rng).expand_as(z)
             draws = dict(t=z.new_full((n,), 0.999), noise=noise)
         else:
-            t = self.cal.sample_timesteps(n, generator=self.rng) if st >= 19 else None
-            draws = dict(t=t, use_iw=t is not None)
+            t = self.cal.sample_timesteps(n, generator=self.rng)
+            draws = dict(t=t, use_iw=True)
             if force_noise:
-                if draws["t"] is None:
-                    draws["t"] = torch.randn(n, device=z.device, generator=self.rng).sigmoid().clamp(1e-3, 0.999)
                 draws["noise"] = torch.randn(z.shape, device=z.device, dtype=z.dtype, generator=self.rng)
         return z, self.h[:n], self.mask[:n], draws
 

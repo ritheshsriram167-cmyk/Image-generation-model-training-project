@@ -30,8 +30,9 @@ _OLD_LABEL_KEYS = ("caption", "captions", "medium", "short", "long", "label", "l
 
 
 def normalize_caption(text: str) -> str:
-    text = re.sub(r"<(?:/?s|pad|unk|bos|eos|loc_\d+|poly|quad|od|ocr|[^<>]*(?:CAPTION|GROUNDING|SEGMENTATION|DETECTION|REGION))>", "", text, flags=re.I)
+    text = re.sub(r"<(?:/?s|pad|unk|bos|eos|loc_\d+|poly|quad|od|ocr|/?image|/?ref|docvqa|/?cap|[^<>]*(?:CAPTION|GROUNDING|SEGMENTATION|DETECTION|REGION))>", "", text, flags=re.I)
     text = " ".join(text.split())
+    text = re.sub(r"^a (?:photo|photograph|picture) of\s+", "", text, flags=re.I)
     text = re.sub(
         r"^(?:the|this)\s+(?:image|picture|photo|photograph)\s+(?:shows|depicts|features|captures)\s+",
         "",
@@ -41,7 +42,7 @@ def normalize_caption(text: str) -> str:
     return text
 
 
-_ABBREV_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|St|vs|etc|e\.g|i\.e|U\.S|U\.K)\.$", re.I)
+_ABBREV_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|Inc|Fig|a\.m|p\.m|vs|etc|e\.g|i\.e|U\.S|U\.K)\.$", re.I)
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -71,7 +72,11 @@ def medium_caption(raw_text: str) -> str:
         # Prefer ending at a natural clause boundary before falling back to 36 words.
         prefix = " ".join(words[:36])
         cut = max(prefix.rfind(","), prefix.rfind(";"))
-        return (prefix[:cut] if cut >= len(prefix) // 2 else prefix).rstrip(",;:")
+        prefix = (prefix[:cut] if cut >= len(prefix) // 2 else prefix).rstrip(",;:")
+        if prefix.count("(") > prefix.count(")"):
+            prefix = prefix.rsplit("(", 1)[0].rstrip() or prefix.replace("(", "")
+        return re.sub(r"(?:\s+(?:with|in|on|of|at|by|for|from|to|a|an|the|and|or|near|under))+$",
+                      "", prefix, flags=re.I).rstrip(",;:")
     return med
 
 
@@ -79,6 +84,8 @@ def external_caption_ok(text: str) -> bool:
     """Relaxed validator for pre-labeled captions/ImageFolder labels (accepts 1-2 word class tags)."""
     words = re.findall(r"\w+", text.lower())
     if not words or "\ufffd" in text:
+        return False
+    if re.search(r"\b(\w+)(?:\W+\1){2,}\b", text, re.I):
         return False
     if len(words) >= 6 and max(Counter(zip(words, words[1:], words[2:])).values(), default=0) >= 4:
         return False
@@ -91,6 +98,8 @@ def caption_ok(text: str) -> bool:
         return False
     if re.search(r"\b(\w+)(?:\W+\1){2,}\b", text, re.I):
         return False
+    if max(Counter(zip(words, words[1:])).values(), default=0) >= 4:
+        return False
     trigrams = Counter(zip(words, words[1:], words[2:]))
     if max(trigrams.values(), default=0) >= 4:
         return False
@@ -99,7 +108,7 @@ def caption_ok(text: str) -> bool:
 
 def flippable(text: str) -> bool:
     return not re.search(
-        r"""\b(left|right|letters?|words?|text|signs?|writing|written|logos?|labels?|reads?|says?|clock|printed|watermark|typography|font|headlines?|banners?|license plate|jersey|numbered|serial)\b|[“”"]""",
+        r"""\b(left|right|letters?|words?|text|signs?|writing|written|logos?|labels?|reads?|says?|clock|printed|watermark|typography|font|headlines?|banners?|license plates?|jerseys?|numbers?|numbered|serial|east|west|books?|arrows?|facing|pointing)\b|[“”"]|(?<!\w)[‘\x27].+?[’\x27](?!\w)""",
         text,
         re.I,
     )
@@ -118,6 +127,13 @@ def color_thumb_hex(im: Image.Image) -> str:
 def to_rgb_white(im: Image.Image) -> Image.Image:
     if im.mode == "RGB" and "transparency" not in im.info:
         return im
+    if im.mode == "CMYK" and im.info.get("icc_profile"):
+        try:
+            from PIL import ImageCms
+            profile = ImageCms.ImageCmsProfile(io.BytesIO(im.info["icc_profile"]))
+            return ImageCms.profileToProfile(im, profile, ImageCms.createProfile("sRGB"), outputMode="RGB")
+        except (ImportError, OSError, TypeError, ValueError, RuntimeError):
+            pass
     if im.mode in ("I;16", "I;16B", "I;16L", "I;16N"):
         arr = np.asarray(im, dtype=np.float32)
         arr = np.clip(arr / 256.0, 0.0, 255.0).astype(np.uint8)
@@ -170,12 +186,12 @@ def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb:
             cw, ch = min(w, max(1, round(dest[0] * scale))), min(h, max(1, round(dest[1] * scale)))
             left, top = (w - cw) // 2, (h - ch) // 2
             crop = rgb.crop((left, top, left + cw, top + ch))
+            vae_im = crop.resize(dest, Image.Resampling.LANCZOS) if crop.size != dest else crop
             cap_im = None
             if need_caption_image:
-                cap_im = crop.copy()
+                cap_im = crop if crop is not vae_im else crop.copy()
                 cap_im.thumbnail((caption_size, caption_size), Image.Resampling.LANCZOS)
                 cap_im.info.clear()
-            vae_im = crop.resize(dest, Image.Resampling.LANCZOS) if crop.size != dest else crop
             vae_im.info.clear()
             arr = np.asarray(vae_im, dtype=np.uint8).copy()
             out = {
@@ -190,7 +206,9 @@ def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb:
             if embedded_caption:
                 out["embedded_caption"] = embedded_caption
             return out
-    except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError, Image.DecompressionBombError, struct.error, OverflowError, NotImplementedError):
+    except Image.DecompressionBombError:
+        return {"ok": False, "reason": "oversize", "item": item}
+    except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError, struct.error, OverflowError, NotImplementedError):
         return {"ok": False, "reason": "corrupt", "item": item}
 
 
@@ -213,7 +231,7 @@ class RealCaptioner:
         self.max_new_tokens = int(c["caption"]["max_new_tokens"])
         try:
             self.processor = AutoProcessor.from_pretrained(name, revision=revision, use_fast=True)
-        except Exception:
+        except (TypeError, ValueError, NotImplementedError):
             self.processor = AutoProcessor.from_pretrained(name, revision=revision)
         tok = getattr(self.processor, "tokenizer", None)
         if tok is not None:
@@ -253,7 +271,7 @@ class RealCaptioner:
     def preprocess(self, images: list[Image.Image], *, task: str | None = None) -> dict:
         active_task = task or self.task
         inputs = self.processor(text=[active_task] * len(images), images=images, padding=True, return_tensors="pt")
-        pin = self.device.type == "cuda"
+        pin = self.device.type == "cuda" and threading.current_thread() is threading.main_thread()
         dtype = getattr(self, "_dtype", torch.float16 if self.device.type == "cuda" else torch.float32)
         out: dict[str, Any] = {
             "_task": active_task,
@@ -416,8 +434,14 @@ class RealVAE:
                 dist = self.vae.encode(x).latent_dist
                 mean, logvar = dist.mean.float(), dist.logvar.float()
             # Single device-to-host finiteness sync instead of two separate .all() checks.
-            if bool((torch.isfinite(mean).all() & torch.isfinite(logvar).all()).item()):
-                return mean.cpu(), logvar.cpu()
+            valid = torch.isfinite(mean).flatten(1).all(1) & torch.isfinite(logvar).flatten(1).all(1)
+            failed = (~valid).nonzero(as_tuple=True)[0]
+            for idx in failed.split(4) if failed.numel() else ():
+                with torch.autocast("cuda", enabled=False):
+                    retry = self.vae.encode(x.index_select(0, idx).float()).latent_dist
+                mean.index_copy_(0, idx, retry.mean.float())
+                logvar.index_copy_(0, idx, retry.logvar.float())
+            return mean.cpu(), logvar.cpu()
         # Retry FP32 in small micro-batches so a single FP16 NaN never OOMs a large batch on T4.
         means_out, logvars_out = [], []
         for i in range(0, x.shape[0], 4):
@@ -541,6 +565,7 @@ def process_unit(
     pre_pool: ThreadPoolExecutor | None = None,
     captioner_factory=None,
     dino=None,
+    selection_count: int = 0,
 ) -> dict:
     if not (run_dir / "scaling_factor.json").exists():
         write_json(run_dir / "scaling_factor.json", {"scaling_factor": float(vae.config.scaling_factor)})
@@ -555,8 +580,8 @@ def process_unit(
     preserve_emb = False if cap_mode == "florence" else bool(c["data"].get("preserve_embedded_text", False))
     split_seed = int(c["data"].get("split_seed", 42))
     val_frac = float(c["data"].get("val_fraction", 0.02))
-    coord_meta = read_json(run_dir / "coordinator.json", {}) or {}
-    total_est = int(coord_meta.get("accepted") or len(items))
+    # During streaming preparation the coordinator has not yet counted all rows.
+    total_est = selection_count or int((read_json(run_dir / "coordinator.json", {}) or {}).get("accepted") or len(items))
     # Cap excess raw PNG writes on huge runs while retaining safety margin for val + pair samples.
     png_prob = 1.0 if total_est <= 1000 else min(1.0, max(val_frac * 1.5, 300.0 / max(1, total_est)))
     cap_bs = max(1, getattr(captioner, "batch_size", 8)) if captioner is not None else 8
@@ -910,7 +935,10 @@ def process_unit(
                                 })
                                 continue
                             fdp, fdcls = dp, dcls
-                            if flips and f_ok and idx in flip_dino_map:
+                            if flips and f_ok and (idx not in flip_map or idx not in flip_dino_map):
+                                f_ok = False
+                                fm, flv = m, lv
+                            if flips and f_ok:
                                 cand_fdp, cand_fdcls = flip_dino_map[idx]
                                 if torch.isfinite(cand_fdp).all() and torch.isfinite(cand_fdcls).all():
                                     fdp, fdcls = cand_fdp, cand_fdcls
@@ -1049,6 +1077,12 @@ def process_unit(
     }
 
 
+class _WorkerPool(ThreadPoolExecutor):
+    def __exit__(self, exc_type, exc, tb):
+        self.shutdown(wait=True, cancel_futures=exc_type is not None)
+        return False
+
+
 def run_worker(
     c: dict,
     run_dir: Path,
@@ -1117,10 +1151,12 @@ def run_worker(
     pending_writes = []
     totals = {"worker_id": worker_id, "units": 0, "kept": 0, "rejected": 0}
     try:
-        with (ThreadPoolExecutor(num_loaders) as decode_pool,
-              ThreadPoolExecutor(num_encoders) as encode_pool,
-              ThreadPoolExecutor(1) as pre_pool,
-              ThreadPoolExecutor(1) as writer_pool):
+        selection_count = int((read_json(run_dir / "confirmed.json", {}) or {}).get("count") or 0)
+        # Writers may wait for encoders. Unwind their pools in dependency order.
+        with (_WorkerPool(num_loaders) as decode_pool,
+              _WorkerPool(num_encoders) as encode_pool,
+              _WorkerPool(1) as pre_pool,
+              _WorkerPool(1) as writer_pool):
             while True:
                 if _should_abort(run_dir, stop_event):
                     break
@@ -1151,7 +1187,7 @@ def run_worker(
                 res = process_unit(
                     c, run_dir, unit, captioner, vae, text_enc, decode_pool, writer_pool,
                     worker_id=worker_id, stop_event=stop_event, backup_cb=backup_cb,
-                    encode_pool=encode_pool, pre_pool=pre_pool,
+                    encode_pool=encode_pool, pre_pool=pre_pool, selection_count=selection_count,
                     captioner_factory=(None if cap_mode == "external_only" else captioner_factory),
                     dino=dino,
                 )
@@ -1174,11 +1210,6 @@ def run_worker(
                     pending_writes.pop(0).result(timeout=c["server"]["heartbeat_timeout_seconds"])
             for fut in pending_writes:
                 fut.result(timeout=c["server"]["heartbeat_timeout_seconds"])
-            for f in [decode_pool.submit(clear_zip_cache) for _ in range(num_loaders)]:
-                try:
-                    f.result(timeout=5)
-                except Exception:
-                    pass
         _write_heartbeat(run_dir,worker_id,"",0,0,"finished")
         return totals
     finally:
@@ -1200,13 +1231,20 @@ def compare_beams(c: dict, run_dir: Path, limit: int = 200, *, bench_ngram: bool
     # Reuse exactly the same distinct items across modes. Avoid retaining source pixels in backups.
     manifest = read_json(run_dir/"manifest.json",{})
     ids = {item["id"] for split in ("train_items","val_items") for item in manifest.get(split,[])}
-    rows = [r for p in sorted((run_dir/"units/expected").glob("*.json"))
-            for r in read_json(p)["items"] if r["id"] in ids and not r.get("hf_temp")]
-    random.Random(seed).shuffle(rows)
+    rng = random.Random(seed)
+    ledgers = sorted((run_dir / "units/expected").glob("*.json"))
+    rng.shuffle(ledgers)
+    def selected_rows():
+        for ledger in ledgers:
+            items = read_json(ledger)["items"]
+            rng.shuffle(items)
+            for row in items:
+                if row["id"] in ids and not row.get("hf_temp"):
+                    yield row
     images = []
     img_width, img_height = image_wh(c)
     try:
-        for item in rows:
+        for item in selected_rows():
             if len(images) >= limit:
                 break
             rec = decode_and_crop(item, img_height, settings["caption_image_size"], settings["max_file_mb"], image_width=img_width)
@@ -1233,13 +1271,15 @@ def compare_beams(c: dict, run_dir: Path, limit: int = 200, *, bench_ngram: bool
         t0 = time.monotonic()
         texts = []
         step_bs = max(1, base_bs // max(1, beams))
-        for pos in range(0, len(images), step_bs):
-            chunk = images[pos : pos + step_bs]
+        def generate(chunk):
             try:
-                raw = cap.caption_batch(chunk, num_beams=beams, no_repeat_ngram_size=ngram)
-            except TypeError:
-                raw = cap.caption_batch(chunk, num_beams=beams)
-            texts.extend(normalize_caption(s) for s in raw)
+                return cap.caption_batch(chunk, num_beams=beams, no_repeat_ngram_size=ngram)
+            except TypeError as exc:
+                if "no_repeat_ngram_size" not in str(exc):
+                    raise
+                return cap.caption_batch(chunk, num_beams=beams)
+        raw, _ = _run_adaptive(images, step_bs, generate, "caption benchmark")
+        texts = [normalize_caption(text) for text in raw]
         elapsed = time.monotonic() - t0
         ok = sum(1 for s in texts if caption_ok(s))
         avg_words = sum(len(s.split()) for s in texts) / max(1, len(texts))
@@ -1252,10 +1292,17 @@ def compare_beams(c: dict, run_dir: Path, limit: int = 200, *, bench_ngram: bool
             "samples": texts[:5],
         }
 
-    report = {
-        "beams_1_ngram_4": _run_mode(1, 4),
-        "beams_3_ngram_4": _run_mode(3, 4),
-    }
-    if bench_ngram:
-        report["beams_1_ngram_0"] = _run_mode(1, 0)
-    return report
+    try:
+        report = {
+            "beams_1_ngram_4": _run_mode(1, 4),
+            "beams_3_ngram_4": _run_mode(3, 4),
+        }
+        if bench_ngram:
+            report["beams_1_ngram_0"] = _run_mode(1, 0)
+        return report
+    finally:
+        del cap
+        images.clear()
+        if device.type == "cuda":
+            gc.collect()
+            torch.cuda.empty_cache()

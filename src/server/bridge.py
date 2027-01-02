@@ -964,14 +964,18 @@ def _check_local_host(request: Request) -> None:
     client_host = request.client.host if request.client else ""
     if client_host == "testclient" and host_hdr == "testserver":
         return
-    parsed = urlparse(f"http://{host_hdr}")
+    try:
+        parsed = urlparse(f"http://{host_hdr}")
+        port = parsed.port or 80
+    except ValueError:
+        raise HTTPException(403, "Invalid Host header.") from None
     host = (parsed.hostname or "").lower()
     if host not in _LOCAL_TEST_HOSTS or parsed.username or parsed.password:
         raise HTTPException(403, "Non-local Host header rejected (DNS rebinding protection).")
     server = request.scope.get("server")
     if server and len(server) >= 2 and server[1]:
         expected_port = int(server[1])
-        if expected_port not in (80, 443) and parsed.port != expected_port:
+        if port != expected_port:
             raise HTTPException(403, "Host header port mismatch rejected.")
 
 
@@ -979,16 +983,20 @@ def _check_local_origin(request: Request) -> None:
     if request.method != "POST":
         return
     origin = request.headers.get("origin", "").strip()
-    if origin:
-        parsed_o = urlparse(origin)
-        host = (parsed_o.hostname or "").lower()
-        if parsed_o.scheme not in ("http", "https") or host not in _LOCAL_TEST_HOSTS:
-            raise HTTPException(403, "Cross-origin POST rejected.")
-        server = request.scope.get("server")
-        if server and len(server) >= 2 and server[1] and parsed_o.port is not None:
-            expected_port = int(server[1])
-            if expected_port not in (80, 443) and parsed_o.port != expected_port:
-                raise HTTPException(403, "Cross-origin port mismatch rejected.")
+    if not origin and "origin" not in request.headers and not request.headers.get("sec-fetch-site"):
+        return
+    try:
+        sent = urlparse(origin)
+        target = urlparse(f"{request.url.scheme}://{request.headers.get('host', '')}")
+        default = 443 if target.scheme == "https" else 80
+        valid = (sent.scheme == target.scheme and sent.hostname in _LOCAL_TEST_HOSTS
+                 and sent.hostname == target.hostname and (sent.port or default) == (target.port or default)
+                 and sent.username is None and sent.password is None
+                 and not (sent.path or sent.params or sent.query or sent.fragment))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise HTTPException(403, "Cross-origin POST rejected.")
 
 
 def create_bridge_app(bridge: KaggleJupyterBridge | None = None, *, initial_url: str | None = None) -> FastAPI:

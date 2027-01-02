@@ -71,7 +71,8 @@ def core_plan() -> dict[str, Any]:
                 "total": max(len(cpus), len(workers) + 1),
                 "control_core": int(env_ctrl),
                 "worker_cores": workers,
-                "label": f"CPU {env_ctrl} ctrl · CPUs {workers[0]}-{workers[-1]} train",
+                "worker_nice": 0,
+                "label": f"CPU {env_ctrl} ctrl · CPU{'s' if len(workers) > 1 else ''} {','.join(map(str, workers))} train",
             }
     can_pin = hasattr(os, "sched_setaffinity")
     force_isolate = os.environ.get("LAB_ISOLATE_CTRL_CORE", "").strip().lower() in ("1", "true", "yes")
@@ -315,7 +316,8 @@ def apply_tiny_profile(c: dict) -> dict:
         warmup_steps=5,
         log_every=10,
         checkpoint_every=25,
-        checkpoint_minutes=20,
+        checkpoint_minutes=min(10, c["train"].get("checkpoint_minutes", 10)),
+        ema_decay=0.95,
         eval_every=25,
         score_every=25,
         kid_every=50,
@@ -570,6 +572,8 @@ def validate_config(c: dict) -> None:
 def temporary_path(requested, default: Path) -> Path:
     path = Path(requested).resolve() if requested and requested != "auto" else default.resolve()
     if is_kaggle() and not path.is_relative_to(Path("/kaggle/temp").resolve()):
+        import warnings
+        warnings.warn("Using /kaggle/temp for temporary lab files on Kaggle.", stacklevel=2)
         path = default.resolve()
         if not path.is_relative_to(Path("/kaggle/temp").resolve()):
             raise ValueError("Temporary files must stay under /kaggle/temp")
@@ -652,7 +656,7 @@ def _normalized_source_overrides(c: dict, dataset_ids: set[str]) -> dict[str, di
     return out
 
 
-def run_id(c: dict, dataset_ids: list[str], subset: dict | None = None) -> str:
+def run_id(c: dict, dataset_ids: list[str], subset: dict | None = None, *, _legacy=False) -> str:
     ds_set = set(dataset_ids)
     lh, lw = latent_hw(c["model"])
     p = c["model"]["patch"]
@@ -680,10 +684,28 @@ def run_id(c: dict, dataset_ids: list[str], subset: dict | None = None) -> str:
     src_ov = _normalized_source_overrides(c, ds_set)
     if src_ov:
         payload["source_overrides"] = src_ov
+    if _legacy:
+        # Read-only compatibility with the earlier fingerprint. Never generate
+        # a new directory with it or allow it to bypass source overrides.
+        payload.pop("text_dim")
+        payload["data"] = {k:v for k,v in c["data"].items() if k not in ("min_free_gb", "input_root", "sources")}
+        payload["text"] = c["text"]
+        if payload["dino"]:
+            payload["dino"]["patch_grid"] = patch_grid(c["model"]["latent"], p)
     if image_wh(c)[0] != c["data"]["image_size"]:
         payload["image_width"] = image_wh(c)[0]
     payload["label_mode"] = "medium"
     return digest(payload, 16)
+
+
+def matches_data_binding(c, datasets, subset, saved_id):
+    if run_id(c, datasets, subset) == saved_id:
+        return True
+    # Legacy bindings did not encode text width. Only accept the known
+    # encoder defaults, with all original knobs and source revisions identical.
+    width = 32 if c.get("tiny") else 512
+    return (c["model"]["text_dim"] == width and not _normalized_source_overrides(c, set(datasets))
+            and run_id(c, datasets, subset, _legacy=True) == saved_id)
 
 
 def objective_tags(t: dict) -> dict:
@@ -698,7 +720,7 @@ def objective_tags(t: dict) -> dict:
     return tags
 
 
-def train_run_id(c: dict, data_run_id: str) -> str:
+def train_run_id(c: dict, data_run_id: str, *, _schema=3) -> str:
     payload = {
         **objective_tags(c["train"]),
         "data_run": data_run_id,
@@ -736,6 +758,11 @@ def train_run_id(c: dict, data_run_id: str) -> str:
         "flow_convention": "noise_t1_data_t0",
         "flips": c["data"]["flips"],
     }
+    if _schema >= 3:
+        payload["cycles"] = c["train"].get("cycles")
+    elif _schema == 1:
+        payload.pop("total_steps")
+        payload.pop("patience")
     return digest(payload, 16)
 
 
@@ -775,7 +802,7 @@ def session_budget(c: dict) -> dict:
         session.get("stop_margin_minutes"),
         needs_upload,
     )
-    if "budget" in c and c.get("_budget_key") == budget_key:
+    if "budget" in c and tuple(c.get("_budget_key") or ()) == budget_key:
         return c["budget"]
     now = time.monotonic()
     seconds = float(session["max_hours"]) * 3600

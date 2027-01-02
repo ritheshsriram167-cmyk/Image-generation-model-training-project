@@ -291,8 +291,10 @@ def inspect_candidate(candidate: tuple, settings: dict, archives: _ScanZipReader
             else:
                 fp.seek(0)
                 _, sha = hash_stream(fp)
+    except Image.DecompressionBombError:
+        return reject("oversize")
     except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError, zipfile.BadZipFile,
-            Image.DecompressionBombError, struct.error, NotImplementedError):
+            struct.error, NotImplementedError):
         return reject("unreadable")
 
     if ext_caption is None and isinstance(ext_caption_or_spec, tuple) and len(ext_caption_or_spec) == 5:
@@ -589,13 +591,18 @@ def coordinate(
         summary_path.unlink(missing_ok=True)
 
     datasets = {}
+    ledger = {}
+    def record_unit(unit_id, rows):
+        ledger[unit_id] = digest([(it["id"], it["sha256"]) for it in rows], 64)
+
     for record in (run_dir / "units/expected").glob("*.json"):
-        if (run_dir/"units/done"/(record.stem+".done")).is_file():
-            continue
         pending = run_dir/"units/pending"/record.name
         payload = read_json(record)
         if not payload or payload.get("unit_id") != record.stem or not payload.get("items"):
             raise ValueError(f"Damaged work ledger for {record.stem}")
+        record_unit(record.stem, payload["items"])
+        if (run_dir/"units/done"/(record.stem+".done")).is_file():
+            continue
         _restore_hf_inputs(c, run_dir, payload, datasets)
         if not pending.exists():
             write_json(pending,payload)
@@ -679,6 +686,7 @@ def coordinate(
                                         unit_id = f"unit-{unit_seq:06d}"
                                         unit_seq += 1
                                         write_work_unit(run_dir, unit_id, buffer, is_hf_temp=any(x.get("hf_temp") for x in buffer))
+                                        record_unit(unit_id, buffer)
                                         buffer = []
                                         write_json(run_dir / "coordinator_progress.json", {"accepted": accepted, "reasons": reasons, "sources": sources_info})
                         if progress_cb and (found % 256 == 0 or (time.monotonic() - last_cb) >= 0.5):
@@ -707,9 +715,8 @@ def coordinate(
                 unit_id = f"unit-{unit_seq:06d}"
                 unit_seq += 1
                 write_work_unit(run_dir, unit_id, part, is_hf_temp=any(x.get("hf_temp") for x in part))
+                record_unit(unit_id, part)
 
-        ledger = {f.stem: digest([(it["id"], it["sha256"]) for it in read_json(f)["items"]], 64)
-                  for f in sorted((run_dir / "units/expected").glob("*.json"))}
         summary = {
             "schema": 2, "binding": binding, "ledger": ledger,
             "complete": True,

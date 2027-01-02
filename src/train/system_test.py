@@ -1108,7 +1108,7 @@ class _DiagRunner:
 import json, os, time, torch, torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from src.model.dit import build_dit
-from src.model.flow import SCHFRCalibration, flow_losses
+from src.model.flow import SCHFRCalibration, TrainingObjective
 
 r = int(os.environ['LOCAL_RANK'])
 world = int(os.environ['WORLD_SIZE'])
@@ -1147,7 +1147,7 @@ try:
     m = {m!r}
     net = build_dit(m, repa=False).to(dev)
     net.grad_checkpointing = {bool(self.cfg["train"].get("grad_checkpointing"))!r}
-    wrapped = DDP(net, device_ids=[r], output_device=r, broadcast_buffers=False)
+    wrapped = DDP(TrainingObjective(net, distributed=True), device_ids=[r], output_device=r, broadcast_buffers=False)
     opt = torch.optim.AdamW(wrapped.parameters(), lr=1e-4, fused=True)
     scaler = torch.amp.GradScaler('cuda', init_scale=1024.0, enabled=True)
     cal = SCHFRCalibration(device=dev, distributed=True)
@@ -1170,23 +1170,24 @@ try:
                     tv = torch.empty((bs,), device=dev).uniform_(0.15, 0.60)
                     do_sc = (lt == 'sc_hfr_latent' and micro == 1)
                     with torch.autocast('cuda', dtype=torch.float16):
-                        loss, parts = flow_losses(wrapped, z, h, mask, loss_type=lt, t=tv,
+                        loss, parts = wrapped(z, h, mask, loss_type=lt, t=tv,
                             schfr_cal=cal if lt == 'sc_hfr_latent' else None, curriculum_alpha=0.5,
-                            self_correct=do_sc, defer_reduce=True, sc_net=net,
+                            self_correct=do_sc, defer_reduce=True,
                             caption_delta_weight={float(self.cfg["train"].get("caption_delta_weight", 0.0))!r})
                     scaler.scale(loss / 2.0).backward()
             scaler.unscale_(opt)
             gn = torch.nn.utils.clip_grad_norm_(wrapped.parameters(), 1.0)
-            old_sc = float(scaler.get_scale())
-            scaler.step(opt); scaler.update(); torch.cuda.synchronize(r)
-            local_skip = 1 if float(scaler.get_scale()) < old_sc else 0
-            skip_t = torch.tensor([local_skip], device=dev, dtype=torch.int32)
+            skip_t = (~(torch.isfinite(gn) & torch.isfinite(loss))).int()
             dist.all_reduce(skip_t, op=dist.ReduceOp.MAX)
-            if int(skip_t.item()) > 0:
+            if skip_t.item():
                 skips += 1
                 cal.discard_pending()
+                scaler.update(new_scale=max(1., scaler.get_scale() * scaler.get_backoff_factor()))
             else:
+                scaler.step(opt)
+                scaler.update()
                 cal.commit(sync=True)
+            torch.cuda.synchronize(r)
             ms_out.append(round((time.perf_counter() - ts) * 1000.0, 2))
             assert torch.isfinite(loss).item()
         return ms_out[-1], round(torch.cuda.max_memory_allocated(r) / 2**30, 2), skips

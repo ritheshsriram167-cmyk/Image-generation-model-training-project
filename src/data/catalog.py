@@ -479,7 +479,7 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
                 if member != -1:
                     reuse = False
                 version.update(f"{len(file_path)}:{file_path}\0{member}\0{size}\0{stamp}\n".encode("utf8"))
-                pending.append((file_path, member, size, bytes.fromhex(stamp) if member == -1 else None))
+                pending.append((file_path, member, size, bytes.fromhex(stamp) if member == -1 or path is None else None))
                 total += size
                 count += 1
                 if count % 16384 == 0:
@@ -904,7 +904,9 @@ def _balanced_indices(rows: list[dict], total_count: int, seed: int, *, min_per:
     used = sum(alloc)
     if used > target:
         # Scale down proportionally while keeping >= 1 when target allows.
-        order = sorted(range(len(rows)), key=lambda i: alloc[i], reverse=True)
+        order = list(range(len(rows)))
+        rng.shuffle(order)
+        order.sort(key=lambda i: alloc[i], reverse=True)
         idx_ptr = 0
         while used > target:
             i = order[idx_ptr % len(order)]
@@ -916,6 +918,7 @@ def _balanced_indices(rows: list[dict], total_count: int, seed: int, *, min_per:
         room = [i for i in range(len(rows)) if alloc[i] < caps[i]]
         if not room:
             break
+        rng.shuffle(room)
         share = max(1, (target - used) // len(room))
         progressed = False
         for i in room:

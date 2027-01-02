@@ -354,19 +354,13 @@ class SCHFRCalibration:
         w = self.bin_errors.clamp(1e-4, 1e3).pow(gamma)
         w = w / w.sum().clamp_min(1e-6)
         p = (1.0 - eff_mix) * unif + eff_mix * w
-        # Project onto the bounded simplex [0.5/B, 1.8/B] with sum=1 (renormalize-then-clamp).
+        # Redistribute clipping error in proportion to remaining capacity.
+        # Both branches stay on device, including for very skewed bins.
         lo, hi = 0.5 / self.bins, 1.8 / self.bins
         p = p.clamp(lo, hi)
-        for _ in range(4):
-            err = 1.0 - p.sum()
-            if err.abs() < 1e-6:
-                break
-            free = ((p < hi - 1e-7) if err > 0 else (p > lo + 1e-7)).float()
-            free_cnt = free.sum()
-            if free_cnt <= 0:
-                break
-            p = (p + free * (err / free_cnt)).clamp(lo, hi)
-        return p / p.sum().clamp_min(1e-6)
+        residual = 1.0 - p.sum()
+        room = torch.where(residual >= 0, hi - p, p - lo)
+        return p + residual * room / room.sum().clamp_min(1e-7)
 
     @torch.no_grad()
     def sample_timesteps(
@@ -379,9 +373,8 @@ class SCHFRCalibration:
     ) -> Tensor:
         """Sample stratified timesteps via bin_probs (debiased to uniform by importance_weight).
 
-        Note: before use_iw kicks in (when flow_losses receives t=None), draws use logit-normal;
-        once switched to sample_timesteps(), warmup_updates smoothly ramps from uniform bins to
-        error-weighted bins while importance_weight() debiases gradients back to uniform.
+        The trainer uses these draws from the first update. Sampling starts
+        uniformly and moves continuously toward the error-weighted bins.
         """
         probs = self.bin_probs(mix=0.35, gamma=0.6, warmup_updates=warmup_updates)
         bins = torch.multinomial(probs, num_samples=batch_size, replacement=True, generator=generator)
@@ -606,7 +599,7 @@ def flow_losses(
     For `sc_hfr_latent`, `z_target` is constructed FIRST so `l_v`, `l_z`, Sobel, Laplacian,
     FFT, SSIM, direction, and `l_sc` share one exact target (zero loss & grad at pred=target
     for all alpha in [0, 1] and all t in [1e-3, 0.999]). When `sc_net` is supplied it is used
-    for the inline self-correction forward pass instead of `net` (preserved for DDP callers).
+    for the inline self-correction forward pass. DDP wraps TrainingObjective as one operation.
     """
     if loss_type != "sc_hfr_latent":
         raise ValueError("Only Fixed SC-HFR is supported for training.")
@@ -778,16 +771,17 @@ def flow_losses(
 def validation_velocity_mse(
     net, latent: Tensor, hidden: Tensor, mask: Tensor, *,
     t: Tensor | None = None, noise: Tensor | None = None, rng: torch.Generator | None = None,
+    time_shift: float = 0.0,
 ) -> Tensor:
     """Preserve the validation metric independently of the SC-HFR training objective.
 
-    When `t` is omitted, draws use logit-normal time with `shift=0.0` for continuity with legacy validation runs.
+    When `t` is omitted, draws use logit-normal time with the configured shift (zero for legacy validation).
     """
     z = latent.float()
     if noise is None:
         noise = torch.randn(z.shape, device=z.device, dtype=torch.float32, generator=rng)
     if t is None:
-        t = sd3_time_shift(torch.randn(z.size(0), device=z.device, generator=rng).sigmoid(), 0.)
+        t = sd3_time_shift(torch.randn(z.size(0), device=z.device, generator=rng).sigmoid(), time_shift)
     t = t.float().clamp(1e-3, .999)
     fraction = t[:, None, None, None]
     pred = net((1 - fraction) * z + fraction * noise, t, hidden, mask)

@@ -238,6 +238,9 @@ class ShardStore:
     def has_dino(self, shard_name: str) -> bool:
         return "dino_patch" in self._keys(shard_name)
 
+    def has_flip_dino(self, shard_name: str) -> bool:
+        return "flip_dino_patch" in self._keys(shard_name)
+
     def dino_cls(self, shard_name: str, row: int) -> torch.Tensor:
         with self._lock:
             keys = self._keys(shard_name)

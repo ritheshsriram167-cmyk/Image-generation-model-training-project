@@ -8,7 +8,7 @@ import torch
 from PIL import Image
 from safetensors import safe_open
 
-from src.config import image_wh, latent_hw, cpu_count, digest, patch_grid, read_json, run_id, write_json
+from src.config import image_wh, latent_hw, cpu_count, digest, patch_grid, read_json, matches_data_binding, write_json
 
 
 def checksum(path):
@@ -78,7 +78,7 @@ def reconcile(c, root, coord, existing=None, progress=None):
     if not binding or binding.get("id") != coord.get("binding") or coord.get("schema") != 2:
         raise ValueError("Invalid preparation schema or binding")
     subset = {"id": coord["subset_id"]} if coord.get("subset_id") else None
-    if run_id(dict(c,inventory=binding["inventory"]),coord["datasets"],subset) != binding["id"]:
+    if not matches_data_binding(dict(c, inventory=binding["inventory"]), coord["datasets"], subset, binding["id"]):
         raise ValueError("Data configuration changed")
     if c.get("inventory") and c["inventory"] != binding["inventory"]:
         raise ValueError("Source version changed")
@@ -178,20 +178,46 @@ def reconcile(c, root, coord, existing=None, progress=None):
     return hashes
 
 
-def seal(root, m, hashes, c):
+def seal(root, m, hashes, c, *, include_pairs=None):
     images = {}
     val_root = (root / "val_images").resolve()
+    if val_root.parent != root.resolve() or (root / "val_images").is_symlink():
+        raise ValueError("Invalid validation image directory")
     for item in m["val_items"]:
         name = item["id"] + ".png"
         p = root / "val_images" / name
-        if p.resolve().parent != val_root or not p.is_file():
+        if p.is_symlink() or p.resolve().parent != val_root or not p.is_file():
             raise ValueError("Missing validation image")
         images[name] = checksum(p)
-        with Image.open(p) as im:
-            if im.size != image_wh(c):
-                raise ValueError("Invalid validation image shape")
-            im.verify()
     doc = dict(m, schema=2, checksums=hashes, validation_hashes=images)
+    if include_pairs is None:
+        include_pairs = "manifest_hash" not in m or "pair_hashes" in m
+    for folder in ("val_images", "pairs"):
+        directory = root / folder
+        if directory.is_symlink() or directory.resolve().parent != root.resolve():
+            raise ValueError("Invalid preview directory")
+        checks = images if folder == "val_images" else {}
+        for path in sorted(directory.glob("*.png")):
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("Invalid preview image")
+            if include_pairs and path.name not in checks:
+                checks[path.name] = checksum(path)
+            with Image.open(path) as im:
+                if im.format != "PNG" or im.size != image_wh(c):
+                    raise ValueError("Invalid preview image shape or format")
+                im.load()
+        if include_pairs and folder == "pairs":
+            index = directory / "pairs.json"
+            if index.is_symlink() or not index.is_file():
+                raise ValueError("Missing preview index")
+            pairs = read_json(index)
+            if not isinstance(pairs, list) or any(
+                not isinstance(row, list) or not row or not isinstance(row[0], str)
+                or row[0] + ".png" not in checks for row in pairs
+            ):
+                raise ValueError("Invalid preview index or missing preview")
+            checks["pairs.json"] = checksum(index)
+            doc["pair_hashes"] = checks
     doc.pop("manifest_hash",None)
     doc["manifest_hash"] = digest(doc,64)
     return doc

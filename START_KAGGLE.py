@@ -17,6 +17,7 @@ TRAIN_STEPS = None          # Optional int (overrides cycles with exact optimize
 CYCLES = None               # Optional int or "max" (overrides the default 150 cycles)
 SESSION_MAX_HOURS = 0.0     # Disable the lab timer even on older checkouts. None uses the project setting.
 USE_TUNNEL = False          # False = ZERO Cloudflare! Connect via official Kaggle Jupyter Server + START_LOCAL.bat
+ENABLE_NOTIFICATION_SECRETS = False  # True to read optional alert credentials once on launch
 POLL = 10                   # GitHub main branch only. Secrets are read once per launch.
 STATUS_PRINT_SECONDS = 300  # Print full status summary every 5 minutes (300 s)
 
@@ -63,6 +64,9 @@ def _scrub(text: str, token: str = "") -> str:
 # Exact attached labels, in the same order as Kaggle's generated code snippet.
 CORE_SECRET_LABELS = ("KAGGLE_KEY", "KAGGLE_USERNAME", "HF_TOKEN")
 SECRET_LABELS = ("KAGGLE_KEY", "KAGGLE_USERNAME", "HF_TOKEN", "HF_REPO_ID", "KAGGLE_KERNEL_SLUG", "KAGGLE_API_TOKEN")
+if ENABLE_NOTIFICATION_SECRETS:
+    SECRET_LABELS += ("NTFY_TOPIC", "DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN",
+                      "TELEGRAM_CHAT_ID", "WEBHOOK_URL", "LAB_WEBHOOK_URL")
 SUPPORTED_IMAGE_SIZES = (128, 192, 256, 320, 360, 384, 480, 512)
 
 

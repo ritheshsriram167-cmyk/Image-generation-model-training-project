@@ -301,7 +301,7 @@ class HfHubClient:
         self._downloader = downloader
         self.username: str = ""
         self.repo_id: str = ""
-        self.private: bool = True
+        self.private: bool = False
 
     def _get_api(self) -> Any:
         if self._api is None:
@@ -361,6 +361,13 @@ class HfHubClient:
                 )
             try:
                 api.create_repo(repo_id=target, repo_type="model", private=True, exist_ok=True, token=self.token)
+                # exist_ok can succeed on a pre-existing public repository.
+                # Check its actual visibility before accepting any uploads.
+                existing = api.repo_info(repo_id=target, repo_type="model", files_metadata=False, token=self.token)
+                if getattr(existing, "private", None) is not True:
+                    raise HfSyncError("Private repository required for model backups.",
+                                      step="ensure_repo", kind="permission")
+                self.private = True
                 created_note = "Verified private repo"
             except Exception as create_exc:
                 if _extract_http_status(create_exc) != 403:
@@ -383,8 +390,6 @@ class HfHubClient:
                 except Exception:
                     raise create_exc
             self.repo_id = target
-            if created_note == "Verified private repo":
-                self.private = True
             _trace_step(trace, "ensure_repo", True, t0, detail=f"{created_note} {self.repo_id}")
         except Exception as exc:
             err = _classify_exception(exc, step="ensure_repo")
@@ -456,8 +461,9 @@ class HfHubClient:
         count = 0
         try:
             info = api.repo_info(repo_id=self.repo_id, repo_type="model", files_metadata=True, token=self.token)
-            if getattr(info, "private", None) is not None:
-                self.private = bool(info.private)
+            self.private = getattr(info, "private", None) is True
+            if not self.private:
+                raise HfSyncError("Repository privacy could not be confirmed.", step="storage_usage", kind="permission")
             siblings = getattr(info, "siblings", None) or []
             for sib in siblings:
                 sz = getattr(sib, "size", None)
@@ -468,6 +474,8 @@ class HfHubClient:
             reported = getattr(info, "usedStorage", None)
             if isinstance(reported, int) and reported > used:
                 used = reported
+        except HfSyncError:
+            raise
         except Exception:
             files = self.list_files()
             used = sum(int(f.get("size") or 0) for f in files)
@@ -495,6 +503,8 @@ class HfHubClient:
         commit_message: str | None = None,
     ) -> dict[str, Any]:
         _validate_upload_path(local_path, category=category)
+        if not self.private:
+            raise HfSyncError("Upload requires a verified private repository.", step="upload_file", kind="permission")
         if not local_path.is_file():
             raise FileNotFoundError(f"Missing upload file: {local_path}")
         clean_path = _sanitize_repo_path(path_in_repo)
@@ -649,10 +659,7 @@ class HfSync:
                     if n <= 0:
                         raise OSError("Short write saving HF vault")
                     written += n
-                try:
-                    os.fsync(fd)
-                except OSError:
-                    pass
+                os.fsync(fd)
             finally:
                 os.close(fd)
             tmp.replace(self._vault_path)
@@ -667,7 +674,7 @@ class HfSync:
 
     def _load_vault(self) -> dict[str, str] | None:
         try:
-            if self._vault_path.is_symlink() or not self._vault_path.is_file():
+            if self._vault_path.parent.is_symlink() or self._vault_path.is_symlink() or not self._vault_path.is_file():
                 return None
             raw = json.loads(self._vault_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
@@ -677,8 +684,8 @@ class HfSync:
             if not tok or "\x00" in tok or "\r" in tok or "\n" in tok or len(tok) < 8 or len(tok) > 512:
                 return None
             if repo and (not _REPO_ID_RE.match(repo) or ".." in repo):
-                print(f"[HF] Warning: ignoring invalid repo_id in credential vault.", flush=True)
-                repo = ""
+                print("[HF] Invalid saved repository ID. Reconnect to confirm the intended destination.", flush=True)
+                return None
             return {"token": tok, "repo_id": repo}
         except (OSError, ValueError, TypeError):
             return None
@@ -1602,7 +1609,9 @@ class HfSync:
             info = scan_hf_secrets(_use_kaggle=False)
             diag = secret_diagnostics()
             manual_active = self._manual_active_locked()
-            has_saved_token = bool(self._manual_token or self._load_vault() is not None)
+            vault = self._load_vault()
+            has_saved_token = bool(vault and (not self._manual_token or (
+                vault["token"] == self._manual_token and vault["repo_id"] == self._manual_repo_id)))
             if manual_active:
                 connected = bool(self._connected and self._client is not None and self._raw_token == self._manual_token)
                 auth_source = "manual"
@@ -1644,7 +1653,7 @@ class HfSync:
                 "portable_mode": True,
                 "account": self._masked_user if connected else "",
                 "repo_id": repo_id if connected else (info["repo_id"] or ""),
-                "private": bool(self._client.private) if (connected and self._client is not None) else True,
+                "private": bool(self._client.private) if (connected and self._client is not None) else None,
                 "storage": dict(self._storage) if connected else {},
                 "no_raw_data_policy": True,
                 "keep_versions": self._keep_versions,

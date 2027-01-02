@@ -308,8 +308,8 @@ class FidelityStage:
             noise = torch.randn(z[:1].shape, device=z.device, generator=self.rng).expand_as(z)
             draws = dict(t=z.new_full((n,), .999), noise=noise)
         else:
-            t = self.cal.sample_timesteps(n, generator=self.rng) if self.step >= 19 else None
-            draws = dict(t=t, use_iw=t is not None)
+            t = self.cal.sample_timesteps(n, generator=self.rng)
+            draws = dict(t=t, use_iw=True)
         return z, self.h[:n], self.mask[:n], draws
 
     def _update(self, elapsed):

@@ -5,7 +5,7 @@ import re
 import shutil
 import tempfile
 from filelock import FileLock, Timeout
-from src.config import is_kaggle, session_budget
+from src.config import is_kaggle, matches_data_binding, session_budget
 from src.data.catalog import inventory_versions
 import os
 import secrets
@@ -1638,7 +1638,7 @@ class Controller:
                 self._verified_units = 0
                 self._last_progress_scan = 0.
             self.state.update(
-                stage="listing", force=force, stop_requested=False, stop_reason=None, resume_pending=False,
+                stage="listing", run_base_cycles=self.c["train"].get("cycles"), force=force, stop_requested=False, stop_reason=None, resume_pending=False,
                 export_error=None, completed_step=None, final_model_id=None,
                 image_size=self.c["data"]["image_size"],
                 prep=dict(stage="listing",datasets=ids,total=0,counts={},reasons={},error=None),
@@ -2062,7 +2062,7 @@ class Controller:
             cand = copy.deepcopy(self.c)
             cand["inventory"] = inv
             binding = read_json(data/"binding.json",{})
-            if run_id(cand,ids,self.plan) != binding.get("id"):
+            if not matches_data_binding(cand, ids, self.plan, binding.get("id")):
                 raise RuntimeError("Dataset fingerprint changed. Prepare the new selection.")
             if loss_type is not None:
                 if loss_type != "sc_hfr_latent":
@@ -2078,6 +2078,11 @@ class Controller:
                 for k, v in extra_train_options.items():
                     if k in ADJUSTABLE_TRAIN_KEYS and (v is not None or k in ("cycles", "grad_clip")):
                         cand["train"][k] = v
+            if cycles is not None:
+                if cycles != "max" and (type(cycles) is not int or cycles < 1):
+                    raise ValueError("cycles must be a positive integer or 'max'")
+                cand["train"]["cycles"] = cycles
+            base_cycles = cand["train"].get("cycles")
             if active_proj:
                 tr = f"project-{active_proj['id']}"
                 train = self.projects.model_dir(active_proj["id"])
@@ -2097,7 +2102,18 @@ class Controller:
                     except Exception:
                         pass
             else:
-                tr = train_run_id(cand,data.name)
+                tr = train_run_id(cand, data.name)
+                prior_id = st.get("train_run_id")
+                if prior_id and (_recover or resume_only or add_cycles is not None):
+                    # Explicit extension continues the original checkpoint lineage.
+                    # A fresh request with a different duration gets its own ID.
+                    base_cycles = st.get("run_base_cycles", base_cycles)
+                    original = dict(cand, train=dict(cand["train"], cycles=base_cycles))
+                    known_ids = {train_run_id(original, data.name, _schema=v) for v in (1, 2, 3)}
+                    if prior_id in known_ids:
+                        tr = prior_id
+                    elif add_cycles is not None:
+                        raise RuntimeError("Restore the original training settings before extending a run.")
                 if _recover and st.get("train_run_id") and tr != st["train_run_id"]:
                     raise RuntimeError("Recovery configuration changed")
                 train = self.scratch/"runs"/tr
@@ -2115,10 +2131,6 @@ class Controller:
                         cur_cyc = int(meta.get("scheduler", {}).get("cycle", 0))
                     del meta
                 cand["train"]["cycles"] = max(1, cur_cyc + int(add_cycles))
-            elif cycles is not None:
-                if cycles != "max" and (type(cycles) is not int or cycles < 1):
-                    raise ValueError("cycles must be a positive integer or 'max'")
-                cand["train"]["cycles"] = cycles
             validate_config(cand)
             if _recover and (st.get("stop_requested") or (train/"user_stop").exists()):
                 raise RuntimeError("Previous owner requested stop")
@@ -2140,7 +2152,7 @@ class Controller:
                 self.projects.update_project(active_proj["id"], last_dataset_ids=ids,
                                              last_subset_id=st.get("subset_id"), **options)
             self.state.update(stage="training",train_run_id=tr,project_id=active_proj["id"] if active_proj else None,
-                              training_options=options,
+                              training_options=options, run_base_cycles=base_cycles,
                               error=None,stop_requested=False, stop_reason=None, resume_pending=False,
                               force=force,restarts=count,train_when_ready=False,export_error=None,
                               completed_step=None,final_model_id=None)
@@ -2418,6 +2430,10 @@ class Controller:
                     error = _TransientWorkerExit if transient and not (train/"user_stop").exists() else RuntimeError
                     kinds = ", ".join(sorted({r.get("type", "unknown") for r in reports}))
                     raise error(f"Training exit {proc.returncode} without a clean result ({kinds or 'worker exit'}). See logs.")
+                if result.get("stop_reason") == "disk_space":
+                    self._wait_hf_pool(timeout=120.0)
+                    self.log(f"Low disk space. Last committed checkpoint step: {result.get('committed_step')}.")
+                    return result
                 ckpt = train/"checkpoints"/f"step-{result['step']:09d}.pt"
                 if not ckpt.is_file():
                     ckpt = train/"checkpoints"/"last.pt"

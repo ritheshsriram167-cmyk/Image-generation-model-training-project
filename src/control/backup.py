@@ -768,7 +768,7 @@ class BackupManager:
         return max(0,min(timeout,end-time.monotonic())) if end else timeout
 
     def close(self,wait=True):
-        with self._lock:
+        with self._stage_lock, self._lock:
             self._closed = True
             fut = self._future
         if wait and fut is not None:

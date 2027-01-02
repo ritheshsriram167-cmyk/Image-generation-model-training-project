@@ -334,7 +334,7 @@ tr:last-child td{border-bottom:none}
       <label>Passes per image (or max)<input id="optCycles" type="text" placeholder="150"></label>
       <label>Eval every cycles<input id="optEvalCycles" type="number" step="1" min="1"></label>
       <label>Time shift (α)<input id="optTimeShift" type="number" step="0.1" min="0"></label>
-      <label>Min-SNR gamma<input id="optMinSnr" type="number" step="0.5" min="0"></label>
+      <label>Flow weight cap (1 + SNR)<input id="optMinSnr" type="number" step="0.5" min="0"></label>
       <label>Direction weight<input id="optDirWeight" type="number" step="0.1" min="0"></label>
       <label>REPA weight<input id="optRepaWeight" type="number" step="0.1" min="0"></label>
       <label>Caption dropout<input id="optCapDrop" type="number" step="0.05" min="0" max="1"></label>
@@ -1243,7 +1243,7 @@ function renderProjectsAndHf(busy){
   if(requestedSecretCheck!==null&&(diag.last_poll>requestedSecretCheck.previous||Date.now()>requestedSecretCheck.until))requestedSecretCheck=null;
   const manualFail=!hf.connected&&!!hf.manual_last_error&&hf.last_attempt_source==="manual";
   const checking=!connected||!s.hf||(s.kaggle&&!diag.hf_scan_done&&!diag.last_poll&&!hf.configured&&!hf.manual_active&&!manualFail);
-  const manualTag=hf.connected?(hf.has_saved_token||hf.auth_source==="manual"?" · Saved vault":(hf.manual_active||hf.auth_source==="manual_secrets"?" · Manual":"")):"";
+  const manualTag=hf.connected?(hf.has_saved_token?" · Saved vault":(hf.manual_active||hf.auth_source==="manual_secrets"?" · Manual":"")):"";
   const hfLabel=checking?"Checking once…":hf.connected?"Connected"+(hf.account?" · "+hf.account:"")+manualTag:
     hf.connecting?"Connecting…":manualFail?"Manual token failed":hf.configured?(hf.error?"Connection failed":"Token detected"):
     diag.hf_scan_done?"Not found (scan off)":"Token missing";
@@ -1816,7 +1816,7 @@ function renderData(){
     }
     const el=document.createElement("div"),ico=document.createElement("div"),txt=document.createElement("div"),b=document.createElement("b"),i=document.createElement("span");
     el.className="card ds"+(selected.has(d.id)?" sel":"");el.tabIndex=0;el.setAttribute("role","button");el.setAttribute("aria-pressed",selected.has(d.id));
-    ico.className="ico";ico.innerHTML=document.querySelector('nav [data-p="data"] svg').outerHTML;
+    ico.className="ico";ico.replaceChildren(document.querySelector('nav [data-p="data"] svg').cloneNode(true));
     const name=d.id.split("/").pop().replace(/[-_]+/g," ");
     b.textContent=name.charAt(0).toUpperCase()+name.slice(1);i.textContent=d.id;el.dataset.id=d.id;
     txt.append(b,i,node("strong",details));el.append(ico,txt);el.title=d.info||"";
@@ -1892,7 +1892,7 @@ $("hfManualForm").onsubmit=async e=>{
     const free=res.storage?.free_label||"";
     const total=res.storage?.total_label||"";
     $("hfMsg").className="ok";
-    $("hfMsg").textContent="HF Hub connected & token saved ("+(res.repo_id||"private repo")+")! Auto-reconnects on every output."+(total?" Storage: "+free+" free of "+total+".":"");
+    $("hfMsg").textContent="HF Hub connected to "+(res.repo_id||"private repo")+(res.has_saved_token?". Token saved in the private vault.":". Token is in memory only. Reconnect after a restart.")+(total?" Storage: "+free+" free of "+total+".":"");
   }else{
     $("hfMsg").className="err";
     const step=res?.failed_step||res?.manual_last_step;

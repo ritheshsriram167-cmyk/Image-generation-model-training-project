@@ -49,7 +49,8 @@ def checkpoints_dir(train_dir: Path) -> Path:
 
 
 def list_checkpoints(train_dir: Path) -> list[Path]:
-    return sorted(checkpoints_dir(train_dir).glob("step-*.pt"), reverse=True)
+    return sorted((p for p in checkpoints_dir(train_dir).glob("step-*.pt")
+                   if not p.is_symlink() and p.is_file() and p.stem[5:].isdigit()), reverse=True)
 
 
 def unwrap_model(net):
@@ -232,7 +233,7 @@ def write_named_checkpoint(train_dir: Path, name: str, src_path_or_state: Path |
     return dest
 
 
-def publish_verified_checkpoint(train_dir: Path, name: str, source: Path) -> None:
+def publish_verified_checkpoint(train_dir: Path, name: str, source: Path, *, c: dict | None = None) -> None:
     """Publish an already verified immutable numbered checkpoint under a second name."""
     if name not in ("last", "best"):
         raise ValueError("Unsupported checkpoint alias")
@@ -242,7 +243,7 @@ def publish_verified_checkpoint(train_dir: Path, name: str, source: Path) -> Non
         os.link(source, link)
         link.replace(dest)
     except OSError:
-        write_named_checkpoint(train_dir, name, source)
+        write_named_checkpoint(train_dir, name, source, c=c)
     finally:
         link.unlink(missing_ok=True)
 
@@ -282,6 +283,13 @@ def write_checkpoint(
     if backup_cb:
         backup_cb(dest, step)
     keep = max(1, int(c["train"]["keep_checkpoints"]))
+    def stable_topology(snapshot):
+        topology = snapshot.get("scheduler", {}).get("topology")
+        if not isinstance(topology, dict):
+            return topology
+        # An automatic memory reduction changes batch size within the same run.
+        return {k: v for k, v in topology.items() if k not in ("oom", "batch", "effective")}
+
     current = []
     for candidate in list_checkpoints(train_dir):
         if candidate == dest:
@@ -292,7 +300,7 @@ def write_checkpoint(
             prior = torch.load(candidate, weights_only=True, map_location="cpu", mmap=True)
             if (prior.get("manifest_hash") == state["manifest_hash"]
                     and prior.get("model_config_hash") == state["model_config_hash"]
-                    and prior.get("scheduler",{}).get("topology") == state["scheduler"].get("topology")
+                    and stable_topology(prior) == stable_topology(state)
                     and 0 <= prior["step"] < step and candidate.stem == f"step-{prior['step']:09d}"):
                 current.append(candidate)
         except Exception as exc:
@@ -308,7 +316,7 @@ def write_checkpoint(
             continue
         _safe_unlink(old)
     # The numbered checkpoint has already been verified and is only ever replaced atomically.
-    publish_verified_checkpoint(train_dir, "last", dest)
+    publish_verified_checkpoint(train_dir, "last", dest, c=c)
     print(f"Checkpoint saved: {dest.name}", flush=True)
     return dest
 
@@ -334,6 +342,22 @@ def _validate_adamw_opt(opt: dict, params: list, state: dict, optimizer=None) ->
                     raise ValueError("Invalid optimizer moments")
             if not 0 <= float(moments["step"]) < math.inf or (moments["exp_avg_sq"] < 0).any():
                 raise ValueError("Invalid optimizer step")
+
+
+def _restore_decay_groups(opt, net, optimizer):
+    """Map a legacy flat AdamW group to the same parameters in decay/no-decay order."""
+    if optimizer is None or len(opt.get("param_groups", [])) != 1 or len(optimizer.param_groups) <= 1:
+        return
+    old = opt["param_groups"][0]
+    live = {id(p) for g in optimizer.param_groups for p in g["params"]}
+    original = [p for p in net.parameters() if id(p) in live]
+    if len(original) != len(old["params"]):
+        raise ValueError("Cannot map legacy AdamW parameter IDs")
+    original_ids = {id(p): key for p, key in zip(original, old["params"], strict=True)}
+    opt["param_groups"] = [
+        dict(old, params=[original_ids[id(p)] for p in g["params"]], weight_decay=g["weight_decay"])
+        for g in optimizer.param_groups
+    ]
 
 
 def _validate_state(state, net, optimizer, scaler):
@@ -403,6 +427,7 @@ def _validate_state(state, net, optimizer, scaler):
                 raise ValueError(f"Invalid {part_name} optimizer state")
         if optimizer is not None:
             adam_params = [p for g in optimizer.adamw.param_groups for p in g["params"]]
+            _restore_decay_groups(opt["adamw"], net, optimizer.adamw)
             _validate_adamw_opt(opt["adamw"], adam_params, state, optimizer.adamw)
             muon_opt = opt["muon"]
             muon_params = [p for g in optimizer.muon.param_groups for p in g["params"]]
@@ -446,6 +471,7 @@ def _validate_state(state, net, optimizer, scaler):
         if optimizer is not None and hasattr(optimizer, "muon"):
             raise ValueError("Checkpoint uses AdamW; switch train.optimizer to adamw.")
         adam_params = [p for g in optimizer.param_groups for p in g["params"]] if optimizer is not None else list(net.parameters())
+        _restore_decay_groups(opt, net, optimizer)
         _validate_adamw_opt(opt, adam_params, state, optimizer)
     if scaler is not None:
         copy.deepcopy(scaler).load_state_dict(state["scaler"])
@@ -485,7 +511,8 @@ def load_checkpoint(
     base_ema = unwrap_model(ema) if ema is not None else None
     base_ema_fast = unwrap_model(ema_fast) if ema_fast is not None else None
     for file in candidates:
-        if file is None or not file.is_file():
+        if file is None or file.is_symlink() or not file.is_file():
+            failures.append("Checkpoint missing or unsafe")
             continue
         try:
             if verify_zip:
@@ -493,7 +520,7 @@ def load_checkpoint(
                     if archive.testzip() is not None:
                         raise ValueError("Checkpoint checksum error")
             state = torch.load(file, weights_only=True, map_location="cpu")
-            if path is None and file.name.startswith("step-") and file.stem != f"step-{state['step']:09d}":
+            if file.name.startswith("step-") and file.stem != f"step-{state['step']:09d}":
                 raise ValueError("Checkpoint filename and saved step disagree")
             if state.get("flow_convention") and state["flow_convention"] != "noise_t1_data_t0":
                 raise ValueError(f"Incompatible flow convention in checkpoint: {state['flow_convention']}")

@@ -227,6 +227,11 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.middleware("http")
     async def guard_recovery(request: Request, call_next):
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            try:
+                _check_same_origin(request)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail, "error": exc.detail}, status_code=exc.status_code)
         exempt_paths = (
             "/api/prepare/stop", "/api/train/stop",
             "/api/diagnostics/stop", "/api/diagnostics/end-stage",
@@ -600,23 +605,26 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     def _check_same_origin(req: Request) -> None:
         from urllib.parse import urlparse
         origin = req.headers.get("origin", "").strip()
-        if not origin:
+        # Notebook clients use cookie authentication and JSON without browser headers.
+        # Browser writes must match the full origin, including the effective port.
+        if not origin and "origin" not in req.headers and not req.headers.get("sec-fetch-site"):
             return
-        parsed_o = urlparse(origin)
-        if parsed_o.scheme not in ("http", "https"):
-            raise HTTPException(403, "Cross-origin credential submission rejected.")
-        ohost = (parsed_o.hostname or "").lower()
-        host_hdr = req.headers.get("host", "").strip()
-        rhost = (urlparse(f"http://{host_hdr}").hostname or "").lower() if host_hdr else ""
-        if not ohost or not rhost:
-            raise HTTPException(403, "Cross-origin credential submission rejected.")
-        loopback = ("127.0.0.1", "localhost", "::1")
-        if ohost != rhost and not (ohost in loopback and rhost in loopback):
-            raise HTTPException(403, "Cross-origin credential submission rejected.")
+        try:
+            expected_scheme = "https" if secure else req.url.scheme
+            expected = urlparse(f"{expected_scheme}://{req.headers.get('host', '')}")
+            sent = urlparse(origin)
+            default = 443 if expected_scheme == "https" else 80
+            valid = (sent.scheme == expected_scheme and sent.hostname and sent.hostname == expected.hostname
+                     and (sent.port or default) == (expected.port or default)
+                     and sent.username is None and sent.password is None
+                     and not (sent.path or sent.params or sent.query or sent.fragment))
+        except ValueError:
+            valid = False
+        if not valid:
+            raise HTTPException(403, "Cross-origin submission rejected.")
 
     @app.post("/api/hf/manual-connect")
     async def hf_manual_connect(body: ManualHfConnectBody, request: Request):
-        _check_same_origin(request)
         from src.control.hf_sync import HfRateLimitError
         try:
             info = await asyncio.to_thread(ctrl.hf.manual_connect, body.token, repo_id=body.repo_id)
@@ -627,7 +635,8 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             ctrl.log(f"HF Hub manual connect validation failed: {scrub(str(exc))}")
             raise HTTPException(400, str(exc)) from exc
         if info.get("connected"):
-            ctrl.log(f"HF Hub connected and saved token to private vault ({info.get('repo_id') or 'private repo'}; portable on-demand reconnect).")
+            saved = "token saved in the private vault" if info.get("has_saved_token") else "token available for this session only"
+            ctrl.log(f"HF Hub connected to {info.get('repo_id') or 'private repo'}, {saved}.")
             if starting:
                 ctrl.log("HF Hub scan after manual connect deferred until startup recovery finishes.")
             else:
@@ -645,7 +654,6 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.post("/api/hf/manual-clear")
     async def hf_manual_clear(request: Request):
-        _check_same_origin(request)
         info = await asyncio.to_thread(ctrl.hf.clear_manual_credentials, delete_vault=True)
         ctrl.log("Manual HF Hub token cleared from session memory and private vault.")
         return info
@@ -660,7 +668,6 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.post("/api/secrets/manual")
     async def secrets_manual_set(body: ManualSecretBody, request: Request):
-        _check_same_origin(request)
         from src.control.secrets_scanner import (
             ManualSecretRateLimitError,
             list_manual_secrets,
@@ -701,7 +708,6 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.post("/api/secrets/manual/delete")
     async def secrets_manual_delete(body: DeleteManualSecretBody, request: Request):
-        _check_same_origin(request)
         from src.control.secrets_scanner import delete_manual_secret, list_manual_secrets
         try:
             res = delete_manual_secret(body.name)
@@ -726,7 +732,6 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
 
     @app.post("/api/secrets/manual/clear")
     async def secrets_manual_clear(request: Request):
-        _check_same_origin(request)
         from src.control.secrets_scanner import clear_manual_secrets, list_manual_secrets
         before_entries = list_manual_secrets()
         had_hf = any(e.get("canonical_key") in ("HF_TOKEN", "HF_REPO_ID") for e in before_entries)

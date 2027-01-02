@@ -42,6 +42,8 @@ def clean_external_caption(raw: Any) -> str | None:
             raw = raw.decode("utf-8", errors="ignore")
         except Exception:
             return None
+    if isinstance(raw, bool) or not isinstance(raw, (str, float, int)):
+        return None
     if not isinstance(raw, str):
         raw = str(raw)
     txt = " ".join(raw.replace("\x00", " ").split()).strip()
@@ -55,6 +57,8 @@ def detect_hf_caption_column(columns: list[str], preferred: str | None = None, l
     for cand in (preferred, label_pref):
         if cand and cand in col_set:
             return cand
+    if preferred or label_pref:
+        raise ValueError("Configured Hugging Face caption/label column is missing. Choose a column from " + ", ".join(columns))
     low_map = {c.lower(): c for c in columns}
     for key in _TEXT_KEYS:
         if key in low_map:
@@ -163,12 +167,22 @@ def _parse_jsonl_text(text: str, *, prefix: str = "") -> dict[str, str]:
     return _parse_metadata_rows(rows, prefix=prefix)
 
 
+_CSV_LIMIT_LOCK = threading.Lock()
+
+
 def _parse_csv_text(text: str, *, prefix: str = "") -> dict[str, str]:
-    try:
-        reader = csv.DictReader(io.StringIO(text))
-        return _parse_metadata_rows(list(reader), prefix=prefix)
-    except Exception:
-        return {}
+    # csv.field_size_limit is global. Limit metadata by bytes at ingestion,
+    # allow long quoted fields, and restore the caller's limit on every exit.
+    with _CSV_LIMIT_LOCK:
+        old = csv.field_size_limit()
+        try:
+            csv.field_size_limit(max(old, MAX_META_BYTES))
+            reader = csv.DictReader(io.StringIO(text))
+            return _parse_metadata_rows(list(reader), prefix=prefix)
+        except (ValueError, csv.Error):
+            return {}
+        finally:
+            csv.field_size_limit(old)
 
 
 def index_folder_captions(root: Path) -> dict[str, str]:
@@ -284,10 +298,10 @@ class SidecarDirCache:
         self._inflight: dict[str, threading.Event] = {}
 
     def lookup(self, image_path: str) -> str | None:
-        parent, name = os.path.split(image_path)
+        parent, name = os.path.split(os.path.normpath(image_path))
         if not parent or not name:
             return None
-        stem_lower = os.path.splitext(name)[0].lower()
+        stem_key = os.path.normcase(os.path.splitext(name)[0])
         while True:
             with self._lock:
                 table = self._dirs.get(parent)
@@ -313,7 +327,7 @@ class SidecarDirCache:
                             try:
                                 en = entry.name
                                 if en.lower().endswith(".txt") and entry.is_file(follow_symlinks=False):
-                                    scanned[os.path.splitext(en)[0].lower()] = en
+                                    scanned[os.path.normcase(os.path.splitext(en)[0])] = en
                             except OSError:
                                 continue
                 except OSError:
@@ -330,12 +344,12 @@ class SidecarDirCache:
                         self._inflight.pop(parent, None)
                 ev.set()
             table = scanned
-        exact = table.get(stem_lower)
+        exact = table.get(stem_key)
         if not exact:
             return None
         txt = Path(parent) / exact
         try:
-            if not txt.is_file() or txt.stat().st_size > MAX_SIDECAR_BYTES:
+            if txt.is_symlink() or not txt.is_file() or txt.stat().st_size > MAX_SIDECAR_BYTES:
                 return None
             return clean_external_caption(txt.read_text(encoding="utf-8", errors="ignore"))
         except OSError:
@@ -373,7 +387,7 @@ def read_sidecar_caption(image_path: str) -> str | None:
     p = Path(image_path)
     txt = p.with_suffix(".txt")
     try:
-        if not txt.is_file() or txt.stat().st_size > MAX_SIDECAR_BYTES:
+        if txt.is_symlink() or not txt.is_file() or txt.stat().st_size > MAX_SIDECAR_BYTES:
             return None
         return clean_external_caption(txt.read_text(encoding="utf-8", errors="ignore"))
     except OSError:
@@ -449,9 +463,15 @@ def extract_embedded_text(im: Image.Image) -> str | None:
         for tag in (270, 37510):  # ImageDescription, UserComment
             val = exif.get(tag)
             if isinstance(val, bytes):
-                if val.startswith(b"ASCII\x00\x00\x00"):
-                    val = val[8:]
-                val = val.decode("utf-8", errors="ignore")
+                if val.startswith(b"UNICODE\x00"):
+                    data = val[8:]
+                    encoding = "utf-16" if data.startswith((b"\xfe\xff", b"\xff\xfe")) else (
+                        "utf-16-le" if data[1::2].count(0) > data[::2].count(0) else "utf-16-be")
+                    val = data.decode(encoding, errors="ignore")
+                elif val.startswith(b"JIS\x00\x00\x00\x00\x00"):
+                    val = val[8:].decode("shift_jis", errors="ignore")
+                else:
+                    val = val.removeprefix(b"ASCII\x00\x00\x00").decode("utf-8", errors="ignore")
             if isinstance(val, str):
                 if cap := clean_external_caption(val):
                     return cap
