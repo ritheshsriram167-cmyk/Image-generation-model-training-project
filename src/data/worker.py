@@ -1203,14 +1203,14 @@ def run_worker(
                     # Pause cleanly instead of triggering generic crash retries.
                     (run_dir / "disk_full").touch()
                     raise
-                unit = claim_work_unit(run_dir, worker_id)
+                unit = claim_work_unit(run_dir, worker_id, preferred_gpu=gpu_index)
                 if unit is None:
                     coord = read_json(run_dir / "coordinator.json", {})
                     if coord.get("failed"):
                         raise RuntimeError(f"Coordinator failed: {coord.get('error', 'unknown')}")
                     if coord.get("complete"):
                         # Re-check once after observing complete=True to close TOCTOU window on final unit.
-                        unit = claim_work_unit(run_dir, worker_id)
+                        unit = claim_work_unit(run_dir, worker_id, preferred_gpu=gpu_index)
                         if unit is None:
                             break
                     else:

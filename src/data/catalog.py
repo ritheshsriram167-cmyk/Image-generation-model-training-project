@@ -151,7 +151,7 @@ def _list_directory(folder: str):
 
 
 def _iter_entries(path: Path, pool, skipped, subtrees):
-    """Preserve file-first DFS order while looking ahead at up to 24 directories in DFS order."""
+    """Preserve file-first DFS order while looking ahead at up to 64 directories in DFS order."""
     root = str(path)
     stack = [root]
     ahead = {}
@@ -174,7 +174,7 @@ def _iter_entries(path: Path, pool, skipped, subtrees):
             stack.extend(children)
             if pool is not None:
                 for next_dir in reversed(stack):
-                    if len(ahead) >= 24:
+                    if len(ahead) >= 64:
                         break
                     if next_dir not in ahead and next_dir not in subtrees:
                         ahead[next_dir] = pool.submit(_list_directory, next_dir)
@@ -225,12 +225,37 @@ def _fingerprint(path, st):
     return _hash_regular_file(path)
 
 
+_gpu_count_cache: int | None = None
+
+
+def _detect_gpu_count() -> int:
+    global _gpu_count_cache
+    if _gpu_count_cache is not None:
+        return _gpu_count_cache
+    try:
+        import torch
+        _gpu_count_cache = int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+    except Exception:
+        _gpu_count_cache = 0
+    return _gpu_count_cache
+
+
 def resolve_scan_workers(c: dict | None = None) -> int:
     raw = (c or {}).get("data", {}).get("scan_workers", "auto")
     if type(raw) is int and raw >= 1:
         return raw
     # Balance FUSE latency hiding against CPU/GIL contention with GPU prep workers.
     return min(24, max(8, scan_cpu_count() * 4))
+
+
+def _resolve_idle_catalog_workers(c: dict | None, n_sources: int) -> int:
+    """Scale idle multi-dataset catalog I/O pool (never called while training/prep is busy)."""
+    raw = (c or {}).get("data", {}).get("scan_workers", "auto")
+    if type(raw) is int and raw >= 1:
+        return raw
+    base = resolve_scan_workers(c)
+    active_sources = max(1, min(8, int(n_sources)))
+    return min(64, max(base, active_sources * 12))
 
 
 def _image_row(entry, fingerprint_files):
@@ -259,6 +284,12 @@ def _zip_rows(path: str, root_zip: bool, skipped):
         if root_zip:
             raise ValueError(f"Unreadable ZIP archive: {path}") from exc
         skipped[0] += 1
+
+
+def _zip_rows_batch(path: str) -> tuple[list[tuple[str, int, int, str]], int]:
+    err_count = [0]
+    rows = list(_zip_rows(path, False, err_count))
+    return rows, err_count[0]
 
 
 def _cached_tree(db_path, folder=None):
@@ -296,7 +327,7 @@ def inventory_local(
         if str(parent) in subtrees:
             yield from _cached_tree(subtrees[str(parent)], path)
             return
-    window = min(1024, max(128, n * 16))
+    window = min(2048, max(256, n * 32))
     # Listing for preparation already has its own parallel image readers.
     owned = executor is None and fingerprint_files and n > 1
     context = ThreadPoolExecutor(n, initializer=pin_scan_thread) if owned else nullcontext(executor)
@@ -308,7 +339,12 @@ def inventory_local(
             if isinstance(entry, str):
                 yield from _cached_tree(subtrees[entry])
             elif entry.name.lower().endswith(".zip"):
-                yield from _zip_rows(entry.path, False, skipped)
+                if task is not None:
+                    rows, z_err = task.result()
+                    skipped[0] += z_err
+                    yield from rows
+                else:
+                    yield from _zip_rows(entry.path, False, skipped)
             else:
                 try:
                     row = task.result() if task is not None else _image_row(entry, fingerprint_files)
@@ -319,10 +355,13 @@ def inventory_local(
 
         try:
             for entry in _iter_entries(path, pool, skipped, subtrees):
-                # Defer ZIP expansion until its turn. Hash workers can process files past the ZIP.
+                # Pipeline ZIP central-directory reads asynchronously alongside file hashing.
                 task = None
-                if pool is not None and not isinstance(entry, str) and not entry.name.lower().endswith(".zip"):
-                    task = pool.submit(_image_row, entry, fingerprint_files)
+                if pool is not None and not isinstance(entry, str):
+                    if entry.name.lower().endswith(".zip"):
+                        task = pool.submit(_zip_rows_batch, entry.path)
+                    else:
+                        task = pool.submit(_image_row, entry, fingerprint_files)
                 pending.append((entry, task))
                 if pool is None or len(pending) >= window:
                     yield from drain()
@@ -340,10 +379,18 @@ _VALID_TAG_RE = re.compile(r"^[0-9a-f]{16,64}$")
 def _catalog_path(c: dict, version: str) -> Path:
     if not isinstance(version, str) or not _VALID_TAG_RE.fullmatch(version):
         raise ValueError(f"Invalid catalog version tag: {version!r}")
-    base = (resolve_scratch(c) / "catalog").resolve()
-    p = (base / f"{version}.sqlite").resolve()
-    if p.parent != base:
-        raise ValueError(f"Catalog version path escapes catalog directory: {version!r}")
+    base_raw = resolve_scratch(c) / "catalog"
+    base_res = base_raw.resolve()
+    p = base_res / f"{version}.sqlite"
+    if p.is_symlink():
+        raise ValueError(f"Catalog version path must not be a symlink: {version!r}")
+    if base_raw.exists():
+        # Re-read base.resolve() inside the same existence state to avoid Windows 8.3/long-path TOCTOU races.
+        base_now = base_raw.resolve()
+        p_res = (base_now / f"{version}.sqlite").resolve()
+        if p_res.parent != base_now:
+            raise ValueError(f"Catalog version path escapes catalog directory: {version!r}")
+        return p_res
     return p
 
 
@@ -355,8 +402,23 @@ def _is_readonly_kaggle_path(path: Path | None) -> bool:
     return path is not None and os.name == "posix" and path.is_relative_to("/kaggle/input")
 
 
-def _stat_fingerprint(path: Path, *, max_file_stats: int = 2000) -> str | None:
-    """Lightweight stat-only fingerprint (no file reads) to detect changed mounts/files."""
+def _stat_dir_snapshot(cur: str) -> tuple[tuple[int, int], list[str], list]:
+    dst = os.lstat(cur)
+    child_dirs = []
+    child_files = []
+    with os.scandir(cur) as entries:
+        for e in entries:
+            if e.is_dir(follow_symlinks=False):
+                child_dirs.append(e.path)
+            elif e.name.lower().endswith(IMAGE_OR_ZIP) and e.is_file(follow_symlinks=False):
+                child_files.append(e)
+    child_files.sort(key=lambda e: e.name)
+    child_dirs.sort(reverse=True)
+    return (dst.st_ino, dst.st_mtime_ns), child_dirs, child_files
+
+
+def _stat_fingerprint(path: Path, *, max_file_stats: int = 2000, executor=None) -> str | None:
+    """Parallelized lightweight stat-only fingerprint (identical digest order to serial DFS)."""
     try:
         st = path.lstat()
         h = hashlib.sha256()
@@ -371,39 +433,55 @@ def _stat_fingerprint(path: Path, *, max_file_stats: int = 2000) -> str | None:
         file_count = 0
         stated_files = 0
         total_size = 0
-        while stack:
-            cur = stack.pop()
-            dst = os.lstat(cur)
-            dir_count += 1
-            h.update(f"D\0{cur}\0{dst.st_ino}\0{dst.st_mtime_ns}\n".encode("utf8"))
-            child_dirs = []
-            child_files = []
-            with os.scandir(cur) as entries:
-                for e in entries:
-                    if e.is_dir(follow_symlinks=False):
-                        child_dirs.append(e.path)
-                    elif e.name.lower().endswith(IMAGE_OR_ZIP) and e.is_file(follow_symlinks=False):
-                        child_files.append(e)
-            child_files.sort(key=lambda e: e.name)
-            child_dirs.sort(reverse=True)
-            file_count += len(child_files)
-            h.update(f"N\0{len(child_files)}\0{len(child_dirs)}\n".encode("utf8"))
-            remaining = max_file_stats - stated_files
-            if remaining > 0 and child_files:
-                stride = max(1, len(child_files) // remaining) if len(child_files) > remaining else 1
-                sample_idxs = set(range(0, len(child_files), stride))
-                sample_idxs.add(len(child_files) - 1)
-            else:
-                sample_idxs = set()
-            for idx_f, e in enumerate(child_files):
-                if stated_files < max_file_stats and idx_f in sample_idxs:
-                    fst = e.stat(follow_symlinks=False)
-                    stated_files += 1
-                    total_size += fst.st_size
-                    h.update(f"E\0{e.name}\0{fst.st_size}\0{fst.st_mtime_ns}\n".encode("utf8"))
-                else:
-                    h.update(f"E\0{e.name}\n".encode("utf8"))
-            stack.extend(child_dirs)
+        n_workers = min(16, max(4, scan_cpu_count() * 4))
+        ahead: dict[str, Any] = {}
+        pool_ctx = nullcontext(executor) if executor is not None else ThreadPoolExecutor(n_workers, initializer=pin_scan_thread)
+        with pool_ctx as pool:
+            try:
+                while stack:
+                    cur = stack.pop()
+                    task = ahead.pop(cur, None)
+                    (d_ino, d_mtime), child_dirs, child_files = task.result() if task else _stat_dir_snapshot(cur)
+                    dir_count += 1
+                    h.update(f"D\0{cur}\0{d_ino}\0{d_mtime}\n".encode("utf8"))
+                    file_count += len(child_files)
+                    h.update(f"N\0{len(child_files)}\0{len(child_dirs)}\n".encode("utf8"))
+                    remaining = max_file_stats - stated_files
+                    if remaining > 0 and child_files:
+                        stride = max(1, len(child_files) // remaining) if len(child_files) > remaining else 1
+                        sample_idxs = set(range(0, len(child_files), stride))
+                        sample_idxs.add(len(child_files) - 1)
+                    else:
+                        sample_idxs = set()
+                    stat_targets = [
+                        (idx_f, e) for idx_f, e in enumerate(child_files)
+                        if idx_f in sample_idxs
+                    ][:max(0, remaining)]
+                    stat_map = {}
+                    if len(stat_targets) > 1:
+                        futs = [(idx_f, pool.submit(lambda ent: ent.stat(follow_symlinks=False), e)) for idx_f, e in stat_targets]
+                        for idx_f, fut in futs:
+                            stat_map[idx_f] = fut.result()
+                    elif stat_targets:
+                        idx_f, e = stat_targets[0]
+                        stat_map[idx_f] = e.stat(follow_symlinks=False)
+                    for idx_f, e in enumerate(child_files):
+                        fst = stat_map.get(idx_f)
+                        if fst is not None:
+                            stated_files += 1
+                            total_size += fst.st_size
+                            h.update(f"E\0{e.name}\0{fst.st_size}\0{fst.st_mtime_ns}\n".encode("utf8"))
+                        else:
+                            h.update(f"E\0{e.name}\n".encode("utf8"))
+                    stack.extend(child_dirs)
+                    for next_dir in reversed(stack):
+                        if len(ahead) >= 64:
+                            break
+                        if next_dir not in ahead:
+                            ahead[next_dir] = pool.submit(_stat_dir_snapshot, next_dir)
+            finally:
+                for fut in ahead.values():
+                    fut.cancel()
         h.update(f"T\0{dir_count}\0{file_count}\0{total_size}\n".encode("utf8"))
         return h.hexdigest()[:24]
     except OSError:
@@ -427,7 +505,8 @@ def _hash_hf_row(name: str, idx: int, val: dict) -> tuple[str, int, int, str] | 
 def scan_source(c: dict, name: str, progress=None) -> dict:
     path = validate_source(name, allowed_roots(c))
     reuse = _is_readonly_kaggle_path(path) and path.is_dir()
-    stat_fp = _stat_fingerprint(path) if path is not None else None
+    pool = c.get("_scan_executor")
+    stat_fp = _stat_fingerprint(path, executor=pool) if path is not None else None
     partial = _catalog_path(c, digest(name, 20)).with_name(f"{digest(name, 20)}.{os.getpid()}.{threading.get_ident()}.building")
     partial.parent.mkdir(parents=True, exist_ok=True)
     partial.unlink(missing_ok=True)
@@ -446,7 +525,6 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
             db.execute("PRAGMA temp_store=MEMORY")
             db.execute("CREATE TABLE images(path TEXT, member INTEGER, size INTEGER, sha256 BLOB)")
             pending = []
-            pool = c.get("_scan_executor")
             if path is not None:
                 stream = inventory_local(path, workers=n_workers, skipped=skipped, executor=pool,
                                          subtrees=c.get("_scan_subtrees") if reuse else None)
@@ -528,11 +606,22 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
 
 
 def inventory_versions(c, ids, selection=None, *, progress=None):
-    versions = {}
-    known = {r["id"]:r["version"] for r in selection["sources"]} if selection else {}
+    unique_ids = sorted(set(ids))
+    versions: dict[str, str] = {}
+    known = {r["id"]: r["version"] for r in selection["sources"]} if selection else {}
     saved_index = read_json(_catalog_index_path(c), {}) or {}
-    seen = 0
-    for name in sorted(set(ids)):
+    prog_lock = threading.Lock()
+    counts_by_name: dict[str, int] = {}
+
+    def _emit(src_name: str, local_count: int) -> None:
+        if not progress:
+            return
+        with prog_lock:
+            counts_by_name[src_name] = max(counts_by_name.get(src_name, 0), int(local_count))
+            total_seen = sum(counts_by_name.values())
+        progress(src_name, total_seen)
+
+    def _inspect_one(name: str) -> tuple[str, str]:
         path = validate_source(name, allowed_roots(c))
         cached_row = saved_index.get(name) if isinstance(saved_index, dict) else None
         cached_tag = cached_row.get("version") if isinstance(cached_row, dict) else None
@@ -544,34 +633,40 @@ def inventory_versions(c, ids, selection=None, *, progress=None):
             cached_fp = cached_row.get("stat_fp") if isinstance(cached_row, dict) and cached_tag == tag else None
             cur_fp = _stat_fingerprint(path) if cached_fp else None
             if cached_fp and cur_fp == cached_fp:
-                versions[name] = tag
                 if isinstance(cached_row.get("images"), int) and type(cached_row.get("images")) is int:
                     count = cached_row["images"]
                 else:
                     with closing(sqlite3.connect(_catalog_path(c, tag))) as db:
                         count = db.execute("SELECT COUNT(*) FROM images").fetchone()[0]
-                seen += count
-                if progress:
-                    progress(name, seen)
-                continue
+                _emit(name, count)
+                return name, tag
         if selection and path is not None and valid_tag and _catalog_path(c, tag).is_file():
             version = hashlib.sha256(name.encode("utf8"))
             count = 0
             last = time.monotonic()
-            for file_path, member, size, stamp in inventory_local(path,workers=resolve_scan_workers(c)):
+            for file_path, member, size, stamp in inventory_local(path, workers=resolve_scan_workers(c)):
                 version.update(f"{len(file_path)}:{file_path}\0{member}\0{size}\0{stamp}\n".encode("utf8"))
                 count += 1
-                if progress and time.monotonic()-last >= .4:
-                    progress(name,seen+count)
+                if progress and time.monotonic() - last >= 0.4:
+                    _emit(name, count)
                     last = time.monotonic()
-            versions[name] = version.hexdigest()[:24]
-        else:
-            notify = (lambda count, size: progress(name,seen+count)) if progress else None
-            row = scan_source(c,name,notify)
-            versions[name], count = row["version"], row["images"]
-        seen += count
-        if progress:
-            progress(name,seen)
+            _emit(name, count)
+            return name, version.hexdigest()[:24]
+        notify = (lambda cnt, _sz: _emit(name, cnt)) if progress else None
+        row = scan_source(c, name, notify)
+        _emit(name, row["images"])
+        return name, row["version"]
+
+    if len(unique_ids) > 1:
+        max_parallel = min(len(unique_ids), max(2, _detect_gpu_count(), 6))
+        with ThreadPoolExecutor(max_parallel, initializer=pin_scan_thread) as pool:
+            for src_name, ver in pool.map(_inspect_one, unique_ids):
+                versions[src_name] = ver
+    else:
+        for name in unique_ids:
+            src_name, ver = _inspect_one(name)
+            versions[src_name] = ver
+
     if selection and versions != {r["id"]: r["version"] for r in selection["sources"]}:
         raise ValueError("Input inventory changed. Refresh and confirm the selection again.")
     return versions
@@ -590,6 +685,7 @@ class Catalog:
         self._threads: list[threading.Thread] = []
         self._drainers = 0
         self._readers = None
+        self._old_readers: list[ThreadPoolExecutor] = []
         self._active: set[str] = set()
         self._closed = False
         self._workers = resolve_scan_workers(c)
@@ -637,6 +733,7 @@ class Catalog:
             pass
 
     def schedule(self, names: list[str], *, refresh: bool = False) -> list[dict]:
+        gpu_count = _detect_gpu_count()
         with self.lock:
             if self._closed:
                 return []
@@ -648,13 +745,32 @@ class Catalog:
                     continue
                 if row and row.get("state") == "ready" and row.get("version"):
                     self._prev_ready[name] = dict(row)
-                self.rows[name] = dict(id=name, state="scanning", images=0, bytes=0, license="unknown",
-                                       phase="queued", worker_limit=self._workers)
+                assigned_gpu = None
+                if gpu_count >= 1:
+                    prev_gpu = row.get("assigned_gpu") if isinstance(row, dict) else None
+                    slot_idx = sum(1 for k in self.rows if k != name)
+                    assigned_gpu = prev_gpu if isinstance(prev_gpu, int) else (slot_idx % gpu_count)
+                self.rows[name] = dict(
+                    id=name, state="scanning", images=0, bytes=0, license="unknown",
+                    phase="queued", worker_limit=self._workers, assigned_gpu=assigned_gpu,
+                )
                 self.pending.append(name)
                 added = True
+            total_sources = len(self.pending) + len(self._active)
+            target_workers = _resolve_idle_catalog_workers(self.c, total_sources)
             if self.pending and self._readers is None:
+                self._workers = target_workers
                 self._readers = ThreadPoolExecutor(self._workers, initializer=pin_scan_thread, thread_name_prefix="catalog")
-            while added and self._drainers < min(2, self._workers, len(self.pending) + len(self._active)):
+            elif target_workers > self._workers and self._readers is not None:
+                self._old_readers.append(self._readers)
+                self._workers = target_workers
+                self._readers = ThreadPoolExecutor(self._workers, initializer=pin_scan_thread, thread_name_prefix="catalog")
+            for n in names:
+                if n in self.rows and self.rows[n].get("state") == "scanning":
+                    self.rows[n]["worker_limit"] = self._workers
+            # Launch one independent drainer per non-overlapping dataset (up to 8 concurrent sources).
+            max_drainers = min(8, max(2, total_sources), self._workers)
+            while added and self._drainers < max_drainers:
                 th = threading.Thread(target=self._drain, daemon=True)
                 self.thread = th
                 self._threads.append(th)
@@ -670,9 +786,13 @@ class Catalog:
             self._closed = True
             self.pending.clear()
             readers = self._readers
+            old_readers = list(self._old_readers)
+            self._old_readers.clear()
             threads = list(self._threads)
         if readers is not None:
             readers.shutdown(wait=False, cancel_futures=True)
+        for old_p in old_readers:
+            old_p.shutdown(wait=False, cancel_futures=True)
         cur = threading.current_thread()
         for th in threads:
             if th is not cur and th.is_alive():
@@ -706,6 +826,9 @@ class Catalog:
                         if self._readers is not None:
                             self._readers.shutdown(wait=False)
                             self._readers = None
+                        for old_p in self._old_readers:
+                            old_p.shutdown(wait=False)
+                        self._old_readers.clear()
                     return
                 self.rows[name]["phase"] = "indexing"
                 readers = self._readers
@@ -768,6 +891,9 @@ class Catalog:
                     continue
                 if row.get("state") == "ready":
                     self._prev_ready.pop(name, None)
+                    prev_gpu = self.rows.get(name, {}).get("assigned_gpu")
+                    if prev_gpu is not None:
+                        row = dict(row, assigned_gpu=prev_gpu)
                     # Persist index.json BEFORE publishing state='ready' so restart/readers never miss it.
                     self._save_index(extra=(name, row))
                     self.rows[name] = row

@@ -22,9 +22,20 @@ def unit_dirs(run_dir: Path) -> tuple[Path, Path, Path, Path]:
     return pending, claimed, done, shards
 
 
-def write_work_unit(run_dir: Path, unit_id: str, items: list[dict], *, is_hf_temp: bool = False) -> Path:
+def write_work_unit(
+    run_dir: Path,
+    unit_id: str,
+    items: list[dict],
+    *,
+    is_hf_temp: bool = False,
+    preferred_gpu: int | None = None,
+) -> Path:
     pending, _, _, _ = unit_dirs(run_dir)
-    payload = {"unit_id": unit_id, "items": items, "hf_temp": is_hf_temp, "created_at": time.time()}
+    payload: dict[str, Any] = {}
+    # Put preferred_gpu FIRST so claim_work_unit() can route GPU lanes via a 64-byte header read.
+    if preferred_gpu is not None:
+        payload["preferred_gpu"] = int(preferred_gpu)
+    payload.update(unit_id=unit_id, items=items, hf_temp=is_hf_temp, created_at=time.time())
     path = pending / f"{unit_id}.json"
     # The ledger survives claiming and completion, including a lost .done marker.
     write_json(run_dir / "units" / "expected" / path.name, payload)
@@ -32,10 +43,40 @@ def write_work_unit(run_dir: Path, unit_id: str, items: list[dict], *, is_hf_tem
     return path
 
 
-def claim_work_unit(run_dir: Path, worker_id: str) -> dict | None:
-    """Atomically move one pending unit into claimed/ so no two workers process the same unit."""
+def _peek_preferred_gpu(path: Path) -> int | None:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(64)
+        idx = head.find(b'"preferred_gpu":')
+        if idx < 0:
+            return None
+        rest = head[idx + 16 :].lstrip()
+        digits = []
+        for ch in rest:
+            if 48 <= ch <= 57:
+                digits.append(chr(ch))
+            else:
+                break
+        return int("".join(digits)) if digits else None
+    except (OSError, ValueError):
+        return None
+
+
+def claim_work_unit(run_dir: Path, worker_id: str, *, preferred_gpu: int | None = None) -> dict | None:
+    """Atomically claim a pending unit, preferring this GPU's assigned lane and stealing idle work if empty."""
     pending, claimed, done, _ = unit_dirs(run_dir)
-    for src in sorted(pending.glob("*.json")):
+    candidates = sorted(pending.glob("*.json"))
+    if preferred_gpu is not None and len(candidates) > 1:
+        own = []
+        other = []
+        for src in candidates:
+            pg = _peek_preferred_gpu(src)
+            if pg == int(preferred_gpu):
+                own.append(src)
+            else:
+                other.append(src)
+        candidates = own + other
+    for src in candidates:
         unit_id = src.stem
         if (done / f"{unit_id}.done").is_file():
             src.unlink(missing_ok=True)

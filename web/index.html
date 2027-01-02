@@ -1103,8 +1103,11 @@ function renderSelection(busy=!!s.job||s.busy||pending||generating||!connected){
   if(scanning){
     const rate=activeScans.reduce((sum,d)=>sum+(d.images_per_sec||0),0);
     const limit=activeScans[0]?.worker_limit;
+    const activeGpuSet=new Set(activeScans.map(d=>d.assigned_gpu).filter(g=>g!=null));
     $("scanBox").textContent=[rate?fmt(rate>=10?Math.round(rate):Number(rate.toFixed(1)))+" images/s":"Waiting for first images…",
-      limit&&"Up to "+limit+" shared readers",Number.isFinite(s.perf?.cpu_pct)&&"CPU "+s.perf.cpu_pct+"%"].filter(Boolean).join(" · ");
+      activeScans.length>1&&activeScans.length+" parallel paths",
+      activeGpuSet.size>1&&activeGpuSet.size+" GPU lanes",
+      limit&&"Up to "+limit+" readers",Number.isFinite(s.perf?.cpu_pct)&&"CPU "+s.perf.cpu_pct+"%"].filter(Boolean).join(" · ");
   }
   $("picked").textContent=selected.size+" of "+datasets.length+" sources selected";
   $("confirm").disabled=busy||!x.valid||(!($("randomEachTime").checked&&x.mode!=="all")&&!!x.same);
@@ -1824,9 +1827,10 @@ function renderData(){
   const list=$("list");
   for(const [index,d] of datasets.entries()){
     const scanText=d.phase==="queued"?"Queued · ":"Indexing · ";
+    const gpuTag=Number.isInteger(d.assigned_gpu)?"GPU "+d.assigned_gpu+" lane · ":"";
     const skipText=d.skipped>0?" · "+fmt(d.skipped)+" skipped":"";
     const elapsed=d.elapsed_s>0?" · indexed in "+fmt(d.elapsed_s)+" s":"";
-    const details=d.state==="failed"?d.error:(d.state==="scanning"?scanText:"")+fmt(d.images)+" images · "+bytes(d.bytes)+skipText+(d.state==="ready"?elapsed+" · cached":"");
+    const details=d.state==="failed"?d.error:gpuTag+(d.state==="scanning"?scanText:"")+fmt(d.images)+" images · "+bytes(d.bytes)+skipText+(d.state==="ready"?elapsed+" · cached":"");
     const old=list.children[index];
     if(old?.dataset.id===d.id){
       old.classList.toggle("sel",selected.has(d.id));old.setAttribute("aria-pressed",selected.has(d.id));

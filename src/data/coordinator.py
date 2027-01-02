@@ -115,36 +115,67 @@ def read_raw_bytes(path: str, member: int, max_bytes: int) -> tuple[bytes | None
 
 
 class _ScanZipReader:
-    """Keep one directory index for the current archive across the inspection pool."""
+    """Per-thread bounded LRU ZIP reader so multi-dataset archive scans never serialize on one lock."""
 
-    def __init__(self):
+    def __init__(self, max_open: int = 8):
         self._lock = threading.Lock()
-        self._archive = None
-        self._ident = None
+        self._max_open = max(1, int(max_open))
+        self._entries: list[OrderedDict[str, tuple[tuple | None, zipfile.ZipFile]]] = []
+        self._local = threading.local()
+
+    def _thread_cache(self) -> OrderedDict[str, tuple[tuple | None, zipfile.ZipFile]]:
+        cache = getattr(self._local, "cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._local.cache = cache
+            with self._lock:
+                self._entries.append(cache)
+        return cache
 
     def open_member(self, path, member, limit):
         ident = _zip_identity(path)
-        with self._lock:
-            if self._archive is None or self._archive.filename != path or (ident is not None and self._ident != ident):
-                if self._archive is not None:
-                    self._archive.close()
-                self._archive = zipfile.ZipFile(path)
-                self._ident = ident
-            infos = self._archive.infolist()
-            if member < 0 or member >= len(infos):
-                return None, 0
-            info = infos[member]
-            if info.file_size > limit or info.flag_bits & 1:
-                return None, 0
-            # Open member streams keep their underlying file alive across archive switches.
-            return self._archive.open(info), info.file_size
+        cache = self._thread_cache()
+        cached = cache.get(path)
+        if cached is not None:
+            old_ident, zf = cached
+            if zf.fp is not None and (ident is None or old_ident == ident):
+                cache.move_to_end(path)
+            else:
+                cache.pop(path, None)
+                try:
+                    zf.close()
+                except OSError:
+                    pass
+                cached = None
+        if cached is None:
+            zf = zipfile.ZipFile(path)
+            cache[path] = (ident, zf)
+            while len(cache) > self._max_open:
+                _, (_oid, evicted) = cache.popitem(last=False)
+                try:
+                    evicted.close()
+                except OSError:
+                    pass
+        infos = zf.infolist()
+        if member < 0 or member >= len(infos):
+            return None, 0
+        info = infos[member]
+        if info.file_size > limit or info.flag_bits & 1:
+            return None, 0
+        # Open member streams keep their underlying file alive across archive evictions.
+        return zf.open(info), info.file_size
 
     def close(self):
         with self._lock:
-            if self._archive is not None:
-                self._archive.close()
-                self._archive = None
-                self._ident = None
+            entries = list(self._entries)
+            self._entries.clear()
+        for cache in entries:
+            for _ident, zf in list(cache.values()):
+                try:
+                    zf.close()
+                except OSError:
+                    pass
+            cache.clear()
 
 
 class _PrefixHashStream:
@@ -626,51 +657,110 @@ def coordinate(
     warm_units_limit = gpus * 2
     # Scanning/header/SHA-256 is mostly FUSE I/O wait with GIL released; use large concurrent batches.
     workers = resolve_scan_workers(c)
-    max_in_flight = min(768, max(256, workers * 12))
+    unique_ds = sorted(set(dataset_ids))
+    max_in_flight = min(1024, max(256, workers * 16))
     sidecar_cache = SidecarDirCache()
     # Recount cleanly from the stream on resume while skipping re-emission of already-emitted hashes.
     # This guarantees zero duplicate units, zero double-counted rejections, and never negative rejected counts.
     seen_hashes: set[str] = set()
     reasons: dict[str, int] = {}
     found = accepted = 0
-    buffer: list[dict] = []
+    lane_buffers: dict[int, list[dict]] = {lane: [] for lane in range(gpus)}
     start = time.monotonic()
     last_cb = start
 
     # Backpressure on compressed HF bytes as well as job count. Allow one large row to make progress.
     queued_bytes = 0
     byte_limit = 64 * 1024**2
-    stream = None
+    streams: list[tuple[int, int, Iterator[tuple]]] = []
+
+    def _flush_lane_buffer(lane_id: int, buf: list[dict], *, tail: bool = False) -> None:
+        nonlocal unit_seq
+        if not buf:
+            return
+        check_disk(c, run_dir)
+        if not tail:
+            unit_id = f"unit-{unit_seq:06d}"
+            unit_seq += 1
+            write_work_unit(
+                run_dir, unit_id, buf,
+                is_hf_temp=any(x.get("hf_temp") for x in buf),
+                preferred_gpu=(lane_id if len(unique_ds) >= 2 and gpus >= 2 else None),
+            )
+            record_unit(unit_id, buf)
+            write_json(run_dir / "coordinator_progress.json", {"accepted": accepted, "reasons": reasons, "sources": sources_info})
+            return
+        pos = 0
+        while pos < len(buf):
+            rem = len(buf) - pos
+            if gpus <= 1:
+                chunk_sz = rem
+            elif rem > 256:
+                chunk_sz = 128
+            elif rem > 128:
+                chunk_sz = 64
+            elif rem > 64:
+                chunk_sz = 32
+            else:
+                chunk_sz = max(1, (rem + gpus - 1) // gpus)
+            part = buf[pos : pos + chunk_sz]
+            pos += len(part)
+            unit_id = f"unit-{unit_seq:06d}"
+            unit_seq += 1
+            write_work_unit(
+                run_dir, unit_id, part,
+                is_hf_temp=any(x.get("hf_temp") for x in part),
+                preferred_gpu=(lane_id if len(unique_ds) >= 2 and gpus >= 2 else None),
+            )
+            record_unit(unit_id, part)
+
     try:
         with closing(_ScanZipReader()) as archives, ThreadPoolExecutor(workers, initializer=pin_scan_thread) as pool:
             pending_futs: dict = {}
-            ready_map: dict[int, tuple[dict, bytes | None]] = {}
+            ready_map: dict[int, tuple[int, dict, bytes | None]] = {}
             submit_seq = 0
             next_seq = 0
-            stream = _stream_candidates(c, dataset_ids, run_dir, subset, inventory, sidecar_cache=sidecar_cache)
+            # Open one independent stream per dataset so multi-dataset runs interleave simultaneously across GPU lanes.
+            if len(unique_ds) >= 2:
+                for ds_idx, ds_name in enumerate(unique_ds):
+                    ds_subset = None
+                    if subset is not None:
+                        src_rows = [r for r in subset["sources"] if r["id"] == ds_name]
+                        if not src_rows:
+                            continue
+                        ds_subset = dict(subset, sources=src_rows, total=sum(r["images"] for r in src_rows))
+                    s_iter = _stream_candidates(c, [ds_name], run_dir, ds_subset, inventory, sidecar_cache=sidecar_cache)
+                    streams.append((ds_idx, ds_idx % gpus, s_iter))
+            else:
+                streams.append((0, 0, _stream_candidates(c, dataset_ids, run_dir, subset, inventory, sidecar_cache=sidecar_cache)))
+            alive_streams = list(streams)
+            rr_idx = 0
             try:
-                exhausted = False
-                while not exhausted or pending_futs or ready_map:
+                while alive_streams or pending_futs or ready_map:
                     if (stop_event and stop_event.is_set()) or (run_dir / "stop").exists():
                         raise InterruptedError("Preparation stopped during listing.")
-                    while not exhausted and (len(pending_futs) + len(ready_map)) < max_in_flight and queued_bytes < byte_limit:
-                        cand = next(stream, None)
+                    while alive_streams and (len(pending_futs) + len(ready_map)) < max_in_flight and queued_bytes < byte_limit:
+                        pos_s = rr_idx % len(alive_streams)
+                        ds_idx, lane_id, s_iter = alive_streams[pos_s]
+                        cand = next(s_iter, None)
                         if cand is None:
-                            exhausted = True
-                            break
+                            s_iter.close()
+                            alive_streams.pop(pos_s)
+                            continue
+                        rr_idx = pos_s + 1
                         raw = cand[5] if len(cand) > 5 else None
                         queued_bytes += len(raw) if raw is not None else 0
                         fut = pool.submit(inspect_candidate, cand, c["data"], archives)
-                        pending_futs[fut] = (submit_seq, raw)
+                        pending_futs[fut] = (submit_seq, lane_id, raw)
                         submit_seq += 1
                     if pending_futs:
                         done_set, _ = wait(pending_futs.keys(), return_when=FIRST_COMPLETED)
                         for fut in done_set:
-                            seq, raw = pending_futs.pop(fut)
-                            ready_map[seq] = (fut.result(), raw)
-                    # Drain completed candidates in canonical stream order so dedup survivors are deterministic.
+                            seq, lane_id, raw = pending_futs.pop(fut)
+                            ready_map[seq] = (lane_id, fut.result(), raw)
+                    # Drain completed candidates in deterministic round-robin order so dedup survivors stay reproducible.
                     while next_seq in ready_map:
-                        res, raw = ready_map.pop(next_seq)
+                        lane_id, res, raw = ready_map.pop(next_seq)
                         next_seq += 1
                         queued_bytes -= len(raw) if raw is not None else 0
                         sources_info[res["source"]] = res.get("license", "unknown")
@@ -687,17 +777,13 @@ def coordinate(
                                 if sha not in emitted_hashes:
                                     if raw is not None and res.get("hf_temp"):
                                         _write_hf_bytes(c, run_dir, Path(res["path"]), raw)
-                                    buffer.append(res)
+                                    buf = lane_buffers[lane_id]
+                                    buf.append(res)
                                     emitted_hashes.add(sha)
                                     target_sz = warm_unit_size if unit_seq < warm_units_limit else unit_size
-                                    if len(buffer) >= target_sz:
-                                        check_disk(c, run_dir)
-                                        unit_id = f"unit-{unit_seq:06d}"
-                                        unit_seq += 1
-                                        write_work_unit(run_dir, unit_id, buffer, is_hf_temp=any(x.get("hf_temp") for x in buffer))
-                                        record_unit(unit_id, buffer)
-                                        buffer = []
-                                        write_json(run_dir / "coordinator_progress.json", {"accepted": accepted, "reasons": reasons, "sources": sources_info})
+                                    if len(buf) >= target_sz:
+                                        _flush_lane_buffer(lane_id, buf, tail=False)
+                                        lane_buffers[lane_id] = []
                         if progress_cb and (found % 256 == 0 or (time.monotonic() - last_cb) >= 0.5):
                             last_cb = time.monotonic()
                             progress_cb({
@@ -713,30 +799,16 @@ def coordinate(
             finally:
                 for fut in pending_futs:
                     fut.cancel()
-                if stream is not None:
-                    stream.close()
-        # Exponential tail shrinkage (128 -> 64 -> 32) so multiple GPUs drain final images together.
-        if buffer:
-            check_disk(c, run_dir)
-            pos = 0
-            while pos < len(buffer):
-                rem = len(buffer) - pos
-                if gpus <= 1:
-                    chunk_sz = rem
-                elif rem > 256:
-                    chunk_sz = 128
-                elif rem > 128:
-                    chunk_sz = 64
-                elif rem > 64:
-                    chunk_sz = 32
-                else:
-                    chunk_sz = max(1, (rem + gpus - 1) // gpus)
-                part = buffer[pos : pos + chunk_sz]
-                pos += len(part)
-                unit_id = f"unit-{unit_seq:06d}"
-                unit_seq += 1
-                write_work_unit(run_dir, unit_id, part, is_hf_temp=any(x.get("hf_temp") for x in part))
-                record_unit(unit_id, part)
+                for _di, _li, s_iter in streams:
+                    try:
+                        s_iter.close()
+                    except Exception:
+                        pass
+        # Exponential tail shrinkage per GPU lane so multiple GPUs drain final images together.
+        for lane_id in sorted(lane_buffers.keys()):
+            if lane_buffers[lane_id]:
+                _flush_lane_buffer(lane_id, lane_buffers[lane_id], tail=True)
+                lane_buffers[lane_id] = []
 
         summary = {
             "schema": 2, "binding": binding, "ledger": ledger,
