@@ -60,8 +60,10 @@ class ProjectStore:
                 items.append({
                     **meta,
                     "version_count": len(versions),
+                    "hf_model_count": sum(bool(v.get("hf_file_id")) for v in versions),
                     "latest_version": versions[0]["version"] if versions else 0,
                     "latest_step": versions[0]["step"] if versions else 0,
+                    "latest_hf_step": next((v["step"] for v in versions if v.get("hf_file_id")), None),
                     "latest_hf_synced": bool(versions and versions[0].get("hf_file_id")),
                 })
             items.sort(key=lambda r: float(r.get("updated_at") or 0.0), reverse=True)
@@ -147,6 +149,8 @@ class ProjectStore:
             now = time.time()
             if existing:
                 rec = dict(existing)
+                if rec.get("hf_repo_id") and remote.get("hf_repo_id") and rec["hf_repo_id"] != remote["hf_repo_id"]:
+                    raise ValueError("Project ID already belongs to another Hugging Face repository.")
                 rec["hf_repo_id"] = remote.get("hf_repo_id") or rec.get("hf_repo_id")
                 rec["updated_at"] = max(float(rec.get("updated_at") or 0.0), float(remote.get("updated_at") or now))
                 if remote.get("model_config") and not rec.get("model_config"):
@@ -174,6 +178,9 @@ class ProjectStore:
                     "created_at": float(remote.get("updated_at") or now),
                     "updated_at": float(remote.get("updated_at") or now),
                 }
+            rec["hf_progress"] = dict(remote.get("hf_progress") or {})
+            rec["hf_checked_at"] = now
+            rec["hf_model_count"] = len(remote.get("versions") or [])
             idx["projects"][pid] = rec
             if set_active:
                 idx["active_id"] = pid
@@ -182,11 +189,24 @@ class ProjectStore:
             # Merge remote version records without losing local entries.
             rows = self.list_versions(pid)
             by_key = {(int(r.get("version", 0)), int(r.get("step", 0))): r for r in rows}
+            if "versions" in remote:
+                live_paths = {rv.get("hf_file_id") for rv in remote.get("versions") or []}
+                for row in rows:
+                    if row.get("hf_file_id") and row["hf_file_id"] not in live_paths:
+                        row["hf_file_id"] = None
+                        row["pruned_remote_at"] = now
             for rv in remote.get("versions") or []:
                 key = (int(rv["version"]), int(rv["step"]))
                 if key in by_key:
                     if rv.get("hf_file_id"):
-                        by_key[key]["hf_file_id"] = rv["hf_file_id"]
+                        current = by_key[key]
+                        current["hf_file_id"] = rv["hf_file_id"]
+                        current["hf_filename"] = rv.get("name") or Path(rv["hf_file_id"]).name
+                        current.pop("pruned_remote_at", None)
+                        if not current.get("sha256"):
+                            current["sha256"] = rv.get("sha256")
+                        if not current.get("size_bytes"):
+                            current["size_bytes"] = int(rv.get("size_bytes") or 0)
                     if rv.get("specs") and not by_key[key].get("metrics"):
                         by_key[key]["metrics"] = dict(rv["specs"])
                 else:
@@ -279,6 +299,11 @@ class ProjectStore:
                     if hf_file_id and not existing.get("hf_file_id"):
                         existing["hf_file_id"] = hf_file_id
                         existing["synced_at"] = time.time()
+                        write_json(self._versions_path(project_id), rows)
+                    if existing.get("local_deleted") and ckpt_path.is_file():
+                        existing.pop("local_deleted", None)
+                        existing.pop("pruned_local_at", None)
+                        existing["filename"] = filename_override or ckpt_path.name
                         write_json(self._versions_path(project_id), rows)
                     return dict(existing)
             entry = {
@@ -402,7 +427,7 @@ class ProjectStore:
                     r["pruned_local_at"] = now
                     deleted_versions.append(int(r.get("version") or 0))
                     changed = True
-                elif live_remote_names is not None and r.get("hf_file_id"):
+                if live_remote_names is not None and r.get("hf_file_id"):
                     rname = str(r.get("hf_filename") or Path(str(r["hf_file_id"])).name)
                     if rname not in live_remote_names:
                         r["hf_file_id"] = None

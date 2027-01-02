@@ -33,6 +33,33 @@ class _FakeHfApi:
         self.fail_create_status = fail_create_status
         self.repos: dict[str, dict[str, bytes]] = {}
         self.calls: list[tuple[str, str]] = []
+        self.objects: dict[str, dict[str, SimpleNamespace]] = {}
+        self.purges: list[set[str]] = []
+
+    def _remember(self, repo_id, path, data):
+        key = hashlib.sha256(data).hexdigest()
+        self.objects.setdefault(repo_id, {}).setdefault(
+            key, SimpleNamespace(file_oid=key, filename=path, size=len(data)))
+        return key
+
+    def list_lfs_files(self, *, repo_id, repo_type, token):
+        self._check_tok(token)
+        return list(self.objects.setdefault(repo_id, {}).values())
+
+    def list_repo_refs(self, *, repo_id, repo_type, token, include_pull_requests):
+        self._check_tok(token)
+        assert include_pull_requests
+        return SimpleNamespace(branches=[SimpleNamespace(ref="refs/heads/main", target_commit="main-tip")],
+                               converts=[], tags=[], pull_requests=[])
+
+    def permanently_delete_lfs_files(self, *, repo_id, repo_type, token, lfs_files, rewrite_history):
+        self._check_tok(token)
+        assert rewrite_history and repo_type == "model"
+        keys = {entry.file_oid for entry in lfs_files}
+        assert keys.isdisjoint({hashlib.sha256(b).hexdigest() for b in self.repos[repo_id].values()})
+        self.purges.append(keys)
+        for key in keys:
+            del self.objects[repo_id][key]
 
     def _check_tok(self, token: str):
         if token != self.valid_token:
@@ -56,10 +83,12 @@ class _FakeHfApi:
     def repo_info(self, *, repo_id: str, repo_type: str, files_metadata: bool, token: str):
         self._check_tok(token)
         files = self.repos.get(repo_id, {})
-        siblings = [SimpleNamespace(rfilename=p, size=len(b)) for p, b in files.items()]
-        return SimpleNamespace(private=True, siblings=siblings, usedStorage=sum(len(b) for b in files.values()))
+        siblings = [SimpleNamespace(rfilename=p, size=len(b),
+                                    lfs=SimpleNamespace(sha256=hashlib.sha256(b).hexdigest()) if p.endswith(".pt") else None)
+                    for p, b in files.items()]
+        return SimpleNamespace(private=True, sha="main-tip", siblings=siblings, usedStorage=sum(len(b) for b in files.values()))
 
-    def list_repo_tree(self, *, repo_id: str, repo_type: str, path_in_repo: str | None, recursive: bool, token: str):
+    def list_repo_tree(self, *, repo_id: str, repo_type: str, path_in_repo: str | None, recursive: bool, token: str, revision=None):
         self._check_tok(token)
         files = self.repos.get(repo_id, {})
         prefix = (path_in_repo.strip("/") + "/") if path_in_repo else ""
@@ -67,14 +96,15 @@ class _FakeHfApi:
         for idx, (path, data) in enumerate(sorted(files.items())):
             if prefix and not path.startswith(prefix):
                 continue
-            out.append(SimpleNamespace(path=path, size=len(data), last_commit=None))
+            lfs = SimpleNamespace(sha256=self._remember(repo_id, path, data)) if path.endswith(".pt") else None
+            out.append(SimpleNamespace(path=path, size=len(data), last_commit=None, lfs=lfs))
         return out
 
     def upload_file(self, *, path_or_fileobj: str, path_in_repo: str, repo_id: str, repo_type: str, commit_message: str, token: str):
         self._check_tok(token)
         self.repos.setdefault(repo_id, {})[path_in_repo] = Path(path_or_fileobj).read_bytes()
 
-    def delete_file(self, *, path_in_repo: str, repo_id: str, repo_type: str, commit_message: str, token: str):
+    def delete_file(self, *, path_in_repo: str, repo_id: str, repo_type: str, commit_message: str, token: str, parent_commit=None):
         self._check_tok(token)
         self.repos.setdefault(repo_id, {}).pop(path_in_repo, None)
 
@@ -95,10 +125,12 @@ def test_hf_strict_one_time_scan_never_repeats_when_missing(monkeypatch):
     for k in ("HF_TOKEN", "HF_REPO_ID", "HUGGINGFACE_TOKEN"):
         monkeypatch.delenv(k, raising=False)
 
-    lookups = {"hf": 0}
+    lookups = {"hf": 0, "token": 0}
 
     class _CountingSecretsClient:
         def get_secret(self, name: str):
+            if name == "HF_TOKEN":
+                lookups["token"] += 1
             if "HF" in name.upper():
                 lookups["hf"] += 1
             raise KeyError(name)
@@ -107,7 +139,7 @@ def test_hf_strict_one_time_scan_never_repeats_when_missing(monkeypatch):
     ss.refresh_live_secrets(full=True, force=True, include_hf=True)
     assert ss.secret_diagnostics()["hf_scan_done"] is True
     first_count = lookups["hf"]
-    assert first_count >= 1
+    assert first_count == 2 and lookups["token"] == 1
 
     # Subsequent calls MUST NOT re-scan HF_TOKEN / HF_REPO_ID ever again in this session!
     ss.refresh_live_secrets(full=True, force=True, include_hf=True)
@@ -287,7 +319,7 @@ def test_hf_rolling_ten_deletes_previous_ten_and_reports_prune_errors(tmp_path, 
             self.fail_always: set[str] = set()
             self.delete_attempts: dict[str, int] = {}
 
-        def delete_file(self, *, path_in_repo: str, repo_id: str, repo_type: str, commit_message: str, token: str):
+        def delete_file(self, *, path_in_repo: str, repo_id: str, repo_type: str, commit_message: str, token: str, parent_commit=None):
             self.delete_attempts[path_in_repo] = self.delete_attempts.get(path_in_repo, 0) + 1
             if path_in_repo in self.fail_always:
                 raise RuntimeError("HTTP 500 permanent delete failure")
@@ -379,8 +411,8 @@ def test_hf_portable_vault_persists_and_auto_reconnects_on_output(tmp_path, monk
     assert not vault_file.exists()
 
 
-def test_hf_keep_three_stray_prune_lfs_squash_and_progress_resume(tmp_path):
-    """Default retention keeps ONLY latest 3 weights, deletes strays, squashes LFS history, and saves progress/resume_state.json."""
+def test_hf_keep_three_stray_prune_permanent_cleanup_and_progress_resume(tmp_path):
+    """Default retention keeps ONLY latest 3 weights, deletes strays, purges retired objects, and saves progress/resume_state.json."""
     from src.control.controller import Controller
 
     ss.reset_secret_cache()
@@ -431,7 +463,8 @@ def test_hf_keep_three_stray_prune_lfs_squash_and_progress_resume(tmp_path):
         )
         assert not spec.get("prune_errors")
         assert spec["keep_versions"] == 3
-        assert spec["history_squashed"] is (v in (1, 4, 5, 6, 7, 8))
+        assert not spec["history_squashed"] and spec["permanent_cleanup"]["verified"]
+        assert spec["permanent_cleanup"]["deleted"] == (2 if v == 1 else int(v >= 4))
 
     files = fake.repos[repo]
     live_models = sorted(p.rsplit("/", 1)[-1] for p in files if p.startswith(f"project-{pid}/models/"))
@@ -442,7 +475,7 @@ def test_hf_keep_three_stray_prune_lfs_squash_and_progress_resume(tmp_path):
     ]
     assert f"project-{pid}/models/best.pt" not in files
     assert f"project-{pid}/models/nested/old.pt" not in files
-    assert len(squash_calls) == 6 and all(c["branch"] == "main" for c in squash_calls)
+    assert not squash_calls and len(fake.purges) == 6
 
     # Permanent progress/ & specs/ & calibration/ are all preserved cleanly with zero raw images.
     resume_key = f"project-{pid}/progress/resume_state.json"
@@ -481,7 +514,7 @@ def test_hf_keep_three_stray_prune_lfs_squash_and_progress_resume(tmp_path):
         files[f"project-{pid2}/models/v{v:04d}_step-{v * 50:09d}.pt"] = f"old-{v}".encode("utf-8")
     pres = hs.prune_project_models(pid2)
     assert len(pres["pruned_versions"]) == 7
-    assert pres["history_squashed"] is True
+    assert pres["permanent_cleanup"]["deleted"] == 7
     assert sorted(p.rsplit("/", 1)[-1] for p in files if p.startswith(f"project-{pid2}/models/")) == [
         "v0008_step-000000400.pt",
         "v0009_step-000000450.pt",
@@ -506,7 +539,7 @@ def test_hf_keep_three_stray_prune_lfs_squash_and_progress_resume(tmp_path):
 
 
 def test_retention_scanner_hf_and_local_projects_and_api(tmp_path, monkeypatch):
-    """Scanning system trims ALL HF projects (>3) with a single LFS squash, trims local project files (>3), and protects pending/reserved weights."""
+    """Scanning system trims ALL HF projects (>3) with a single targeted purge, trims local project files (>3), and protects pending/reserved weights."""
     from src.control import controller as ctrl_mod
 
     ss.reset_secret_cache()
@@ -543,7 +576,8 @@ def test_retention_scanner_hf_and_local_projects_and_api(tmp_path, monkeypatch):
     assert summary["projects_scanned"] == 3
     assert summary["projects_pruned"] == 2
     assert summary["total_pruned"] == 6  # proj-a: 4 (v1,v2,v3,stray) + proj-c: 2 (v1,v2)
-    assert summary["history_squashed"] is True and squash_count == 1  # single squash across whole repo scan!
+    assert not summary["history_squashed"] and not squash_count
+    assert summary["permanent_cleanup"]["deleted"] == 6 and len(fake.purges) == 1
     assert "project-proj-a/logs/train_v0001.log" in fake.repos[repo]
     assert "project-proj-a/progress/resume_state.json" in fake.repos[repo]
     assert sorted(p.rsplit("/", 1)[-1] for p in fake.repos[repo] if p.startswith("project-proj-a/models/")) == [
@@ -557,7 +591,7 @@ def test_retention_scanner_hf_and_local_projects_and_api(tmp_path, monkeypatch):
     ]
     # Second scan is a clean no-op (0 deletions, 0 extra squashes).
     summary2 = hs.scan_and_enforce_retention()
-    assert summary2["total_pruned"] == 0 and summary2["history_squashed"] is False and squash_count == 1
+    assert summary2["total_pruned"] == 0 and summary2["history_squashed"] is False and not squash_count and len(fake.purges) == 1
     assert hs.public_status()["last_retention_scan"]["projects_scanned"] == 3
 
     # Local ProjectStore scanner trims older step-*.pt past 3 while preserving reserved & pending files + version history.
@@ -618,7 +652,7 @@ def test_hf_one_time_scan_latch_post_upload_verify_and_silent_delete_failure_log
             self.list_calls += 1
             return super().list_repo_tree(**kw)
 
-        def delete_file(self, *, path_in_repo: str, repo_id: str, repo_type: str, commit_message: str, token: str):
+        def delete_file(self, *, path_in_repo: str, repo_id: str, repo_type: str, commit_message: str, token: str, parent_commit=None):
             self._check_tok(token)
             if path_in_repo in self.block_delete:
                 # Simulate remote backend returning 200 OK while leaving the file on HF!
@@ -688,3 +722,109 @@ def test_hf_one_time_scan_latch_post_upload_verify_and_silent_delete_failure_log
             assert marker in html
     finally:
         ctrl.shutdown()
+
+
+def test_hf_manual_scan_purges_orphaned_weights_even_when_pruned_zero(tmp_path):
+    """A manual scan purges confirmed retired objects even when three models are visible."""
+    ss.reset_secret_cache()
+    tok = "hf_OrphanLfsSquash_999"
+    repo = "lfs-user/history-bloat"
+    pid = "hist-proj-1"
+    squash_calls: list[str] = []
+
+    class _BloatedHistoryApi(_FakeHfApi):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+
+        def repo_info(self, *, repo_id: str, repo_type: str, files_metadata: bool, token: str):
+            self._check_tok(token)
+            files = self.repos.get(repo_id, {})
+            siblings = [SimpleNamespace(rfilename=p, size=len(b)) for p, b in files.items()]
+            live_sz = sum(len(b) for b in files.values())
+            used_sz = live_sz + (0 if self.purges else 30 * 1024**3)
+            return SimpleNamespace(private=True, siblings=siblings, usedStorage=used_sz)
+
+        def super_squash_history(self, *, repo_id: str, branch: str, commit_message: str, repo_type: str, token: str):
+            self._check_tok(token)
+            squash_calls.append(commit_message)
+
+    fake = _BloatedHistoryApi(tok, username="lfs-user")
+    fake.repos[repo] = {
+        f"project-{pid}/models/v{v:04d}_step-{v * 100:09d}.pt": b"x" * 1024
+        for v in (11, 12, 13)
+    }
+    expired = fake._remember(repo, f"project-{pid}/models/v0001_step-000000001.pt", b"expired")
+    fake.objects[repo][expired].size = 30 * 1024**3
+    shared = fake._remember(repo, f"project-{pid}/models/v0002_step-000000002.pt", b"x" * 1024)
+    unrelated = fake._remember(repo, "other/backups/unrelated.pt", b"unrelated")
+    hs = HfSync(tmp_path / "orphan_lfs", api=fake, downloader=fake.make_downloader(), use_kaggle_secrets=False)
+    st0 = hs.manual_connect(tok, repo_id=repo)
+    assert st0["storage"]["history_bytes"] == 30 * 1024**3
+
+    res = hs.scan_and_enforce_retention(mode="manual")
+    assert res["total_pruned"] == 0
+    assert res["verified_clean"] is True
+    assert not res["history_squashed"] and not squash_calls
+    assert fake.purges == [{expired}]
+    assert {shared, unrelated}.issubset(fake.objects[repo])
+    assert res["permanent_cleanup"]["deleted_bytes"] == 30 * 1024**3
+    assert res["permanent_cleanup"]["protected"] == 1
+    assert res["storage_history_bytes"] == 0
+
+
+def test_hf_purge_protects_other_refs_and_reports_unconfirmed_deletion(tmp_path):
+    class _NoOpHub(_FakeHfApi):
+        def list_repo_refs(self, **kwargs):
+            refs = super().list_repo_refs(**kwargs)
+            refs.tags = [SimpleNamespace(ref="refs/tags/release", target_commit="released")]
+            return refs
+
+        def list_repo_tree(self, **kwargs):
+            if kwargs.get("revision") == "released":
+                return [SimpleNamespace(path="pinned.pt", size=3, lfs=SimpleNamespace(sha256=pinned))]
+            return super().list_repo_tree(**kwargs)
+
+        def permanently_delete_lfs_files(self, **kwargs):
+            self.purges.append({obj.file_oid for obj in kwargs["lfs_files"]})
+
+    fake = _NoOpHub("hf_CleanupToken0123456789")
+    repo = "demo-user/cleanup"
+    fake.repos[repo] = {"project-demo/models/v0004_step-000000004.pt": b"new"}
+    pinned = fake._remember(repo, "project-demo/models/v0001_step-000000001.pt", b"old")
+    stale = fake._remember(repo, "project-demo/models/v0002_step-000000002.pt", b"retired")
+    hs = HfSync(tmp_path / "protected", api=fake, use_kaggle_secrets=False)
+    hs.manual_connect(fake.valid_token, repo_id=repo)
+    res = hs.scan_and_enforce_retention(mode="remote")
+    assert fake.purges == [{stale}]
+    assert not res["verified_clean"]
+    assert res["permanent_cleanup"]["remaining"] == 1
+    assert res["permanent_cleanup"]["deleted_bytes"] == 0
+
+
+def test_project_inspection_matches_weights_and_only_reports_retired_objects(tmp_path):
+    api = _FakeHfApi("hf_PrivateProjectLookUp01234")
+    repo = "demo-user/demo"
+    model = "project-demo/models/v0003_step-000000300.pt"
+    api.repos[repo] = {
+        model: b"current weights",
+        "project-demo/progress/resume_state.json": json.dumps({
+            "project_id": "demo", "step": 500, "cycle": 99, "stop_reason": "stale",
+        }).encode(),
+        "project-demo/progress/stop_step-000000300.json": json.dumps({
+            "project_id": "demo", "step": 300, "cycle": 6, "total_steps": 1000,
+        }).encode(),
+        "project-demo/progress/exit_step-000000300.json": json.dumps({
+            "project_id": "demo", "step": 300, "stage": "stopped",
+            "stop_reason": "user", "updated_at": 10,
+        }).encode(),
+        "project-demo/logs/train_v0003_step-000000300.log": b"step 300/1000 | loss=0.15 | ips=7.2",
+    }
+    retired = api._remember(repo, "project-demo/models/v0001_step-000000100.pt", b"expired")
+    hub = HfSync(tmp_path, api=api, downloader=api.make_downloader(), use_kaggle_secrets=False)
+    hub.manual_connect(api.valid_token, repo_id=repo)
+    row, = hub.scan_remote_projects(project_id="demo", include_log=True)
+    assert row["live_models"] == [Path(model).name]
+    assert row["hf_progress"]["step"] == 300 and row["hf_progress"]["cycle"] == 6
+    assert row["stop_reason"] == "user" and "loss=0.15" in row["log"][0]
+    assert row["storage_check"]["remaining"] == 1 and not row["storage_check"]["verified"]
+    assert retired in api.objects[repo] and not api.purges

@@ -494,7 +494,20 @@ class SCHFRCalibration:
         }
 
 
-def min_snr_weight(t: Tensor, gamma: float = 5.0, floor: float = 0.20) -> Tensor:
+def min_snr_weight(t: Tensor, gamma: float = 5.0, floor: float = 0.0) -> Tensor:
+    """Bounded velocity weighting from Hang et al. (arXiv:2303.09556), using flow-time SNR."""
+    g = float(gamma)
+    if not math.isfinite(g) or g < 0:
+        raise ValueError("min_snr_gamma must be finite and nonnegative")
+    if g == 0:
+        return torch.ones_like(t)
+    t = t.float().clamp(0, 1)
+    signal, noise = (1 - t).square(), t.square()
+    # min(SNR, gamma) / (1 + SNR), including the finite endpoint limits.
+    return (torch.minimum(signal, noise * g) / (signal + noise)).clamp_min(floor)
+
+
+def _legacy_flow_cap(t: Tensor, gamma: float, floor: float = 0.20) -> Tensor:
     """Project-specific capped (1 + SNR) weight, normalized for uniform flow time."""
     g = float(gamma)
     if not math.isfinite(g) or g < 0:
@@ -589,6 +602,7 @@ def flow_losses(
     rng: torch.Generator | None = None,
     loss_type: str = "sc_hfr_latent",
     min_snr_gamma: float = 0.0,
+    legacy_snr: bool = False,
     time_shift: float = 0.0,
     direction_weight: float = 0.0,
     repa_weight: float = 0.0,
@@ -658,9 +672,16 @@ def flow_losses(
         z_hat = (x_t - t_view * pred).float()
         l_v = pseudo_charbonnier(err, delta=0.5).mean(dim=(1, 2, 3))
         l_z = pseudo_charbonnier(z_hat - z_target, delta=0.35).mean(dim=(1, 2, 3))
-        per_sample = 0.65 * l_v + 0.50 * g_c * l_z
-        if min_snr_gamma > 0.0:
-            per_sample = per_sample * min_snr_weight(t, gamma=min_snr_gamma, floor=0.20)
+        if min_snr_gamma > 0.0 and not legacy_snr:
+            # Weight the two targets independently. Do not apply a second SNR
+            # multiplier on top of the clean-latent reconstruction weight.
+            velocity_w = min_snr_weight(t, gamma=min_snr_gamma)
+            g_c = (s / t.clamp_min(1e-6)).square().clamp_max(float(min_snr_gamma))
+            per_sample = 0.65 * velocity_w * l_v + 0.50 * g_c * l_z
+        else:
+            per_sample = 0.65 * l_v + 0.50 * g_c * l_z
+            if legacy_snr and min_snr_gamma > 0.0:
+                per_sample = per_sample * _legacy_flow_cap(t, gamma=min_snr_gamma)
         iw_vec: Tensor | None = None
         if schfr_cal is not None:
             cal_err = (0.5 * l_v + 0.5 * g_c * l_z).detach()
@@ -840,6 +861,7 @@ def flow_loss(
     rng: torch.Generator | None = None,
     loss_type: str = "sc_hfr_latent",
     min_snr_gamma: float = 0.0,
+    legacy_snr: bool = False,
     time_shift: float = 0.0,
     direction_weight: float = 0.0,
     repa_weight: float = 0.0,
@@ -862,6 +884,7 @@ def flow_loss(
         rng=rng,
         loss_type=loss_type,
         min_snr_gamma=min_snr_gamma,
+        legacy_snr=legacy_snr,
         time_shift=time_shift,
         direction_weight=direction_weight,
         repa_weight=repa_weight,

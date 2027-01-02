@@ -509,6 +509,7 @@ def load_checkpoint(
     ema_fast=None,
     allow_extend_horizon: bool = False,
     verify_zip: bool = True,
+    legacy_recipe: str | None = None,
 ) -> dict:
     failures = []
     candidates = [path] if path is not None else list_checkpoints(train_dir)
@@ -548,7 +549,11 @@ def load_checkpoint(
                 old = state["scheduler"].get("topology")
                 if state.get("loss_type", "sc_hfr_latent") != "sc_hfr_latent":
                     raise ValueError("This checkpoint used a different training method. Keep it for inference and start a new Fixed SC-HFR project.")
-                if old and any(old.get(k) != topology[k] for k in ("world","accum","recipe")):
+                allowed_recipes = {topology["recipe"]}
+                if legacy_recipe:
+                    allowed_recipes.add(legacy_recipe)
+                if old and (old.get("recipe") not in allowed_recipes
+                            or any(old.get(k) != topology[k] for k in ("world", "accum"))):
                     raise ValueError("Training topology or recipe changed. Start a new run.")
                 # A new split starts its own schedule. A small pilot may have capped
                 # the auto batch below the best usable size for the full dataset.

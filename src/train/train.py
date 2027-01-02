@@ -737,7 +737,9 @@ def train_loop(
     gen = torch.Generator(device=dev).manual_seed(int(t["seed"]) + rank)
 
     # Load checkpoint BEFORE wrapping with DDP or torch.compile so keys/optimizer match identically.
-    def topology():
+    legacy_snr = False
+
+    def topology(*, legacy=False):
         fields = (
             "seed", "lr", "lr_schedule", "final_lr", "warmup_steps", "weight_decay", "grad_clip",
             "loss_type", "min_snr_gamma", "time_shift",
@@ -746,12 +748,15 @@ def train_loop(
             "optimizer", "optimizer_cpu", "muon_lr", "muon_momentum",
             "direction_loss_weight", "repa_weight", "repa_off_after", "autoguidance_frac", "dual_ema",
         )
-        recipe = {k:t.get(k) for k in fields} | objective_tags(t)
+        recipe = {k:t.get(k) for k in fields} | objective_tags(t, legacy_snr=legacy_snr or legacy)
         recipe["optimizer"] = "muon" if isinstance(optimizer, CombinedOptimizer) else "adamw"
         return {"world":world,"batch":batch_size,"accum":accum,"effective":effective,
                 "oom": (oom_state.get("manifest_hash") in (None, manifest["manifest_hash"])
                         and oom_state.get("batch_per_gpu") == batch_size),
                 "recipe":digest(recipe)}
+
+    # Match old checkpoints only when the old objective tag is the sole difference.
+    legacy_recipe = topology(legacy=True)["recipe"] if t.get("min_snr_gamma") else None
 
     def restore_shared():
         # Validate the archive once and tell every peer which generation was
@@ -761,6 +766,7 @@ def train_loop(
                 c, train_dir, net, ema, optimizer, scaler, manifest["manifest_hash"],
                 force=force, gen=gen, topology=topology(), ema_fast=ema_fast,
                 allow_extend_horizon=raw_cycles is not None, path=path, verify_zip=main,
+                legacy_recipe=legacy_recipe,
             )
 
         selected = [None]
@@ -784,6 +790,10 @@ def train_loop(
     if main:
         _write_heartbeat(train_dir,rank,0,0,"restoring")
     loaded = restore_shared()
+    legacy_snr = bool(legacy_recipe and (loaded.get("scheduler", {}).get("topology") or {}).get("recipe") == legacy_recipe)
+    legacy_recipe = None
+    if main and legacy_snr:
+        print("Continuing with this checkpoint's original capped flow weighting.", flush=True)
     step = loaded["step"]
     attempts = loaded["attempts"]
     data_pos = loaded["data_pos"]
@@ -1187,7 +1197,7 @@ def train_loop(
                                     schfr_cal=schfr_cal, curriculum_alpha=sc_alpha, progress=sc_frac,
                                     self_correct=do_sc, defer_reduce=True,
                                     caption_delta_weight=delta_weight, use_iw=True, t=t_draw,
-                                    loss_type=loss_type, min_snr_gamma=min_snr_g, time_shift=t_shift,
+                                    loss_type=loss_type, min_snr_gamma=min_snr_g, legacy_snr=legacy_snr, time_shift=t_shift,
                                     direction_weight=dir_weight, repa_weight=repa_weight, use_repa=use_repa_step,
                                 )
                                 loss = loss / accum
@@ -1784,6 +1794,7 @@ def train_loop(
                         "grad_clip": t.get("grad_clip"),
                         "time_shift": t_shift,
                         "min_snr_gamma": min_snr_g,
+                        "snr_rule": ("legacy_flow_cap" if legacy_snr else "min_snr") if min_snr_g else "off",
                         "direction_loss_weight": float(dir_weight),
                         "repa_weight": float(repa_weight),
                         "caption_dropout": float(t.get("caption_dropout", 0.1)),

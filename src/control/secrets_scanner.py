@@ -130,7 +130,7 @@ if STARTUP_ONLY:
     try:
         _startup = json.loads(os.environ["LAB_SECRET_SNAPSHOT"])
         _checked = float(_startup["checked"])
-        for _key in CORE:
+        for _key in (*CORE, "HF_REPO_ID"):
             _state = _startup["labels"].get(_key, "unavailable")
             if _state not in ("found", "env", "missing", "invalid", "denied", "rate_limited", "timeout", "unavailable"):
                 _state = "unavailable"
@@ -362,10 +362,16 @@ def _labels(key, previous, full):
     return tuple(dict.fromkeys(names))
 
 
-def _read_batch(reader, keys, old, full):
+def _read_batch(reader, keys, old, full, *, exact_hf=False):
     found, outcomes = {}, {}
     names = {k: _labels(k, old[k][2] if k in old else "", full) for k in keys}
-    for group in ([k for k in keys if k in CORE], [k for k in keys if k not in CORE]):
+    if exact_hf:
+        # A missing token must cost at most one request, even in a full scan.
+        for key in _HF:
+            if key in names:
+                names[key] = (key,)
+    for group in ([k for k in keys if k in _HF], [k for k in keys if k in CORE and k not in _HF],
+                  [k for k in keys if k not in CORE and k not in _HF]):
         for pos in range(max((len(names[k]) for k in group), default=0)):
             for key in group:
                 if key in found or pos >= len(names[key]):
@@ -424,7 +430,8 @@ def refresh_live_secrets(*, full=False, force=True, stop=None, include_hf=True):
         with _STATE:
             if requested < _retry_after:
                 return set()
-            if _completed and not force and (_completed > requested or requested - _completed < 30):
+            if (_completed and not force and not (include_hf and not _hf_scan_done)
+                    and (_completed > requested or requested - _completed < 30)):
                 return set()
             if force or _completed:
                 _KAGGLE_CLIENT_CACHE = None
@@ -433,13 +440,19 @@ def refresh_live_secrets(*, full=False, force=True, stop=None, include_hf=True):
             scan_keys = list(_GROUPS.keys())
             if _hf_scan_done or not include_hf:
                 scan_keys = [k for k in scan_keys if k not in _HF]
+            did_scan_hf = any(k in _HF for k in scan_keys)
+            for key in _HF:
+                if key in scan_keys and before[key][0]:
+                    scan_keys.remove(key)
+                    _results[key] = "env" if before[key][1] == "env" else "found"
             if not scan_keys:
+                if did_scan_hf:
+                    _hf_scan_done = True
                 return set()
             _scanning = True
-            did_scan_hf = any(k in _HF for k in scan_keys)
         try:
             reader = Reader(_get_kaggle_client(), stop=stop)
-            found, outcomes = _read_batch(reader, scan_keys, old, full)
+            found, outcomes = _read_batch(reader, scan_keys, old, full, exact_hf=True)
             if stop is not None and stop.is_set():
                 return set()
             with _STATE:
@@ -495,7 +508,15 @@ def secret_diagnostics():
         kinds = {states[k] for k in failed}
         client_error = _client_error if not _relay else ""
         if _hf_scan_done and "HF_TOKEN" not in _live and "HF_TOKEN" not in _manual and not _environment("HF_TOKEN")[0]:
-            hint = "HF_TOKEN was not found on the one-time scan; automatic scanning is permanently disabled for this session. Add HF_TOKEN manually."
+            outcome = states.get("HF_TOKEN", "unavailable")
+            hint = {
+                "missing": "HF_TOKEN was not attached at startup.",
+                "invalid": "HF_TOKEN was empty or invalid.",
+                "denied": "Kaggle denied access to HF_TOKEN.",
+                "timeout": "Kaggle timed out while reading HF_TOKEN.",
+                "rate_limited": "Kaggle rate-limited the HF_TOKEN lookup.",
+            }.get(outcome, "Kaggle Secrets could not verify HF_TOKEN at startup.")
+            hint += " Enter a token manually or attach HF_TOKEN and rerun the launcher. Automatic retries are off."
         elif STARTUP_ONLY and "rate_limited" in kinds:
             hint = "Kaggle rate limit reached on startup scan. Automatic secret checks are off."
         elif STARTUP_ONLY and kinds:

@@ -14,7 +14,7 @@ from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 from src.config import check_disk, digest, pin_scan_thread, read_json, resolve_input_root, resolve_scratch, scan_cpu_count, write_json
 

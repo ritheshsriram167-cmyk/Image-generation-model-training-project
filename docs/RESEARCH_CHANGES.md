@@ -36,3 +36,33 @@ The example assumes 10,000 training rows after splitting and 32 examples per GPU
 Existing Fixed SC-HFR checkpoints retain their training recipe and resume checks. An older checkpoint trained with a different objective remains available for inference. Use a new project for Fixed SC-HFR when exact resume is incompatible. The change does not rewrite existing weights, version history or backups.
 
 Compare held-out quality at matching data splits, resolution, effective batch, successful updates, validation seeds and decoder settings. Report throughput and memory alongside validation MSE, KID and prompt retrieval.
+
+## Diagnosis follow-up
+
+The diagnosis report includes repeated findings and design observations. This review covered the following critical paths in the working tree.
+
+| Report entry | Current behavior |
+| --- | --- |
+| C1 | Status reads collect controller state before acquiring the log lock to avoid reversing the lock order. |
+| C2 | Normal shutdown disconnects the Hub client while preserving a saved private token. Explicit clearing deletes it. |
+| C3 | Rechecking a prepared dataset preserves the committed validation split and reference pairs. Missing required files stop verification. |
+| C4 | New training identities include cycles, total steps and patience. Explicit extensions follow the original run. |
+| C5 | Prepared-data identities account for text width and relevant source overrides. Performance settings are separate. |
+| C6 | Sidecar scans release waiting readers on failure and respect cache resets. |
+| C7 | CPU captioning uses full precision. |
+| C8 | The classic architecture experiments select their intended network explicitly. |
+| C9 | The overlap benchmark confirms the same selection before starting preparation. |
+
+### Training and evaluation
+
+The distributed trainer wraps the loss and its optional self-correction in one distributed forward pass. Both workers use the same decision to accept or skip an optimizer update. For flipped images with feature alignment enabled, the trainer uses the matching flipped representation. A pause for low disk space reports the last checkpoint that finished writing. Graceful shutdown still requires time and space to save.
+
+Min-SNR remains disabled by default. When enabled for a new run, the velocity term uses the bounded weight from [Hang et al.](https://arxiv.org/abs/2303.09556) and the clean-latent term uses its own capped SNR. Applying this rule to SC-HFR and linear flow is a project adaptation. The run identity records the weighting rule. Matching earlier checkpoint recipes retain their historical weighting when resumed.
+
+### Checkpoint storage
+
+The Hub cleanup first checks which versions remain visible. It then compares retired model objects against live repository references before requesting [permanent deletion with history rewriting](https://huggingface.co/docs/hub/en/security-removing-sensitive-data). The operation can change Hub commit IDs. **Reclaim HF storage** runs the remote cleanup independently of local retention. The reported deletion size counts unique objects confirmed absent on a subsequent listing.
+
+### Verification scope
+
+This pass reviewed source, parsed Python and dashboard JavaScript, and compared the launcher copies. No test suite, benchmark, training session, or live Hub deletion was run. Two-GPU behavior, accuracy, throughput and quota changes remain unmeasured.

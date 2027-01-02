@@ -186,9 +186,21 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     ctrl = Controller(cfg)
     starting = False
     startup_error = None
+    hf_scan_pending = False
+
+    async def discover_connected_projects():
+        nonlocal hf_scan_pending
+        if starting:
+            hf_scan_pending = True
+            ctrl.log("HF Hub project discovery queued until startup recovery finishes.")
+            return
+        try:
+            await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
+        except Exception as exc:
+            ctrl.log(f"HF Hub project discovery failed: {scrub(str(exc))}")
 
     async def resume():
-        nonlocal starting, startup_error
+        nonlocal starting, startup_error, hf_scan_pending
         try:
             await asyncio.to_thread(ctrl.start_background_services)
         except Exception as exc:
@@ -196,6 +208,9 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             ctrl.log(startup_error)
         finally:
             starting = False
+        if hf_scan_pending and not startup_error and ctrl.hf.is_connected():
+            hf_scan_pending = False
+            await discover_connected_projects()
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -569,6 +584,13 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
+    @app.post("/api/projects/{project_id}/inspect")
+    async def inspect_project(project_id: str):
+        try:
+            return await asyncio.to_thread(ctrl.inspect_project, project_id)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, scrub(str(exc))) from exc
+
     @app.get("/api/projects/{project_id}/checkpoints/{filename}/download")
     async def download_project_checkpoint(project_id: str, filename: str):
         try:
@@ -592,13 +614,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         # Strictly one-time Kaggle secret scan: never re-scans HF_TOKEN after startup check.
         info = await asyncio.to_thread(ctrl.hf.auto_connect, from_env=False, force=True)
         if info.get("connected"):
-            if starting:
-                ctrl.log("HF Hub scan after connect deferred until startup recovery finishes.")
-            else:
-                try:
-                    await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
-                except Exception as exc:
-                    ctrl.log(f"HF Hub scan after connect skipped: {scrub(str(exc))}")
+            await discover_connected_projects()
         if info.get("connected") or ctrl.hf.is_connected():
             request.state.remember_lab = True
         return info
@@ -638,13 +654,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         if info.get("connected"):
             saved = "token saved in the private vault" if info.get("has_saved_token") else "token available for this session only"
             ctrl.log(f"HF Hub connected to {info.get('repo_id') or 'private repo'}, {saved}.")
-            if starting:
-                ctrl.log("HF Hub scan after manual connect deferred until startup recovery finishes.")
-            else:
-                try:
-                    await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
-                except Exception as exc:
-                    ctrl.log(f"HF Hub scan after manual connect skipped: {scrub(str(exc))}")
+            await discover_connected_projects()
         else:
             step = info.get("failed_step") or info.get("manual_last_step") or "connect"
             kind = info.get("manual_last_kind") or ""
@@ -689,11 +699,8 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         if canon in ("HF_TOKEN", "HF_REPO_ID") and not hf_info.get("manual_active"):
             if scan_hf_secrets(_use_kaggle=False)["configured"]:
                 hf_info = await asyncio.to_thread(ctrl.hf.auto_connect, from_env=True)
-                if hf_info.get("connected") and not starting:
-                    try:
-                        await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
-                    except Exception as exc:
-                        ctrl.log(f"HF Hub scan after manual secret skipped: {scrub(str(exc))}")
+                if hf_info.get("connected"):
+                    await discover_connected_projects()
         kaggle_info = ctrl.kaggle_guard.public_status()
         if canon in ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"):
             if scan_kaggle_secrets(_use_kaggle=False)["configured"]:
@@ -770,6 +777,13 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     async def hf_enforce_retention():
         try:
             return await asyncio.to_thread(ctrl.enforce_retention)
+        except Exception as exc:
+            raise HTTPException(409, scrub(str(exc))) from exc
+
+    @app.post("/api/hf/reclaim-storage")
+    async def hf_reclaim_storage():
+        try:
+            return await asyncio.to_thread(ctrl.enforce_retention, mode="remote")
         except Exception as exc:
             raise HTTPException(409, scrub(str(exc))) from exc
 

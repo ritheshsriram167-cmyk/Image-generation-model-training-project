@@ -24,7 +24,7 @@ from src.config import image_wh, legacy_model, DEFAULT_CONFIG, ROOT, TRAINING_SI
 from src.control.backup import BackupManager
 from src.control.secrets_scanner import scrub_secrets as scrub
 from src.control.kaggle_guard import KaggleGuard
-from src.control.hf_sync import HfSync
+from src.control.hf_sync import HfSync, checkpoint_progress
 from src.control.models import export_final, list_exported_models, model_info, model_path
 from src.control.monitor import HardwareMonitor
 from src.control.projects import ALLOWED_IMAGE_SIZES, ProjectStore
@@ -203,6 +203,8 @@ class Controller:
         self._diag_history_cache = {}
         self._best_step_cache: dict[str, tuple[tuple[int, int, int], int]] = {}
         self._startup_retention_scan_done = False
+        self._hf_scan_repo = None
+        self._hf_project_scan = {"state": "waiting", "count": 0}
         self._last_local_retention_scan: dict[str, Any] | None = None
         self._diag_stop = threading.Event()
         self._diag_waiting = False
@@ -458,7 +460,7 @@ class Controller:
             self.log("Account refresh could not finish. Check the connection status in Projects.")
 
     def _watch_secrets(self) -> None:
-        from src.control.secrets_scanner import refresh_live_secrets, secret_diagnostics
+        from src.control.secrets_scanner import refresh_live_secrets
         # Strict one-time rule: HF_TOKEN / HF_REPO_ID are scanned AT MOST ONCE on startup.
         # This thread stays asleep unless the user explicitly wakes it via manual refresh/action.
         while not self._watchdog_stop.is_set():
@@ -470,7 +472,6 @@ class Controller:
                 changed = refresh_live_secrets(full=False, force=True, stop=self._watchdog_stop, include_hf=False)
                 if self._closing:
                     return
-                diag = secret_diagnostics()
                 if changed.intersection({"KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"}):
                     with self._lock:
                         job = self._secret_jobs.get("api")
@@ -478,8 +479,6 @@ class Controller:
                             job = threading.Thread(target=self._refresh_account, args=("api",), name="api-auth", daemon=True)
                             self._secret_jobs["api"] = job
                             job.start()
-                if diag["hf_scan_done"] and not self.hf.is_connected():
-                    self.log("HF_TOKEN one-time scan already completed; add HF_TOKEN manually in Projects & HF Hub.")
             except Exception:
                 self.log("Secret refresh interrupted.")
 
@@ -504,8 +503,7 @@ class Controller:
                 st_info = hf_st.get("storage") or {}
                 self.log(
                     f"Hugging Face Hub connected ({hf_st.get('repo_id') or 'private repo'}) · "
-                    f"Storage: {st_info.get('used_label', '–')} / {st_info.get('total_label', '–')} "
-                    f"({st_info.get('free_label', '–')} free)."
+                    f"Repository usage {st_info.get('used_label', '–')}."
                 )
                 try:
                     found = self.scan_and_import_hf_projects()
@@ -1255,7 +1253,7 @@ class Controller:
     def _log_retention_diff(self, mode: str, remote_res: dict | None, local_res: dict | None) -> None:
         if isinstance(remote_res, dict):
             keep = int(remote_res.get("keep_versions") or 3)
-            st_lbl = "VERIFIED CLEAN" if remote_res.get("verified_clean") else "CANNOT DELETE — LEFTOVER MODELS ON HF"
+            st_lbl = "VERIFIED CLEAN" if remote_res.get("verified_clean") else "CLEANUP INCOMPLETE"
             self.log(
                 f"HF retention scan ({mode}) [{st_lbl}] keep={keep} scanned={remote_res.get('projects_scanned', 0)} "
                 f"deleted={remote_res.get('total_pruned', 0)} still_present={remote_res.get('total_still_present', 0)}."
@@ -1272,8 +1270,12 @@ class Controller:
                     )
                 for err in info.get("prune_errors") or []:
                     self.log(f"  HF CANNOT DELETE {pid}: {scrub(err)}")
-            if remote_res.get("squash_warning"):
-                self.log(f"  HF LFS squash warning: {scrub(remote_res['squash_warning'])}")
+            cleanup = remote_res.get("permanent_cleanup") or {}
+            self.log(f"HF permanent cleanup removed {cleanup.get('deleted', 0)} checkpoint objects "
+                     f"({cleanup.get('deleted_label', '0 B')}). "
+                     f"{cleanup.get('protected', 0)} still in use, {cleanup.get('remaining', 0)} pending.")
+            if cleanup.get("warning"):
+                self.log(f"HF storage warning: {scrub(cleanup['warning'])}")
         if isinstance(local_res, dict):
             for pid, info in (local_res.get("per_project") or {}).items():
                 if info.get("deleted_files") or info.get("still_present") or mode == "manual":
@@ -1288,7 +1290,7 @@ class Controller:
                     self.log(f"  LOCAL CANNOT DELETE {pid}: {scrub(err)}")
 
     def enforce_retention(self, *, mode: str = "manual") -> dict:
-        """Scan BOTH Hugging Face Hub and all local project folders; delete & verify max-3 model retention."""
+        """Check Hub retention, with optional cleanup of local checkpoint folders."""
         keep_v = int(self.c["storage"].get("hf_keep_versions", 3))
         remote_res: dict | None = None
         remote_live: dict[str, set[str]] = {}
@@ -1296,7 +1298,13 @@ class Controller:
             if self.hf.has_credentials() and self.hf.ensure_connected():
                 remote_res = self.hf.scan_and_enforce_retention(keep_versions=keep_v, mode=mode)
                 for pid, info in (remote_res.get("per_project") or {}).items():
-                    remote_live[pid] = set(info.get("live_models") or ())
+                    if not info.get("verify_error") and not info.get("missing_kept"):
+                        remote_live[pid] = set(info.get("live_models") or ())
+            if mode == "remote":
+                if remote_res is None:
+                    raise RuntimeError("Connect to a private Hugging Face repository with write access first.")
+                self._log_retention_diff(mode, remote_res, None)
+                return {"keep_versions": keep_v, "mode": mode, "hf": remote_res, "local": None}
             local_res = self.projects.enforce_all_projects_retention(
                 keep_versions=keep_v,
                 protected_fn=self._protected_ckpt_paths,
@@ -1308,51 +1316,149 @@ class Controller:
         return {"keep_versions": keep_v, "mode": mode, "hf": remote_res, "local": local_res}
 
     def scan_and_import_hf_projects(self) -> list[dict]:
-        """Scan Hugging Face Hub private repo; run automatic retention enforcement ONCE per session."""
+        """Serialize discovery with recovery and publish progress independently of login."""
         with self._startup_restore_lock:
-            keep_v = int(self.c["storage"].get("hf_keep_versions", 3))
-            remote_live: dict[str, set[str]] = {}
+            repo = self.hf.public_status().get("repo_id")
             with self._lock:
-                do_once_scan = not self._startup_retention_scan_done
-            if do_once_scan:
-                try:
-                    ret = self.hf.scan_and_enforce_retention(keep_versions=keep_v, mode="startup")
-                    for pid, info in (ret.get("per_project") or {}).items():
-                        remote_live[pid] = set(info.get("live_models") or ())
-                    with self._lock:
-                        self._startup_retention_scan_done = True
-                    self._log_retention_diff("startup", ret, None)
-                except Exception as exc:
-                    self.log(f"HF one-time retention scan skipped: {scrub(str(exc))}")
-            remote_projects = self.hf.scan_remote_projects()
-            imported = []
-            active = self.projects.get_active()
-            for idx_i, rp in enumerate(remote_projects):
-                try:
-                    rec = self.projects.import_remote_project(rp, set_active=False)
-                except ValueError as exc:
-                    self.log(f"Skipping unsupported remote HF project '{rp.get('id')}': {scrub(str(exc))}")
-                    continue
-                if active is None and idx_i == 0:
-                    with self._lock:
-                        st_now = self.state.get()
-                        if (not self._closing and not self.is_busy() and self.projects.get_active() is None
-                                and self.plan is None and not st_now.get("data_run_id")):
-                            cfg = self._project_config(rec)
-                            rec = self.projects.select_project(rec["id"])
-                            self._activate_project(rec, cfg)
-                            active = rec
-                imported.append(rec)
-            if do_once_scan:
-                local_res = self.projects.enforce_all_projects_retention(
-                    keep_versions=keep_v,
-                    protected_fn=self._protected_ckpt_paths,
-                    remote_live_by_project=remote_live or None,
-                )
+                self._hf_project_scan = {"state": "scanning", "count": 0, "repo": repo}
+            try:
+                projects = self._import_hf_projects(repo)
+            except Exception as exc:
                 with self._lock:
-                    self._last_local_retention_scan = local_res
-                self._log_retention_diff("startup", None, local_res)
-            return imported
+                    self._hf_project_scan = {"state": "failed", "repo": repo, "error": scrub(str(exc))}
+                raise
+            with self._lock:
+                self._hf_project_scan = {"state": "complete", "count": len(projects), "repo": repo,
+                                         "checked_at": time.time()}
+            return projects
+
+    def _import_hf_projects(self, repo) -> list[dict]:
+        keep_v = int(self.c["storage"].get("hf_keep_versions", 3))
+        remote_live: dict[str, set[str]] = {}
+        with self._lock:
+            do_once_scan = not self._startup_retention_scan_done or self._hf_scan_repo != repo
+        if do_once_scan:
+            try:
+                ret = self.hf.scan_and_enforce_retention(keep_versions=keep_v, mode="startup")
+                for pid, info in (ret.get("per_project") or {}).items():
+                    if not info.get("verify_error") and not info.get("missing_kept"):
+                        remote_live[pid] = set(info.get("live_models") or ())
+                with self._lock:
+                    self._startup_retention_scan_done = True
+                    self._hf_scan_repo = repo
+                self._log_retention_diff("startup", ret, None)
+            except Exception as exc:
+                self.log(f"HF one-time retention scan skipped: {scrub(str(exc))}")
+        remote_projects = self.hf.scan_remote_projects(expected_repo=repo)
+        imported = []
+        active = self.projects.get_active()
+        for rp in remote_projects:
+            try:
+                rec = self.projects.import_remote_project(rp, set_active=False)
+            except ValueError as exc:
+                self.log(f"Skipping unsupported remote HF project '{rp.get('id')}': {scrub(str(exc))}")
+                continue
+            if active is None:
+                with self._lock:
+                    st_now = self.state.get()
+                    if (not self._closing and not self.is_busy() and self.projects.get_active() is None
+                            and self.plan is None and not st_now.get("data_run_id")):
+                        try:
+                            cfg = self._project_config(rec)
+                        except (KeyError, ValueError, TypeError):
+                            self.log(f"Cannot auto-open project {rec['id']}. Its saved setup is incomplete.")
+                            imported.append(rec)
+                            continue
+                        rec = self.projects.select_project(rec["id"])
+                        self._activate_project(rec, cfg)
+                        active = rec
+            imported.append(rec)
+        if do_once_scan:
+            local_res = self.projects.enforce_all_projects_retention(
+                keep_versions=keep_v,
+                protected_fn=self._protected_ckpt_paths,
+                remote_live_by_project=remote_live or None,
+            )
+            with self._lock:
+                self._last_local_retention_scan = local_res
+            self._log_retention_diff("startup", None, local_res)
+        return imported
+
+    def inspect_project(self, project_id: str) -> dict:
+        """Read the selected project's history without downloading model weights or pruning."""
+        project = self.projects.get_project(project_id)
+        if not project:
+            raise ValueError("Unknown project")
+        folder = self.projects.model_dir(project_id)
+        raw_stats = read_json(folder / "stats.json", {}) or {}
+        stats = checkpoint_progress(raw_stats)
+        if isinstance(raw_stats, dict) and type(raw_stats.get("total")) is int:
+            stats["total_steps"] = raw_stats["total"]
+        exit_doc = read_json(folder / "exit_status.json", {}) or {}
+        if isinstance(exit_doc, dict) and type(exit_doc.get("step")) is int:
+            if exit_doc["step"] >= (stats.get("step") or 0):
+                if exit_doc["step"] != stats.get("step"):
+                    stats = {}
+                stats.update(checkpoint_progress(dict(exit_doc, stage=exit_doc.get("status"),
+                                                       total_steps=exit_doc.get("total"))))
+        result = {"id": project_id, "source": "cached", "local": stats,
+                  "progress": project.get("hf_progress") or {}, "checked_at": project.get("hf_checked_at"),
+                  "log": [], "finals": [], "storage_check": None}
+        if self.hf.is_connected() and not self._hf_sync_lock.locked():
+            try:
+                projects = self.hf.scan_remote_projects(project_id=project_id, include_log=True,
+                                                        expected_repo=project.get("hf_repo_id"))
+                if projects:
+                    remote = projects[0]
+                    self.projects.import_remote_project(remote)
+                    result.update(source="live", progress=remote["hf_progress"], checked_at=time.time(),
+                                  log=remote["log"], log_path=remote["log_path"], finals=remote["finals"],
+                                  storage_check=remote["storage_check"])
+                else:
+                    result.update(source="absent", progress={}, checked_at=time.time(),
+                                  warning="No matching project folder was found in the connected repository.")
+            except Exception as exc:
+                result["warning"] = "Could not refresh this project. " + scrub(str(exc))
+        else:
+            result["warning"] = ("A sync is in progress. Refresh after it finishes." if self.hf.is_connected()
+                                 else "HF Hub is disconnected. Showing saved information only.")
+        versions = []
+        for version in self.projects.list_versions(project_id):
+            name = version.get("filename") or ""
+            file = folder / "checkpoints" / name
+            try:
+                local = bool(name and Path(name).name == name and not file.is_symlink() and file.is_file()
+                             and file.stat().st_size == version.get("size_bytes"))
+                if local and name == "best.pt":
+                    local = _read_checkpoint_step(file) == version.get("step")
+            except OSError:
+                local = False
+            remote = bool(version.get("hf_file_id")) and result["source"] != "absent"
+            if remote or local:
+                versions.append({"label": version["label"], "step": version["step"],
+                                 "name": version.get("hf_filename") if remote else name,
+                                 "local": local, "remote": remote, "size_bytes": version.get("size_bytes")})
+        result["models"] = versions
+        if not stats:
+            saved = checkpoint_progress(read_json(folder / "hf_resume_state.json", {}))
+            if any(row["local"] and row["step"] == saved.get("step") for row in versions):
+                result["local"] = saved
+        # A local-only project or an older upload may have no archived session log.
+        if not result["log"]:
+            history = read_json(folder / "eval/history.json", {})
+            steps = history.get("step") if isinstance(history, dict) else None
+            if isinstance(steps, list):
+                for i in range(max(0, len(steps) - 30), len(steps)):
+                    if type(steps[i]) is not int:
+                        continue
+                    parts = [f"Step {steps[i]:,}"]
+                    for key in ("cycle", "loss", "val", "kid", "lr", "images_per_sec"):
+                        values = history.get(key)
+                        if isinstance(values, list) and i < len(values) and type(values[i]) in (int, float):
+                            parts.append(f"{key}={values[i]:.6g}")
+                    result["log"].append(" · ".join(parts))
+                result["log_path"] = "Local project history"
+        return result
 
     def _generate_and_archive_metrics(
         self,
@@ -1488,8 +1594,9 @@ class Controller:
                     )
                     entry["hf_file_id"] = uploaded["hf_file_id"]
                     pruned_n = len(uploaded.get("pruned_versions") or [])
-                    sq_note = ", LFS squashed" if uploaded.get("history_squashed") else ""
-                    prune_note = f", pruned {pruned_n} older model(s){sq_note}" if pruned_n else ""
+                    cleanup = uploaded.get("permanent_cleanup") or {}
+                    prune_note = (f", pruned {pruned_n} older model(s), "
+                                  f"permanently removed {cleanup.get('deleted_label', '0 B')} of checkpoint objects")
                     self.log(f"HF Hub synced {entry['label']} (step {step:,}, keep last {keep_v}{prune_note}, permanent progress/logs/specs/graphs).")
                 if uploaded.get("prune_errors") or uploaded.get("still_present"):
                     self.log(
@@ -1623,6 +1730,8 @@ class Controller:
             raise ValueError("Create or select a project first.")
         if not self.hf.ensure_connected(force_reconnect=True):
             raise RuntimeError(self.hf.public_status().get("error") or "Hugging Face Hub is not connected.")
+        if proj.get("hf_repo_id") and proj["hf_repo_id"] != self.hf.public_status().get("repo_id"):
+            raise RuntimeError("Connect to this project's original Hugging Face repository before restoring.")
         mdir = self.projects.model_dir(proj["id"])
         dest = mdir / "checkpoints"
         cal_dest = mdir / "calibration_state.json"
@@ -2302,7 +2411,7 @@ class Controller:
                     # A fresh request with a different duration gets its own ID.
                     base_cycles = st.get("run_base_cycles", base_cycles)
                     original = dict(cand, train=dict(cand["train"], cycles=base_cycles))
-                    known_ids = {train_run_id(original, data.name, _schema=v) for v in (1, 2, 3)}
+                    known_ids = {train_run_id(original, data.name, _schema=v) for v in (1, 2, 3, 4)}
                     if prior_id in known_ids:
                         tr = prior_id
                     elif add_cycles is not None:
@@ -2390,6 +2499,18 @@ class Controller:
         ckpt_state_lock = threading.Lock()
         inflight_ckpts: set[Path] = set()
         failed_retry_after: dict[Path, float] = {}
+
+        def finish_uploads(result):
+            self._wait_hf_pool(timeout=120.0)
+            if not project_id or not self.hf.is_connected() or self._closing:
+                return
+            project = self.projects.get_project(project_id) or {}
+            if not project.get("hf_repo_id"):
+                return
+            try:
+                self.hf.record_project_exit(project_id, result, expected_repo=project["hf_repo_id"])
+            except Exception as exc:
+                self.log(f"HF checkpoint exit summary was not updated: {scrub(str(exc))}")
 
         def _dec_pending(ckpt_p: Path, p_key: str, *, drop: bool) -> None:
             self.hf.remove_pending_path(ckpt_p)
@@ -2668,7 +2789,7 @@ class Controller:
                     kinds = ", ".join(sorted({r.get("type", "unknown") for r in reports}))
                     raise error(f"Training exit {proc.returncode} without a clean result ({kinds or 'worker exit'}). See logs.")
                 if result.get("stop_reason") == "disk_space":
-                    self._wait_hf_pool(timeout=120.0)
+                    finish_uploads(result)
                     self.log(f"Low disk space. Last committed checkpoint step: {result.get('committed_step')}.")
                     return result
                 ckpt = train/"checkpoints"/f"step-{result['step']:09d}.pt"
@@ -2681,7 +2802,7 @@ class Controller:
                     already_done = (ckpt in seen_ckpts or int(result["step"]) in pushed_steps or ckpt in inflight_ckpts)
                 if not already_done:
                     _submit_hf_ckpt(ckpt, int(result["step"]))
-                self._wait_hf_pool(timeout=120.0)
+                finish_uploads(result)
                 return result
             finally:
                 _terminate_proc(proc)
@@ -2877,6 +2998,7 @@ class Controller:
                 net, store, data_dir, manifest,
                 step=step, cycle=cycle, val_loss=val_loss, kid_val=kid_val,
                 best_ema=sched.get("best_ema"),
+                kid_score_active=sched.get("best_kid_score") is not None,
             )
             results_doc["tested_at"] = time.time()
             results_doc["checkpoint"] = loaded["path"].name
@@ -4205,12 +4327,14 @@ class Controller:
         hf_pub = self.hf.public_status()
         with self._lock:
             hf_queued = self._hf_queued
-            hf_pub["startup_retention_scan_done"] = bool(self._startup_retention_scan_done)
+            hf_pub["startup_retention_scan_done"] = bool(self._startup_retention_scan_done and self._hf_scan_repo == hf_pub.get("repo_id"))
+            hf_pub["project_scan"] = dict(self._hf_project_scan) if hf_pub.get("connected") else {"state": "disconnected"}
             hf_pub["last_local_retention_scan"] = dict(self._last_local_retention_scan) if self._last_local_retention_scan else None
         hf_pub["sync_busy"] = self._hf_sync_lock.locked() or hf_queued > 0 or hf_pub.get("pending_uploads", 0) > 0
         hf_pub["version_count"] = len(proj_versions)
-        hf_pub["latest_version"] = proj_versions[0]["label"] if proj_versions else None
-        hf_pub["latest_step"] = proj_versions[0]["step"] if proj_versions else 0
+        latest_available = next((v for v in proj_versions if v.get("available") or v.get("hf_file_id")), None)
+        hf_pub["latest_version"] = latest_available["label"] if latest_available else None
+        hf_pub["latest_step"] = latest_available["step"] if latest_available else 0
         # Local registration happens before upload, including when HF is disconnected.
         synced = next((v for v in proj_versions if v.get("hf_file_id")), None)
         hf_pub["last_synced_version"] = synced["label"] if synced else None

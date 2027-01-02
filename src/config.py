@@ -535,7 +535,7 @@ def validate_config(c: dict) -> None:
         raise ValueError("Invalid LR schedule")
     for k in ("spool_gb", "upload_timeout", "max_pending"):
         positive(c["storage"].get(k, 1), k, integer=(k != "spool_gb"))
-    positive(c["storage"].get("hf_keep_versions", 10), "hf_keep_versions")
+    positive(c["storage"].get("hf_keep_versions", 3), "hf_keep_versions")
     positive(c["storage"].get("backup_minutes",0), "backup_minutes", zero=True, integer=False)
     prompts = c["score"]["prompts"]
     if (not isinstance(prompts, list) or not prompts or any(not isinstance(p, str) or not p.strip() for p in prompts)
@@ -707,21 +707,24 @@ def matches_data_binding(c, datasets, subset, saved_id):
             and run_id(c, datasets, subset, _legacy=True) == saved_id)
 
 
-def objective_tags(t: dict) -> dict:
+def objective_tags(t: dict, *, legacy_snr=False) -> dict:
     tags = {}
     if t.get("time_shift", 0.0):
         tags["time_shift_rule"] = "sd3-alpha-v1"
-    if t.get("min_snr_gamma", 0.0) not in (0.0, 5.0):
-        tags["snr_rule"] = "uniform-flow-cap-v2"
+    if t.get("min_snr_gamma", 0.0):
+        if not legacy_snr:
+            tags["snr_rule"] = "min-snr-velocity-clean-v1"
+        elif t["min_snr_gamma"] != 5.0:
+            tags["snr_rule"] = "uniform-flow-cap-v2"
     if t.get("caption_delta_weight", 0):
         tags["caption_delta_weight"] = float(t["caption_delta_weight"])
     tags["schfr_rule"] = "latent-hierarchical-sc-v1"
     return tags
 
 
-def train_run_id(c: dict, data_run_id: str, *, _schema=3) -> str:
+def train_run_id(c: dict, data_run_id: str, *, _schema=4) -> str:
     payload = {
-        **objective_tags(c["train"]),
+        **objective_tags(c["train"], legacy_snr=_schema < 4),
         "data_run": data_run_id,
         "model": c["model"],
         "tiny": bool(c.get("tiny")),

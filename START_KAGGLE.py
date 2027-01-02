@@ -61,9 +61,10 @@ def _scrub(text: str, token: str = "") -> str:
     return " ".join(s.split())[:240]
 
 
-# Exact attached labels, in the same order as Kaggle's generated code snippet.
-CORE_SECRET_LABELS = ("KAGGLE_KEY", "KAGGLE_USERNAME", "HF_TOKEN")
-SECRET_LABELS = ("KAGGLE_KEY", "KAGGLE_USERNAME", "HF_TOKEN", "HF_REPO_ID", "KAGGLE_KERNEL_SLUG", "KAGGLE_API_TOKEN")
+# Project recovery gets first access, before optional or Kaggle API lookups.
+CORE_SECRET_LABELS = ("HF_TOKEN", "KAGGLE_KEY", "KAGGLE_USERNAME")
+SECRET_LABELS = ("HF_TOKEN", "HF_REPO_ID", "KAGGLE_KEY", "KAGGLE_USERNAME", "KAGGLE_KERNEL_SLUG", "KAGGLE_API_TOKEN")
+HF_ENV_NAMES = ("HF_TOKEN", "HUGGINGFACE_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_API_TOKEN", "Hf_Token", "hf_token")
 if ENABLE_NOTIFICATION_SECRETS:
     SECRET_LABELS += ("NTFY_TOPIC", "DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN",
                       "TELEGRAM_CHAT_ID", "WEBHOOK_URL", "LAB_WEBHOOK_URL")
@@ -132,7 +133,13 @@ def _startup_secrets():
     print("[SECRETS] One startup check · no periodic lookups", flush=True)
     for key in SECRET_LABELS:
         state = blocked
-        if not blocked:
+        if key in ("HF_TOKEN", "HF_REPO_ID"):
+            for name in (HF_ENV_NAMES if key == "HF_TOKEN" else (key,)):
+                existing = re.sub(r"[\ufeff\u200b-\u200d\u2060]", "", os.getenv(name, "")).strip()
+                if existing:
+                    values[key], state = existing, "env"
+                    break
+        if not blocked and key not in values:
             value, state = _read_once(client, key)
             if state == "found":
                 values[key] = value
@@ -145,13 +152,13 @@ def _startup_secrets():
                 state = "env"
         states[key] = state
         result = {
-            "found": "✓ enabled and readable", "env": "? using environment value · Kaggle lookup unconfirmed",
+            "found": "✓ enabled and readable", "env": "✓ using an existing environment value",
             "missing": "✗ label not attached", "invalid": "✗ empty or invalid",
             "denied": "? access denied", "timeout": "? check stopped by timeout",
             "rate_limited": "? check stopped by rate limit", "unavailable": "? service unavailable",
         }[state]
         print(f"[SECRETS] {key}  {result}", flush=True)
-    if all(states.get(k) == "found" for k in CORE_SECRET_LABELS):
+    if all(states.get(k) in ("found", "env") for k in CORE_SECRET_LABELS):
         print("[SECRETS] ✓ All core labels are readable. Account connections are checked once.", flush=True)
     if blocked == "rate_limited":
         print("[SECRETS] No automatic retries. Wait for Kaggle's limit to clear before rerunning.", flush=True)
@@ -425,7 +432,7 @@ def launch_lab() -> None:
         lab_env.pop("KAGGLE_API_TOKEN", None)
         lab_env.pop("KAGGLE_TOKEN", None)
     lab_env.update(credentials)
-    for key in (*SECRET_LABELS, "KAGGLE_API_TOKEN", "KAGGLE_TOKEN",
+    for key in (*SECRET_LABELS, *HF_ENV_NAMES, "KAGGLE_API_TOKEN", "KAGGLE_TOKEN",
                 "HF_REPO_ID", "NTFY_TOPIC", "DISCORD_WEBHOOK_URL",
                 "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "WEBHOOK_URL", "LAB_WEBHOOK_URL"):
         env.pop(key, None)

@@ -49,25 +49,19 @@ python run.py --compare-beams --bench-ngram
 
 Local inputs must be inside `data.input_root` or the scratch data directory. You may also supply a supported Hugging Face dataset ID. Repeat `--dataset` for multiple inputs. The beam check reports its actual sample size and crop source.
 
-## Automatic MEGA Cloud Storage (Kaggle Secrets)
+## Hugging Face checkpoint storage
 
-The four notebook labels are `KAGGLE_KEY`, `KAGGLE_USERNAME`, `MEGA_EMAIL` and `MEGA_PASSWORD`, with no leading or trailing spaces. Keep the values in Kaggle Secrets. The launcher also recognizes a modern access token saved under `KAGGLE_KEY`.
+Connect a private model repository with a write token in **Projects & HF Hub**, or supply `HF_TOKEN` and optionally `HF_REPO_ID` at launch. The Kaggle launcher reads secrets once per session. Reconnecting uses the cached credentials. Enable `ENABLE_NOTIFICATION_SECRETS` in the launcher to include optional alert credentials.
 
-The notebook checks the four exact labels once per launch. A ✓ in the startup log means Kaggle returned a value. Environment fallbacks are marked separately. **MEGA Connected** and **Kaggle API verified** are separate login results. GitHub updates, status reports and **Reconnect using cache** reuse the startup credentials. Optional integrations must be supplied through the environment. To pick up changes, rerun the launcher after saving active work. If Kaggle rate-limits a check, the launcher stops requesting labels. Wait for the limit to clear before rerunning.
+When no token is available in the environment, the launcher requests `HF_TOKEN` once before the other Kaggle labels. It checks `HF_REPO_ID` next. A missing, denied or interrupted lookup is shown in **Projects & HF Hub**. Enter the token there or attach it before the next launcher run. **Scan HF Projects** refreshes the repository using the current connection and does not repeat the token lookup.
 
-The launcher checks GitHub’s `main` branch every 10 seconds. It fetches changed commits and waits for an idle lab before restarting the backend. It prints a full summary every five minutes and a checkpoint and MEGA summary every ten minutes. Running the backend directly without the launcher keeps its separate live-refresh mode.
+Choose **Open** or **Open details** to inspect the latest saved step, training cycle, data position, stop reason when recorded, available checkpoints, final exports and recent training log. The storage check is read-only. It reports retired objects still present and shows when a check could not be completed. **Refresh details** repeats the inspection without restoring model weights. An interrupted session may have no recorded stop reason.
 
-If the service cannot be reached, check the notebook connection and whether Kaggle attached the secrets to the running session. If the session lacks Secrets access after enabling the labels, restart it after saving any work. Once connected, the lab displays storage usage and can discover saved projects and restore verified checkpoints.
+Each project keeps the newest **three checkpoint versions** by default (`storage.hf_keep_versions`). Uploads and startup retention scans remove retired paths under `project-<id>/models/` and permanently purge their unused large-file objects. **This deletion is irreversible.** The lab retains final exports, progress, logs, specs, calibration, and graphs.
 
-MEGA uses a **rolling 10-model retention policy** (`storage.mega_keep_versions: 10`) alongside **permanent logs, metrics, and graphs**:
-- `models/vXXXX_step-YYYYYYYYY.pt` — keeps the **latest 10** versioned training checkpoints and automatically deletes older `.pt` files after each verified upload
-- `final/image-lab-*.safetensors` — permanently preserved final exported inference weights
-- `specs/*_specs.json` & `metrics_*.json` — permanently preserved model name, version, step, architecture, dataset subset seed/count, hyperparameters, and accuracy metrics (`loss`, `val` velocity MSE, `clip`, `kid`, `cqi`, `l_cqi`, `prompt_top1_pct`, `real_top1_pct`, `sharpness_pct`, `lr`, `grad_norm`, `images_per_sec`)
-- `logs/train_*.log` — permanently preserved training log snapshots
-- `graphs/*_*.png` — permanently preserved generated chart & post-training scorecard PNGs (`loss_and_val.png`, `siglip_and_kid.png`, `speed_lr_grad.png`, `post_test_summary.png`)
-- `calibration/*_calibration.json` — permanently preserved calibration state (`SC-HFR` 16-bin error profile, `scaling_factor`, `best_score`, `lr_scale`)
+To clean previously retired weights even when only three checkpoints are visible, choose **Reclaim HF storage**. This scans all lab projects on the connected private repository without changing local files. **Clean HF + local** also applies the configured local retention policy.
 
-Raw dataset images and prepared shards are strictly blocked from MEGA upload (including inside `graphs/`). All training/learning-speed/evaluation hyperparameters are adjustable in the **Training** tab (`GET`/`POST /api/settings`) with one-click reset to **Large-Dataset Defaults**, and on-demand post-training tests run via **`POST /api/eval/run`**.
+The cleanup checks live branches, tags, pull requests and conversion refs before requesting [permanent large-file deletion](https://huggingface.co/docs/huggingface_hub/v0.36.0/en/package_reference/hf_api#huggingface_hub.HfApi.permanently_delete_lfs_files). An object shared with a live file stays in storage. The retention log reports the total size of objects confirmed absent after deletion. This can differ from the account quota change. [Hugging Face storage accounting](https://huggingface.co/docs/hub/storage-limits) includes other repositories and references. If the log reports incomplete verification, check the token permissions and run **Reclaim HF storage** again after any other repository writers have finished.
 
 ## Storage, Random Subsets & Lab Timer and Recovery
 

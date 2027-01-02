@@ -110,7 +110,7 @@ train:
   weight_decay: 0.01
   grad_clip: 1.0            # 0 or null disables clipping
   loss_type: sc_hfr_latent  # Fixed SC-HFR at the project resolution
-  min_snr_gamma: 0.0        # experimental capped (1 + SNR) weight for flow. 0 disables.
+  min_snr_gamma: 0.0        # optional Min-SNR weighting for velocity and reconstruction. 0 disables.
   time_shift: 0.0           # SD3 alpha for training and sampling. 0 disables, 1 is identity, >1 favors noise.
   direction_loss_weight: 0.0  # E1 test: 1.0 adds (1 - cosine(pred, target))
   repa_weight: 0.0          # E2 test: 0.5 aligns block 4 with clean DINOv2 features
@@ -158,7 +158,7 @@ session:
 storage:
   scratch_dir: auto
   backup: auto              # Outside Kaggle only; Kaggle uses private Hugging Face Hub (HF_TOKEN).
-  hf_keep_versions: 3       # Rolling retention: keep ONLY latest 3 .pt models on HF Hub, auto-delete older weights + squash LFS history.
+  hf_keep_versions: 3       # Rolling retention: keep ONLY latest 3 .pt models on HF Hub, permanently purge unreferenced retired weights.
   hf_archive_logs: true     # Permanently preserve training logs, progress/resume state, specs, metrics & graph PNGs on HF Hub.
   hf_archive_graphs: true   # Only generated graph/scorecard PNGs (never raw dataset images).
   backup_minutes: 0      # every checkpoint, try 30 for the experiment
