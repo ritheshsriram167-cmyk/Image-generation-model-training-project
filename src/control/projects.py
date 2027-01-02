@@ -315,3 +315,118 @@ class ProjectStore:
             write_json(self._versions_path(project_id), rows)
             if hf_repo_id:
                 self.update_project(project_id, hf_repo_id=hf_repo_id)
+
+    def enforce_model_retention(
+        self,
+        project_id: str,
+        *,
+        keep_versions: int = 3,
+        protected_paths: set[str] | None = None,
+        live_remote_names: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Scan a local project's checkpoints & versions.json; delete older `step-*.pt` files past `keep_versions`."""
+        limit = max(1, int(keep_versions))
+        with self._lock:
+            mdir = self.model_dir(project_id)
+            ckpt_dir = mdir / "checkpoints"
+            protected = {str(Path(p).resolve()) for p in (protected_paths or ()) if p}
+            pending_doc = read_json(mdir / "hf_pending.json", {}) or {}
+            protected.update(str(Path(p).resolve()) for p in (pending_doc.get("paths") or ()) if p)
+            rows = self.list_versions(project_id)
+            reserved_names = {"last.pt", "best.pt", "autoguidance.pt"}
+            keep_filenames: set[str] = set()
+            for r in rows[:limit]:
+                fn = r.get("filename")
+                if fn:
+                    keep_filenames.add(str(fn))
+            deleted_files: list[str] = []
+            deleted_versions: list[int] = []
+            errors: list[str] = []
+            now = time.time()
+
+            if ckpt_dir.is_dir():
+                root_res = self.root.resolve()
+                dir_res = ckpt_dir.resolve()
+                # Also rank physical step-*.pt files descending by step so unregistered extras are trimmed too.
+                disk_steps: list[tuple[int, Path]] = []
+                for fp in ckpt_dir.glob("step-*.pt"):
+                    if fp.is_symlink() or not fp.is_file():
+                        continue
+                    try:
+                        step_num = int(fp.stem.split("-", 1)[1])
+                    except (ValueError, IndexError):
+                        continue
+                    disk_steps.append((step_num, fp))
+                disk_steps.sort(key=lambda pair: (pair[0], pair[1].name), reverse=True)
+                keep_disk_names = {fp.name for _, fp in disk_steps[:limit]} | keep_filenames | reserved_names
+
+                for _step_num, fp in disk_steps:
+                    if fp.name in keep_disk_names:
+                        continue
+                    try:
+                        resolved = fp.resolve()
+                        if resolved.parent != dir_res or not resolved.is_relative_to(root_res):
+                            continue
+                        if str(resolved) in protected:
+                            continue
+                        fp.unlink(missing_ok=True)
+                        deleted_files.append(fp.name)
+                    except OSError as exc:
+                        errors.append(f"{fp.name}: {exc}")
+
+            # Update versions.json metadata (keep version history, flag deleted local/remote weights cleanly).
+            changed = False
+            for idx, r in enumerate(rows):
+                fn = str(r.get("filename") or "")
+                if idx >= limit and fn in deleted_files and not r.get("local_deleted"):
+                    r["local_deleted"] = True
+                    r["pruned_local_at"] = now
+                    deleted_versions.append(int(r.get("version") or 0))
+                    changed = True
+                elif live_remote_names is not None and r.get("hf_file_id"):
+                    rname = str(r.get("hf_filename") or Path(str(r["hf_file_id"])).name)
+                    if rname not in live_remote_names:
+                        r["hf_file_id"] = None
+                        r["pruned_remote_at"] = now
+                        changed = True
+            if changed:
+                write_json(self._versions_path(project_id), rows)
+
+            return {
+                "project_id": project_id,
+                "keep_versions": limit,
+                "deleted_files": deleted_files,
+                "deleted_versions": deleted_versions,
+                "errors": errors,
+            }
+
+    def enforce_all_projects_retention(
+        self,
+        *,
+        keep_versions: int = 3,
+        protected_fn=None,
+        remote_live_by_project: dict[str, set[str]] | None = None,
+    ) -> dict[str, Any]:
+        """Scan every local project and delete older local model checkpoints exceeding `keep_versions`."""
+        with self._lock:
+            idx = self._index()
+            pids = sorted(idx["projects"].keys())
+        per_project: dict[str, dict[str, Any]] = {}
+        total_deleted = 0
+        for pid in pids:
+            prot = protected_fn(pid) if protected_fn is not None else None
+            live_rem = (remote_live_by_project or {}).get(pid)
+            res = self.enforce_model_retention(
+                pid,
+                keep_versions=keep_versions,
+                protected_paths=prot,
+                live_remote_names=live_rem,
+            )
+            per_project[pid] = res
+            total_deleted += len(res["deleted_files"])
+        return {
+            "keep_versions": max(1, int(keep_versions)),
+            "projects_scanned": len(pids),
+            "total_deleted_local": total_deleted,
+            "per_project": per_project,
+        }

@@ -323,7 +323,7 @@ def test_projects_hf_kaggle_api_and_no_gdrive_or_mega_ui(tmp_path, monkeypatch):
         sdoc = gs.json()
         assert sdoc["large_dataset_defaults"]["train"]["loss_type"] == "sc_hfr_latent"
         assert sdoc["large_dataset_defaults"]["train"]["lr"] == 1e-4
-        assert sdoc["large_dataset_defaults"]["storage"]["hf_keep_versions"] == 10
+        assert sdoc["large_dataset_defaults"]["storage"]["hf_keep_versions"] == 3
 
         upd = client.post("/api/settings", json={
             "train": {"lr": 2.5e-4, "warmup_steps": 500, "time_shift": 1.5},
@@ -342,7 +342,7 @@ def test_projects_hf_kaggle_api_and_no_gdrive_or_mega_ui(tmp_path, monkeypatch):
         rst = client.post("/api/settings", json={"reset_defaults": True})
         assert rst.status_code == 200
         assert rst.json()["train"]["lr"] == 1e-4
-        assert rst.json()["storage"]["hf_keep_versions"] == 10
+        assert rst.json()["storage"]["hf_keep_versions"] == 3
 
         assert client.get("/api/graphs/..%2Fsecret.png").status_code == 404
         bad = client.get(f"/api/projects/{proj['id']}/checkpoints/..%2Fsecret.pt/download")

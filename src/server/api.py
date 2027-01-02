@@ -766,6 +766,13 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         except Exception as exc:
             raise HTTPException(409, scrub(str(exc))) from exc
 
+    @app.post("/api/hf/enforce-retention")
+    async def hf_enforce_retention():
+        try:
+            return await asyncio.to_thread(ctrl.enforce_retention)
+        except Exception as exc:
+            raise HTTPException(409, scrub(str(exc))) from exc
+
     @app.post("/api/hf/sync")
     async def hf_sync(project_id: str | None = None):
         try:

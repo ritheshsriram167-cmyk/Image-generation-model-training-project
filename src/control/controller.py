@@ -171,7 +171,7 @@ class Controller:
         self.hf = HfSync(
             self.scratch,
             use_kaggle_secrets=False,
-            keep_versions=int(c["storage"].get("hf_keep_versions", 10)),
+            keep_versions=int(c["storage"].get("hf_keep_versions", 3)),
         )
         self.kaggle_guard = KaggleGuard(self.scratch, use_kaggle_secrets=False)
         self._hf_pool = ThreadPoolExecutor(1, thread_name_prefix="hf-sync")
@@ -236,7 +236,7 @@ class Controller:
             "sample": {k: self.c["sample"].get(k) for k in ADJUSTABLE_SAMPLE_KEYS if k in self.c["sample"]},
             "score": {k: self.c["score"].get(k) for k in ADJUSTABLE_SCORE_KEYS if k in self.c["score"]},
             "storage": {
-                "hf_keep_versions": int(self.c["storage"].get("hf_keep_versions", 10)),
+                "hf_keep_versions": int(self.c["storage"].get("hf_keep_versions", 3)),
                 "hf_archive_logs": bool(self.c["storage"].get("hf_archive_logs", True)),
                 "hf_archive_graphs": bool(self.c["storage"].get("hf_archive_graphs", True)),
             },
@@ -245,7 +245,7 @@ class Controller:
                 "sample": {k: d_cfg["sample"].get(k) for k in ADJUSTABLE_SAMPLE_KEYS if k in d_cfg["sample"]},
                 "score": {k: d_cfg["score"].get(k) for k in ADJUSTABLE_SCORE_KEYS if k in d_cfg["score"]},
                 "storage": {
-                    "hf_keep_versions": int(d_cfg["storage"].get("hf_keep_versions", 10)),
+                    "hf_keep_versions": int(d_cfg["storage"].get("hf_keep_versions", 3)),
                     "hf_archive_logs": bool(d_cfg["storage"].get("hf_archive_logs", True)),
                     "hf_archive_graphs": bool(d_cfg["storage"].get("hf_archive_graphs", True)),
                 },
@@ -277,7 +277,7 @@ class Controller:
                 for k in ADJUSTABLE_SCORE_KEYS:
                     if k in d_cfg["score"]:
                         cand["score"][k] = copy.deepcopy(d_cfg["score"][k])
-                cand["storage"]["hf_keep_versions"] = int(d_cfg["storage"].get("hf_keep_versions", 10))
+                cand["storage"]["hf_keep_versions"] = int(d_cfg["storage"].get("hf_keep_versions", 3))
                 cand["storage"]["hf_archive_logs"] = bool(d_cfg["storage"].get("hf_archive_logs", True))
                 cand["storage"]["hf_archive_graphs"] = bool(d_cfg["storage"].get("hf_archive_graphs", True))
             if train:
@@ -303,14 +303,21 @@ class Controller:
             self.c["sample"] = cand["sample"]
             self.c["score"] = cand["score"]
             self.c["storage"] = cand["storage"]
-            self.hf.set_keep_versions(int(cand["storage"].get("hf_keep_versions", 10)))
+            new_keep = int(cand["storage"].get("hf_keep_versions", 3))
+            old_keep = self.hf.get_keep_versions()
+            self.hf.set_keep_versions(new_keep)
             opts = self._training_options(self.c["train"])
+            keep_explicit = bool(
+                (storage and storage.get("hf_keep_versions") is not None)
+                or (not reset_defaults and (self.state.get().get("storage_options") or {}).get("hf_keep_explicit"))
+            )
             self.state.update(
                 training_options=opts,
                 sample_options={k: self.c["sample"].get(k) for k in ADJUSTABLE_SAMPLE_KEYS if k in self.c["sample"]},
                 score_options={k: self.c["score"].get(k) for k in ADJUSTABLE_SCORE_KEYS if k in self.c["score"]},
                 storage_options={
-                    "hf_keep_versions": int(self.c["storage"].get("hf_keep_versions", 10)),
+                    "hf_keep_versions": new_keep,
+                    "hf_keep_explicit": keep_explicit,
                     "hf_archive_logs": bool(self.c["storage"].get("hf_archive_logs", True)),
                     "hf_archive_graphs": bool(self.c["storage"].get("hf_archive_graphs", True)),
                 },
@@ -318,6 +325,16 @@ class Controller:
             active = self.projects.get_active()
             if active:
                 self.projects.update_project(active["id"], **opts)
+                if new_keep < old_keep and self.hf.is_connected():
+                    try:
+                        self.hf.scan_and_enforce_retention(keep_versions=new_keep)
+                    except Exception as exc:
+                        self.log(f"HF Hub retention prune note: {scrub(str(exc))}")
+            if new_keep < old_keep:
+                self.projects.enforce_all_projects_retention(
+                    keep_versions=new_keep,
+                    protected_fn=self._protected_ckpt_paths,
+                )
             self.log(
                 f"Settings updated (lr={self.c['train']['lr']}, schedule={self.c['train']['lr_schedule']}, "
                 f"loss={self.c['train']['loss_type']}, hf_keep={self.c['storage']['hf_keep_versions']})."
@@ -340,8 +357,12 @@ class Controller:
         if isinstance(saved.get("storage_options"), dict):
             so = saved["storage_options"]
             if so.get("hf_keep_versions") is not None:
-                self.c["storage"]["hf_keep_versions"] = int(so["hf_keep_versions"])
-                self.hf.set_keep_versions(int(so["hf_keep_versions"]))
+                kv = int(so["hf_keep_versions"])
+                # Migrate legacy default (10) from older state.json cleanly to the new rolling-3 default.
+                if kv == 10 and not so.get("hf_keep_explicit"):
+                    kv = 3
+                self.c["storage"]["hf_keep_versions"] = kv
+                self.hf.set_keep_versions(kv)
             for bk in ("hf_archive_logs", "hf_archive_graphs"):
                 if so.get(bk) is not None:
                     self.c["storage"][bk] = bool(so[bk])
@@ -1184,7 +1205,7 @@ class Controller:
             "real_top1_pct": res.get("real_top1_pct"),
             "real_top5_pct": res.get("real_top5_pct"),
             "sharpness_pct": res.get("sharpness_pct"),
-            "hf_keep_versions": int(self.c["storage"].get("hf_keep_versions", 10)),
+            "hf_keep_versions": int(self.c["storage"].get("hf_keep_versions", 3)),
             "subset_id": plan.get("id"),
             "subset_seed": plan.get("seed"),
             "subset_count": plan.get("count"),
@@ -1197,9 +1218,83 @@ class Controller:
         doc = read_json(train_dir / "calibration_state.json", None)
         return doc if isinstance(doc, dict) else None
 
+    def _build_progress_state(self, proj: dict | None, train_dir: Path, step: int, stats: dict) -> dict:
+        st = self.state.get()
+        res = read_json(train_dir / "eval" / "results.json", {}) or {}
+        return {
+            "step": int(step),
+            "total_steps": int(stats.get("total") or self.c["train"].get("total_steps") or 0),
+            "cycle": int(stats.get("cycle", 0)),
+            "total_cycles": stats.get("total_cycles"),
+            "steps_per_cycle": stats.get("steps_per_cycle"),
+            "dataset_start_step": int(stats.get("dataset_start_step", 0)),
+            "data_pos": stats.get("data_pos"),
+            "trained_images": stats.get("trained_images"),
+            "manifest_hash": stats.get("manifest_hash"),
+            "stage": st.get("stage"),
+            "stop_reason": st.get("stop_reason"),
+            "loss": stats.get("loss"),
+            "val": stats.get("val"),
+            "kid": stats.get("kid"),
+            "cqi": res.get("cqi"),
+            "l_cqi": res.get("l_cqi"),
+            "lr": stats.get("lr"),
+            "lr_scale": stats.get("lr_scale"),
+            "stale_checks": stats.get("stale_checks"),
+            "best_score": stats.get("best_score"),
+            "best_ema": stats.get("best_ema"),
+            "image_size": (proj or {}).get("image_size", self.c["data"]["image_size"]),
+        }
+
+    def _protected_ckpt_paths(self, project_id: str) -> set[str]:
+        with self.hf._lock:
+            return set(self.hf._pending_paths)
+
+    def enforce_retention(self) -> dict:
+        """Scan BOTH Hugging Face Hub and all local project folders; enforce rolling max-3 model retention."""
+        keep_v = int(self.c["storage"].get("hf_keep_versions", 3))
+        remote_res: dict | None = None
+        remote_live: dict[str, set[str]] = {}
+        with self._hf_sync_lock:
+            if self.hf.has_credentials() and self.hf.ensure_connected():
+                remote_res = self.hf.scan_and_enforce_retention(keep_versions=keep_v)
+                for pid, info in (remote_res.get("per_project") or {}).items():
+                    remote_live[pid] = set(info.get("live_models") or ())
+                if remote_res.get("total_pruned"):
+                    sq = " + LFS squashed" if remote_res.get("history_squashed") else ""
+                    self.log(
+                        f"HF retention scan deleted {remote_res['total_pruned']} older model(s) across "
+                        f"{remote_res['projects_pruned']} project(s) (keep last {keep_v}{sq})."
+                    )
+                if remote_res.get("errors"):
+                    self.log(f"HF retention scan warnings: {scrub('; '.join(remote_res['errors']))}")
+            local_res = self.projects.enforce_all_projects_retention(
+                keep_versions=keep_v,
+                protected_fn=self._protected_ckpt_paths,
+                remote_live_by_project=remote_live if remote_res is not None else None,
+            )
+            if local_res.get("total_deleted_local"):
+                self.log(
+                    f"Local project retention scan deleted {local_res['total_deleted_local']} older checkpoint file(s) "
+                    f"(keep last {keep_v})."
+                )
+        return {"keep_versions": keep_v, "hf": remote_res, "local": local_res}
+
     def scan_and_import_hf_projects(self) -> list[dict]:
-        """Scan Hugging Face Hub private repo for all saved projects and import them locally."""
+        """Scan Hugging Face Hub private repo, enforce rolling model retention, and import projects locally."""
         with self._startup_restore_lock:
+            keep_v = int(self.c["storage"].get("hf_keep_versions", 3))
+            remote_live: dict[str, set[str]] = {}
+            try:
+                ret = self.hf.scan_and_enforce_retention(keep_versions=keep_v)
+                for pid, info in (ret.get("per_project") or {}).items():
+                    remote_live[pid] = set(info.get("live_models") or ())
+                if ret.get("total_pruned"):
+                    self.log(f"HF retention scan pruned {ret['total_pruned']} older model(s) (keep last {keep_v}).")
+                if ret.get("errors"):
+                    self.log(f"HF retention scan warnings: {scrub('; '.join(ret['errors']))}")
+            except Exception as exc:
+                self.log(f"HF retention scan skipped: {scrub(str(exc))}")
             remote_projects = self.hf.scan_remote_projects()
             imported = []
             active = self.projects.get_active()
@@ -1219,6 +1314,11 @@ class Controller:
                             self._activate_project(rec, cfg)
                             active = rec
                 imported.append(rec)
+            self.projects.enforce_all_projects_retention(
+                keep_versions=keep_v,
+                protected_fn=self._protected_ckpt_paths,
+                remote_live_by_project=remote_live or None,
+            )
             return imported
 
     def _generate_and_archive_metrics(
@@ -1325,6 +1425,8 @@ class Controller:
                 self.log(f"HF Hub disconnected; saved token could not reconnect for {entry['label']} (continuing training).")
                 return entry, False
             cal_doc = self._read_calibration_doc(train_dir)
+            prog_state = self._build_progress_state(proj, train_dir, int(step), stats if stats.get("step") == step else {})
+            keep_v = int(self.c["storage"].get("hf_keep_versions", 3))
             try:
                 uploaded = self.hf.upload_model_version(
                     project_id,
@@ -1341,7 +1443,8 @@ class Controller:
                         "loss_type": specs.get("loss_type") or (proj or {}).get("loss_type", "sc_hfr_latent"),
                         "model_config": (proj or {}).get("model_config") or dict(self.c["model"]),
                     },
-                    keep_versions=int(self.c["storage"].get("hf_keep_versions", 10)),
+                    progress_state=prog_state,
+                    keep_versions=keep_v,
                 )
                 if uploaded.get("hf_file_id"):
                     self.projects.mark_version_synced(
@@ -1352,10 +1455,18 @@ class Controller:
                     )
                     entry["hf_file_id"] = uploaded["hf_file_id"]
                     pruned_n = len(uploaded.get("pruned_versions") or [])
-                    prune_note = f", pruned {pruned_n} older model(s)" if pruned_n else ""
-                    self.log(f"HF Hub synced {entry['label']} (step {step:,}, keep last {self.hf.get_keep_versions()}{prune_note}, permanent logs/specs/graphs).")
+                    sq_note = ", LFS squashed" if uploaded.get("history_squashed") else ""
+                    prune_note = f", pruned {pruned_n} older model(s){sq_note}" if pruned_n else ""
+                    self.log(f"HF Hub synced {entry['label']} (step {step:,}, keep last {keep_v}{prune_note}, permanent progress/logs/specs/graphs).")
                 if uploaded.get("prune_errors"):
                     self.log(f"HF Hub prune warning for {entry['label']}: {scrub('; '.join(uploaded['prune_errors']))}")
+                live_set = set(uploaded["live_models"]) if isinstance(uploaded.get("live_models"), list) else None
+                self.projects.enforce_model_retention(
+                    project_id,
+                    keep_versions=keep_v,
+                    protected_paths=self._protected_ckpt_paths(project_id),
+                    live_remote_names=live_set,
+                )
                 self._generate_and_archive_metrics(
                     project_id, train_dir, int(step),
                     tag=f"{entry['label']}_step-{int(step):09d}",
@@ -1395,8 +1506,10 @@ class Controller:
                 step = ckpt_step
         specs = self._build_model_specs(proj, mdir, step, stats if stats.get("step") == step else {})
         entry = self.projects.register_version(proj["id"], ckpt, step=step, metrics=specs)
+        keep_v = int(self.c["storage"].get("hf_keep_versions", 3))
         if not entry.get("hf_file_id"):
             cal_doc = self._read_calibration_doc(mdir)
+            prog_state = self._build_progress_state(proj, mdir, step, stats if stats.get("step") == step else {})
             uploaded = self.hf.upload_model_version(
                 proj["id"],
                 ckpt,
@@ -1412,7 +1525,8 @@ class Controller:
                     "loss_type": specs.get("loss_type") or proj.get("loss_type", "sc_hfr_latent"),
                     "model_config": proj.get("model_config") or dict(self.c["model"]),
                 },
-                keep_versions=int(self.c["storage"].get("hf_keep_versions", 10)),
+                progress_state=prog_state,
+                keep_versions=keep_v,
             )
             if uploaded.get("hf_file_id"):
                 self.projects.mark_version_synced(
@@ -1424,13 +1538,20 @@ class Controller:
                 entry["hf_file_id"] = uploaded["hf_file_id"]
             if uploaded.get("prune_errors"):
                 self.log(f"HF Hub prune warning for {entry['label']}: {scrub('; '.join(uploaded['prune_errors']))}")
+        else:
+            # Enforce rolling retention even if latest checkpoint is already uploaded (cleans old >3 models).
+            prune_res = self.hf.prune_project_models(proj["id"], keep_versions=keep_v)
+            if prune_res.get("pruned_versions"):
+                self.log(f"HF Hub pruned {len(prune_res['pruned_versions'])} older model(s) (keep last {keep_v}).")
+            if prune_res.get("prune_errors"):
+                self.log(f"HF Hub prune warning: {scrub('; '.join(prune_res['prune_errors']))}")
         self._generate_and_archive_metrics(
             proj["id"], mdir, step,
             tag=f"{entry['label']}_step-{step:09d}",
             specs=specs,
             upload_hf=True,
         )
-        self.log(f"Synced project '{proj['name']}' {entry['label']} + permanent logs/specs/graphs to HF Hub (rolling last {self.hf.get_keep_versions()} models).")
+        self.log(f"Synced project '{proj['name']}' {entry['label']} + permanent progress/logs/specs/graphs to HF Hub (rolling last {keep_v} models).")
         return entry
 
     def restore_project_hf(self, project_id: str | None = None) -> dict | None:
@@ -1454,7 +1575,8 @@ class Controller:
         mdir = self.projects.model_dir(proj["id"])
         dest = mdir / "checkpoints"
         cal_dest = mdir / "calibration_state.json"
-        restored = self.hf.restore_latest_version(proj["id"], dest, calibration_dest=cal_dest)
+        prog_dest = mdir / "hf_resume_state.json"
+        restored = self.hf.restore_latest_version(proj["id"], dest, calibration_dest=cal_dest, progress_dest=prog_dest)
         if not restored:
             return None
         local_pt = Path(restored["local_path"])
@@ -1466,7 +1588,10 @@ class Controller:
             hf_file_id=restored.get("hf_file_id"),
             version_override=int(restored["version"]),
         )
-        self.log(f"Restored newest valid HF Hub version {restored['name']} (step {restored['step']:,}) for '{proj['name']}'.")
+        rs = restored.get("resume_state") or {}
+        stop_note = f", stopped={rs.get('stop_reason')}" if rs.get("stop_reason") else ""
+        cyc_note = f", cycle={rs.get('cycle')}" if rs.get("cycle") is not None else ""
+        self.log(f"Restored newest valid HF Hub version {restored['name']} (step {restored['step']:,}{cyc_note}{stop_note}) for '{proj['name']}'.")
         return restored
 
     def _emit_kaggle_beacon(self, event: str, *, note: str = "", notify_remote: bool = True, upload_hf: bool | None = None) -> dict:

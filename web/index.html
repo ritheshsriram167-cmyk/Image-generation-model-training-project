@@ -270,10 +270,10 @@ tr:last-child td{border-bottom:none}
 
   <div class="card compact modelFile" id="hfMiniCard">
     <div style="min-width:260px;flex:1">
-      <small>Hugging Face Hub Private Repo (100 GiB Free · Rolling Last 10 Models · Permanent Logs, Metrics &amp; Graphs)</small>
+      <small>Hugging Face Hub Private Repo (100 GiB Free · Rolling Last 3 Models · Permanent Progress, Logs, Metrics &amp; Graphs)</small>
       <strong id="hfMiniStatus">Checking Hugging Face token (one-time scan)…</strong>
       <div class="quotaBar" id="hfMiniBar"><i></i></div>
-      <p id="hfMiniMeta">Rolling last 10 .pt models (older auto-deleted). Logs, specs, calibration &amp; graph PNGs are kept permanently; raw dataset images are strictly blocked.</p>
+      <p id="hfMiniMeta">Rolling last 3 .pt models (older auto-deleted &amp; LFS history squashed). Progress/resume state, logs, specs, calibration &amp; graph PNGs are kept permanently; raw dataset images are strictly blocked.</p>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button class="btn ghost sm" id="hfReconnectTop">Reconnect</button>
@@ -467,7 +467,7 @@ tr:last-child td{border-bottom:none}
   <div class="banner">
     <div>
       <strong>One project always trains the SAME model again and again</strong>
-      <span>Your private Hugging Face Hub repository keeps a rolling window of the <strong>latest 10 model checkpoints</strong> (<code>models/v0001…</code>; older <code>.pt</code> weights auto-delete). <strong>Logs (<code>logs/</code>), metrics &amp; specs (<code>specs/</code>), graph PNGs (<code>graphs/</code>), calibration (<code>calibration/</code>), and final exports (<code>final/</code>) are stored permanently.</strong> Raw training images and datasets are strictly blocked. Restarts load the newest valid model + calibration — never from scratch.</span>
+      <span>Your private Hugging Face Hub repository keeps a rolling window of the <strong>latest 3 model checkpoints</strong> (<code>models/v0001…</code>; older <code>.pt</code> weights auto-delete and history squashes to free quota). <strong>Progress/resume state (<code>progress/</code>), logs (<code>logs/</code>), metrics &amp; specs (<code>specs/</code>), graph PNGs (<code>graphs/</code>), calibration (<code>calibration/</code>), and final exports (<code>final/</code>) are stored permanently.</strong> Raw training images and datasets are strictly blocked. Restarts load the newest valid model + progress + calibration — never from scratch.</span>
     </div>
   </div>
   <div class="grid two">
@@ -511,12 +511,13 @@ tr:last-child td{border-bottom:none}
         <span id="hfQuotaSub" style="font-size:12px;color:var(--dim)">Used / 100 GiB tier / Free space appears once connected.</span>
       </div>
       <div class="codeBox" id="hfRepoDisplay">Repo: &lt;user&gt;/image-training-lab (private)</div>
-      <small>Retention: Keep latest <b id="hfKeepLabel">10</b> .pt models in <code>models/</code> (older auto-deleted). Permanent: <code>logs/</code>, <code>specs/</code>, <code>graphs/</code>, <code>calibration/</code>, <code>final/</code>. ZERO raw dataset images uploaded.</small>
+      <small>Retention: Keep latest <b id="hfKeepLabel">3</b> .pt models in <code>models/</code> (older auto-deleted + LFS squashed). Permanent: <code>progress/</code>, <code>logs/</code>, <code>specs/</code>, <code>graphs/</code>, <code>calibration/</code>, <code>final/</code>. ZERO raw dataset images uploaded.</small>
       <div class="secretGrid" id="hfSecretChips"></div>
       <small id="secretPollStatus" role="status" hidden></small>
       <div class="controls">
         <button class="btn" id="hfReconnectBtn">Connect using cache</button>
         <button class="btn ghost sm" id="hfScanBtn" disabled>Scan HF Projects</button>
+        <button class="btn ghost sm" id="hfPruneBtn" disabled>Scan &amp; Clean &gt;3</button>
         <button class="btn ghost sm" id="hfSyncBtn" disabled>Upload Latest + Specs</button>
         <button class="btn ghost sm" id="hfRestoreBtn" disabled>Recover Latest + Calibrate</button>
       </div>
@@ -601,7 +602,7 @@ tr:last-child td{border-bottom:none}
 
   <div class="card">
     <div class="sectionTitle">
-      <h3>HF Hub Model Retention (Last 10 Models · Permanent Logs/Specs/Graphs)</h3>
+      <h3>HF Hub Model Retention (Last 3 Models · Permanent Progress/Logs/Specs/Graphs)</h3>
       <span class="badge" id="verCount">0 versions</span>
     </div>
     <div class="tableWrap">
@@ -1264,14 +1265,16 @@ function renderProjectsAndHf(busy){
   $("hfMiniBar").firstChild.style.width=(hf.connected?usedPct:0)+"%";
 
   $("hfMiniStatus").textContent=checking?hfLabel:hf.connected
-    ?"HF Hub Connected · "+(st.free_label||"–")+" free of "+(st.total_label||"100 GiB")+" · keep last "+(hf.keep_versions||10)+" models"
+    ?"HF Hub Connected · "+(st.free_label||"–")+" free of "+(st.total_label||"100 GiB")+" · keep last "+(hf.keep_versions||3)+" models"
     :(hf.manual_last_error&&hf.last_attempt_source==="manual"?"Manual HF login failed: "+hf.manual_last_error:(hf.error||hfLabel));
-  $("hfMiniMeta").textContent=hf.last_upload_at
-    ?"Last uploaded: "+new Date(hf.last_upload_at*1000).toLocaleString()+" · "+(hf.last_upload_label||"")+" (permanent logs/specs/graphs · zero raw images)"
-    :"Rolling last "+(hf.keep_versions||10)+" .pt models (older auto-deleted). Logs, specs, calibration & graph PNGs stored permanently; raw datasets blocked.";
-  if($("hfKeepLabel"))$("hfKeepLabel").textContent=String(hf.keep_versions||10);
+  $("hfMiniMeta").textContent=hf.last_retention_scan?.total_pruned
+    ?"Retention scan pruned "+hf.last_retention_scan.total_pruned+" older model(s) across "+hf.last_retention_scan.projects_pruned+" project(s) (keep last "+(hf.keep_versions||3)+")."
+    :(hf.last_upload_at
+      ?"Last uploaded: "+new Date(hf.last_upload_at*1000).toLocaleString()+" · "+(hf.last_upload_label||"")+" (permanent progress/logs/specs/graphs · zero raw images)"
+      :"Rolling last "+(hf.keep_versions||3)+" .pt models (older auto-deleted + LFS squashed). Progress/resume state, logs, specs, calibration & graph PNGs stored permanently; raw datasets blocked.");
+  if($("hfKeepLabel"))$("hfKeepLabel").textContent=String(hf.keep_versions||3);
   const repoLabel=hf.repo_id||"<user>/image-training-lab";
-  $("hfRepoDisplay").textContent="Private Repo: "+repoLabel+"/"+(active?"project-"+active.id+"/":"")+"  {models/ (last "+(hf.keep_versions||10)+") · logs/ · specs/ · graphs/ · calibration/ · final/}";
+  $("hfRepoDisplay").textContent="Private Repo: "+repoLabel+"/"+(active?"project-"+active.id+"/":"")+"  {models/ (last "+(hf.keep_versions||3)+") · progress/ · logs/ · specs/ · graphs/ · calibration/ · final/}";
   const diagRows=Array.isArray(hf.login_diag)?hf.login_diag:[];
   const hasDiag=diagRows.length>0||!!hf.manual_last_error;
   $("hfDiagWrap").hidden=!hasDiag;
@@ -1304,6 +1307,8 @@ function renderProjectsAndHf(busy){
   $("hfReconnectBtn").disabled=$("hfReconnectTop").disabled=pending||!connected||!!hf.connecting||!hasHfCreds;
   $("hfReconnectBtn").textContent=hasHfCreds?"Reconnect":"No token saved";
   $("hfScanBtn").disabled=busy||!hasHfCreds;
+  $("hfPruneBtn").disabled=busy;
+  $("hfPruneBtn").textContent="Scan & Clean >"+(hf.keep_versions||3);
   $("hfManualConnectBtn").disabled=pending||!connected||!!hf.connecting;
   $("hfManualClearBtn").hidden=!(hf.manual_active||hf.has_saved_token);
   $("hfManualClearBtn").disabled=pending||!connected;
@@ -1895,8 +1900,19 @@ async function triggerRestore(){
   const res=await action("hf/restore",{});
   $("hfMsg").textContent=res?.restored?"Restored "+res.restored.name+" (step "+fmt(res.restored.step)+(res.restored.calibration_restored?", calibrated":"")+").":(res?"No HF Hub versions found yet.":notice);
 }
+async function triggerHfPrune(){
+  $("hfMsg").className="";
+  $("hfMsg").textContent="Scanning HF Hub & local project files to enforce rolling limit…";
+  const res=await action("hf/enforce-retention",{});
+  if(res){
+    const rPr=res.hf?.total_pruned||0,lPr=res.local?.total_deleted_local||0;
+    $("hfMsg").className="ok";
+    $("hfMsg").textContent="Retention scan complete (keep last "+res.keep_versions+"): deleted "+rPr+" older HF model(s), "+lPr+" older local file(s).";
+  }else $("hfMsg").textContent=notice;
+}
 $("hfReconnectBtn").onclick=$("hfReconnectTop").onclick=triggerHfReconnect;
 $("hfScanBtn").onclick=triggerHfScan;
+$("hfPruneBtn").onclick=triggerHfPrune;
 $("hfSyncBtn").onclick=$("hfSyncTop").onclick=triggerSync;
 $("hfRestoreBtn").onclick=$("hfRestoreTop").onclick=triggerRestore;
 $("hfManualForm").onsubmit=async e=>{
@@ -2052,7 +2068,7 @@ $("resetDefaultsBtn").onclick=async()=>{
     fillSettingsForm(res);
     if(res.train.lr_schedule)$("lrSched").value=res.train.lr_schedule;
     if(res.train.ema_update_every)$("emaK").value=String(res.train.ema_update_every);
-    $("settingsMsg").textContent="Reset to Large-Dataset Defaults (Fixed SC-HFR, WSD, lr=1e-4, keep last 10 models).";
+    $("settingsMsg").textContent="Reset to Large-Dataset Defaults (Fixed SC-HFR, WSD, lr=1e-4, keep last 3 models).";
   }else $("settingsMsg").textContent=notice;
 };
 $("runEvalBtn").onclick=async()=>{

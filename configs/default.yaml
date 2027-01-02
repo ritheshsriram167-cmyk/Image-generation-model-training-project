@@ -158,8 +158,8 @@ session:
 storage:
   scratch_dir: auto
   backup: auto              # Outside Kaggle only; Kaggle uses private Hugging Face Hub (HF_TOKEN).
-  hf_keep_versions: 10      # Rolling retention: keep latest 10 .pt models on HF Hub, auto-delete older weights.
-  hf_archive_logs: true     # Permanently preserve training logs, specs, metrics & graph PNGs on HF Hub.
+  hf_keep_versions: 3       # Rolling retention: keep ONLY latest 3 .pt models on HF Hub, auto-delete older weights + squash LFS history.
+  hf_archive_logs: true     # Permanently preserve training logs, progress/resume state, specs, metrics & graph PNGs on HF Hub.
   hf_archive_graphs: true   # Only generated graph/scorecard PNGs (never raw dataset images).
   backup_minutes: 0      # every checkpoint, try 30 for the experiment
   spool_gb: 8

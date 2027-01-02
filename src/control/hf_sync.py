@@ -11,9 +11,10 @@ Design guarantees:
 - Stores ONLY model weights (`.pt`, `.safetensors`), specs/metrics/calibration JSONs,
   permanent training logs, and generated graph/scorecard PNGs.
   Raw dataset images, shards, and archives are strictly blocked from upload.
-- Rolling retention: keeps ONLY the newest N (default 10) versioned `.pt` model checkpoints
-  under `project-<id>/models/` and automatically deletes older `.pt` files after each upload.
-  `logs/`, `specs/`, `graphs/`, `calibration/`, and `final/` are PERMANENT.
+- Rolling retention: keeps ONLY the newest N (default 3) `.pt` model checkpoints
+  under `project-<id>/models/`, deletes ALL older/stray `.pt` files after each upload,
+  and squashes Git history when deletions occur so Hugging Face LFS quota is reclaimed.
+  `progress/`, `logs/`, `specs/`, `graphs/`, `calibration/`, and `final/` are PERMANENT.
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ from typing import Any
 from src.config import read_json, write_json
 from src.control.secrets_scanner import scan_hf_secrets, scrub_secrets, secret_diagnostics
 
-DEFAULT_KEEP_VERSIONS = 10
+DEFAULT_KEEP_VERSIONS = 3
 DEFAULT_REPO_NAME = "image-training-lab"
 FREE_PRIVATE_LIMIT_BYTES = 100 * 1024**3  # 100 GiB free private storage tier
 VERSION_RE = re.compile(r"^v(\d+)_step-(\d+)\.pt$")
@@ -47,8 +48,8 @@ BLOCKED_DATA_EXTENSIONS = {
 }
 BLOCKED_DATASET_PARTS = {"val_images", "pairs", "shards", "inputs", "input", "datasets"}
 PROJECT_PREFIX = "project-"
-SUBFOLDERS = ("models", "final", "specs", "calibration", "logs", "graphs")
-PERMANENT_SUBFOLDERS = ("logs", "specs", "graphs", "calibration", "final")
+SUBFOLDERS = ("models", "final", "specs", "calibration", "logs", "graphs", "progress")
+PERMANENT_SUBFOLDERS = ("progress", "logs", "specs", "graphs", "calibration", "final")
 _REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,95})?$")
 _INVISIBLE_CHARS_RE = re.compile(r"[\ufeff\u200b\u200c\u200d\u200e\u200f\u2060]")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -434,12 +435,12 @@ class HfHubClient:
             if not path:
                 continue
             etype = getattr(entry, "type", None) or (entry.get("type") if isinstance(entry, dict) else None)
-            if etype == "directory":
+            if etype == "directory" or type(entry).__name__ == "RepoFolder":
                 continue
             size = getattr(entry, "size", None)
             if size is None and isinstance(entry, dict):
                 size = entry.get("size")
-            if size is None and not hasattr(entry, "lfs"):
+            if size is None and not hasattr(entry, "lfs") and not str(path).lower().endswith((".pt", ".safetensors", ".json", ".log", ".png")):
                 continue
             last_commit = getattr(entry, "last_commit", None)
             ts = 0.0
@@ -544,6 +545,21 @@ class HfHubClient:
         except Exception as exc:
             raise _classify_exception(exc, step="delete_file") from None
 
+    def squash_history(self, *, commit_message: str = "Reclaim storage after pruning old checkpoints") -> bool:
+        """Squash git history on `main` so deleted LFS `.pt` blobs stop counting toward HF Hub storage quota."""
+        api = self._get_api()
+        fn = getattr(api, "super_squash_history", None)
+        if fn is None:
+            return False
+        fn(
+            repo_id=self.repo_id,
+            branch="main",
+            commit_message=commit_message,
+            repo_type="model",
+            token=self.token,
+        )
+        return True
+
     def download_file(self, path_in_repo: str, dest_path: Path, *, expected_sha256: str | None = None) -> dict[str, Any]:
         clean_path = _sanitize_repo_path(path_in_repo)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -625,6 +641,7 @@ class HfSync:
         self._reconnect_retry_after = 0.0
         self._last_upload_at: float | None = None
         self._last_upload_label: str | None = None
+        self._last_retention_scan: dict[str, Any] | None = None
         self._connected_at: float | None = None
         # Load saved token lazily without making any network ping on init.
         saved = self._load_vault()
@@ -1084,26 +1101,32 @@ class HfSync:
             raise ValueError("Invalid project ID.")
         return f"{PROJECT_PREFIX}{project_id}"
 
-    def _prune_old_model_versions(
+    def _prune_models_from_files(
         self,
         client: HfHubClient,
         project_id: str,
+        files: list[dict[str, Any]],
         *,
         keep_versions: int,
         errors_out: list[str] | None = None,
+        live_out: list[str] | None = None,
+        squash_info: dict[str, Any] | None = None,
+        squash: bool = True,
     ) -> list[str]:
-        """Keep only newest `keep_versions` `.pt` files inside `project-<id>/models/`. Never touches permanent folders."""
+        """Prune older versioned, duplicate, and stray/nested `.pt` files from an already-listed `models/` file list."""
         limit = max(1, int(keep_versions))
         prefix = f"{self._project_prefix(project_id)}/models"
-        files = client.list_files(prefix)
         model_rows = []
+        stray_rows: list[dict[str, Any]] = []
         for f in files:
-            if f["path"] != f"{prefix}/{f['name']}":
-                print(f"[HF] Warning: ignoring nested file under {prefix}: {f['path']}", flush=True)
+            if not f["path"].startswith(prefix + "/"):
                 continue
-            m = VERSION_RE.match(f["name"])
+            m = VERSION_RE.match(f["name"]) if f["path"] == f"{prefix}/{f['name']}" else None
             if not m:
-                print(f"[HF] Warning: ignoring unexpected non-versioned file in {prefix}: {f['name']}", flush=True)
+                if str(f["name"]).lower().endswith(".pt"):
+                    stray_rows.append(f)
+                else:
+                    print(f"[HF] Warning: ignoring unexpected non-model file in {prefix}: {f['path']}", flush=True)
                 continue
             is_canonical = 1 if _CANONICAL_MODEL_RE.match(f["name"]) else 0
             model_rows.append((int(m.group(1)), int(m.group(2)), is_canonical, float(f.get("ts") or 0.0), f["name"], f))
@@ -1118,8 +1141,11 @@ class HfSync:
             else:
                 seen_keys.add(key)
                 unique_keep.append(row)
+        keep_rows = unique_keep[:limit]
         to_delete.extend(unique_keep[limit:])
+        to_delete.extend(stray_rows)
         pruned: list[str] = []
+        failed_paths: set[str] = set()
         for row in to_delete:
             deleted = False
             last_exc: Exception | None = None
@@ -1133,12 +1159,168 @@ class HfSync:
                     last_exc = exc
                     err_obj = _classify_exception(exc, step="delete_file")
                     if err_obj.http_status in (401, 403, 404):
+                        if err_obj.http_status == 404:
+                            pruned.append(row["name"])
+                            deleted = True
                         break
                     if attempt == 0:
                         time.sleep(0.5)
-            if not deleted and errors_out is not None and last_exc is not None:
-                errors_out.append(f"{row['name']}: {self._scrub(str(last_exc))}")
+            if not deleted:
+                failed_paths.add(row["path"])
+                if errors_out is not None and last_exc is not None:
+                    errors_out.append(f"{row['name']}: {self._scrub(str(last_exc))}")
+        if live_out is not None:
+            remaining = [r["name"] for r in keep_rows] + [r["name"] for r in to_delete if r["path"] in failed_paths]
+            live_out[:] = remaining
+        squashed = False
+        squash_warn = ""
+        if squash and pruned:
+            try:
+                squashed = bool(client.squash_history(
+                    commit_message=f"Reclaim LFS quota after pruning {len(pruned)} checkpoint(s) in {project_id}",
+                ))
+            except Exception as sq_exc:
+                squash_warn = self._scrub(str(sq_exc))
+                if errors_out is not None:
+                    errors_out.append(f"history_squash: {squash_warn}")
+        if squash_info is not None:
+            squash_info["history_squashed"] = squashed
+            if squash_warn:
+                squash_info["squash_warning"] = squash_warn
         return pruned
+
+    def _prune_old_model_versions(
+        self,
+        client: HfHubClient,
+        project_id: str,
+        *,
+        keep_versions: int,
+        errors_out: list[str] | None = None,
+        live_out: list[str] | None = None,
+        squash_info: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Keep ONLY newest `keep_versions` `.pt` files inside `project-<id>/models/`.
+
+        Deletes older versioned checkpoints, duplicate `(version, step)` files, AND any stray/nested `.pt`
+        files under `models/` so storage can never overfill. Calls `super_squash_history` after deletions
+        to reclaim Git LFS quota while keeping HEAD (live models + all permanent folders) intact.
+        """
+        prefix = f"{self._project_prefix(project_id)}/models"
+        files = client.list_files(prefix)
+        return self._prune_models_from_files(
+            client, project_id, files,
+            keep_versions=keep_versions,
+            errors_out=errors_out,
+            live_out=live_out,
+            squash_info=squash_info,
+            squash=True,
+        )
+
+    def scan_and_enforce_retention(self, *, keep_versions: int | None = None) -> dict[str, Any]:
+        """Scan ALL project folders in the HF Hub repo and delete any models exceeding `keep_versions` (default 3)."""
+        retention = max(1, int(self.get_keep_versions() if keep_versions is None else keep_versions))
+
+        def _do(client: HfHubClient) -> dict[str, Any]:
+            files = client.list_files()
+            project_ids = sorted({
+                f["path"].split("/", 1)[0][len(PROJECT_PREFIX):]
+                for f in files
+                if f["path"].startswith(PROJECT_PREFIX) and "/" in f["path"]
+                and re.fullmatch(r"[a-z0-9-]+", f["path"].split("/", 1)[0][len(PROJECT_PREFIX):])
+            })
+            per_project: dict[str, dict[str, Any]] = {}
+            total_pruned = 0
+            projects_pruned = 0
+            all_errors: list[str] = []
+            for pid in project_ids:
+                pfx = f"{self._project_prefix(pid)}/models/"
+                mfiles = [f for f in files if f["path"].startswith(pfx)]
+                pt_before = sum(1 for f in mfiles if str(f["name"]).lower().endswith(".pt"))
+                errs: list[str] = []
+                live: list[str] = []
+                pruned = self._prune_models_from_files(
+                    client, pid, mfiles,
+                    keep_versions=retention,
+                    errors_out=errs,
+                    live_out=live,
+                    squash=False,
+                )
+                if pruned:
+                    projects_pruned += 1
+                    total_pruned += len(pruned)
+                if errs:
+                    all_errors.extend(f"{pid}/{e}" for e in errs)
+                per_project[pid] = {
+                    "before": pt_before,
+                    "after": len(live),
+                    "live_models": live,
+                    "pruned_versions": pruned,
+                    "prune_errors": errs,
+                }
+            squashed = False
+            squash_warn = ""
+            if total_pruned > 0:
+                try:
+                    squashed = bool(client.squash_history(
+                        commit_message=f"Reclaim LFS quota after retention scan pruned {total_pruned} checkpoint(s)",
+                    ))
+                except Exception as sq_exc:
+                    squash_warn = self._scrub(str(sq_exc))
+                    all_errors.append(f"history_squash: {squash_warn}")
+            usage = None
+            if total_pruned > 0 or not self._storage:
+                try:
+                    usage = client.get_storage_space()
+                except Exception:
+                    pass
+            now = time.time()
+            summary = {
+                "scanned_at": now,
+                "keep_versions": retention,
+                "projects_scanned": len(project_ids),
+                "projects_pruned": projects_pruned,
+                "total_pruned": total_pruned,
+                "history_squashed": squashed,
+                "squash_warning": squash_warn or None,
+                "errors": all_errors,
+                "per_project": per_project,
+            }
+            with self._lock:
+                self._last_retention_scan = summary
+                if usage is not None:
+                    self._storage = usage
+            return summary
+
+        return self._run_with_reconnect(_do)
+
+    def prune_project_models(self, project_id: str, *, keep_versions: int | None = None) -> dict[str, Any]:
+        """Immediately enforce rolling model retention (and squash LFS history) for a project on HF Hub."""
+        retention = max(1, int(self.get_keep_versions() if keep_versions is None else keep_versions))
+        def _do(client: HfHubClient) -> dict[str, Any]:
+            errs: list[str] = []
+            live: list[str] = []
+            sq: dict[str, Any] = {}
+            pruned = self._prune_old_model_versions(
+                client, project_id, keep_versions=retention,
+                errors_out=errs, live_out=live, squash_info=sq,
+            )
+            usage = None
+            try:
+                usage = client.get_storage_space()
+            except Exception:
+                pass
+            if usage is not None:
+                with self._lock:
+                    self._storage = usage
+            return {
+                "keep_versions": retention,
+                "pruned_versions": pruned,
+                "live_models": live,
+                "prune_errors": errs,
+                "history_squashed": bool(sq.get("history_squashed")),
+                "storage": usage,
+            }
+        return self._run_with_reconnect(_do)
 
     def upload_model_version(
         self,
@@ -1151,6 +1333,7 @@ class HfSync:
         specs: dict[str, Any] | None = None,
         calibration: dict[str, Any] | None = None,
         project_meta: dict[str, Any] | None = None,
+        progress_state: dict[str, Any] | None = None,
         keep_versions: int | None = None,
     ) -> dict[str, Any]:
         _validate_upload_path(local_path, category="model")
@@ -1168,8 +1351,11 @@ class HfSync:
                 remote_model_path = f"{proj_prefix}/models/{remote_name}"
                 uploaded = client.upload_file(local_path, remote_model_path, category="model")
                 prune_errors: list[str] = []
+                live_models: list[str] = []
+                sq_info: dict[str, Any] = {}
                 pruned = self._prune_old_model_versions(
-                    client, project_id, keep_versions=retention, errors_out=prune_errors,
+                    client, project_id, keep_versions=retention,
+                    errors_out=prune_errors, live_out=live_models, squash_info=sq_info,
                 )
                 now = time.time()
                 spec_doc = {
@@ -1189,21 +1375,48 @@ class HfSync:
                     "specs": specs or {},
                     "has_calibration": bool(calibration),
                     "keep_versions": retention,
+                    "live_models": live_models,
                     "pruned_versions": pruned,
+                    "history_squashed": bool(sq_info.get("history_squashed")),
                 }
                 if prune_errors:
                     spec_doc["prune_errors"] = prune_errors
+                cal_remote = f"{proj_prefix}/calibration/v{int(version):04d}_calibration.json" if calibration else None
                 self._upload_json(client, f"{proj_prefix}/specs/v{int(version):04d}_step-{int(step):09d}_specs.json", spec_doc)
-                if calibration:
-                    self._upload_json(client, f"{proj_prefix}/calibration/v{int(version):04d}_calibration.json", {
+                if calibration and cal_remote:
+                    self._upload_json(client, cal_remote, {
                         "schema": 1, "project_id": project_id, "version": int(version),
                         "step": int(step), "saved_at": now, **calibration,
                     })
                 self._upload_json(client, f"{proj_prefix}/specs/project_meta_v{int(version):04d}.json", {
                     "project_id": project_id, "latest_version": int(version), "latest_step": int(step),
                     "latest_filename": remote_name, "latest_sha256": checksum, "updated_at": now,
-                    "keep_versions": retention, "project": project_meta or {}, "specs": specs or {},
+                    "keep_versions": retention, "live_models": live_models, "project": project_meta or {}, "specs": specs or {},
                 })
+                resume_doc = {
+                    "schema": 1,
+                    "kind": "resume_state",
+                    "resume_ready": True,
+                    "project_id": project_id,
+                    "project_name": (project_meta or {}).get("name") or project_id,
+                    "project": project_meta or {},
+                    "latest_version": int(version),
+                    "latest_label": f"v{int(version):04d}",
+                    "latest_filename": remote_name,
+                    "latest_hf_path": uploaded["path"],
+                    "latest_sha256": checksum,
+                    "step": int(step),
+                    "keep_versions": retention,
+                    "live_models": live_models,
+                    "pruned_models": pruned,
+                    "has_calibration": bool(calibration),
+                    "calibration_path": cal_remote,
+                    "updated_at": now,
+                    "specs": specs or {},
+                    **(progress_state or {}),
+                }
+                self._upload_json(client, f"{proj_prefix}/progress/resume_state.json", resume_doc)
+                self._upload_json(client, f"{proj_prefix}/progress/stop_step-{int(step):09d}.json", resume_doc)
                 usage = None
                 try:
                     usage = client.get_storage_space()
@@ -1358,11 +1571,14 @@ class HfSync:
 
     def upload_session_handoff(self, project_id: str | None, handoff: dict[str, Any]) -> dict[str, Any]:
         stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
-        if project_id:
-            target = f"{self._project_prefix(project_id)}/specs/session_handoff_{stamp}.json"
-        else:
-            target = f"session_logs/session_handoff_{stamp}.json"
-        return self._run_with_reconnect(lambda client: self._upload_json(client, target, handoff))
+        def _do(client: HfHubClient) -> dict[str, Any]:
+            if project_id:
+                pfx = self._project_prefix(project_id)
+                res = self._upload_json(client, f"{pfx}/progress/handoff_{stamp}.json", handoff)
+                self._upload_json(client, f"{pfx}/specs/session_handoff_{stamp}.json", handoff)
+                return res
+            return self._upload_json(client, f"session_logs/session_handoff_{stamp}.json", handoff)
+        return self._run_with_reconnect(_do)
 
     @staticmethod
     def _meta_sort_key(row: dict[str, Any]) -> tuple[int, float, str]:
@@ -1493,26 +1709,39 @@ class HfSync:
             })
             discovered: list[dict[str, Any]] = []
             for pid in project_ids:
+                proj_pfx = f"{self._project_prefix(pid)}/"
+                resume_path = proj_pfx + "progress/resume_state.json"
+                resume_doc = {}
+                if any(f["path"] == resume_path for f in files):
+                    resume_doc = client.download_json(resume_path) or {}
                 versions = self._collect_project_versions(client, files, pid)
                 newest = versions[0] if versions else None
-                if newest and newest.get("project_meta"):
+                if resume_doc.get("project"):
+                    pmeta = dict(resume_doc["project"])
+                    meta_doc = resume_doc
+                elif newest and newest.get("project_meta"):
                     pmeta = dict(newest["project_meta"])
-                    meta_doc = {}
+                    meta_doc = resume_doc
                 else:
                     meta_doc = self._fetch_latest_project_meta(client, files, pid)
                     pmeta = dict(meta_doc.get("project") or {})
                 discovered.append({
                     "id": pid,
-                    "name": pmeta.get("name") or pid,
+                    "name": pmeta.get("name") or resume_doc.get("project_name") or pid,
                     "image_size": int(pmeta.get("image_size") or 360),
                     "arch_preset": str(pmeta.get("arch_preset") or "nn4_umem"),
                     "loss_type": str(pmeta.get("loss_type") or "sc_hfr_latent"),
                     "model_config": dict(pmeta.get("model_config") or {}),
                     "hf_repo_id": client.repo_id,
                     "latest_version": newest["version"] if newest else int(meta_doc.get("latest_version") or 0),
-                    "latest_step": newest["step"] if newest else int(meta_doc.get("latest_step") or 0),
+                    "latest_step": newest["step"] if newest else int(meta_doc.get("latest_step") or resume_doc.get("step") or 0),
                     "latest_specs": (newest or {}).get("specs") or meta_doc.get("specs") or {},
                     "updated_at": float((newest or {}).get("uploaded_at") or meta_doc.get("updated_at") or time.time()),
+                    "stop_reason": resume_doc.get("stop_reason"),
+                    "stopped_stage": resume_doc.get("stage"),
+                    "data_pos": resume_doc.get("data_pos"),
+                    "live_models": resume_doc.get("live_models") or [r["name"] for r in versions],
+                    "resume_state": resume_doc or None,
                     "versions": [{k: v for k, v in r.items() if k != "calibration_path"} for r in versions],
                 })
             discovered.sort(key=lambda r: (r["updated_at"], r["latest_step"]), reverse=True)
@@ -1525,9 +1754,13 @@ class HfSync:
         dest_dir: Path,
         *,
         calibration_dest: Path | None = None,
+        progress_dest: Path | None = None,
     ) -> dict[str, Any] | None:
         def _do(client: HfHubClient) -> dict[str, Any] | None:
-            files = client.list_files(self._project_prefix(project_id))
+            proj_pfx = self._project_prefix(project_id)
+            files = client.list_files(proj_pfx)
+            resume_path = f"{proj_pfx}/progress/resume_state.json"
+            resume_doc = client.download_json(resume_path) if any(f["path"] == resume_path for f in files) else None
             versions = self._collect_project_versions(client, files, project_id)
             if not versions:
                 return None
@@ -1577,6 +1810,10 @@ class HfSync:
                         if cal_doc:
                             write_json(calibration_dest, cal_doc)
                             cal_saved = True
+                    prog_saved = False
+                    if progress_dest is not None and isinstance(resume_doc, dict):
+                        write_json(progress_dest, resume_doc)
+                        prog_saved = True
                     return {
                         "hf_file_id": item["hf_file_id"],
                         "hf_repo_id": client.repo_id,
@@ -1588,6 +1825,8 @@ class HfSync:
                         "size_bytes": dl["size_bytes"],
                         "specs": item.get("specs") or {},
                         "calibration_restored": cal_saved,
+                        "progress_restored": prog_saved,
+                        "resume_state": resume_doc,
                         "local_path": str(step_name),
                     }
                 except FileExistsError as exc:
@@ -1664,6 +1903,7 @@ class HfSync:
                 "connected_at": self._connected_at if connected else None,
                 "last_upload_at": self._last_upload_at,
                 "last_upload_label": self._last_upload_label,
+                "last_retention_scan": dict(self._last_retention_scan) if self._last_retention_scan else None,
                 "error": error,
                 "manual_last_error": self._manual_last_error,
                 "manual_last_step": self._manual_last_step,

@@ -377,3 +377,222 @@ def test_hf_portable_vault_persists_and_auto_reconnects_on_output(tmp_path, monk
     cleared = hs2.clear_manual_credentials()
     assert cleared["connected"] is False and cleared["has_saved_token"] is False
     assert not vault_file.exists()
+
+
+def test_hf_keep_three_stray_prune_lfs_squash_and_progress_resume(tmp_path):
+    """Default retention keeps ONLY latest 3 weights, deletes strays, squashes LFS history, and saves progress/resume_state.json."""
+    from src.control.controller import Controller
+
+    ss.reset_secret_cache()
+    assert hf_mod.DEFAULT_KEEP_VERSIONS == 3
+    cfg_default = load_config("configs/default.yaml")
+    assert cfg_default["storage"]["hf_keep_versions"] == 3
+
+    squash_calls: list[dict] = []
+
+    class _SquashSpyApi(_FakeHfApi):
+        def super_squash_history(self, *, repo_id: str, branch: str, commit_message: str, repo_type: str, token: str):
+            self._check_tok(token)
+            squash_calls.append({"repo_id": repo_id, "branch": branch, "msg": commit_message, "repo_type": repo_type})
+
+    tok = "hf_KeepThreeSquashToken_321"
+    fake = _SquashSpyApi(tok, username="trim-user")
+    pid = "cars-keep3-999"
+    repo = "trim-user/keep-three"
+    fake.repos[repo] = {
+        f"project-{pid}/models/best.pt": b"stray-best",
+        f"project-{pid}/models/nested/old.pt": b"stray-nested",
+    }
+    hs = HfSync(tmp_path / "k3", api=fake, downloader=fake.make_downloader(), use_kaggle_secrets=False)
+    assert hs.get_keep_versions() == 3
+    st = hs.manual_connect(tok, repo_id=repo)
+    assert st["connected"] is True and st["keep_versions"] == 3
+
+    for v in range(1, 9):
+        ckpt = tmp_path / f"ckpt_v{v}.pt"
+        ckpt.write_bytes(f"weights-k3-v{v}".encode("utf-8"))
+        spec = hs.upload_model_version(
+            pid,
+            ckpt,
+            version=v,
+            step=v * 100,
+            specs={"loss": 1.0 / v, "cqi": 50.0 + v},
+            calibration={"step": v * 100, "updates": v},
+            project_meta={"name": "Cars Keep3", "image_size": 360},
+            progress_state={
+                "step": v * 100,
+                "total_steps": 2000,
+                "cycle": v * 2,
+                "total_cycles": 40,
+                "data_pos": v * 64,
+                "stage": "stopped" if v == 8 else "training",
+                "stop_reason": "user_stop" if v == 8 else None,
+            },
+        )
+        assert not spec.get("prune_errors")
+        assert spec["keep_versions"] == 3
+        assert spec["history_squashed"] is (v in (1, 4, 5, 6, 7, 8))
+
+    files = fake.repos[repo]
+    live_models = sorted(p.rsplit("/", 1)[-1] for p in files if p.startswith(f"project-{pid}/models/"))
+    assert live_models == [
+        "v0006_step-000000600.pt",
+        "v0007_step-000000700.pt",
+        "v0008_step-000000800.pt",
+    ]
+    assert f"project-{pid}/models/best.pt" not in files
+    assert f"project-{pid}/models/nested/old.pt" not in files
+    assert len(squash_calls) == 6 and all(c["branch"] == "main" for c in squash_calls)
+
+    # Permanent progress/ & specs/ & calibration/ are all preserved cleanly with zero raw images.
+    resume_key = f"project-{pid}/progress/resume_state.json"
+    stop_key = f"project-{pid}/progress/stop_step-000000800.json"
+    assert resume_key in files and stop_key in files
+    resume_doc = json.loads(files[resume_key].decode("utf-8"))
+    assert resume_doc["resume_ready"] is True
+    assert resume_doc["step"] == 800
+    assert resume_doc["cycle"] == 16
+    assert resume_doc["data_pos"] == 512
+    assert resume_doc["stop_reason"] == "user_stop"
+    assert resume_doc["keep_versions"] == 3
+    assert sorted(resume_doc["live_models"]) == live_models
+    assert len([p for p in files if p.startswith(f"project-{pid}/specs/v")]) == 8
+    assert len([p for p in files if p.startswith(f"project-{pid}/calibration/v")]) == 8
+
+    # Scan & restore read exact progress/resume_state.json cleanly.
+    discovered = hs.scan_remote_projects()
+    assert len(discovered) == 1
+    assert discovered[0]["stop_reason"] == "user_stop"
+    assert discovered[0]["data_pos"] == 512
+    assert discovered[0]["latest_step"] == 800
+
+    restored = hs.restore_latest_version(
+        pid,
+        tmp_path / "restore_k3",
+        calibration_dest=tmp_path / "cal_k3.json",
+        progress_dest=tmp_path / "prog_k3.json",
+    )
+    assert restored is not None and restored["progress_restored"] is True
+    assert json.loads((tmp_path / "prog_k3.json").read_text(encoding="utf-8"))["step"] == 800
+
+    # Immediate prune_project_models shrinks an older 10-model repo down to 3.
+    pid2 = "legacy-ten-777"
+    for v in range(1, 11):
+        files[f"project-{pid2}/models/v{v:04d}_step-{v * 50:09d}.pt"] = f"old-{v}".encode("utf-8")
+    pres = hs.prune_project_models(pid2)
+    assert len(pres["pruned_versions"]) == 7
+    assert pres["history_squashed"] is True
+    assert sorted(p.rsplit("/", 1)[-1] for p in files if p.startswith(f"project-{pid2}/models/")) == [
+        "v0008_step-000000400.pt",
+        "v0009_step-000000450.pt",
+        "v0010_step-000000500.pt",
+    ]
+
+    # Controller migrates legacy state.json hf_keep_versions=10 (non-explicit) cleanly to 3.
+    scratch = tmp_path / "ctrl_mig"
+    scratch.mkdir()
+    (scratch / "state.json").write_text(
+        json.dumps({"stage": "idle", "storage_options": {"hf_keep_versions": 10}}),
+        encoding="utf-8",
+    )
+    c = load_config(tiny=True, overrides={"storage": {"scratch_dir": str(scratch), "backup": "none"}})
+    ctrl = Controller(c)
+    try:
+        ctrl._claim()
+        assert ctrl.c["storage"]["hf_keep_versions"] == 3
+        assert ctrl.hf.get_keep_versions() == 3
+    finally:
+        ctrl.shutdown()
+
+
+def test_retention_scanner_hf_and_local_projects_and_api(tmp_path, monkeypatch):
+    """Scanning system trims ALL HF projects (>3) with a single LFS squash, trims local project files (>3), and protects pending/reserved weights."""
+    from src.control import controller as ctrl_mod
+
+    ss.reset_secret_cache()
+    squash_count = 0
+
+    class _MultiSquashApi(_FakeHfApi):
+        def super_squash_history(self, *, repo_id: str, branch: str, commit_message: str, repo_type: str, token: str):
+            nonlocal squash_count
+            self._check_tok(token)
+            squash_count += 1
+
+    tok = "hf_RetentionScannerToken_555"
+    repo = "scan-user/multi-proj"
+    fake = _MultiSquashApi(tok, username="scan-user")
+    fake.repos[repo] = {}
+    # Project A: 6 versioned models + 1 stray -> keep v4, v5, v6 (delete 4)
+    for v in range(1, 7):
+        fake.repos[repo][f"project-proj-a/models/v{v:04d}_step-{v * 100:09d}.pt"] = f"a-{v}".encode()
+    fake.repos[repo]["project-proj-a/models/stray.pt"] = b"stray"
+    # Project B: 2 models -> untouched (0 deleted)
+    for v in range(1, 3):
+        fake.repos[repo][f"project-proj-b/models/v{v:04d}_step-{v * 100:09d}.pt"] = f"b-{v}".encode()
+    # Project C: 5 models -> keep v3, v4, v5 (delete 2)
+    for v in range(1, 6):
+        fake.repos[repo][f"project-proj-c/models/v{v:04d}_step-{v * 100:09d}.pt"] = f"c-{v}".encode()
+    # Permanent folder file must never be deleted
+    fake.repos[repo]["project-proj-a/logs/train_v0001.log"] = b"keep log"
+    fake.repos[repo]["project-proj-a/progress/resume_state.json"] = json.dumps({"step": 600, "resume_ready": True}).encode()
+
+    hs = HfSync(tmp_path / "scan_hf", api=fake, downloader=fake.make_downloader(), use_kaggle_secrets=False)
+    hs.manual_connect(tok, repo_id=repo)
+    summary = hs.scan_and_enforce_retention()
+    assert summary["keep_versions"] == 3
+    assert summary["projects_scanned"] == 3
+    assert summary["projects_pruned"] == 2
+    assert summary["total_pruned"] == 6  # proj-a: 4 (v1,v2,v3,stray) + proj-c: 2 (v1,v2)
+    assert summary["history_squashed"] is True and squash_count == 1  # single squash across whole repo scan!
+    assert "project-proj-a/logs/train_v0001.log" in fake.repos[repo]
+    assert "project-proj-a/progress/resume_state.json" in fake.repos[repo]
+    assert sorted(p.rsplit("/", 1)[-1] for p in fake.repos[repo] if p.startswith("project-proj-a/models/")) == [
+        "v0004_step-000000400.pt", "v0005_step-000000500.pt", "v0006_step-000000600.pt",
+    ]
+    assert sorted(p.rsplit("/", 1)[-1] for p in fake.repos[repo] if p.startswith("project-proj-b/models/")) == [
+        "v0001_step-000000100.pt", "v0002_step-000000200.pt",
+    ]
+    assert sorted(p.rsplit("/", 1)[-1] for p in fake.repos[repo] if p.startswith("project-proj-c/models/")) == [
+        "v0003_step-000000300.pt", "v0004_step-000000400.pt", "v0005_step-000000500.pt",
+    ]
+    # Second scan is a clean no-op (0 deletions, 0 extra squashes).
+    summary2 = hs.scan_and_enforce_retention()
+    assert summary2["total_pruned"] == 0 and summary2["history_squashed"] is False and squash_count == 1
+    assert hs.public_status()["last_retention_scan"]["projects_scanned"] == 3
+
+    # Local ProjectStore scanner trims older step-*.pt past 3 while preserving reserved & pending files + version history.
+    monkeypatch.setattr(ctrl_mod, "HfSync", lambda *a, **kw: HfSync(*a, api=fake, downloader=fake.make_downloader(), **kw))
+    c = load_config(tiny=True, overrides={"storage": {"scratch_dir": str(tmp_path / "api_ret"), "backup": "none"}})
+    with TestClient(create_app(c, "tok-ret-scan")) as client:
+        client.get("/?token=tok-ret-scan")
+        proj = client.post("/api/projects", json={"name": "Local Trim", "image_size": 256}).json()
+        mdir = Path(proj["model_dir"])
+        ck_dir = mdir / "checkpoints"
+        ck_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("last.pt", "best.pt", "autoguidance.pt"):
+            (ck_dir / name).write_bytes(b"reserved")
+        from src.control.projects import ProjectStore
+        ps = ProjectStore(tmp_path / "api_ret")
+        for v in range(1, 6):
+            fp = ck_dir / f"step-{v * 100:09d}.pt"
+            fp.write_bytes(f"local-{v}".encode())
+            ps.register_version(proj["id"], fp, step=v * 100, metrics={"loss": 1.0 / v}, hf_file_id=f"old/v{v}.pt")
+        # Pin step-000000200.pt inside hf_pending.json — must NOT be deleted while pending upload.
+        (mdir / "hf_pending.json").write_text(json.dumps({"paths": [str(ck_dir / "step-000000200.pt")]}), encoding="utf-8")
+
+        res = client.post("/api/hf/enforce-retention", json={})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["keep_versions"] == 3
+        assert body["local"]["total_deleted_local"] == 1  # step-100 deleted; step-200 protected by hf_pending.json
+        assert not (ck_dir / "step-000000100.pt").exists()
+        assert (ck_dir / "step-000000200.pt").exists()
+        for keep_name in ("step-000000300.pt", "step-000000400.pt", "step-000000500.pt", "last.pt", "best.pt", "autoguidance.pt"):
+            assert (ck_dir / keep_name).exists()
+        vers = ps.list_versions(proj["id"])
+        assert len(vers) == 5  # history preserved
+        assert next(r for r in vers if r["step"] == 100)["local_deleted"] is True
+
+        # UI button & handler present
+        html = Path("web/index.html").read_text(encoding="utf-8")
+        assert 'id="hfPruneBtn"' in html and 'action("hf/enforce-retention"' in html
