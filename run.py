@@ -80,22 +80,26 @@ def main() -> None:
     if args.diagnose:
         from src.train.diagnose import format_table, run_diagnosis
         ctrl = Controller(c)
-        st = ctrl.state.get()
-        data_dir = args.data_dir or ctrl._data_dir(st)
-        train_dir = args.train_dir or ctrl._train_dir(st)
-        if not data_dir:
-            raise SystemExit("No prepared dataset found to diagnose.")
-        manifest = read_json(data_dir / "manifest.json", {})
-        if manifest.get("image_size"):
-            cfg = ctrl._size_config(manifest["image_size"])
-            c.update(data=cfg["data"], model=cfg["model"])
-        if args.train_dir is None and st.get("project_id"):
-            c["project_id"] = st["project_id"]
-        out_dir = temporary_path(args.out_dir, resolve_scratch(c) / "diagnosis")
-        rep = run_diagnosis(c, data_dir, train_dir, out_dir, overfit_steps=20 if c.get("tiny") else 80)
-        print(format_table(rep), flush=True)
-        print(f"Saved diagnostic images & JSON to: {out_dir}", flush=True)
-        return
+        try:
+            ctrl._claim()
+            st = ctrl.state.get()
+            data_dir = args.data_dir or ctrl._data_dir(st)
+            train_dir = args.train_dir or ctrl._train_dir(st)
+            if not data_dir:
+                raise SystemExit("No prepared dataset found to diagnose.")
+            manifest = read_json(data_dir / "manifest.json", {})
+            if manifest.get("image_size"):
+                cfg = ctrl._size_config(manifest["image_size"])
+                c.update(data=cfg["data"], model=cfg["model"])
+            if args.train_dir is None and st.get("project_id"):
+                c["project_id"] = st["project_id"]
+            out_dir = temporary_path(args.out_dir, resolve_scratch(c) / "diagnosis")
+            rep = run_diagnosis(c, data_dir, train_dir, out_dir, overfit_steps=20 if c.get("tiny") else 80)
+            print(format_table(rep), flush=True)
+            print(f"Saved diagnostic images & JSON to: {out_dir}", flush=True)
+            return
+        finally:
+            ctrl.shutdown()
 
     if args.compare_beams or args.bench_ngram:
         from src.data.worker import compare_beams
@@ -169,17 +173,42 @@ def main() -> None:
     })
     wrote_bridge_files: list[Path] = []
     def _write_bridge_files_once() -> None:
+        import secrets as _secrets
+        raw_bytes = bridge_payload.encode("utf-8")
         for bf in bridge_files:
+            tmp_bf = None
             try:
+                if bf.is_symlink():
+                    continue
                 bf.parent.mkdir(parents=True, exist_ok=True)
-                tmp_bf = bf.with_suffix(".tmp")
-                tmp_bf.write_text(bridge_payload, encoding="utf-8")
+                tmp_bf = bf.with_name(f".{bf.name}.{os.getpid()}.{_secrets.token_hex(6)}.tmp")
+                if tmp_bf.is_symlink():
+                    continue
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                fd = os.open(str(tmp_bf), flags, 0o600)
+                try:
+                    view = memoryview(raw_bytes)
+                    written = 0
+                    while written < len(view):
+                        n = os.write(fd, view[written:])
+                        if n <= 0:
+                            raise OSError("Short write saving bridge file")
+                        written += n
+                    try:
+                        os.fsync(fd)
+                    except OSError:
+                        pass
+                finally:
+                    os.close(fd)
                 if os.name == "posix":
                     os.chmod(tmp_bf, 0o600)
                 tmp_bf.replace(bf)
                 wrote_bridge_files.append(bf)
             except OSError:
-                pass
+                if tmp_bf is not None:
+                    tmp_bf.unlink(missing_ok=True)
     stop_event = threading.Event()
     tunnel_thread = None
     def _wait_and_publish() -> None:

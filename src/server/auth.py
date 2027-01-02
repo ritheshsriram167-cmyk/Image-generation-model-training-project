@@ -13,7 +13,7 @@ from urllib.request import urlopen
 from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
-from src.control.backup import scrub
+from src.control.secrets_scanner import scrub_secrets as scrub
 
 COOKIE_NAME = "lab_v2_token"
 SESSION_COOKIE = "lab_v2_sid"
@@ -118,9 +118,13 @@ def start_tunnel(folder: Path, local_url: str, token: str, stop_event: threading
                 if hashlib.sha256(raw).hexdigest() != RELEASE_SHA256:
                     raise RuntimeError("cloudflared checksum mismatch.")
                 part = binary.with_suffix(".part")
-                part.write_bytes(raw)
-                part.chmod(0o700)
-                part.replace(binary)
+                try:
+                    part.write_bytes(raw)
+                    part.chmod(0o700)
+                    part.replace(binary)
+                except BaseException:
+                    part.unlink(missing_ok=True)
+                    raise
                 break
             except OSError:
                 if attempt == 2:

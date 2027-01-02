@@ -29,13 +29,9 @@ from torch.utils.checkpoint import checkpoint
 
 from src.model.dit import (
     Attention,
-    DiT,
     DiTBlock,
-    REPAProjector,
     RMSNorm,
-    SwiGLU,
     _apply_rope,
-    _rope_2d_freqs,
     build_dit,
     count_parameters,
     zero_init,
@@ -129,6 +125,8 @@ def _pad_text_for_turing(h: Tensor, mask: Tensor, mult: int) -> tuple[Tensor, Te
 
 
 def _make_2d_rope(gh: int, gw: int, head_dim: int, device: torch.device, cache: dict) -> tuple[Tensor, Tensor]:
+    if head_dim % 4 != 0:
+        raise ValueError(f"2D RoPE requires head_dim divisible by 4, got {head_dim}")
     key = (gh, gw, head_dim, str(device))
     hit = cache.get(key)
     if hit is not None:
@@ -155,11 +153,6 @@ def _time_embed(t: Tensor, inv_freq: Tensor, proj: nn.Sequential, act_dtype: tor
     return proj(t_feat)
 
 
-class _ZeroInitMixin:
-    def _init_weights(self) -> None:
-        pass
-
-
 # ---------------------------------------------------------------------------
 # Shared Sana-style Mix-FFN (3x3 DWConv + GLU) & FP32-safe ReLU Linear Attention
 # ---------------------------------------------------------------------------
@@ -173,6 +166,9 @@ class MixFFN(nn.Module):
         self.hidden = hidden
         self.w12 = nn.Linear(width, 2 * hidden)
         self.dwconv = nn.Conv2d(hidden, hidden, kernel_size=3, stride=1, padding=1, groups=hidden)
+        # Token-major input produces channels-last depthwise gradients. Set the
+        # singleton channel stride before DDP builds its bucket views.
+        self.dwconv.to(memory_format=torch.channels_last)
         self.w3 = nn.Linear(hidden, width)
 
     def forward(self, x: Tensor, gh: int, gw: int, n_registers: int = 0) -> Tensor:
@@ -217,12 +213,14 @@ class ReLULinearAttention(nn.Module):
             qf = F.relu(q.float())
             kf = F.relu(k.float())
             vf = v.float()
-            # (B, H, D, N) @ (B, H, N, D) -> (B, H, D, D); normalize by sequence sum in FP32.
-            n_scale = 1.0 / max(1.0, math.sqrt(float(kf.shape[2])))
-            kv = torch.matmul(kf.transpose(-1, -2) * n_scale, vf)
-            k_sum = (kf * n_scale).sum(dim=-2, keepdim=True).transpose(-1, -2)
+            # (B, H, D, N) @ (B, H, N, D) -> (B, H, D, D); normalize by N and add smooth eps in FP32
+            # so small queries never hit a clamp_min cliff or FP16 backward gradient spike.
+            n_scale = 1.0 / max(1.0, float(kf.shape[2]))
+            kf_s = kf * n_scale
+            kv = torch.matmul(kf_s.transpose(-1, -2), vf)
+            k_sum = kf_s.sum(dim=-2, keepdim=True).transpose(-1, -2)
             num = torch.matmul(qf, kv)
-            den = torch.matmul(qf, k_sum).clamp_min(1e-4)
+            den = torch.matmul(qf, k_sum) + 1e-2
             out = (num / den).to(x.dtype)
         return self.out(out.transpose(1, 2).reshape_as(x))
 
@@ -342,10 +340,23 @@ class DDTModel(nn.Module):
         ctx = self.text(h_in.to(act_dtype))
         attn_mask = m_in[:, None, None, :]
 
+        if return_cond and return_proj:
+            raise ValueError("return_cond and return_proj cannot both be True")
         n_reg = self.registers
         if cached_cond is None:
             cond_all = self.encode_condition(z_pad, t, ctx, attn_mask, rope)
         else:
+            valid_lens = (x_dec.shape[1], x_dec.shape[1] + n_reg) if n_reg > 0 else (x_dec.shape[1],)
+            if (
+                cached_cond.ndim != 3
+                or cached_cond.shape[0] != b
+                or cached_cond.shape[1] not in valid_lens
+                or cached_cond.shape[2] != self.width
+            ):
+                raise ValueError(
+                    f"cached_cond shape {tuple(cached_cond.shape)} does not match expected "
+                    f"({b}, {valid_lens}, {self.width})"
+                )
             cond_all = cached_cond.to(act_dtype)
         if n_reg > 0 and cond_all.shape[1] == x_dec.shape[1] + n_reg:
             enc_reg, cond = cond_all[:, :n_reg], cond_all[:, n_reg:]
@@ -665,8 +676,8 @@ class UMemDiT(nn.Module):
         t_emb = _time_embed(t, self.time_inv_freq, self.time, act_dtype)
         mod_in = self.adaln_shared(t_emb).reshape(b, 6, self.width)
 
-        h_in, m_in = _pad_text_for_turing(hidden, mask, self.pad_text_mult)
-        ctx = self.text(h_in.to(act_dtype))
+        ctx = self.text(hidden.to(act_dtype))
+        m_in = mask.bool()
         if self.memory_bank is not None:
             mem = self.memory_bank.to(act_dtype).expand(b, -1, -1)
             ctx_mem = torch.cat([mem, ctx], dim=1)
@@ -674,6 +685,7 @@ class UMemDiT(nn.Module):
             m_mem = torch.cat([mem_mask, m_in], dim=1)
         else:
             ctx_mem, m_mem = ctx, m_in
+        ctx_mem, m_mem = _pad_text_for_turing(ctx_mem, m_mem, self.pad_text_mult)
         attn_mask = m_mem[:, None, None, :]
 
         half = self.depth // 2

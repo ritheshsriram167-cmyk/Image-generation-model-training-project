@@ -39,6 +39,7 @@ import numpy as np
 
 from src.train.diagnostic_pool import BW_MODES
 from src.config import (
+    image_wh,
     latent_hw,
     ROOT,
     core_plan,
@@ -203,20 +204,30 @@ def scrub_diag(text: str, extra: tuple[str, ...] = (), *, max_len: int = 4096) -
     return s
 
 
+def _scrub_obj(val: Any) -> Any:
+    if isinstance(val, str):
+        return scrub_diag(val)
+    if isinstance(val, dict):
+        return {k: _scrub_obj(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_scrub_obj(v) for v in val]
+    return val
+
+
 def _sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for section in ("data", "model", "caption", "text", "vae", "dino", "train", "sample", "score", "server", "session"):
         if isinstance(cfg.get(section), dict):
-            out[section] = copy.deepcopy(cfg[section])
+            out[section] = _scrub_obj(copy.deepcopy(cfg[section]))
     st = cfg.get("storage") or {}
     if isinstance(st, dict):
-        out["storage"] = {
+        out["storage"] = _scrub_obj({
             k: st.get(k)
             for k in ("backup", "hf_keep_versions", "hf_archive_logs", "hf_archive_graphs")
             if k in st
-        }
+        })
     out["tiny"] = bool(cfg.get("tiny"))
-    out["project_id"] = cfg.get("project_id")
+    out["project_id"] = _scrub_obj(cfg.get("project_id"))
     return out
 
 
@@ -810,9 +821,10 @@ class _DiagRunner:
                     torch.cuda.synchronize(i)
                     g["vram_copy_gb_s"] = round(((2 * sz * 4) / (max(1e-6, e0.elapsed_time(e1) / 10.0) / 1e3)) / 1e9, 1)
                     del src_t, dst_t
-                    torch.cuda.empty_cache()
                 except Exception as exc:
                     g["bench_error"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    torch.cuda.empty_cache()
             return g
 
         if count > 1 and self.options.include_gpu_bench:
@@ -843,17 +855,21 @@ class _DiagRunner:
                 del as_, bs_
                 p_src = torch.empty(16 * 1024 * 1024, device="cuda:0", dtype=torch.float32)
                 p_dst = torch.empty_like(p_src, device="cuda:1")
-                p_dst.copy_(p_src); torch.cuda.synchronize(1)
+                p_dst.copy_(p_src)
+                torch.cuda.synchronize(0); torch.cuda.synchronize(1)
                 tp = time.perf_counter()
                 for _ in range(5):
                     p_dst.copy_(p_src)
-                torch.cuda.synchronize(1)
+                torch.cuda.synchronize(0); torch.cuda.synchronize(1)
                 peer_gb = round(((5 * p_src.numel() * 4) / max(1e-6, time.perf_counter() - tp)) / 1e9, 2)
                 del p_src, p_dst
                 dual_stress = {"combined_fp16_tflops": dual_tf, "p2p_0to1_gb_s": peer_gb}
-                torch.cuda.empty_cache()
             except Exception as exc:
                 dual_stress = {"error": f"{type(exc).__name__}: {exc}"}
+            finally:
+                for k in (0, 1):
+                    with torch.cuda.device(k):
+                        torch.cuda.empty_cache()
         for i in range(count):
             for j in range(count):
                 if i != j:
@@ -992,15 +1008,18 @@ class _DiagRunner:
         t0 = time.perf_counter()
         m = self.cfg["model"]
         seq_len = int(self.cfg["text"]["max_tokens"])
+        compile_gc = bool(self.cfg["train"].get("grad_checkpointing", True))
+        compile_bs = 2 if m.get("architecture") == "nn4_umem" else 8
         script = (
             "import json, time, torch\n"
             "from src.model.dit import build_dit\nfrom src.model.flow import flow_losses\n"
             f"m = {m!r}\ndev = torch.device('cuda', 0)\nnet = build_dit(m, repa=False).to(dev)\n"
+            f"net.grad_checkpointing = {compile_gc!r}\n"
             "cnet = torch.compile(net, dynamic=True)\n"
-            f"z = torch.randn((8, 4, *{latent_hw(m)!r}), device=dev)\n"
-            f"h = torch.randn((8, {seq_len}, m['text_dim']), device=dev, dtype=torch.float16)\n"
-            f"mask = torch.ones((8, {seq_len}), device=dev, dtype=torch.bool)\n"
-            "tv = torch.empty((8,), device=dev).uniform_(0.15, 0.60)\n"
+            f"z = torch.randn(({compile_bs}, 4, *{latent_hw(m)!r}), device=dev)\n"
+            f"h = torch.randn(({compile_bs}, {seq_len}, m['text_dim']), device=dev, dtype=torch.float16)\n"
+            f"mask = torch.ones(({compile_bs}, {seq_len}), device=dev, dtype=torch.bool)\n"
+            f"tv = torch.empty(({compile_bs},), device=dev).uniform_(0.15, 0.60)\n"
             "t0 = time.perf_counter()\n"
             "with torch.autocast('cuda', dtype=torch.float16):\n"
             "  l1, _ = flow_losses(cnet, z, h, mask, loss_type='sc_hfr_latent', t=tv, curriculum_alpha=0.5, self_correct=False)\n"
@@ -1109,7 +1128,7 @@ try:
         ms = (time.perf_counter() - ta) * 1000.0 / 5.0
         bw[f'ar_{{mb}}m_ms'] = round(ms, 2)
         bw[f'ar_{{mb}}m_gibs'] = round((mb / 1024.0) / max(1e-6, ms / 1e3), 2)
-        bw[f'ar_{{mb}}m_gbs'] = bw[f'ar_{{mb}}m_gibs']
+        bw[f'ar_{{mb}}m_gbs'] = round((mb * 1024.0 * 1024.0 / 1e9) / max(1e-6, ms / 1e3), 2)
         del buf
 
     bcast = torch.ones((32 * 1024 * 1024) // 4, device=dev, dtype=torch.float32)
@@ -1160,7 +1179,10 @@ try:
             gn = torch.nn.utils.clip_grad_norm_(wrapped.parameters(), 1.0)
             old_sc = float(scaler.get_scale())
             scaler.step(opt); scaler.update(); torch.cuda.synchronize(r)
-            if float(scaler.get_scale()) < old_sc:
+            local_skip = 1 if float(scaler.get_scale()) < old_sc else 0
+            skip_t = torch.tensor([local_skip], device=dev, dtype=torch.int32)
+            dist.all_reduce(skip_t, op=dist.ReduceOp.MAX)
+            if int(skip_t.item()) > 0:
                 skips += 1
                 cal.discard_pending()
             else:
@@ -1212,7 +1234,7 @@ finally:
                 "ddp", "2-GPU NCCL / DDP Training & Overlap Test", "PASS" if diff < 1e-4 else "FAIL",
                 f"eff_bs={r0['effective_batch']}, nosync={r0['step_ms_nosync']}ms vs sync={r0['step_ms_sync']}ms "
                 f"({r0['nosync_speedup_x']}x), {r0['eff_img_per_s']} img/s, peak={r0['peak_gib']} GiB, "
-                f"AR 64M={r0['ar_64m_ms']}ms ({r0['ar_64m_gbs']} GB/s), bcast32M={r0['bcast_32m_ms']}ms, diff={diff:.2e}",
+                f"AR 64M={r0['ar_64m_ms']}ms ({r0['ar_64m_gibs']} GiB/s, {r0['ar_64m_gbs']} GB/s), bcast32M={r0['bcast_32m_ms']}ms, diff={diff:.2e}",
                 elapsed_s=time.perf_counter() - t0, data={"ranks": rank_docs},
             )
         else:
@@ -1319,19 +1341,20 @@ finally:
                                     break
                         if len(found) >= 16:
                             break
-                    sz = int(self.cfg["data"]["image_size"])
+                    wh = image_wh(self.cfg)
+                    use_folder = bool(self.cfg.get("data", {}).get("use_folder_labels", self.cfg.get("caption", {}).get("use_folder_labels", False)))
                     dec = lab = cor = 0
                     td = time.perf_counter()
                     for fp in found:
                         try:
                             with Image.open(fp) as im:
-                                _ = np.asarray(im.convert("RGB").resize((sz, sz)), dtype=np.uint8)
+                                _ = np.asarray(im.convert("RGB").resize(wh), dtype=np.uint8)
                             dec += 1
                         except Exception:
                             cor += 1
                             continue
                         try:
-                            if lookup_caption(root=sp, image_path=str(fp), member=-1, meta_map=meta, member_name=None):
+                            if lookup_caption(root=sp, image_path=str(fp), member=-1, meta_map=meta, member_name=None, use_folder_labels=use_folder):
                                 lab += 1
                         except Exception as exc:
                             results.setdefault("caption_lookup_error", f"{type(exc).__name__}: {exc}")

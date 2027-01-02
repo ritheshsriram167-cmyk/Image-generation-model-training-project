@@ -28,22 +28,42 @@ def discover_inputs(root: Path) -> list[str]:
     try:
         if not root.is_dir():
             return result
+        root_resolved = root.resolve()
         with os.scandir(root) as scan:
             mounts = sorted(
                 Path(item.path) for item in scan
-                if (item.is_dir(follow_symlinks=False) or item.name.lower().endswith(".zip"))
+                if (item.is_dir(follow_symlinks=False)
+                    or (item.name.lower().endswith(".zip") and item.is_file(follow_symlinks=False)))
             )
     except OSError:
         return result
     for path in mounts:
         try:
-            if path.name in ("datasets", "competitions") and path.is_dir():
-                pattern = "*/*" if path.name == "datasets" else "*"
-                found = sorted(p for p in path.glob(pattern) if p.is_dir())
+            if path.name in ("datasets", "competitions") and path.is_dir() and not path.is_symlink():
+                found = []
+                with os.scandir(path) as level1:
+                    for e1 in sorted(level1, key=lambda e: e.name):
+                        if not e1.is_dir(follow_symlinks=False):
+                            continue
+                        if path.name == "competitions":
+                            p1 = Path(e1.path)
+                            if p1.resolve().is_relative_to(root_resolved):
+                                found.append(p1)
+                        else:
+                            try:
+                                with os.scandir(e1.path) as level2:
+                                    for e2 in sorted(level2, key=lambda e: e.name):
+                                        if e2.is_dir(follow_symlinks=False):
+                                            p2 = Path(e2.path)
+                                            if p2.resolve().is_relative_to(root_resolved):
+                                                found.append(p2)
+                            except OSError:
+                                continue
                 if found:
                     result.extend(map(str, found))
                     continue
-            result.append(str(path))
+            if path.resolve().is_relative_to(root_resolved):
+                result.append(str(path))
         except OSError:
             continue
     return result
@@ -51,6 +71,13 @@ def discover_inputs(root: Path) -> list[str]:
 
 def source_id_of(entry) -> str:
     return str(entry["id"] if isinstance(entry, dict) else entry).strip()
+
+
+def source_cfg_for(c: dict, name: str) -> dict | None:
+    for entry in c.get("data", {}).get("sources") or []:
+        if isinstance(entry, dict) and source_id_of(entry) == name:
+            return entry
+    return None
 
 
 def validate_source(name: str, allowed_roots: list[Path]) -> Path | None:
@@ -124,7 +151,7 @@ def _list_directory(folder: str):
 
 
 def _iter_entries(path: Path, pool, skipped, subtrees):
-    """Preserve file-first DFS order while looking ahead at two directories at most."""
+    """Preserve file-first DFS order while looking ahead at up to 24 directories in DFS order."""
     root = str(path)
     stack = [root]
     ahead = {}
@@ -225,7 +252,7 @@ def _zip_rows(path: str, root_zip: bool, skipped):
         with zipfile.ZipFile(path) as zf:
             for idx, member in enumerate(zf.infolist()):
                 parts = member.filename.replace("\\", "/").split("/")
-                if (not member.is_dir() and "__MACOSX" not in parts
+                if (not member.is_dir() and not (member.flag_bits & 1) and "__MACOSX" not in parts
                         and not parts[-1].startswith("._") and parts[-1].lower().endswith(IMAGE_EXTENSIONS)):
                     yield path, idx, member.file_size, f"{member.CRC}/{member.filename}"
     except (zipfile.BadZipFile, OSError, ValueError) as exc:
@@ -235,13 +262,14 @@ def _zip_rows(path: str, root_zip: bool, skipped):
 
 
 def _cached_tree(db_path, folder=None):
-    sql = "SELECT path,member,size,sha256 FROM images"
-    params = ()
-    if folder is not None:
-        prefix = str(folder) + os.sep
-        sql += " WHERE substr(path,1,?)=?"
-        params = (len(prefix), prefix)
     with closing(sqlite3.connect(db_path)) as db:
+        cols = _image_columns(db, True)
+        sql = f"SELECT {cols} FROM images"
+        params = ()
+        if folder is not None:
+            prefix = str(folder) + os.sep
+            sql += " WHERE substr(path,1,?)=?"
+            params = (len(prefix), prefix)
         for filename, member, size, stamp in db.execute(sql + " ORDER BY rowid", params):
             yield filename, member, size, stamp.hex() if stamp is not None else ""
 
@@ -306,8 +334,17 @@ def inventory_local(
                     task.cancel()
 
 
+_VALID_TAG_RE = re.compile(r"^[0-9a-f]{16,64}$")
+
+
 def _catalog_path(c: dict, version: str) -> Path:
-    return resolve_scratch(c) / "catalog" / f"{version}.sqlite"
+    if not isinstance(version, str) or not _VALID_TAG_RE.fullmatch(version):
+        raise ValueError(f"Invalid catalog version tag: {version!r}")
+    base = (resolve_scratch(c) / "catalog").resolve()
+    p = (base / f"{version}.sqlite").resolve()
+    if p.parent != base:
+        raise ValueError(f"Catalog version path escapes catalog directory: {version!r}")
+    return p
 
 
 def _catalog_index_path(c: dict) -> Path:
@@ -316,6 +353,54 @@ def _catalog_index_path(c: dict) -> Path:
 
 def _is_readonly_kaggle_path(path: Path | None) -> bool:
     return path is not None and os.name == "posix" and path.is_relative_to("/kaggle/input")
+
+
+def _stat_fingerprint(path: Path, *, max_file_stats: int = 2000) -> str | None:
+    """Lightweight stat-only fingerprint (no file reads) to detect changed mounts/files."""
+    try:
+        st = path.lstat()
+        h = hashlib.sha256()
+        if stat.S_ISREG(st.st_mode):
+            h.update(f"F\0{st.st_ino}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf8"))
+            return h.hexdigest()[:24]
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        root_str = str(path)
+        stack = [root_str]
+        dir_count = 0
+        file_count = 0
+        stated_files = 0
+        total_size = 0
+        while stack:
+            cur = stack.pop()
+            dst = os.lstat(cur)
+            dir_count += 1
+            h.update(f"D\0{cur}\0{dst.st_ino}\0{dst.st_mtime_ns}\n".encode("utf8"))
+            child_dirs = []
+            child_files = []
+            with os.scandir(cur) as entries:
+                for e in entries:
+                    if e.is_dir(follow_symlinks=False):
+                        child_dirs.append(e.path)
+                    elif e.name.lower().endswith(IMAGE_OR_ZIP) and e.is_file(follow_symlinks=False):
+                        child_files.append(e)
+            child_files.sort(key=lambda e: e.name)
+            child_dirs.sort(reverse=True)
+            file_count += len(child_files)
+            h.update(f"N\0{len(child_files)}\0{len(child_dirs)}\n".encode("utf8"))
+            for e in child_files:
+                if stated_files < max_file_stats:
+                    fst = e.stat(follow_symlinks=False)
+                    stated_files += 1
+                    total_size += fst.st_size
+                    h.update(f"E\0{e.name}\0{fst.st_size}\0{fst.st_mtime_ns}\n".encode("utf8"))
+                else:
+                    h.update(f"E\0{e.name}\n".encode("utf8"))
+            stack.extend(child_dirs)
+        h.update(f"T\0{dir_count}\0{file_count}\0{total_size}\n".encode("utf8"))
+        return h.hexdigest()[:24]
+    except OSError:
+        return None
 
 
 def _hash_hf_row(name: str, idx: int, val: dict) -> tuple[str, int, int, str] | None:
@@ -335,7 +420,8 @@ def _hash_hf_row(name: str, idx: int, val: dict) -> tuple[str, int, int, str] | 
 def scan_source(c: dict, name: str, progress=None) -> dict:
     path = validate_source(name, allowed_roots(c))
     reuse = _is_readonly_kaggle_path(path) and path.is_dir()
-    partial = _catalog_path(c, digest(name, 20)).with_suffix(f".{os.getpid()}.{threading.get_ident()}.building")
+    stat_fp = _stat_fingerprint(path) if path is not None else None
+    partial = _catalog_path(c, digest(name, 20)).with_name(f"{digest(name, 20)}.{os.getpid()}.{threading.get_ident()}.building")
     partial.parent.mkdir(parents=True, exist_ok=True)
     partial.unlink(missing_ok=True)
     version = hashlib.sha256(name.encode("utf8"))
@@ -358,8 +444,9 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
                 stream = inventory_local(path, workers=n_workers, skipped=skipped, executor=pool,
                                          subtrees=c.get("_scan_subtrees") if reuse else None)
             else:
-                ds, src_license, _cap_col = hf_dataset(name, c["data"])
-                col = c["data"]["hf_column"]
+                ov = source_cfg_for(c, name)
+                ds, src_license, _cap_col = hf_dataset(name, c["data"], source_cfg=ov)
+                col = (ov or {}).get("image_column") or (ov or {}).get("hf_column") or c["data"]["hf_column"]
 
                 def _hf_iter():
                     max_in_flight = min(64, n_workers * 3)
@@ -417,11 +504,14 @@ def scan_source(c: dict, name: str, progress=None) -> dict:
             if not final.is_file():
                 raise
             partial.unlink(missing_ok=True)
-        return dict(
+        row_out = dict(
             id=name, images=count, bytes=total, version=tag, state="ready",
             license=src_license, skipped=skipped[0], scanned_at=time.time(),
             readonly=_is_readonly_kaggle_path(path), reusable_tree=bool(reuse and not skipped[0]),
         )
+        if stat_fp is not None:
+            row_out["stat_fp"] = stat_fp
+        return row_out
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
@@ -440,19 +530,24 @@ def inventory_versions(c, ids, selection=None, *, progress=None):
         cached_row = saved_index.get(name) if isinstance(saved_index, dict) else None
         cached_tag = cached_row.get("version") if isinstance(cached_row, dict) else None
         tag = known.get(name) or (c.get("inventory") or {}).get(name) or cached_tag
-        # Read-only /kaggle/input datasets never mutate mid-session; reuse the one-time scan cache directly.
-        if _is_readonly_kaggle_path(path) and tag and _catalog_path(c, tag).is_file():
-            versions[name] = tag
-            if isinstance(cached_row, dict) and cached_tag == tag and isinstance(cached_row.get("images"), int):
-                count = cached_row["images"]
-            else:
-                with closing(sqlite3.connect(_catalog_path(c, tag))) as db:
-                    count = db.execute("SELECT COUNT(*) FROM images").fetchone()[0]
-            seen += count
-            if progress:
-                progress(name, seen)
-            continue
-        if selection and path is not None and tag and _catalog_path(c,tag).is_file():
+        # Read-only /kaggle/input datasets rarely mutate mid-session; verify a lightweight stat fingerprint
+        # before reusing the one-time scan cache so changed mounts invalidate stale catalogs.
+        valid_tag = isinstance(tag, str) and bool(_VALID_TAG_RE.fullmatch(tag))
+        if _is_readonly_kaggle_path(path) and valid_tag and _catalog_path(c, tag).is_file():
+            cached_fp = cached_row.get("stat_fp") if isinstance(cached_row, dict) and cached_tag == tag else None
+            cur_fp = _stat_fingerprint(path) if cached_fp else None
+            if cached_fp and cur_fp == cached_fp:
+                versions[name] = tag
+                if isinstance(cached_row.get("images"), int) and type(cached_row.get("images")) is int:
+                    count = cached_row["images"]
+                else:
+                    with closing(sqlite3.connect(_catalog_path(c, tag))) as db:
+                        count = db.execute("SELECT COUNT(*) FROM images").fetchone()[0]
+                seen += count
+                if progress:
+                    progress(name, seen)
+                continue
+        if selection and path is not None and valid_tag and _catalog_path(c, tag).is_file():
             version = hashlib.sha256(name.encode("utf8"))
             count = 0
             last = time.monotonic()
@@ -481,9 +576,11 @@ class Catalog:
     def __init__(self, c: dict):
         self.c = c
         self.rows: dict[str, dict] = {}
+        self._prev_ready: dict[str, dict] = {}
         self.lock = threading.Lock()
         self.pending: list[str] = []
         self.thread: threading.Thread | None = None
+        self._threads: list[threading.Thread] = []
         self._drainers = 0
         self._readers = None
         self._active: set[str] = set()
@@ -496,16 +593,35 @@ class Catalog:
         if not isinstance(raw, dict):
             return
         for name, row in raw.items():
-            if not isinstance(row, dict) or row.get("state") != "ready" or not row.get("version"):
+            if not isinstance(name, str) or not name.strip() or "\x00" in name:
                 continue
-            if not _catalog_path(self.c, str(row["version"])).is_file():
+            if not isinstance(row, dict) or row.get("state") != "ready":
+                continue
+            ver = row.get("version")
+            if not isinstance(ver, str) or not _VALID_TAG_RE.fullmatch(ver):
+                continue
+            imgs = row.get("images")
+            nbytes = row.get("bytes")
+            if type(imgs) is not int or imgs < 0 or type(nbytes) is not int or nbytes < 0:
+                continue
+            try:
+                cat_file = _catalog_path(self.c, ver)
+            except ValueError:
+                continue
+            if not cat_file.is_file():
                 continue
             if Path(name).is_absolute() and not Path(name).exists():
                 continue
             self.rows[name] = dict(row)
 
     def _save_index(self, extra: tuple[str, dict] | None = None) -> None:
-        ready = {name: row for name, row in self.rows.items() if row.get("state") == "ready" and row.get("version")}
+        ready = {
+            name: row for name, row in self._prev_ready.items()
+            if isinstance(row, dict) and row.get("state") == "ready" and row.get("version")
+        }
+        for name, row in self.rows.items():
+            if row.get("state") == "ready" and row.get("version"):
+                ready[name] = row
         if extra is not None and extra[1].get("state") == "ready" and extra[1].get("version"):
             ready[extra[0]] = extra[1]
         try:
@@ -518,10 +634,13 @@ class Catalog:
             if self._closed:
                 return []
             added = False
+            self._threads = [t for t in self._threads if t.is_alive()]
             for name in names:
                 row = self.rows.get(name)
                 if row and (not refresh or row["state"] == "scanning"):
                     continue
+                if row and row.get("state") == "ready" and row.get("version"):
+                    self._prev_ready[name] = dict(row)
                 self.rows[name] = dict(id=name, state="scanning", images=0, bytes=0, license="unknown",
                                        phase="queued", worker_limit=self._workers)
                 self.pending.append(name)
@@ -529,9 +648,11 @@ class Catalog:
             if self.pending and self._readers is None:
                 self._readers = ThreadPoolExecutor(self._workers, initializer=pin_scan_thread, thread_name_prefix="catalog")
             while added and self._drainers < min(2, self._workers, len(self.pending) + len(self._active)):
-                self.thread = threading.Thread(target=self._drain, daemon=True)
+                th = threading.Thread(target=self._drain, daemon=True)
+                self.thread = th
+                self._threads.append(th)
                 self._drainers += 1
-                self.thread.start()
+                th.start()
             return [
                 dict(self.rows[n], info=("Local/Mounted" if Path(n).is_absolute() else "Hugging Face"))
                 for n in names
@@ -541,8 +662,19 @@ class Catalog:
         with self.lock:
             self._closed = True
             self.pending.clear()
-            if self._readers:
-                self._readers.shutdown(wait=False, cancel_futures=True)
+            readers = self._readers
+            threads = list(self._threads)
+        if readers is not None:
+            readers.shutdown(wait=False, cancel_futures=True)
+        cur = threading.current_thread()
+        for th in threads:
+            if th is not cur and th.is_alive():
+                th.join(timeout=5.0)
+        with self.lock:
+            self._threads = [t for t in self._threads if t.is_alive()]
+            if not self._threads:
+                self.thread = None
+                self._readers = None
         _unchanged_digest.cache_clear()
 
     def _next_source(self):
@@ -564,8 +696,9 @@ class Catalog:
                     self._drainers -= 1
                     if not self._drainers:
                         self.thread = None
-                        self._readers.shutdown(wait=False)
-                        self._readers = None
+                        if self._readers is not None:
+                            self._readers.shutdown(wait=False)
+                            self._readers = None
                     return
                 self.rows[name]["phase"] = "indexing"
                 readers = self._readers
@@ -594,19 +727,41 @@ class Catalog:
             except InterruptedError:
                 with self.lock:
                     self._active.discard(name)
+                    prev = self._prev_ready.pop(name, None)
                     if self._closed:
-                        self.rows.pop(name, None)
+                        if prev is not None:
+                            self.rows[name] = prev
+                        else:
+                            self.rows.pop(name, None)
                     else:
-                        self.rows[name] = dict(id=name, state="stopped", images=0, bytes=0, license="unknown")
+                        self.rows[name] = prev if prev is not None else dict(id=name, state="stopped", images=0, bytes=0, license="unknown")
                 continue
             except Exception as exc:
                 row = dict(id=name, state="failed", error=str(exc), images=0, bytes=0, license="unknown")
             with self.lock:
                 self._active.discard(name)
-                if not self._closed:
+                if self._closed:
+                    prev = self._prev_ready.pop(name, None)
+                    if row.get("state") == "ready":
+                        self.rows[name] = row
+                    elif prev is not None:
+                        self.rows[name] = prev
+                    else:
+                        self.rows.pop(name, None)
+                    continue
+                if row.get("state") == "ready":
+                    self._prev_ready.pop(name, None)
                     # Persist index.json BEFORE publishing state='ready' so restart/readers never miss it.
                     self._save_index(extra=(name, row))
-                self.rows[name] = row
+                    self.rows[name] = row
+                else:
+                    prev = self._prev_ready.pop(name, None)
+                    if prev is not None:
+                        restored = dict(prev, refresh_error=row.get("error", "Refresh failed"))
+                        self._save_index(extra=(name, restored))
+                        self.rows[name] = restored
+                    else:
+                        self.rows[name] = row
 
     def selected(self, ids: list[str]) -> list[dict]:
         with self.lock:
@@ -707,6 +862,9 @@ def sampled_rows(c: dict, plan: dict, *, sizes_only: bool = False, with_hash: bo
             picked = sorted(set(range(n)) - set(abs_picked)) if complement else abs_picked
         else:
             picked = _sample_indices(n, k, plan["seed"])
+    else:
+        if any(i < 0 or i >= n for i in picked):
+            raise ValueError("Sample index out of range")
     start = offset = 0
     for row in plan["sources"]:
         db_file = _catalog_path(c, row["version"])
@@ -781,8 +939,10 @@ def _balanced_indices(rows: list[dict], total_count: int, seed: int, *, min_per:
     return picked
 
 
-def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | None = None, fresh_random: bool = False,
+def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | None = None, fresh_random: bool | None = None,
               balance: str | None = None, per_source_cap: int | None = None, min_per_source: int | None = None) -> dict:
+    if fresh_random is None:
+        fresh_random = bool(c["data"].get("random_each_time", False))
     rows = sorted(rows, key=lambda r: r["id"])
     abs_paths = [Path(r["id"]).resolve() for r in rows if Path(r["id"]).is_absolute()]
     if any(a.is_relative_to(b) for i, a in enumerate(abs_paths) for j, b in enumerate(abs_paths) if i != j):
@@ -792,6 +952,8 @@ def make_plan(c: dict, rows: list[dict], mode: str, value: int, *, seed: int | N
     min_val = int(c["data"].get("min_per_source", 0) if min_per_source is None else min_per_source)
     sources = [{k: r[k] for k in ("id", "images", "bytes", "version", "license")} for r in rows]
     by_source = mode == "percent" and len(sources) > 1
+    if mode != "all" and type(value) is not int:
+        raise ValueError("Selection value must be an integer.")
     if mode == "percent" and 1 <= value <= 100:
         count = total * value // 100
         if by_source:

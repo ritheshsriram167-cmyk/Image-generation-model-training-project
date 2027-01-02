@@ -45,6 +45,10 @@ def claim_work_unit(run_dir: Path, worker_id: str) -> dict | None:
             src.rename(dst)
         except (FileNotFoundError, FileExistsError):
             continue
+        except PermissionError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) in (5, 32):
+                continue
+            raise
         data = read_json(dst)
         if not isinstance(data, dict):
             raise ValueError(f"Unreadable work unit {unit_id}")
@@ -70,6 +74,12 @@ def release_incomplete_claims(run_dir: Path) -> int:
         try:
             file.rename(target)
             requeued += 1
+        except FileExistsError:
+            if target.is_file():
+                file.unlink(missing_ok=True)
+            else:
+                file.replace(target)
+                requeued += 1
         except FileNotFoundError:
             if not target.exists() and not (done / f"{unit_id}.done").is_file():
                 raise
@@ -113,10 +123,10 @@ def save_shard(
     shard_path = shards / f"{unit_id}.safetensors"
     meta_path = shards / f"{unit_id}.meta.json"
     if tensors:
-        for key in ("mean", "logvar", "flip_mean", "flip_logvar", "dino_patch", "dino_cls"):
+        for key in ("mean", "logvar", "flip_mean", "flip_logvar", "dino_patch", "dino_cls", "flip_dino_patch", "flip_dino_cls"):
             if key in tensors and not torch.isfinite(tensors[key]).all():
                 raise ValueError(f"Non-finite values in shard tensor '{key}'")
-        tmp_tensor = shard_path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.part")
+        tmp_tensor = shard_path.with_name(f"{shard_path.name}.{os.getpid()}.{threading.get_ident()}.part")
         try:
             save_file({k: v.contiguous() for k, v in tensors.items()}, tmp_tensor)
             tmp_tensor.replace(shard_path)
@@ -134,9 +144,9 @@ def save_empty_embedding(run_dir: Path, emb: torch.Tensor) -> Path:
     dest = run_dir / "empty_text.safetensors"
     if dest.is_file():
         return dest
-    if not torch.isfinite(emb).all():
-        raise ValueError("Non-finite empty caption embedding.")
-    tmp = dest.with_suffix(f".{os.getpid()}.{threading.get_ident()}.part")
+    if emb.ndim != 2 or emb.shape[0] < 1 or not torch.isfinite(emb).all():
+        raise ValueError("Non-finite or invalid-shape empty caption embedding.")
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.part")
     try:
         save_file({"emb": emb.detach().cpu().to(torch.float16).contiguous()}, tmp)
         tmp.replace(dest)
@@ -158,16 +168,17 @@ class ShardStore:
         self.manifest = manifest
         self.shard_files = {name: run_dir / "shards" / name for name in manifest["shards"]}
         self.empty_emb = load_empty_embedding(run_dir)
+        self._lock = threading.RLock()
         self._handles: OrderedDict[str, Any] = OrderedDict()
         self._views = {}
         self._keys_cache: OrderedDict[str, frozenset[str]] = OrderedDict()
-        self._offset_cache: OrderedDict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = OrderedDict()
+        self._offset_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
         if max_open is None:
-            fd_limit = 256
+            fd_limit = 128 if os.name == "nt" else 256
             try:
                 import resource
                 soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-                if soft > 64:
+                if soft != resource.RLIM_INFINITY and soft > 64:
                     fd_limit = max(16, min(256, (soft - 64) // max(1, int(num_workers) * 2)))
             except Exception:
                 pass
@@ -175,44 +186,48 @@ class ShardStore:
         self._max_open = max(1, int(max_open))
 
     def __del__(self):
-        self.close()
+        if hasattr(self, "_lock"):
+            self.close()
 
     def _open(self, shard_name: str):
-        handle = self._handles.get(shard_name)
-        if handle is not None:
-            self._handles.move_to_end(shard_name)
+        with self._lock:
+            handle = self._handles.get(shard_name)
+            if handle is not None:
+                self._handles.move_to_end(shard_name)
+                return handle
+            handle = safe_open(str(self.shard_files[shard_name]), framework="pt", device="cpu")
+            self._handles[shard_name] = handle
+            while len(self._handles) > self._max_open:
+                evicted, _ = self._handles.popitem(last=False)
+                self._keys_cache.pop(evicted, None)
+                self._views.pop(evicted, None)
+                self._offset_cache.pop(evicted, None)
             return handle
-        handle = safe_open(str(self.shard_files[shard_name]), framework="pt", device="cpu")
-        self._handles[shard_name] = handle
-        while len(self._handles) > self._max_open:
-            evicted, _ = self._handles.popitem(last=False)
-            self._keys_cache.pop(evicted, None)
-            self._views.pop(evicted,None)
-            self._offset_cache.pop(evicted,None)
-        return handle
 
     def _keys(self, shard_name: str) -> frozenset[str]:
-        cached = self._keys_cache.get(shard_name)
-        if cached is not None:
-            self._keys_cache.move_to_end(shard_name)
-            return cached
-        keys = frozenset(self._open(shard_name).keys())
-        self._keys_cache[shard_name] = keys
-        while len(self._keys_cache) > self._max_open:
-            self._keys_cache.popitem(last=False)
-        return keys
+        with self._lock:
+            cached = self._keys_cache.get(shard_name)
+            if cached is not None:
+                self._keys_cache.move_to_end(shard_name)
+                return cached
+            keys = frozenset(self._open(shard_name).keys())
+            self._keys_cache[shard_name] = keys
+            while len(self._keys_cache) > self._max_open:
+                self._keys_cache.popitem(last=False)
+            return keys
 
     def _offsets(self, shard_name: str) -> torch.Tensor:
-        cached = self._offset_cache.get(shard_name)
-        if cached is not None:
-            self._offset_cache.move_to_end(shard_name)
-            return cached
-        f = self._open(shard_name)
-        med_off = f.get_tensor("med_off")
-        self._offset_cache[shard_name] = med_off
-        while len(self._offset_cache) > max(256, self._max_open):
-            self._offset_cache.popitem(last=False)
-        return med_off
+        with self._lock:
+            cached = self._offset_cache.get(shard_name)
+            if cached is not None:
+                self._offset_cache.move_to_end(shard_name)
+                return cached
+            f = self._open(shard_name)
+            med_off = f.get_tensor("med_off")
+            self._offset_cache[shard_name] = med_off
+            while len(self._offset_cache) > max(256, self._max_open):
+                self._offset_cache.popitem(last=False)
+            return med_off
 
     def has_flips(self, shard_name: str) -> bool:
         return "flip_mean" in self._keys(shard_name)
@@ -224,7 +239,11 @@ class ShardStore:
         return "dino_patch" in self._keys(shard_name)
 
     def dino_cls(self, shard_name: str, row: int) -> torch.Tensor:
-        return self._open(shard_name).get_slice("dino_cls")[row]
+        with self._lock:
+            keys = self._keys(shard_name)
+            if "dino_cls" not in keys:
+                raise KeyError(f"Shard {shard_name} has no dino_cls tensor")
+            return self._open(shard_name).get_slice("dino_cls")[row]
 
     def get_item(
         self,
@@ -234,30 +253,42 @@ class ShardStore:
         flipped: bool = False,
         with_dino: bool = False,
     ) -> dict:
-        f = self._open(shard_name)
-        keys = self._keys(shard_name)
-        med_off = self._offsets(shard_name)
-        views = self._views.get(shard_name)
-        if views is None:
-            views = {k: f.get_slice(k) for k in keys if k not in ("med_off", "flip_ok")}
-            self._views[shard_name] = views
-        if flipped and "flip_mean" in keys:
-            mean = views["flip_mean"][row]
-            logvar = views["flip_logvar"][row]
-        else:
-            mean = views["mean"][row]
-            logvar = views["logvar"][row]
-        s0, s1 = int(med_off[row]), int(med_off[row + 1])
-        emb = views["med_emb"][s0:s1]
-        out = {"mean": mean, "logvar": logvar, "emb": emb}
-        if with_dino and "dino_patch" in keys:
-            out["dino_patch"] = views["dino_patch"][row]
-            if "dino_cls" in keys:
-                out["dino_cls"] = views["dino_cls"][row]
-        return out
+        with self._lock:
+            f = self._open(shard_name)
+            keys = self._keys(shard_name)
+            med_off = self._offsets(shard_name)
+            views = self._views.get(shard_name)
+            if views is None:
+                views = {k: f.get_slice(k) for k in keys if k not in ("med_off", "flip_ok")}
+                self._views[shard_name] = views
+            if flipped and "flip_mean" in keys:
+                mean = views["flip_mean"][row]
+                logvar = views["flip_logvar"][row]
+            else:
+                mean = views["mean"][row]
+                logvar = views["logvar"][row]
+            s0, s1 = int(med_off[row]), int(med_off[row + 1])
+            emb = views["med_emb"][s0:s1]
+            out = {"mean": mean, "logvar": logvar, "emb": emb}
+            if with_dino and "dino_patch" in keys:
+                if flipped and "flip_dino_patch" in keys:
+                    out["dino_patch"] = views["flip_dino_patch"][row]
+                    if "flip_dino_cls" in keys:
+                        out["dino_cls"] = views["flip_dino_cls"][row]
+                    elif "dino_cls" in keys:
+                        out["dino_cls"] = views["dino_cls"][row]
+                else:
+                    out["dino_patch"] = views["dino_patch"][row]
+                    if "dino_cls" in keys:
+                        out["dino_cls"] = views["dino_cls"][row]
+            return out
 
     def close(self) -> None:
-        for attr in ("_views", "_handles", "_keys_cache", "_offset_cache"):
-            d = getattr(self, attr, None)
-            if isinstance(d, dict):
-                d.clear()
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            for attr in ("_views", "_handles", "_keys_cache", "_offset_cache"):
+                d = getattr(self, attr, None)
+                if isinstance(d, dict):
+                    d.clear()

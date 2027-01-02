@@ -22,6 +22,7 @@ MAX_MANUAL_SECRETS = 32
 _MANUAL_RATE_MAX = 30
 _MANUAL_RATE_WINDOW_S = 60.0
 _MANUAL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _.-]{0,63}$")
+_INVISIBLE_CHARS_RE = re.compile(r"[\ufeff\u200b\u200c\u200d\u200e\u200f\u2060]")
 _ENV_MISSING = object()
 
 
@@ -69,18 +70,29 @@ def mask_email(email: str) -> str:
     return f"{shown}***@{domain}"
 
 
-def scrub_secrets(text: str, extra: tuple[str, ...] = ()) -> str:
-    """Remove tokens, passwords, session IDs, manual secrets, and webhook URLs from logs/errors."""
+def scrub_secrets(text: str, extra: tuple[str, ...] = (), *, max_len: int | None = 512) -> str:
+    """Remove tokens, passwords, session IDs, live/manual secrets, and webhook URLs from logs/errors."""
     out = str(text or "")
-    for secret in (*manual_secret_values(), *extra):
+    with _STATE:
+        live_vals = tuple(entry[0] for entry in _live.values() if entry and entry[0])
+    for secret in (*manual_secret_values(), *live_vals, *extra):
         if secret and len(secret) >= 3:
             out = out.replace(secret, "[REDACTED]")
     out = re.sub(r"KGAT_[A-Za-z0-9_-]+", "[REDACTED]", out)
     out = re.sub(r"hf_[A-Za-z0-9_-]{8,}", "[REDACTED]", out)
-    out = re.sub(r"https?://(?:discord(?:app)?\.com/api/webhooks|api\.telegram\.org/bot)\S+", "[REDACTED_URL]", out)
-    out = re.sub(r"(?i)(password|passwd|secret|token|authorization|api[_-]?key|sid)([:= ]+)[^\s,;\"']+", r"\1\2[REDACTED]", out)
-    out = re.sub(r"(?i)\b(mfa|totp)([:=]+)[^\s,;\"']+", r"\1\2[REDACTED]", out)
-    return " ".join(out.split())[:260]
+    out = re.sub(r"https?://(?:discord(?:app)?\.com/api/webhooks|api\.telegram\.org/bot|hooks\.slack\.com/services)\S+", "[REDACTED_URL]", out)
+    out = re.sub(r"https?://(?:www\.)?ntfy\.sh/[^/\s\"'?,;)]+", "https://ntfy.sh/[REDACTED]", out)
+    out = re.sub(r"ntfy\.sh/[^/\s\"'?,;)]+", "ntfy.sh/[REDACTED]", out)
+    out = re.sub(r"https?://[^\s\"']*(?:webhook|hook)[^\s\"']*", "[REDACTED_URL]", out, flags=re.I)
+    out = re.sub(
+        r'(?i)(password|passwd|secret|token|authorization|bearer|api[_-]?key|sid)("\s*:\s*"|\s*[:=]\s*"?|[ ]+)([^\s,;\"\']+)',
+        r"\1\2[REDACTED]",
+        out,
+    )
+    out = re.sub(r"(?i)\bkey(\"\s*:\s*\"|\s*[:=]\s*\"?)([^\s,;\"\']+)", r"key\1[REDACTED]", out)
+    out = re.sub(r"(?i)\b(mfa|totp)(\"\s*:\s*\"|\s*[:=]\s*\"?|[ ]+)([^\s,;\"\']+)", r"\1\2[REDACTED]", out)
+    collapsed = " ".join(out.split())
+    return collapsed[:max_len] if (max_len is not None and max_len > 0) else collapsed
 
 
 _GROUPS = {
@@ -191,7 +203,7 @@ def _export(key, value):
 
 
 def _normalize_manual_name(raw_name: str) -> tuple[str, str, bool]:
-    name = str(raw_name or "").strip()
+    name = _INVISIBLE_CHARS_RE.sub("", str(raw_name or "")).strip()
     if not name or "\x00" in name or "\r" in name or "\n" in name or not _MANUAL_NAME_RE.match(name):
         raise ValueError("Enter a valid secret name (letters, numbers, _, -, ., or spaces; max 64 chars).")
     low = name.lower()
@@ -199,7 +211,7 @@ def _normalize_manual_name(raw_name: str) -> tuple[str, str, bool]:
     for canon_key, aliases in _GROUPS.items():
         if low == canon_key.lower() or snake == canon_key:
             return canon_key, canon_key, True
-        if any(low == a.strip().lower() for a in aliases):
+        if any(low == a.strip().lower() or snake == re.sub(r"[\s-]+", "_", a.strip()).upper() for a in aliases):
             return canon_key, name, True
     return name.casefold(), name, False
 
@@ -241,7 +253,7 @@ def set_manual_secret(raw_name: str, raw_value: str) -> dict:
     key, label, is_known = _normalize_manual_name(raw_name)
     if not isinstance(raw_value, str) or "\x00" in raw_value or "\r" in raw_value or "\n" in raw_value:
         raise ValueError("Enter a valid single-line secret value.")
-    val = raw_value.strip()
+    val = _INVISIBLE_CHARS_RE.sub("", raw_value).strip()
     if not val or len(val) > 4096:
         raise ValueError("Enter a valid secret value (non-empty, max 4096 chars).")
     now_mono = time.monotonic()
@@ -547,13 +559,23 @@ def _sources(rows):
 
 
 def read_secret(name):
-    with _STATE:
-        if name not in _GROUPS:
-            cf = str(name or "").strip().casefold()
+    raw_clean = _INVISIBLE_CHARS_RE.sub("", str(name or "")).strip()
+    if not raw_clean:
+        return ""
+    canon_key = raw_clean
+    is_known = raw_clean in _GROUPS
+    if not is_known:
+        try:
+            canon_key, _label, is_known = _normalize_manual_name(raw_clean)
+        except ValueError:
+            is_known = False
+    if not is_known:
+        cf = raw_clean.casefold()
+        with _STATE:
             return _manual_custom[cf][0] if cf in _manual_custom else ""
-    if name in _EXPORT:
-        return _sdk_credentials(_snapshot(_EXPORT))[name]
-    return _snapshot((name,))[name][0]
+    if canon_key in _EXPORT:
+        return _sdk_credentials(_snapshot(_EXPORT))[canon_key]
+    return _snapshot((canon_key,))[canon_key][0]
 
 
 def _hf_info(rows):

@@ -2,12 +2,13 @@
 import hashlib
 import io
 import os
+import re
 import struct
 import threading
 import time
 import zipfile
 import zlib
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from pathlib import Path
@@ -17,17 +18,25 @@ from PIL import Image
 
 from src.config import image_wh, run_id, check_disk, digest, pin_scan_thread, read_json, write_json
 from src.data.catalog import (allowed_roots, catalog_images, hash_stream, hf_dataset, inventory_local, inventory_versions,
-                              resolve_scan_workers, sampled_rows, validate_source)
+                              resolve_scan_workers, sampled_rows, source_cfg_for, validate_source)
 from src.data.labels import SidecarDirCache, clean_external_caption, index_folder_captions, index_zip_captions, lookup_caption
 from src.data.shards import release_incomplete_claims, unit_dirs, write_work_unit
 
 _zip_local = threading.local()
 _zip_caches_lock = threading.Lock()
-_zip_caches: list[OrderedDict[str, zipfile.ZipFile]] = []
+_zip_caches: list[tuple[threading.Lock, OrderedDict[str, tuple[tuple | None, zipfile.ZipFile]]]] = []
 
 
-def _close_zip_dict(cache: OrderedDict[str, zipfile.ZipFile]) -> None:
-    for zf in list(cache.values()):
+def _zip_identity(path: str) -> tuple | None:
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _close_zip_dict(cache: OrderedDict[str, tuple[tuple | None, zipfile.ZipFile]]) -> None:
+    for _ident, zf in list(cache.values()):
         try:
             zf.close()
         except OSError:
@@ -37,41 +46,56 @@ def _close_zip_dict(cache: OrderedDict[str, zipfile.ZipFile]) -> None:
 
 def clear_zip_cache() -> None:
     """Close only the current thread's cached ZipFile handles (never affects other threads)."""
-    cache: OrderedDict[str, zipfile.ZipFile] | None = getattr(_zip_local, "cache", None)
-    if not cache:
+    entry = getattr(_zip_local, "entry", None)
+    if not entry:
         return
-    _close_zip_dict(cache)
+    lock, cache = entry
+    with lock:
+        _close_zip_dict(cache)
 
 
 def close_all_zip_caches() -> None:
     """Close all tracked thread-local ZipFile caches (call after pool shutdown at worker exit)."""
     with _zip_caches_lock:
-        caches = list(_zip_caches)
+        entries = list(_zip_caches)
         _zip_caches.clear()
-    for cache in caches:
-        _close_zip_dict(cache)
+    for lock, cache in entries:
+        with lock:
+            _close_zip_dict(cache)
 
 
 def _open_zip(path: str) -> zipfile.ZipFile:
-    cache: OrderedDict[str, zipfile.ZipFile] | None = getattr(_zip_local, "cache", None)
-    if cache is None:
-        cache = OrderedDict()
-        _zip_local.cache = cache
+    entry = getattr(_zip_local, "entry", None)
+    if entry is None:
+        lock = threading.Lock()
+        cache: OrderedDict[str, tuple[tuple | None, zipfile.ZipFile]] = OrderedDict()
+        entry = (lock, cache)
+        _zip_local.entry = entry
         with _zip_caches_lock:
-            _zip_caches.append(cache)
-    zf = cache.get(path)
-    if zf is not None and zf.fp is not None:
-        cache.move_to_end(path)
+            _zip_caches.append(entry)
+    lock, cache = entry
+    ident = _zip_identity(path)
+    with lock:
+        cached = cache.get(path)
+        if cached is not None:
+            old_ident, zf = cached
+            if zf.fp is not None and (ident is None or old_ident == ident):
+                cache.move_to_end(path)
+                return zf
+            cache.pop(path, None)
+            try:
+                zf.close()
+            except OSError:
+                pass
+        zf = zipfile.ZipFile(path)
+        cache[path] = (ident, zf)
+        while len(cache) > 8:
+            _, (_old_id, evicted) = cache.popitem(last=False)
+            try:
+                evicted.close()
+            except OSError:
+                pass
         return zf
-    zf = zipfile.ZipFile(path)
-    cache[path] = zf
-    while len(cache) > 8:
-        _, evicted = cache.popitem(last=False)
-        try:
-            evicted.close()
-        except OSError:
-            pass
-    return zf
 
 
 def read_raw_bytes(path: str, member: int, max_bytes: int) -> tuple[bytes | None, str | None]:
@@ -96,22 +120,106 @@ class _ScanZipReader:
     def __init__(self):
         self._lock = threading.Lock()
         self._archive = None
+        self._ident = None
 
     def open_member(self, path, member, limit):
+        ident = _zip_identity(path)
         with self._lock:
-            if self._archive is None or self._archive.filename != path:
-                self.close()
+            if self._archive is None or self._archive.filename != path or (ident is not None and self._ident != ident):
+                if self._archive is not None:
+                    self._archive.close()
                 self._archive = zipfile.ZipFile(path)
-            info = self._archive.infolist()[member]
+                self._ident = ident
+            infos = self._archive.infolist()
+            if member < 0 or member >= len(infos):
+                return None, 0
+            info = infos[member]
             if info.file_size > limit or info.flag_bits & 1:
                 return None, 0
             # Open member streams keep their underlying file alive across archive switches.
             return self._archive.open(info), info.file_size
 
     def close(self):
-        if self._archive is not None:
-            self._archive.close()
-            self._archive = None
+        with self._lock:
+            if self._archive is not None:
+                self._archive.close()
+                self._archive = None
+                self._ident = None
+
+
+class _PrefixHashStream:
+    """Buffers the first prefix bytes read by PIL header probing so hashing avoids re-decompressing ZIPs."""
+
+    def __init__(self, raw_fp, prefix_limit: int = 256 * 1024):
+        self._fp = raw_fp
+        self._buf = bytearray()
+        self._pos = 0
+        self._prefix_limit = prefix_limit
+        self._overflowed = False
+
+    def read(self, size: int = -1) -> bytes:
+        if not self._overflowed and self._pos < len(self._buf):
+            end = len(self._buf) if size is None or size < 0 else min(len(self._buf), self._pos + size)
+            chunk = bytes(self._buf[self._pos:end])
+            self._pos = end
+            if size is None or size < 0 or len(chunk) < size:
+                rem = -1 if size is None or size < 0 else (size - len(chunk))
+                more = self._fp.read(rem)
+                if more:
+                    if len(self._buf) + len(more) <= self._prefix_limit:
+                        self._buf.extend(more)
+                        self._pos = len(self._buf)
+                    else:
+                        self._overflowed = True
+                    return chunk + more
+            return chunk
+        data = self._fp.read(size)
+        if data and not self._overflowed:
+            if len(self._buf) + len(data) <= self._prefix_limit:
+                self._buf.extend(data)
+                self._pos = len(self._buf)
+            else:
+                self._overflowed = True
+        return data
+
+    def readline(self, size: int = -1) -> bytes:
+        return self._fp.readline(size)
+
+    def tell(self) -> int:
+        return self._pos if not self._overflowed else self._fp.tell()
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if not self._overflowed and whence == 0 and 0 <= offset <= len(self._buf):
+            self._pos = offset
+            return self._pos
+        if not self._overflowed and whence == 1 and 0 <= self._pos + offset <= len(self._buf):
+            self._pos += offset
+            return self._pos
+        self._overflowed = True
+        return self._fp.seek(offset, whence)
+
+    def seekable(self) -> bool:
+        return True
+
+    def sha256_hex(self) -> str:
+        if not self._overflowed:
+            h = hashlib.sha256()
+            h.update(self._buf)
+            while chunk := self._fp.read(2 * 1024 * 1024):
+                h.update(chunk)
+            return h.hexdigest()
+        self._fp.seek(0)
+        return hash_stream(self._fp)[1]
+
+    def close(self) -> None:
+        self._fp.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
 
 
 def _effective_size(im: Image.Image) -> tuple[int, int]:
@@ -137,6 +245,7 @@ def inspect_candidate(candidate: tuple, settings: dict, archives: _ScanZipReader
         return {"ok": False, "reason": reason, "source": source_id, "license": src_license}
 
     try:
+        prefix_stream = None
         if member >= 0 and in_memory is None:
             if archives is None:
                 with closing(_ScanZipReader()) as reader:
@@ -149,6 +258,9 @@ def inspect_candidate(candidate: tuple, settings: dict, archives: _ScanZipReader
                 with fp:
                     in_memory = fp.read()
                 fp = io.BytesIO(in_memory)
+            else:
+                prefix_stream = _PrefixHashStream(fp)
+                fp = prefix_stream
         elif in_memory is not None:
             if len(in_memory) > max_bytes:
                 return reject("oversize")
@@ -174,6 +286,8 @@ def inspect_candidate(candidate: tuple, settings: dict, archives: _ScanZipReader
             elif member < 0 and isinstance(catalog_sha, bytes) and len(catalog_sha) == 32:
                 # The worker checks this digest again on the actual bytes before decoding.
                 sha = catalog_sha.hex()
+            elif prefix_stream is not None:
+                sha = prefix_stream.sha256_hex()
             else:
                 fp.seek(0)
                 _, sha = hash_stream(fp)
@@ -228,7 +342,7 @@ def _stream_candidates(
                 try:
                     with zipfile.ZipFile(file_path) as zf:
                         zip_meta_cache[file_path] = (index_zip_captions(zf), [i.filename for i in zf.infolist()])
-                except (OSError, zipfile.BadZipFile):
+                except (OSError, zipfile.BadZipFile, zlib.error, NotImplementedError):
                     zip_meta_cache[file_path] = ({}, [])
                 while len(zip_meta_cache) > 4:
                     zip_meta_cache.popitem(last=False)
@@ -262,16 +376,18 @@ def _stream_candidates(
                 yield source_id, src_license, path, member, False, None, stamp, ext_cap
             else:
                 if source_id not in hf_cache:
-                    hf_cache[source_id] = hf_dataset(source_id, c["data"])
-                ds, real_lic, cap_col = hf_cache[source_id]
+                    ov = source_cfg_for(c, source_id)
+                    col = (ov or {}).get("image_column") or (ov or {}).get("hf_column") or c["data"]["hf_column"]
+                    hf_cache[source_id] = (*hf_dataset(source_id, c["data"], source_cfg=ov), col)
+                ds, real_lic, cap_col, col = hf_cache[source_id]
                 row_obj = ds[member]
-                val = row_obj[c["data"]["hf_column"]] or {}
+                val = row_obj[col] or {}
                 ext_cap = None if (strip_old_labels or not cap_col) else clean_external_caption(row_obj.get(cap_col))
                 if val.get("bytes") is not None:
                     staged, is_temp, mem = _hf_candidate(source_id, member, val["bytes"])
                     yield source_id, real_lic, staged, -1, is_temp, mem, None, ext_cap
-                else:
-                    yield source_id, real_lic, str(val.get("path") or ""), -1, False, None, None, ext_cap
+                elif val.get("path"):
+                    yield source_id, real_lic, str(val["path"]), -1, False, None, None, ext_cap
         return
 
     for name in sorted(set(dataset_ids)):
@@ -283,16 +399,17 @@ def _stream_candidates(
                 ext_cap = _local_ext_caption(name, resolved, file_path, member)
                 yield name, "local/user-provided", file_path, member, False, None, stamp, ext_cap
         else:
-            ds, src_lic, cap_col = hf_dataset(name, c["data"])
-            col = c["data"]["hf_column"]
+            ov = source_cfg_for(c, name)
+            ds, src_lic, cap_col = hf_dataset(name, c["data"], source_cfg=ov)
+            col = (ov or {}).get("image_column") or (ov or {}).get("hf_column") or c["data"]["hf_column"]
             for idx, row in enumerate(ds):
                 val = row[col] or {}
                 ext_cap = None if (strip_old_labels or not cap_col) else clean_external_caption(row.get(cap_col))
                 if val.get("bytes") is not None:
                     staged, is_temp, mem = _hf_candidate(name, idx, val["bytes"])
                     yield name, src_lic, staged, -1, is_temp, mem, None, ext_cap
-                else:
-                    yield name, src_lic, str(val.get("path") or ""), -1, False, None, None, ext_cap
+                elif val.get("path"):
+                    yield name, src_lic, str(val["path"]), -1, False, None, None, ext_cap
 
 
 def _write_hf_bytes(c, run_dir: Path, path: Path, raw: bytes) -> None:
@@ -300,9 +417,25 @@ def _write_hf_bytes(c, run_dir: Path, path: Path, raw: bytes) -> None:
         raise ValueError("Prepared HF bytes belong to another workspace")
     check_disk(c, run_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".part")
-    tmp.write_bytes(raw)
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.part")
+    try:
+        tmp.write_bytes(raw)
+        for attempt in range(8):
+            try:
+                tmp.replace(path)
+                break
+            except PermissionError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32) or attempt == 7:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _parse_unit_seq(stem: str) -> int | None:
+    m = re.search(r"-(\d+)$", stem)
+    return int(m.group(1)) + 1 if m else None
 
 
 def _load_existing_state(run_dir: Path) -> tuple[set[str], int, dict[str, int], int, dict[str, str]]:
@@ -316,7 +449,8 @@ def _load_existing_state(run_dir: Path) -> tuple[set[str], int, dict[str, int], 
             for item in data.get("items", []):
                 if item.get("sha256"):
                     seen_hashes.add(item["sha256"])
-            unit_seq = max(unit_seq, (int(f.stem.split("-")[-1]) + 1) if "-" in f.stem else unit_seq + 1)
+            parsed = _parse_unit_seq(f.stem)
+            unit_seq = max(unit_seq, parsed if parsed is not None else unit_seq + 1)
     for f in done_dir.glob("*.done"):
         marker = read_json(f, {})
         recorded_hashes = marker.get("sha256s")
@@ -330,7 +464,8 @@ def _load_existing_state(run_dir: Path) -> tuple[set[str], int, dict[str, int], 
                 for row in read_json(shards_dir / meta_name, []):
                     if row.get("sha256"):
                         seen_hashes.add(row["sha256"])
-        unit_seq = max(unit_seq, (int(f.stem.split("-")[-1]) + 1) if "-" in f.stem else unit_seq + 1)
+        parsed = _parse_unit_seq(f.stem)
+        unit_seq = max(unit_seq, parsed if parsed is not None else unit_seq + 1)
     prev = read_json(run_dir / "coordinator_progress.json", {})
     reasons = dict(prev.get("reasons", {}))
     sources = dict(prev.get("sources", {}))
@@ -338,45 +473,79 @@ def _load_existing_state(run_dir: Path) -> tuple[set[str], int, dict[str, int], 
 
 
 def _restore_hf_inputs(c, run_dir, ledger, datasets):
+    from src.data.integrity import checksum
     for item in ledger["items"]:
         if not item.get("hf_temp"):
             continue
         path = Path(item["path"])
         source = item["source"]
         root = (run_dir / "hf_raw" / digest(source, 12)).resolve()
-        if path.resolve().parent != root or not path.name.isdecimal():
+        if path.resolve().parent != root or not (path.name.isascii() and path.name.isdecimal()):
             raise ValueError("Prepared HF bytes belong to another workspace")
         if path.is_file():
-            continue
+            try:
+                if checksum(path) == item["sha256"]:
+                    continue
+            except OSError:
+                pass
+            path.unlink(missing_ok=True)
         if source not in datasets:
-            datasets[source], _, _ = hf_dataset(source, c["data"])
-        raw = datasets[source][int(path.name)][c["data"]["hf_column"]]["bytes"]
+            ov = source_cfg_for(c, source)
+            col = (ov or {}).get("image_column") or (ov or {}).get("hf_column") or c["data"]["hf_column"]
+            datasets[source] = (*hf_dataset(source, c["data"], source_cfg=ov), col)
+        ds, _lic, _cap_col, col = datasets[source]
+        raw = ds[int(path.name)][col]["bytes"]
         if raw is None or hashlib.sha256(raw).hexdigest() != item["sha256"]:
             raise ValueError("Remote source changed")
         _write_hf_bytes(c, run_dir, path, raw)
 
 
-def _recover_units(c,run_dir,summary):
-    from src.data.integrity import checksum
-    expected = run_dir/"units/expected"
-    old = read_json(run_dir/"manifest.json",{})
-    checks = old.get("checksums",{})
+def _recover_units(c, run_dir, summary):
+    from src.data.integrity import checksum, tensors_ok
+    expected = run_dir / "units/expected"
+    old = read_json(run_dir / "manifest.json", {})
+    checks = old.get("checksums", {}) if isinstance(old, dict) else {}
     datasets = {}
-    for uid,fingerprint in summary.get("ledger",{}).items():
-        ledger = read_json(expected/(uid+".json"))
-        if not ledger or digest([(it["id"],it["sha256"]) for it in ledger["items"]],64)!=fingerprint:
+    requeued_any = False
+    for uid, fingerprint in summary.get("ledger", {}).items():
+        ledger = read_json(expected / (uid + ".json"))
+        if not ledger or digest([(it["id"], it["sha256"]) for it in ledger["items"]], 64) != fingerprint:
             raise ValueError(f"Missing or invalid source ledger for {uid}. Use a new data revision.")
-        marker = run_dir/"units/done"/(uid+".done")
-        done = read_json(marker,{})
-        files = [uid+".meta.json"]
-        if done.get("kept"):
-            files.append(uid+".safetensors")
-        if done.get("unit_id")==uid and all((run_dir/"shards"/name).is_file() and
-               (name not in checks or checksum(run_dir/"shards"/name)==checks[name]) for name in files):
+        marker = run_dir / "units/done" / (uid + ".done")
+        done = read_json(marker, {}) or {}
+        meta_name = uid + ".meta.json"
+        shard_name = uid + ".safetensors"
+        meta_path = run_dir / "shards" / meta_name
+        shard_path = run_dir / "shards" / shard_name
+        kept_n = int(done.get("kept") or 0)
+        if not kept_n:
+            shard_path.unlink(missing_ok=True)
+        ok = (
+            done.get("unit_id") == uid
+            and meta_path.is_file()
+            and (meta_name not in checks or checksum(meta_path) == checks[meta_name])
+        )
+        if ok and kept_n > 0:
+            if not shard_path.is_file():
+                ok = False
+            elif shard_name in checks:
+                ok = checksum(shard_path) == checks[shard_name]
+            else:
+                try:
+                    tensors_ok(c, shard_path, kept_n)
+                except Exception:
+                    ok = False
+        if ok:
             continue
         _restore_hf_inputs(c, run_dir, ledger, datasets)
         marker.unlink(missing_ok=True)
-        write_json(run_dir/"units/pending"/(uid+".json"),ledger)
+        write_json(run_dir / "units/pending" / (uid + ".json"), ledger)
+        requeued_any = True
+    if requeued_any:
+        # Invalidate published manifest so verification must re-run after repairs finish.
+        # Keep coordinator.json complete=True so workers drain the repaired units and exit cleanly.
+        (run_dir / "manifest.json").unlink(missing_ok=True)
+        (run_dir / "summary.json").unlink(missing_ok=True)
 
 
 def coordinate(
@@ -455,79 +624,80 @@ def coordinate(
     # Backpressure on compressed HF bytes as well as job count. Allow one large row to make progress.
     queued_bytes = 0
     byte_limit = 64 * 1024**2
+    stream = None
     try:
         with closing(_ScanZipReader()) as archives, ThreadPoolExecutor(workers, initializer=pin_scan_thread) as pool:
-            in_flight: deque = deque()
+            pending_futs: dict = {}
+            ready_map: dict[int, tuple[dict, bytes | None]] = {}
+            submit_seq = 0
+            next_seq = 0
             stream = _stream_candidates(c, dataset_ids, run_dir, subset, inventory, sidecar_cache=sidecar_cache)
             try:
                 exhausted = False
-                while not exhausted or in_flight:
+                while not exhausted or pending_futs or ready_map:
                     if (stop_event and stop_event.is_set()) or (run_dir / "stop").exists():
                         raise InterruptedError("Preparation stopped during listing.")
-                    while not exhausted and len(in_flight) < max_in_flight and queued_bytes < byte_limit:
+                    while not exhausted and len(pending_futs) < max_in_flight and queued_bytes < byte_limit:
                         cand = next(stream, None)
                         if cand is None:
                             exhausted = True
                             break
                         raw = cand[5] if len(cand) > 5 else None
                         queued_bytes += len(raw) if raw is not None else 0
-                        in_flight.append((pool.submit(inspect_candidate, cand, c["data"], archives), raw))
-                    if not in_flight:
-                        break
-                    # Avoid FIFO head-of-line stalling when one FUSE file hangs while 47 threads finished.
-                    if not in_flight[0][0].done():
-                        done_set, _ = wait([f for f, _ in in_flight], return_when=FIRST_COMPLETED)
-                        for idx_f, (fut_cand, raw_cand) in enumerate(in_flight):
-                            if fut_cand in done_set:
-                                del in_flight[idx_f]
-                                future, raw = fut_cand, raw_cand
-                                break
+                        fut = pool.submit(inspect_candidate, cand, c["data"], archives)
+                        pending_futs[fut] = (submit_seq, raw)
+                        submit_seq += 1
+                    if pending_futs:
+                        done_set, _ = wait(pending_futs.keys(), return_when=FIRST_COMPLETED)
+                        for fut in done_set:
+                            seq, raw = pending_futs.pop(fut)
+                            ready_map[seq] = (fut.result(), raw)
+                    # Drain completed candidates in canonical stream order so dedup survivors are deterministic.
+                    while next_seq in ready_map:
+                        res, raw = ready_map.pop(next_seq)
+                        next_seq += 1
+                        queued_bytes -= len(raw) if raw is not None else 0
+                        sources_info[res["source"]] = res.get("license", "unknown")
+                        found += 1
+                        if not res["ok"]:
+                            reasons[res["reason"]] = reasons.get(res["reason"], 0) + 1
                         else:
-                            future, raw = in_flight.popleft()
-                    else:
-                        future, raw = in_flight.popleft()
-                    queued_bytes -= len(raw) if raw is not None else 0
-                    res = future.result()
-                    sources_info[res["source"]] = res.get("license", "unknown")
-                    found += 1
-                    if not res["ok"]:
-                        reasons[res["reason"]] = reasons.get(res["reason"], 0) + 1
-                    else:
-                        sha = res["sha256"]
-                        if sha in seen_hashes:
-                            reasons["exact_duplicate"] = reasons.get("exact_duplicate", 0) + 1
-                        else:
-                            seen_hashes.add(sha)
-                            accepted += 1
-                            if sha not in emitted_hashes:
-                                if raw is not None and res.get("hf_temp"):
-                                    _write_hf_bytes(c, run_dir, Path(res["path"]), raw)
-                                buffer.append(res)
-                                emitted_hashes.add(sha)
-                                target_sz = warm_unit_size if unit_seq < warm_units_limit else unit_size
-                                if len(buffer) >= target_sz:
-                                    check_disk(c, run_dir)
-                                    unit_id = f"unit-{unit_seq:06d}"
-                                    unit_seq += 1
-                                    write_work_unit(run_dir, unit_id, buffer, is_hf_temp=any(x.get("hf_temp") for x in buffer))
-                                    buffer = []
-                                    write_json(run_dir / "coordinator_progress.json", {"accepted": accepted, "reasons": reasons, "sources": sources_info})
-                    if progress_cb and (found % 256 == 0 or (time.monotonic() - last_cb) >= 0.5):
-                        last_cb = time.monotonic()
-                        progress_cb({
-                            "complete": False,
-                            "failed": False,
-                            "found": found,
-                            "accepted": accepted,
-                            "rejected": max(0, found - accepted),
-                            "reasons": reasons,
-                            "units": unit_seq,
-                            "elapsed": round(time.monotonic() - start, 2),
-                        })
+                            sha = res["sha256"]
+                            if sha in seen_hashes:
+                                reasons["exact_duplicate"] = reasons.get("exact_duplicate", 0) + 1
+                            else:
+                                seen_hashes.add(sha)
+                                accepted += 1
+                                if sha not in emitted_hashes:
+                                    if raw is not None and res.get("hf_temp"):
+                                        _write_hf_bytes(c, run_dir, Path(res["path"]), raw)
+                                    buffer.append(res)
+                                    emitted_hashes.add(sha)
+                                    target_sz = warm_unit_size if unit_seq < warm_units_limit else unit_size
+                                    if len(buffer) >= target_sz:
+                                        check_disk(c, run_dir)
+                                        unit_id = f"unit-{unit_seq:06d}"
+                                        unit_seq += 1
+                                        write_work_unit(run_dir, unit_id, buffer, is_hf_temp=any(x.get("hf_temp") for x in buffer))
+                                        buffer = []
+                                        write_json(run_dir / "coordinator_progress.json", {"accepted": accepted, "reasons": reasons, "sources": sources_info})
+                        if progress_cb and (found % 256 == 0 or (time.monotonic() - last_cb) >= 0.5):
+                            last_cb = time.monotonic()
+                            progress_cb({
+                                "complete": False,
+                                "failed": False,
+                                "found": found,
+                                "accepted": accepted,
+                                "rejected": max(0, found - accepted),
+                                "reasons": reasons,
+                                "units": unit_seq,
+                                "elapsed": round(time.monotonic() - start, 2),
+                            })
             finally:
-                for fut, _ in in_flight:
+                for fut in pending_futs:
                     fut.cancel()
-                stream.close()
+                if stream is not None:
+                    stream.close()
         # Tail-aware splitting so multiple GPUs finish the last images together.
         if buffer:
             check_disk(c, run_dir)

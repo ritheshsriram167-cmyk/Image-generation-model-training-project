@@ -1,6 +1,8 @@
 """Start the zero-Cloudflare local UI bridge on your PC (http://127.0.0.1:8080/bridge)."""
 import argparse
+import os
 import socket
+import sys
 import threading
 import time
 import webbrowser
@@ -19,9 +21,18 @@ def _port_in_use(port: int) -> bool:
 def main() -> None:
     p = argparse.ArgumentParser(description="Local Kaggle Jupyter Server bridge for Image Training Lab")
     p.add_argument("--port", type=int, default=8080, help="Local browser port (default: 8080)")
-    p.add_argument("--url", default=None, help="Optional Kaggle Jupyter Server URL (or paste at /bridge)")
+    p.add_argument("--url", default=None, help="Optional Kaggle Jupyter Server URL (prefer /bridge, LAB_JUPYTER_URL, or --url-stdin)")
+    p.add_argument("--url-stdin", action="store_true", help="Read Kaggle Jupyter Server URL from stdin")
     p.add_argument("--no-open", action="store_true", help="Do not auto-open browser tab")
     args = p.parse_args()
+
+    initial_url = args.url
+    if initial_url:
+        print("[WARN] Passing --url on the command line exposes the session URL/token in process listings; prefer pasting at /bridge, LAB_JUPYTER_URL env var, or --url-stdin.", flush=True)
+    elif args.url_stdin:
+        initial_url = sys.stdin.readline().strip() or None
+    else:
+        initial_url = os.environ.get("LAB_JUPYTER_URL", "").strip() or None
 
     local_url = f"http://127.0.0.1:{args.port}/bridge"
     if _port_in_use(args.port):
@@ -43,7 +54,7 @@ def main() -> None:
             webbrowser.open(local_url)
         threading.Thread(target=_open, daemon=True).start()
 
-    app = create_bridge_app(initial_url=args.url)
+    app = create_bridge_app(initial_url=initial_url)
     uvicorn.run(
         app,
         host="127.0.0.1",

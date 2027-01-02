@@ -15,7 +15,7 @@ PROFILE = "full"
 IMAGE_SIZE = None           # Optional fixed size: 128, 192, 256, 320, 360, 384, 480, or 512 (None = config default)
 TRAIN_STEPS = None          # Optional int (overrides cycles with exact optimizer steps)
 CYCLES = None               # Optional int or "max" (overrides the default 150 cycles)
-SESSION_MAX_HOURS = 3.0     # Kaggle 3h shutdown guard (flushes checkpoint + specs + calibration before cutoff)
+SESSION_MAX_HOURS = 0.0     # Disable the lab timer even on older checkouts. None uses the project setting.
 USE_TUNNEL = False          # False = ZERO Cloudflare! Connect via official Kaggle Jupyter Server + START_LOCAL.bat
 POLL = 10                   # GitHub main branch only. Secrets are read once per launch.
 STATUS_PRINT_SECONDS = 300  # Print full status summary every 5 minutes (300 s)
@@ -61,7 +61,9 @@ def _scrub(text: str, token: str = "") -> str:
 
 
 # Exact attached labels, in the same order as Kaggle's generated code snippet.
-SECRET_LABELS = ("KAGGLE_KEY", "KAGGLE_USERNAME", "HF_TOKEN")
+CORE_SECRET_LABELS = ("KAGGLE_KEY", "KAGGLE_USERNAME", "HF_TOKEN")
+SECRET_LABELS = ("KAGGLE_KEY", "KAGGLE_USERNAME", "HF_TOKEN", "HF_REPO_ID", "KAGGLE_KERNEL_SLUG", "KAGGLE_API_TOKEN")
+SUPPORTED_IMAGE_SIZES = (128, 192, 256, 320, 360, 384, 480, 512)
 
 
 def _lookup_error(exc):
@@ -69,9 +71,11 @@ def _lookup_error(exc):
     # The SDK may wrap an HTTP error inside a generic ConnectionError.
     codes, messages = set(), []
     cause = exc
-    for _ in range(5):
-        if cause is None:
+    seen = set()
+    for _ in range(6):
+        if cause is None or id(cause) in seen:
             break
+        seen.add(id(cause))
         response = getattr(cause, "response", None)
         codes.update(str(getattr(obj, field, "")) for obj, field in (
             (cause, "code"), (cause, "status_code"), (response, "status_code"),
@@ -143,16 +147,17 @@ def _startup_secrets():
             "rate_limited": "? check stopped by rate limit", "unavailable": "? service unavailable",
         }[state]
         print(f"[SECRETS] {key}  {result}", flush=True)
-    if all(state == "found" for state in states.values()):
-        print("[SECRETS] ✓ All three labels are readable. Account connections are checked once.", flush=True)
+    if all(states.get(k) == "found" for k in CORE_SECRET_LABELS):
+        print("[SECRETS] ✓ All core labels are readable. Account connections are checked once.", flush=True)
     if blocked == "rate_limited":
         print("[SECRETS] No automatic retries. Wait for Kaggle's limit to clear before rerunning.", flush=True)
     elif blocked == "timeout":
         print("[SECRETS] Kaggle did not respond in time. Remaining checks skipped. No automatic retries.", flush=True)
-    elif len(values) < len(SECRET_LABELS):
+    elif any(k not in values for k in CORE_SECRET_LABELS):
         print("[SECRETS] Check the labels and notebook access above, then rerun the cell to check again.", flush=True)
     if values.get("KAGGLE_KEY", "").startswith("KGAT_"):
-        values["KAGGLE_API_TOKEN"] = values.pop("KAGGLE_KEY")
+        tok = values.pop("KAGGLE_KEY")
+        values.setdefault("KAGGLE_API_TOKEN", tok)
     # Only status and timestamp go into this marker. It also disables backend polling.
     values["LAB_SECRET_SNAPSHOT"] = json.dumps({"checked": time.time(), "labels": states})
     return values
@@ -200,6 +205,8 @@ def build_runtime_config(folder: Path) -> tuple[Path, int]:
         raise FileNotFoundError(f"Missing {cfg_path}. Ensure the latest repo commit is pushed to GitHub.")
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     if IMAGE_SIZE is not None:
+        if type(IMAGE_SIZE) is not int or IMAGE_SIZE not in SUPPORTED_IMAGE_SIZES:
+            raise ValueError(f"Invalid IMAGE_SIZE (choose one of {SUPPORTED_IMAGE_SIZES}).")
         sz = int(IMAGE_SIZE)
         cfg["data"]["image_size"] = sz
         if sz < int(cfg["data"].get("min_short_side", 256)):
@@ -228,6 +235,14 @@ def build_runtime_config(folder: Path) -> tuple[Path, int]:
         cfg["train"]["total_steps"] = int(TRAIN_STEPS)
     if SESSION_MAX_HOURS is not None:
         cfg.setdefault("session", {})["max_hours"] = float(SESSION_MAX_HOURS)
+    session = cfg.get("session", {})
+    hours, remaining = session.get("max_hours", 0), session.get("remaining_seconds")
+    if remaining is not None:
+        seconds = min(remaining, hours * 3600) if hours else remaining
+        timer = f"budget {seconds:g}s including preparation and save reserve"
+    else:
+        timer = f"budget {hours:g}h including preparation and save reserve" if hours else "off"
+    print(f"[SESSION] Lab timer {timer}. Kaggle limits still apply.", flush=True)
     out = folder / ".launcher_cfg.yaml"
     out.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     return out, int(cfg["server"]["port"])
@@ -258,14 +273,18 @@ def print_full_status(
     mem = perf.get("gpu_mem") or status.get("memory")
     mem_txt = " / ".join(str(v) for v in mem) if mem else "N/A"
     rem_s = sess.get("remaining_s")
-    rem_txt = f"{int(rem_s) // 60}m" if rem_s is not None else "unlimited"
+    rem_txt = f"{int(rem_s) // 60}m" if rem_s is not None else "lab timer off"
     indexed = sum(int(d.get("images", 0)) for d in datasets)
     print("=" * 72, flush=True)
     print(
         f"[STATUS {time.strftime('%H:%M:%S')}] Uptime: {h:02d}:{m:02d}:{s:02d} | "
-        f"Commit: {current[:8]} | Guard remaining: {rem_txt}" + (f" ({warning})" if warning else ""),
+        f"Commit: {current[:8]} | Lab pause: {rem_txt}" + (f" ({warning})" if warning else ""),
         flush=True,
     )
+    if status.get("stage") == "stopped":
+        print(f"[PAUSED] {status.get('stop_reason') or 'reason unavailable'} | "
+              f"Checkpoint: {status.get('checkpoint') or 'none'} | "
+              f"Resume on startup: {bool(status.get('resume_pending'))}", flush=True)
     print(f"Endpoint: {endpoint_label} | Cores: {cpu_iso.get('label', 'shared')}", flush=True)
     print(
         f"Stage: {status.get('stage', 'unknown')} | Job: {status.get('job') or 'idle'} | "
@@ -276,7 +295,7 @@ def print_full_status(
     print(
         f"HF Hub: {'CONNECTED' if hf.get('connected') else 'DISCONNECTED'} | "
         f"Free: {st_q.get('free_label', 'N/A')} / {st_q.get('total_label', 'N/A')} | "
-        f"Keep last: {hf.get('keep_versions', 10)} models | Latest: {hf.get('latest_version') or 'v0000'} | "
+        f"Keep last: {hf.get('keep_versions', 10)} models | Last synced: {hf.get('last_synced_version') or 'none recorded'} | "
         f"Kaggle API: {'VERIFIED' if kg.get('api_verified') else 'pending'}",
         flush=True,
     )
@@ -320,7 +339,7 @@ def print_full_status(
 def _idle_for_update(status, datasets):
     if not isinstance(status, dict) or status.get("busy") is not False or any(status.get(flag) for flag in (
         "job", "running", "resuming", "startup_busy", "recovery_failed", "input_check",
-        "eval_running",
+        "eval_running", "resume_pending",
     )):
         return False
     if status.get("stage") in ("listing", "processing", "verifying", "training", "exporting", "stopping"):
@@ -329,6 +348,8 @@ def _idle_for_update(status, datasets):
         return False
     hf = status.get("hf") or {}
     if hf.get("sync_busy") or hf.get("connecting") or (status.get("kaggle_guard") or {}).get("verifying"):
+        return False
+    if (status.get("diagnostics") or {}).get("running"):
         return False
     if (status.get("queue") or {}).get("pending"):
         return False
@@ -353,6 +374,8 @@ def launch_lab() -> None:
         raise ValueError("Run inside Kaggle with Internet and GPU T4 x2 enabled.")
     if PROFILE not in ("full", "lean", "smoke", "overfit"):
         raise ValueError("Invalid training profile.")
+    if IMAGE_SIZE is not None and (type(IMAGE_SIZE) is not int or IMAGE_SIZE not in SUPPORTED_IMAGE_SIZES):
+        raise ValueError(f"Invalid IMAGE_SIZE (choose one of {SUPPORTED_IMAGE_SIZES}).")
     if TRAIN_STEPS is not None and (type(TRAIN_STEPS) is not int or TRAIN_STEPS < 1):
         raise ValueError("Invalid TRAIN_STEPS value.")
     if CYCLES is not None and CYCLES != "max" and (type(CYCLES) is not int or CYCLES < 1):
@@ -455,11 +478,13 @@ def launch_lab() -> None:
     print(f"[SETUP] Mode: {'Cloudflare Tunnel' if USE_TUNNEL else 'Kaggle Jupyter Server Bridge (ZERO Cloudflare)'} | engine={'v2-stable' if has_bridge else 'LEGACY — push latest repo!'}", flush=True)
     version = [current, ""]
     stop = threading.Event()
+    _in_cleanup = False
 
     def _on_sigterm(*_):
         print("[SHUTDOWN] SIGTERM received; triggering graceful checkpoint + HF Hub flush…", flush=True)
         stop.set()
-        raise KeyboardInterrupt()
+        if not _in_cleanup:
+            raise KeyboardInterrupt()
 
     old_handler = signal.signal(signal.SIGTERM, _on_sigterm) if hasattr(signal, "SIGTERM") else None
 
@@ -650,7 +675,7 @@ def launch_lab() -> None:
                     if now >= next_checkpoint_report:
                         hf = status.get("hf") or {}
                         print(f"[10 MIN] Checkpoint {status.get('checkpoint') or 'pending'} · "
-                              f"Latest HF Hub version {hf.get('latest_version') or 'none'} · "
+                              f"Last HF Hub sync {hf.get('last_synced_version') or 'none recorded'} · "
                               f"Step {status.get('step', 0):,}", flush=True)
                         next_checkpoint_report = started_at + (int((now - started_at) // 600) + 1) * 600
 
@@ -669,6 +694,10 @@ def launch_lab() -> None:
                     elif status.get("job"):
                         jname = {"diagnostics": "Running diagnostics", "eval": "Running evaluation", "export": "Exporting model"}.get(str(status.get("job")), "Generating image")
                         label, done, total = jname, 1, 1
+                    elif status.get("stage") == "stopped":
+                        cause = status.get("stop_reason") or "check logs"
+                        label = f"Paused · {cause} · {status.get('checkpoint') or 'no checkpoint'}"
+                        done, total = int(status.get("step", 0)), int(status.get("total", 0))
                     elif not paths and not datasets:
                         label, done, total = "Ready · add a dataset in the UI", 1, 1
                     elif len(chosen) < len(paths) or any(item.get("state") == "failed" for item in chosen):
@@ -711,6 +740,7 @@ def launch_lab() -> None:
                 new = previous
                 show("Restoring previous working version…", done=0, total=0)
             finally:
+                _in_cleanup = True
                 if process and process.poll() is None:
                     try:
                         os.killpg(os.getpgid(process.pid), signal.SIGINT)
@@ -731,11 +761,14 @@ def launch_lab() -> None:
                                 process.wait(timeout=10)
                             except (OSError, sp.TimeoutExpired):
                                 pass
+                if not stop.is_set():
+                    _in_cleanup = False
             if process and process.poll() is None:
                 raise RuntimeError("Backend is still active. Repository files were left untouched.")
             git("checkout", "-q", "--detach", new)
             previous, current = (None if failed == current else current), new
     finally:
+        _in_cleanup = True
         stop.set()
         local.close()
         if old_handler is not None:

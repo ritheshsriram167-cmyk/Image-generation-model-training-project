@@ -45,12 +45,14 @@ BLOCKED_DATA_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif", ".avif",
     ".zip", ".tar", ".gz", ".sqlite", ".parquet", ".csv",
 }
-BLOCKED_DATASET_PARTS = {"val_images", "pairs", "shards", "inputs", "datasets"}
+BLOCKED_DATASET_PARTS = {"val_images", "pairs", "shards", "inputs", "input", "datasets"}
 PROJECT_PREFIX = "project-"
 SUBFOLDERS = ("models", "final", "specs", "calibration", "logs", "graphs")
 PERMANENT_SUBFOLDERS = ("logs", "specs", "graphs", "calibration", "final")
 _REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,95})?$")
-_INVISIBLE_CHARS_RE = re.compile(r"[\ufeff\u200b\u200c\u200d]")
+_INVISIBLE_CHARS_RE = re.compile(r"[\ufeff\u200b\u200c\u200d\u200e\u200f\u2060]")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CANONICAL_MODEL_RE = re.compile(r"^v\d{4}_step-\d{9}\.pt$")
 
 
 class HfSyncError(RuntimeError):
@@ -122,6 +124,27 @@ def _validate_upload_path(local_path: Path, *, category: str = "model") -> None:
         )
 
 
+def _sanitize_repo_path(path_in_repo: str) -> str:
+    raw = str(path_in_repo or "")
+    if _CTRL_CHARS_RE.search(raw) or "\\" in raw:
+        raise ValueError(f"Unsafe repository path rejected: {scrub_secrets(raw)}")
+    parts = [p for p in raw.strip("/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Unsafe repository path rejected: {scrub_secrets(raw)}")
+    return "/".join(parts)
+
+
+def _read_ckpt_step(path: Path) -> int:
+    if path.is_symlink() or not path.is_file():
+        return 0
+    try:
+        import torch
+        meta = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+        step = int(meta.get("step") or 0) if isinstance(meta, dict) else 0
+        del meta
+        return max(0, step)
+    except Exception:
+        return 0
 def _extract_http_status(exc: Exception) -> int | None:
     resp = getattr(exc, "response", None)
     for obj, field in ((exc, "status_code"), (exc, "code"), (resp, "status_code")):
@@ -148,16 +171,17 @@ def _classify_exception(exc: Exception, *, step: str) -> HfSyncError:
             hint="Verify your HF_TOKEN is active and copied cleanly from huggingface.co/settings/tokens.",
         )
     if st == 403 or "forbidden" in msg_low:
+        is_quota = "storage limit" in msg_low or "quota" in msg_low
         hint = (
             "Private storage quota may be full (100 GiB free limit)."
-            if "storage limit" in msg_low or "quota" in msg_low
+            if is_quota
             else "Grant Write / Create-repo permission (not Read-only) at huggingface.co/settings/tokens."
         )
         return HfSyncError(
-            "Hugging Face denied access (HTTP 403 Forbidden).",
+            "Hugging Face storage quota exceeded (HTTP 403 Forbidden)." if is_quota else "Hugging Face denied access (HTTP 403 Forbidden).",
             step=step,
             http_status=403,
-            kind="permission",
+            kind="quota" if is_quota else "permission",
             hint=hint,
         )
     if st == 404 or "not found" in msg_low:
@@ -344,8 +368,18 @@ class HfHubClient:
                 # A fine-grained token scoped to one existing repo gets 403 on create_repo even when the repo exists.
                 try:
                     existing = api.repo_info(repo_id=target, repo_type="model", files_metadata=False, token=self.token)
-                    self.private = bool(getattr(existing, "private", True))
-                    created_note = "Found existing repo (scoped token)"
+                    if getattr(existing, "private", None) is not True:
+                        raise HfSyncError(
+                            f"Refusing non-private Hugging Face repo '{target}'. Only private repositories are allowed.",
+                            step="ensure_repo",
+                            http_status=403,
+                            kind="permission",
+                            hint="Change the repository visibility to Private on Hugging Face or choose a new private repo ID.",
+                        )
+                    self.private = True
+                    created_note = "Found existing private repo (scoped token)"
+                except HfSyncError:
+                    raise
                 except Exception:
                     raise create_exc
             self.repo_id = target
@@ -440,7 +474,7 @@ class HfHubClient:
             count = len(files)
         total = FREE_PRIVATE_LIMIT_BYTES
         free = max(0, total - used)
-        pct = round(100.0 * used / total, 2) if total > 0 else 0.0
+        pct = min(100.0, round(100.0 * used / total, 2)) if total > 0 else 0.0
         return {
             "used_bytes": used,
             "total_bytes": total,
@@ -463,7 +497,7 @@ class HfHubClient:
         _validate_upload_path(local_path, category=category)
         if not local_path.is_file():
             raise FileNotFoundError(f"Missing upload file: {local_path}")
-        clean_path = str(path_in_repo).strip("/")
+        clean_path = _sanitize_repo_path(path_in_repo)
         msg = commit_message or f"Upload {clean_path}"
         api = self._get_api()
         try:
@@ -485,9 +519,9 @@ class HfHubClient:
         }
 
     def delete_file(self, path_in_repo: str, *, commit_message: str | None = None) -> None:
-        clean_path = str(path_in_repo).strip("/")
-        if not clean_path:
+        if not str(path_in_repo or "").strip("/"):
             return
+        clean_path = _sanitize_repo_path(path_in_repo)
         api = self._get_api()
         try:
             api.delete_file(
@@ -501,7 +535,7 @@ class HfHubClient:
             raise _classify_exception(exc, step="delete_file") from None
 
     def download_file(self, path_in_repo: str, dest_path: Path, *, expected_sha256: str | None = None) -> dict[str, Any]:
-        clean_path = str(path_in_repo).strip("/")
+        clean_path = _sanitize_repo_path(path_in_repo)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="hf-dl-") as tmp:
             try:
@@ -547,6 +581,8 @@ class HfSync:
     ):
         self.scratch = Path(scratch_dir)
         self.tmp_dir = self.scratch / ".hf_tmp"
+        # Private credential vault outside repo & /kaggle/working (0700 dir, 0600 file on POSIX).
+        self._vault_path = self.scratch / ".private" / "hf_credentials.json"
         self._api = api
         self._downloader = downloader
         self._use_kaggle_secrets = use_kaggle_secrets
@@ -575,9 +611,107 @@ class HfSync:
         self._last_attempt_ok: bool | None = None
         self._auto_blocked = False
         self._auto_block_reason = ""
+        self._auth_permanent_fail = False
+        self._reconnect_retry_after = 0.0
         self._last_upload_at: float | None = None
         self._last_upload_label: str | None = None
         self._connected_at: float | None = None
+        # Load saved token lazily without making any network ping on init.
+        saved = self._load_vault()
+        if saved is not None:
+            self._manual_token = saved["token"]
+            self._manual_repo_id = saved["repo_id"]
+            self._raw_token = saved["token"]
+            self._repo_id = saved["repo_id"]
+            self._auth_source = "manual"
+
+    def _save_vault(self, token: str, repo_id: str) -> bool:
+        vdir = self._vault_path.parent
+        tmp: Path | None = None
+        try:
+            if vdir.is_symlink() or self._vault_path.is_symlink():
+                print("[HF] Warning: refusing to save credentials through a symlink path.", flush=True)
+                return False
+            vdir.mkdir(parents=True, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(vdir, 0o700)
+            tmp = vdir / f".hf_creds.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+            payload = json.dumps({"token": token, "repo_id": repo_id, "saved_at": time.time()}).encode("utf-8")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(str(tmp), flags, 0o600)
+            try:
+                view = memoryview(payload)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("Short write saving HF vault")
+                    written += n
+                try:
+                    os.fsync(fd)
+                except OSError:
+                    pass
+            finally:
+                os.close(fd)
+            tmp.replace(self._vault_path)
+            if os.name == "posix":
+                os.chmod(self._vault_path, 0o600)
+            return True
+        except OSError as exc:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+            print(f"[HF] Warning: failed to persist credential vault ({type(exc).__name__}).", flush=True)
+            return False
+
+    def _load_vault(self) -> dict[str, str] | None:
+        try:
+            if self._vault_path.is_symlink() or not self._vault_path.is_file():
+                return None
+            raw = json.loads(self._vault_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return None
+            tok = _INVISIBLE_CHARS_RE.sub("", str(raw.get("token") or "")).strip()
+            repo = _INVISIBLE_CHARS_RE.sub("", str(raw.get("repo_id") or "")).strip().strip("/")
+            if not tok or "\x00" in tok or "\r" in tok or "\n" in tok or len(tok) < 8 or len(tok) > 512:
+                return None
+            if repo and (not _REPO_ID_RE.match(repo) or ".." in repo):
+                print(f"[HF] Warning: ignoring invalid repo_id in credential vault.", flush=True)
+                repo = ""
+            return {"token": tok, "repo_id": repo}
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _delete_vault(self) -> None:
+        try:
+            self._vault_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _is_transient_error(exc: Exception) -> bool:
+        if isinstance(exc, HfSyncError):
+            if exc.kind in ("auth", "permission", "quota", "validation", "integrity", "conflict", "not_found", "bad_response"):
+                return False
+            if exc.http_status in (400, 401, 403, 404, 422):
+                return False
+            return True
+        classified = _classify_exception(exc, step="op")
+        if classified.kind in ("auth", "permission", "quota", "validation", "integrity", "conflict", "not_found", "bad_response"):
+            return False
+        if classified.http_status in (400, 401, 403, 404, 422):
+            return False
+        return True
+
+    def has_credentials(self) -> bool:
+        """True if a saved manual/vault token or cached env/secret token exists (no network or Kaggle RPC)."""
+        with self._lock:
+            if self._manual_token:
+                return True
+        if self._load_vault() is not None:
+            return True
+        return bool(scan_hf_secrets(_use_kaggle=False).get("configured"))
 
     def _manual_active_locked(self) -> bool:
         return bool(self._auth_source == "manual" and self._manual_token)
@@ -644,10 +778,19 @@ class HfSync:
     def _build_client(self, token: str, repo_id: str) -> HfHubClient:
         return HfHubClient(token, repo_id=repo_id, api=self._api, downloader=self._downloader)
 
-    def auto_connect(self, *, from_env: bool = False, override_manual: bool = False) -> dict[str, Any]:
-        """Connect using HF_TOKEN from one-time Kaggle Secrets / env scan (preserving manual session)."""
+    def auto_connect(self, *, from_env: bool = False, override_manual: bool = False, force: bool = False) -> dict[str, Any]:
+        """Connect using saved manual/vault token or one-time Kaggle Secrets/env scan."""
         with self._op_lock:
             with self._lock:
+                if force:
+                    self._auth_permanent_fail = False
+                    self._reconnect_retry_after = 0.0
+                if not override_manual and not self._manual_token:
+                    saved = self._load_vault()
+                    if saved is not None:
+                        self._manual_token = saved["token"]
+                        self._manual_repo_id = saved["repo_id"]
+                        self._auth_source = "manual"
                 if self._manual_active_locked() and not override_manual:
                     info = {"token": self._manual_token, "repo_id": self._manual_repo_id, "configured": True}
                     auth_src = "manual"
@@ -660,6 +803,7 @@ class HfSync:
                 if auth_src == "secrets" and override_manual:
                     self._manual_token = ""
                     self._manual_repo_id = ""
+                    self._delete_vault()
                 self._raw_token = info["token"]
                 self._auth_source = auth_src if info.get("configured") else ""
                 self._connected = False
@@ -687,6 +831,7 @@ class HfSync:
                     self._connected_at = time.time()
                     self._last_error = None
                     if auth_src == "manual":
+                        self._manual_repo_id = client.repo_id
                         self._manual_last_error = None
                         self._manual_last_step = None
                         self._manual_last_kind = ""
@@ -696,28 +841,57 @@ class HfSync:
                     self._last_attempt_ok = True
                     self._auto_blocked = False
                     self._auto_block_reason = ""
+                    self._auth_permanent_fail = False
+                    self._reconnect_retry_after = 0.0
             except Exception as exc:
                 err_obj = _classify_exception(exc, step="connect")
                 err_txt = self._scrub(str(err_obj), extra=(info["token"],))
                 clean_trace = self._scrub_trace(trace, extra=(info["token"],))
+                perm_fail = err_obj.kind in ("auth", "permission") or (err_obj.http_status in (401, 403) and err_obj.kind != "quota")
                 with self._lock:
                     self._connected = False
                     self._client = None
                     self._storage = {}
                     self._last_error = err_txt
+                    if auth_src == "manual":
+                        self._manual_last_error = err_txt
+                        self._manual_last_step = err_obj.step
+                        self._manual_last_kind = err_obj.kind
                     self._last_diag = clean_trace
                     self._last_attempt_at = attempt_at
                     self._last_attempt_source = auth_src
                     self._last_attempt_ok = False
-                    self._auto_blocked = True
-                    self._auto_block_reason = f"Initial Hugging Face connection failed at {err_obj.step or 'connect'}."
+                    if perm_fail:
+                        self._auto_blocked = True
+                        self._auto_block_reason = f"Connection failed at {err_obj.step or 'connect'}."
+                        self._auth_permanent_fail = True
+                    else:
+                        # Transient or quota error: keep saved token intact and retry on next output after short cooldown.
+                        self._auto_blocked = False
+                        self._auto_block_reason = ""
+                        self._reconnect_retry_after = time.monotonic() + 15.0
             finally:
                 with self._lock:
                     self._connecting = False
             return self.public_status()
 
+    def ensure_connected(self, *, force_reconnect: bool = False) -> bool:
+        """Connect on demand using saved manual/vault token or cached secret (no continuous pings)."""
+        if not force_reconnect and self.is_connected():
+            return True
+        if not self.has_credentials():
+            return False
+        with self._lock:
+            if not force_reconnect:
+                if self._auth_permanent_fail or self._auto_blocked:
+                    return False
+                if time.monotonic() < self._reconnect_retry_after:
+                    return False
+        st = self.auto_connect(from_env=True, force=force_reconnect)
+        return bool(st.get("connected"))
+
     def manual_connect(self, token: str, *, repo_id: str | None = None) -> dict[str, Any]:
-        """Connect using a session-only in-memory Hugging Face token (never persisted or logged)."""
+        """Verify and save a Hugging Face token in private storage (0600, outside repo & /kaggle/working)."""
         clean_tok = _INVISIBLE_CHARS_RE.sub("", str(token or "")).strip()
         clean_repo = _INVISIBLE_CHARS_RE.sub("", str(repo_id or "")).strip().strip("/")
         if not clean_tok or "\x00" in clean_tok or "\r" in clean_tok or "\n" in clean_tok or len(clean_tok) < 8 or len(clean_tok) > 512:
@@ -746,6 +920,7 @@ class HfSync:
             try:
                 usage = client.connect(trace=trace)
                 clean_trace = self._scrub_trace(trace, extra=(clean_tok,))
+                self._save_vault(clean_tok, client.repo_id)
                 with self._lock:
                     self._manual_token = clean_tok
                     self._manual_repo_id = client.repo_id
@@ -767,6 +942,8 @@ class HfSync:
                     self._last_attempt_ok = True
                     self._auto_blocked = False
                     self._auto_block_reason = ""
+                    self._auth_permanent_fail = False
+                    self._reconnect_retry_after = 0.0
             except Exception as exc:
                 err_obj = _classify_exception(exc, step="connect")
                 err_txt = self._scrub(str(err_obj), extra=(clean_tok,))
@@ -774,27 +951,30 @@ class HfSync:
                 with self._lock:
                     if not self._connected:
                         self._last_error = err_txt
-                    self._manual_last_error = err_txt
-                    self._manual_last_step = err_obj.step
-                    self._manual_last_kind = err_obj.kind
-                    self._last_diag = clean_trace
-                    self._last_attempt_at = attempt_at
-                    self._last_attempt_source = "manual"
-                    self._last_attempt_ok = False
+                        self._manual_last_error = err_txt
+                        self._manual_last_step = err_obj.step
+                        self._manual_last_kind = err_obj.kind
+                        self._last_diag = clean_trace
+                        self._last_attempt_at = attempt_at
+                        self._last_attempt_source = "manual"
+                        self._last_attempt_ok = False
                 status = self.public_status()
                 status["connected"] = False
                 status["error"] = err_txt
                 status["failed_step"] = err_obj.step
                 status["error_kind"] = err_obj.kind
+                status["login_diag"] = clean_trace
                 return status
             finally:
                 with self._lock:
                     self._connecting = False
             return self.public_status()
 
-    def clear_manual_credentials(self) -> dict[str, Any]:
-        """Drop session-only manual HF token from memory and disconnect manual client."""
+    def clear_manual_credentials(self, *, delete_vault: bool = True) -> dict[str, Any]:
+        """Drop in-memory token and disconnect; delete private HF token vault when delete_vault=True."""
         with self._op_lock:
+            if delete_vault:
+                self._delete_vault()
             with self._lock:
                 was_manual = self._auth_source == "manual" or bool(self._manual_token)
                 self._manual_token = ""
@@ -802,6 +982,8 @@ class HfSync:
                 self._manual_last_error = None
                 self._manual_last_step = None
                 self._manual_last_kind = ""
+                self._auth_permanent_fail = False
+                self._reconnect_retry_after = 0.0
                 if self._last_attempt_source == "manual":
                     self._last_diag = []
                     self._last_attempt_at = None
@@ -821,20 +1003,50 @@ class HfSync:
 
     def _require_client(self) -> HfHubClient:
         if not self.is_connected():
-            with self._lock:
-                blocked = self._auto_blocked
-                reason = self._auto_block_reason
-                last_err = self._manual_last_error or self._last_error
-            if blocked:
-                raise HfSyncError(
-                    last_err or reason or "Hugging Face is not connected. Add HF_TOKEN manually in Projects & Storage.",
-                    step="auto_blocked",
-                    kind="auto_blocked",
-                )
-            self.auto_connect()
+            self.ensure_connected()
         if not self.is_connected() or self._client is None:
-            raise HfSyncError(self._last_error or "Hugging Face is not connected. Add HF_TOKEN manually or via Kaggle Secrets.")
+            with self._lock:
+                last_err = self._manual_last_error or self._last_error or self._auto_block_reason
+            raise HfSyncError(last_err or "Hugging Face is not connected. Add HF_TOKEN in Projects & HF Hub.")
         return self._client
+
+    def _run_with_reconnect(self, op_fn):
+        """Run an HF Hub operation, reconnecting once with the saved token on transient disconnect."""
+        with self._op_lock:
+            client = self._require_client()
+            try:
+                return op_fn(client)
+            except Exception as exc:
+                err_obj = _classify_exception(exc, step="op")
+                if not self._is_transient_error(err_obj):
+                    if err_obj.kind in ("auth", "permission") or (err_obj.http_status in (401, 403) and err_obj.kind != "quota"):
+                        with self._lock:
+                            self._connected = False
+                            self._client = None
+                            self._auth_permanent_fail = True
+                            self._last_error = self._scrub(str(err_obj))
+                            if self._manual_active_locked():
+                                self._manual_last_error = self._last_error
+                    raise
+                with self._lock:
+                    self._connected = False
+                    self._client = None
+                    self._last_error = self._scrub(str(err_obj))
+                if not self.ensure_connected(force_reconnect=True):
+                    raise
+                try:
+                    return op_fn(self._require_client())
+                except Exception as retry_exc:
+                    retry_err = _classify_exception(retry_exc, step="op")
+                    with self._lock:
+                        self._last_error = self._scrub(str(retry_err))
+                        if retry_err.kind in ("auth", "permission") or (retry_err.http_status in (401, 403) and retry_err.kind != "quota"):
+                            self._connected = False
+                            self._client = None
+                            self._auth_permanent_fail = True
+                            if self._manual_active_locked():
+                                self._manual_last_error = self._last_error
+                    raise
 
     def refresh_storage(self) -> dict[str, Any]:
         with self._op_lock:
@@ -879,15 +1091,20 @@ class HfSync:
         files = client.list_files(prefix)
         model_rows = []
         for f in files:
+            if f["path"] != f"{prefix}/{f['name']}":
+                print(f"[HF] Warning: ignoring nested file under {prefix}: {f['path']}", flush=True)
+                continue
             m = VERSION_RE.match(f["name"])
             if not m:
+                print(f"[HF] Warning: ignoring unexpected non-versioned file in {prefix}: {f['name']}", flush=True)
                 continue
-            model_rows.append((int(m.group(1)), int(m.group(2)), float(f.get("ts") or 0.0), f))
-        model_rows.sort(key=lambda r: (r[0], r[1], r[2]), reverse=True)
+            is_canonical = 1 if _CANONICAL_MODEL_RE.match(f["name"]) else 0
+            model_rows.append((int(m.group(1)), int(m.group(2)), is_canonical, float(f.get("ts") or 0.0), f["name"], f))
+        model_rows.sort(key=lambda r: (r[0], r[1], r[2], r[3], r[4]), reverse=True)
         seen_keys: set[tuple[int, int]] = set()
         unique_keep: list[dict[str, Any]] = []
         to_delete: list[dict[str, Any]] = []
-        for v, s, _ts, row in model_rows:
+        for v, s, _canon, _ts, _name, row in model_rows:
             key = (v, s)
             if key in seen_keys:
                 to_delete.append(row)
@@ -907,6 +1124,9 @@ class HfSync:
                     break
                 except Exception as exc:
                     last_exc = exc
+                    err_obj = _classify_exception(exc, step="delete_file")
+                    if err_obj.http_status in (401, 403, 404):
+                        break
                     if attempt == 0:
                         time.sleep(0.5)
             if not deleted and errors_out is not None and last_exc is not None:
@@ -935,9 +1155,8 @@ class HfSync:
         retention = max(1, int(self.get_keep_versions() if keep_versions is None else keep_versions))
         proj_prefix = self._project_prefix(project_id)
         self.add_pending_path(local_path)
-        with self._op_lock:
-            try:
-                client = self._require_client()
+        try:
+            def _do_upload(client: HfHubClient) -> dict[str, Any]:
                 remote_name = f"v{int(version):04d}_step-{int(step):09d}.pt"
                 remote_model_path = f"{proj_prefix}/models/{remote_name}"
                 uploaded = client.upload_file(local_path, remote_model_path, category="model")
@@ -990,13 +1209,15 @@ class HfSync:
                     if usage is not None:
                         self._storage = usage
                 return spec_doc
-            except Exception as exc:
-                err_txt = self._scrub(str(exc))
-                with self._lock:
-                    self._last_error = err_txt
-                raise HfSyncError(err_txt) from None
-            finally:
-                self.remove_pending_path(local_path)
+
+            return self._run_with_reconnect(_do_upload)
+        except Exception as exc:
+            err_txt = self._scrub(str(exc))
+            with self._lock:
+                self._last_error = err_txt
+            raise HfSyncError(err_txt) from None
+        finally:
+            self.remove_pending_path(local_path)
 
     def upload_final_model(
         self,
@@ -1013,9 +1234,8 @@ class HfSync:
             raise FileNotFoundError(f"Final model missing: {local_path}")
         checksum = _sha256_file(local_path)
         proj_prefix = self._project_prefix(project_id)
-        with self._op_lock:
-            try:
-                client = self._require_client()
+        try:
+            def _do_final(client: HfHubClient) -> dict[str, Any]:
                 remote_path = f"{proj_prefix}/final/{local_path.name}"
                 uploaded = client.upload_file(local_path, remote_path, category="model")
                 now = time.time()
@@ -1053,11 +1273,13 @@ class HfSync:
                     if usage is not None:
                         self._storage = usage
                 return spec_doc
-            except Exception as exc:
-                err_txt = self._scrub(str(exc))
-                with self._lock:
-                    self._last_error = err_txt
-                raise HfSyncError(err_txt) from None
+
+            return self._run_with_reconnect(_do_final)
+        except Exception as exc:
+            err_txt = self._scrub(str(exc))
+            with self._lock:
+                self._last_error = err_txt
+            raise HfSyncError(err_txt) from None
 
     def upload_metrics_bundle(
         self,
@@ -1072,9 +1294,8 @@ class HfSync:
     ) -> dict[str, Any]:
         safe_tag = re.sub(r"[^A-Za-z0-9._-]", "_", tag).strip("_") or f"s{int(time.time())}"
         proj_prefix = self._project_prefix(project_id)
-        uploaded_files: dict[str, list[str]] = {"logs": [], "specs": [], "graphs": []}
-        with self._op_lock:
-            client = self._require_client()
+        def _do_bundle(client: HfHubClient) -> dict[str, list[str]]:
+            uploaded_files: dict[str, list[str]] = {"logs": [], "specs": [], "graphs": []}
             metrics_payload: dict[str, Any] = {
                 "schema": 1,
                 "kind": "metrics_bundle",
@@ -1126,15 +1347,39 @@ class HfSync:
                 pass
             return uploaded_files
 
+        return self._run_with_reconnect(_do_bundle)
+
     def upload_session_handoff(self, project_id: str | None, handoff: dict[str, Any]) -> dict[str, Any]:
-        with self._op_lock:
-            client = self._require_client()
-            stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
-            if project_id:
-                target = f"{self._project_prefix(project_id)}/specs/session_handoff_{stamp}.json"
-            else:
-                target = f"session_logs/session_handoff_{stamp}.json"
-            return self._upload_json(client, target, handoff)
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+        if project_id:
+            target = f"{self._project_prefix(project_id)}/specs/session_handoff_{stamp}.json"
+        else:
+            target = f"session_logs/session_handoff_{stamp}.json"
+        return self._run_with_reconnect(lambda client: self._upload_json(client, target, handoff))
+
+    @staticmethod
+    def _meta_sort_key(row: dict[str, Any]) -> tuple[int, float, str]:
+        m = re.match(r"^project_meta_v(\d+)\.json$", str(row.get("name") or ""))
+        vnum = int(m.group(1)) if m else -1
+        return (vnum, float(row.get("ts") or 0.0), str(row.get("name") or ""))
+
+    def _fetch_latest_project_meta(
+        self,
+        client: HfHubClient,
+        files: list[dict[str, Any]],
+        project_id: str,
+    ) -> dict[str, Any]:
+        proj_prefix = f"{self._project_prefix(project_id)}/"
+        meta_candidates = [
+            f for f in files
+            if f["path"].startswith(proj_prefix + "specs/") and f["name"].startswith("project_meta_v") and f["name"].endswith(".json")
+        ]
+        meta_candidates.sort(key=self._meta_sort_key, reverse=True)
+        for cand in meta_candidates:
+            doc = client.download_json(cand["path"])
+            if doc:
+                return doc
+        return {}
 
     def _collect_project_versions(
         self,
@@ -1160,31 +1405,49 @@ class HfSync:
             return []
 
         # Only fetch specs for live models (rolling window) instead of all permanent archived specs.
+        active_keys = {(vnum, step) for _, vnum, step in model_entries}
         active_vnums = {vnum for _, vnum, _ in model_entries}
-        specs_by_v: dict[int, dict[str, Any]] = {}
+        specs_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+        specs_by_v_fallback: dict[int, dict[str, Any]] = {}
         latest_meta: dict[str, Any] = {}
         meta_candidates: list[dict[str, Any]] = []
         spec_files = [f for f in files if f["path"].startswith(proj_prefix + "specs/") and f["name"].endswith(".json")]
-        spec_files.sort(key=lambda r: (r["ts"], r["name"]), reverse=True)
+        spec_files.sort(key=lambda r: (float(r.get("ts") or 0.0), str(r.get("name") or "")), reverse=True)
         for sf in spec_files:
+            m_full = re.match(r"^v(\d+)_step-(\d+)_specs\.json$", sf["name"])
+            if m_full:
+                key = (int(m_full.group(1)), int(m_full.group(2)))
+                if key in active_keys and key not in specs_by_key:
+                    doc = client.download_json(sf["path"])
+                    if doc:
+                        specs_by_key[key] = doc
+                        specs_by_v_fallback.setdefault(key[0], doc)
+                continue
             m = re.match(r"^v(\d+)_.*_specs\.json$", sf["name"])
             if m:
                 vnum = int(m.group(1))
-                if vnum in active_vnums and vnum not in specs_by_v:
+                if vnum in active_vnums and vnum not in specs_by_v_fallback:
                     doc = client.download_json(sf["path"])
                     if doc:
-                        specs_by_v[vnum] = doc
+                        specs_by_v_fallback[vnum] = doc
             elif sf["name"].startswith("project_meta_v"):
                 meta_candidates.append(sf)
 
-        if meta_candidates and any(not specs_by_v.get(v, {}).get("project") for v in active_vnums):
-            doc = client.download_json(meta_candidates[0]["path"])
-            if doc:
-                latest_meta = doc
+        meta_candidates.sort(key=self._meta_sort_key, reverse=True)
+        need_meta = any(
+            not (specs_by_key.get((vnum, step)) or specs_by_v_fallback.get(vnum) or {}).get("project")
+            for _, vnum, step in model_entries
+        )
+        if meta_candidates and need_meta:
+            for cand in meta_candidates:
+                doc = client.download_json(cand["path"])
+                if doc:
+                    latest_meta = doc
+                    break
 
         model_rows: list[dict[str, Any]] = []
         for f, vnum, step in model_entries:
-            sp = specs_by_v.get(vnum, {})
+            sp = specs_by_key.get((vnum, step)) or specs_by_v_fallback.get(vnum) or {}
             model_rows.append({
                 "hf_file_id": f["path"],
                 "path": f["path"],
@@ -1204,17 +1467,16 @@ class HfSync:
         return model_rows
 
     def list_versions(self, project_id: str) -> list[dict[str, Any]]:
-        with self._op_lock:
-            client = self._require_client()
+        def _do(client: HfHubClient) -> list[dict[str, Any]]:
             files = client.list_files(self._project_prefix(project_id))
             return [
                 {k: v for k, v in row.items() if k not in ("calibration_path",)}
                 for row in self._collect_project_versions(client, files, project_id)
             ]
+        return self._run_with_reconnect(_do)
 
     def scan_remote_projects(self) -> list[dict[str, Any]]:
-        with self._op_lock:
-            client = self._require_client()
+        def _do(client: HfHubClient) -> list[dict[str, Any]]:
             files = client.list_files()
             project_ids = sorted({
                 f["path"].split("/", 1)[0][len(PROJECT_PREFIX):]
@@ -1226,7 +1488,12 @@ class HfSync:
             for pid in project_ids:
                 versions = self._collect_project_versions(client, files, pid)
                 newest = versions[0] if versions else None
-                pmeta = dict((newest or {}).get("project_meta") or {})
+                if newest and newest.get("project_meta"):
+                    pmeta = dict(newest["project_meta"])
+                    meta_doc = {}
+                else:
+                    meta_doc = self._fetch_latest_project_meta(client, files, pid)
+                    pmeta = dict(meta_doc.get("project") or {})
                 discovered.append({
                     "id": pid,
                     "name": pmeta.get("name") or pid,
@@ -1235,14 +1502,15 @@ class HfSync:
                     "loss_type": str(pmeta.get("loss_type") or "sc_hfr_latent"),
                     "model_config": dict(pmeta.get("model_config") or {}),
                     "hf_repo_id": client.repo_id,
-                    "latest_version": newest["version"] if newest else 0,
-                    "latest_step": newest["step"] if newest else 0,
-                    "latest_specs": (newest or {}).get("specs") or {},
-                    "updated_at": float((newest or {}).get("uploaded_at") or time.time()),
+                    "latest_version": newest["version"] if newest else int(meta_doc.get("latest_version") or 0),
+                    "latest_step": newest["step"] if newest else int(meta_doc.get("latest_step") or 0),
+                    "latest_specs": (newest or {}).get("specs") or meta_doc.get("specs") or {},
+                    "updated_at": float((newest or {}).get("uploaded_at") or meta_doc.get("updated_at") or time.time()),
                     "versions": [{k: v for k, v in r.items() if k != "calibration_path"} for r in versions],
                 })
             discovered.sort(key=lambda r: (r["updated_at"], r["latest_step"]), reverse=True)
             return discovered
+        return self._run_with_reconnect(_do)
 
     def restore_latest_version(
         self,
@@ -1251,8 +1519,7 @@ class HfSync:
         *,
         calibration_dest: Path | None = None,
     ) -> dict[str, Any] | None:
-        with self._op_lock:
-            client = self._require_client()
+        def _do(client: HfHubClient) -> dict[str, Any] | None:
             files = client.list_files(self._project_prefix(project_id))
             versions = self._collect_project_versions(client, files, project_id)
             if not versions:
@@ -1263,15 +1530,28 @@ class HfSync:
                 out = dest_dir / name
                 try:
                     dl = client.download_file(item["path"], out, expected_sha256=item.get("sha256"))
+                    if not item.get("sha256") and out.suffix.lower() == ".pt":
+                        import zipfile
+                        if not zipfile.is_zipfile(out):
+                            with out.open("rb") as fh:
+                                hdr = fh.read(2)
+                            if out.stat().st_size < 64 or not hdr.startswith(b"\x80"):
+                                raise HfSyncError("Downloaded checkpoint failed header sanity check.", step="restore", kind="integrity")
                     step_name = dest_dir / f"step-{item['step']:09d}.pt"
                     if step_name.exists() and _sha256_file(step_name) != dl["sha256"]:
                         raise FileExistsError(f"Local checkpoint {step_name.name} differs from remote version {name}.")
+                    last_pt = dest_dir / "last.pt"
+                    if last_pt.is_file() and not step_name.exists():
+                        local_last_step = _read_ckpt_step(last_pt)
+                        if local_last_step > int(item["step"]):
+                            raise FileExistsError(
+                                f"Local last.pt (step {local_last_step}) is newer than remote version {name} (step {item['step']})."
+                            )
                     if not step_name.exists():
                         try:
                             os.link(out, step_name)
                         except OSError:
                             shutil.copyfile(out, step_name)
-                    last_pt = dest_dir / "last.pt"
                     last_tmp = dest_dir / f".last.{secrets.token_hex(6)}.part"
                     try:
                         try:
@@ -1304,23 +1584,33 @@ class HfSync:
                         "local_path": str(step_name),
                     }
                 except FileExistsError as exc:
+                    out.unlink(missing_ok=True)
                     raise HfSyncError(str(exc), step="restore", kind="conflict") from exc
+                except HfSyncError as exc:
+                    out.unlink(missing_ok=True)
+                    if exc.kind in ("auth", "permission", "quota") or exc.http_status in (401, 403):
+                        raise
+                    continue
                 except Exception:
                     out.unlink(missing_ok=True)
                     continue
             raise HfSyncError("No valid Hugging Face checkpoint passed integrity verification.", step="restore", kind="integrity")
+        return self._run_with_reconnect(_do)
 
     def public_status(self) -> dict[str, Any]:
         with self._lock:
             info = scan_hf_secrets(_use_kaggle=False)
             diag = secret_diagnostics()
             manual_active = self._manual_active_locked()
+            has_saved_token = bool(self._manual_token or self._load_vault() is not None)
             if manual_active:
                 connected = bool(self._connected and self._client is not None and self._raw_token == self._manual_token)
                 auth_source = "manual"
                 configured = True
                 repo_id = self._repo_id or self._manual_repo_id
                 error = self._manual_last_error or self._last_error
+                if not connected and not error:
+                    error = "Saved HF token ready — will auto-reconnect on next model output."
             else:
                 current = self._matches(info)
                 connected = bool(current and self._connected and self._client is not None)
@@ -1350,9 +1640,11 @@ class HfSync:
                 "connecting": self._connecting,
                 "auth_source": auth_source,
                 "manual_active": manual_active,
+                "has_saved_token": has_saved_token,
+                "portable_mode": True,
                 "account": self._masked_user if connected else "",
                 "repo_id": repo_id if connected else (info["repo_id"] or ""),
-                "private": True,
+                "private": bool(self._client.private) if (connected and self._client is not None) else True,
                 "storage": dict(self._storage) if connected else {},
                 "no_raw_data_policy": True,
                 "keep_versions": self._keep_versions,

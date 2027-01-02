@@ -79,11 +79,7 @@ def _predict_velocity(
     # K1 fix: single-pass bypass at guidance=1.0 (conditional-only) and guidance=0.0 (unconditional-only).
     if guidance == 0.0:
         t = torch.full((batch,), t_val, device=x.device, dtype=torch.float32)
-        v_empty = net(x, t, hidden_empty, mask_empty).float()
-        if rescale_cfg > 0.0:
-            v_text = net(x, t, hidden_text, mask_text).float()
-            return _apply_rescale_cfg(v_empty, v_text, float(rescale_cfg))
-        return v_empty
+        return net(x, t, hidden_empty, mask_empty).float()
     if guidance == 1.0:
         t = torch.full((batch,), t_val, device=x.device, dtype=torch.float32)
         return net(x, t, hidden_text, mask_text).float()
@@ -237,7 +233,7 @@ def am2_pc_sample(
     x_prev_anchor: Tensor | None = None
     prev_dt: float | None = None
     prev_guided: bool | None = None
-    for idx, (t_val, _t_next, dt) in enumerate(grid):
+    for _idx, (t_val, _t_next, dt) in enumerate(grid):
         guided = guidance_interval[0] <= t_val <= guidance_interval[1]
         v_cur = _predict_velocity(
             net, x, t_val, hidden, mask, hidden_empty, mask_empty, hidden_text, mask_text,
@@ -254,8 +250,6 @@ def am2_pc_sample(
             x = x - ((1.0 + ratio) * v_cur - ratio * v_prev) * dt
         v_prev = v_cur
         prev_dt, prev_guided = dt, guided
-        if idx + 1 == len(grid):
-            break
     if not torch.isfinite(x).all():
         raise ValueError("Non-finite sample encountered. Lower guidance or check checkpoint health.")
     return x
@@ -355,6 +349,8 @@ def generate_images(
     r_cfg = float(s_cfg.get("rescale_cfg", 0.5) if rescale_cfg is None else rescale_cfg)
     ag_w = float(s_cfg.get("autoguidance_weight", 0.0) if autoguidance_weight is None else autoguidance_weight)
     batch = len(prompts)
+    if batch == 0:
+        return []
     shape = latent_hw(c["model"])
 
     if hasattr(text_enc, "encode_padded"):

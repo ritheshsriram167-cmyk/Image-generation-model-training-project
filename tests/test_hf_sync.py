@@ -326,3 +326,54 @@ def test_hf_rolling_ten_deletes_previous_ten_and_reports_prune_errors(tmp_path, 
     spec21 = hs.upload_model_version(pid, ckpt21, version=21, step=2100, keep_versions=10)
     assert spec21.get("prune_errors") and any("v0011_step-000001100.pt" in e for e in spec21["prune_errors"])
     assert fake.delete_attempts[stuck] == 2
+
+
+def test_hf_portable_vault_persists_and_auto_reconnects_on_output(tmp_path, monkeypatch):
+    """Saved token persists in private vault (0 network on init), reconnects on upload & after transient drop."""
+    ss.reset_secret_cache()
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HF_REPO_ID", raising=False)
+    tok = "hf_PortableVaultToken_789"
+    sync_dir = tmp_path / "portable"
+
+    class _DropOnceApi(_FakeHfApi):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.drop_next_upload = False
+        def upload_file(self, **kw):
+            if self.drop_next_upload and kw["path_in_repo"].endswith(".pt"):
+                self.drop_next_upload = False
+                raise ConnectionError("network reset by peer")
+            return super().upload_file(**kw)
+
+    fake1 = _DropOnceApi(tok, username="port-user")
+    hs1 = HfSync(sync_dir, api=fake1, downloader=fake1.make_downloader(), use_kaggle_secrets=False)
+    st = hs1.manual_connect(tok, repo_id="port-user/portable-lab")
+    assert st["connected"] is True and st["has_saved_token"] is True
+    assert tok not in json.dumps(st)
+    vault_file = sync_dir / ".private" / "hf_credentials.json"
+    assert vault_file.is_file()
+
+    # Simulate backend restart: brand-new HfSync loads vault with ZERO network calls until an output arrives.
+    fake2 = _DropOnceApi(tok, username="port-user")
+    fake2.repos["port-user/portable-lab"] = {}
+    hs2 = HfSync(sync_dir, api=fake2, downloader=fake2.make_downloader(), use_kaggle_secrets=False)
+    assert hs2.is_connected() is False
+    assert hs2.has_credentials() is True
+    assert hs2.public_status()["has_saved_token"] is True
+    assert len(fake2.calls) == 0
+
+    # Uploading while disconnected MUST auto-reconnect with the saved key, AND survive a transient drop mid-upload.
+    ckpt = tmp_path / "step-000000100.pt"
+    ckpt.write_bytes(b"portable-weights")
+    fake2.drop_next_upload = True
+    spec = hs2.upload_model_version("proj-p1", ckpt, version=1, step=100)
+    assert spec["hf_repo_id"] == "port-user/portable-lab"
+    assert hs2.is_connected() is True
+    assert "project-proj-p1/models/v0001_step-000000100.pt" in fake2.repos["port-user/portable-lab"]
+    assert sum(1 for k, _ in fake2.calls if k == "whoami") == 2  # initial connect + 1 reconnect after drop
+
+    # Clearing removes both memory and vault file.
+    cleared = hs2.clear_manual_credentials()
+    assert cleared["connected"] is False and cleared["has_saved_token"] is False
+    assert not vault_file.exists()

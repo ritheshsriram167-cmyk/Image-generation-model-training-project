@@ -10,6 +10,8 @@ from src.config import patch_grid
 
 
 def sinusoid(x: Tensor, dim: int) -> Tensor:
+    if dim % 2 != 0:
+        raise ValueError(f"sinusoid dim must be even, got {dim}")
     freq = torch.arange(dim // 2, device=x.device, dtype=torch.float32) * (-math.log(10000.0) * 2.0 / dim)
     angles = x.float().unsqueeze(-1) * torch.exp(freq)
     return torch.cat([angles.cos(), angles.sin()], dim=-1)
@@ -213,6 +215,7 @@ class DiTBlock(nn.Module):
         rope: tuple[Tensor, Tensor] | None = None,
         n_registers: int = 0,
         img_mask: Tensor | None = None,
+        t_vec: Tensor | None = None,
     ) -> Tensor | tuple[Tensor, Tensor]:
         if self.adaln_single and self.adaln_table is not None:
             mods = t_emb + self.adaln_table.to(t_emb.dtype).unsqueeze(0)
@@ -225,7 +228,7 @@ class DiTBlock(nn.Module):
             x = x + self.cross(self.norm(x), text, mask)
             return x + gain * self.mlp(self.norm(x) * (1.0 + c) + d)
         if self.update_text and self.txt_modulate is not None and self.txt_mlp is not None:
-            t_in = t_emb.mean(dim=1) if (self.adaln_single and t_emb.ndim == 3) else t_emb
+            t_in = t_vec if t_vec is not None else (t_emb.mean(dim=1) if (self.adaln_single and t_emb.ndim == 3) else t_emb)
             ta, tb, tgate, tc, td, tgain = self.txt_modulate(t_in).unsqueeze(1).chunk(6, dim=-1)
             ty = self.txt_norm(text) * (1.0 + ta) + tb
             q_txt = self.self_attn._split(self.self_attn.q(ty))
@@ -320,6 +323,8 @@ class DiT(nn.Module):
         self.latent = latent
         self.depth = depth
         self.rope_2d = bool(rope_2d)
+        if self.rope_2d and (width // heads) % 4 != 0:
+            raise ValueError(f"rope_2d requires head_dim divisible by 4, got {width // heads}")
         self.long_skip = bool(long_skip)
         self.dual_stream = bool(dual_stream)
         self.adaln_single = bool(adaln_single)
@@ -421,7 +426,7 @@ class DiT(nn.Module):
         p = self.patch
         pad_h, pad_w = (-h) % p, (-w) % p
         if pad_h or pad_w:
-            z = F.pad(z, (0, pad_w, 0, pad_h))
+            z = F.pad(z, (0, pad_w, 0, pad_h), mode="replicate")
         x = self.patches(z).flatten(2).transpose(1, 2)
         act_dtype = x.dtype
         if not self.rope_2d:
@@ -442,15 +447,14 @@ class DiT(nn.Module):
         mod_in = self.adaln_shared(t_emb).reshape(b, 6, self.width) if (self.adaln_single and self.adaln_shared is not None) else t_emb
 
         # Pad text length to a multiple of pad_text_mult (e.g. 8) for Turing Cutlass mem_efficient_sdp,
-        # accounting for image tokens + registers when dual_stream concatenates both streams.
+        # and also ensure concatenated (image + register + text) length is aligned when dual_stream=True.
         h_in = hidden
         m_in = mask.bool()
         if self.pad_text_mult > 1:
             mult = self.pad_text_mult
-            cur_len = (x.shape[1] + h_in.shape[1]) if self.dual_stream else h_in.shape[1]
-            rem = cur_len % mult
-            if rem != 0:
-                pad_len = mult - rem
+            rem_txt = h_in.shape[1] % mult
+            if rem_txt != 0:
+                pad_len = mult - rem_txt
                 h_in = F.pad(h_in, (0, 0, 0, pad_len))
                 m_in = F.pad(m_in, (0, pad_len), value=False)
         ctx = self.text(h_in.to(act_dtype))
@@ -458,6 +462,14 @@ class DiT(nn.Module):
         if self.text_adapter is not None:
             for ablk in self.text_adapter:
                 ctx = ablk(ctx, attn_mask)
+        if self.dual_stream and self.pad_text_mult > 1:
+            mult = self.pad_text_mult
+            rem_joint = (x.shape[1] + ctx.shape[1]) % mult
+            if rem_joint != 0:
+                pad_len = mult - rem_joint
+                ctx = F.pad(ctx, (0, 0, 0, pad_len))
+                m_in = F.pad(m_in, (0, pad_len), value=False)
+                attn_mask = m_in[:, None, None, :]
 
         skips: list[Tensor] = []
         proj: Tensor | None = None
@@ -470,9 +482,9 @@ class DiT(nn.Module):
                 x = self.skip_projs[idx - (self.depth - half)](torch.cat([x, skip], dim=-1))
             if self.dual_stream:
                 if self.training and self.grad_checkpointing:
-                    x, ctx = checkpoint(blk, x, mod_in, ctx, attn_mask, rope, n_reg, img_mask, use_reentrant=False)
+                    x, ctx = checkpoint(blk, x, mod_in, ctx, attn_mask, rope, n_reg, img_mask, t_emb, use_reentrant=False)
                 else:
-                    x, ctx = blk(x, mod_in, ctx, attn_mask, rope=rope, n_registers=n_reg, img_mask=img_mask)
+                    x, ctx = blk(x, mod_in, ctx, attn_mask, rope=rope, n_registers=n_reg, img_mask=img_mask, t_vec=t_emb)
             else:
                 if self.training and self.grad_checkpointing:
                     x = checkpoint(blk, x, mod_in, ctx, attn_mask, rope, n_reg, use_reentrant=False)

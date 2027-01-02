@@ -24,22 +24,46 @@ def _to_bchw01(img: Image.Image | np.ndarray | Tensor) -> Tensor:
         return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
     if isinstance(img, np.ndarray):
         arr = img.astype(np.float32)
-        if img.dtype == np.uint8 or arr.max() > 1.5:
+        if img.dtype == np.uint8:
             arr = arr / 255.0
-        t = torch.from_numpy(arr)
-        if t.ndim == 3 and t.shape[-1] in (1, 3, 4):
-            t = t[..., :3].permute(2, 0, 1)
-        return t.unsqueeze(0) if t.ndim == 3 else t
+        elif arr.size > 0 and arr.min() < -0.05:
+            arr = (np.clip(arr, -1.0, 1.0) + 1.0) * 0.5
+        elif arr.size > 0 and arr.max() > 1.5:
+            arr = arr / 255.0
+        t = torch.from_numpy(np.clip(arr, 0.0, 1.0))
+        if t.ndim == 2:
+            return t.unsqueeze(0).unsqueeze(0).expand(1, 3, -1, -1).contiguous()
+        if t.ndim == 3:
+            if t.shape[-1] in (1, 3, 4):
+                t = t[..., :3].permute(2, 0, 1)
+                if t.shape[0] == 1:
+                    t = t.expand(3, -1, -1)
+            elif t.shape[0] == 1:
+                t = t.expand(3, -1, -1)
+            return t.unsqueeze(0).contiguous()
+        if t.ndim == 4:
+            if t.shape[-1] in (1, 3, 4) and t.shape[1] not in (1, 3, 4):
+                t = t[..., :3].permute(0, 3, 1, 2)
+            if t.shape[1] == 1:
+                t = t.expand(-1, 3, -1, -1)
+            return t.contiguous()
+        raise ValueError(f"Unsupported image array shape: {tuple(img.shape)}")
     t = img.detach().float()
-    if t.ndim == 3:
+    if t.ndim == 2:
+        t = t.unsqueeze(0).unsqueeze(0).expand(1, 3, -1, -1)
+    elif t.ndim == 3:
         t = t.unsqueeze(0)
+    if t.ndim != 4:
+        raise ValueError(f"Unsupported image tensor shape: {tuple(img.shape)}")
+    if t.shape[1] == 1:
+        t = t.expand(-1, 3, -1, -1)
     if img.dtype == torch.uint8:
-        return t / 255.0
-    if t.min() < -0.05:
+        return (t / 255.0).contiguous()
+    if t.numel() > 0 and t.min() < -0.05:
         t = (t.clamp(-1.0, 1.0) + 1.0) * 0.5
-    elif t.max() > 1.5:
+    elif t.numel() > 0 and t.max() > 1.5:
         t = t / 255.0
-    return t.clamp(0.0, 1.0)
+    return t.clamp(0.0, 1.0).contiguous()
 
 
 _GAUSS_KERNEL_CACHE: dict[tuple[int, int, float, str], Tensor] = {}
@@ -115,7 +139,10 @@ def ssim_2pass_components(
 
 
 def reflect16_fft_loss(pred: Tensor, target: Tensor, *, r_cut: float = 0.85, eps: float = 1e-4) -> Tensor:
-    """Exact-zero complex progressive FFT loss with reflect padding and Hermitian weights (FP32)."""
+    """Exact-zero complex progressive FFT loss with reflect padding and Hermitian weights (FP32).
+
+    Note: radial frequency uses unnormalized [0, sqrt(2)] (unlike src.model.flow's [0, 1] corner-normalized grid).
+    """
     with torch.autocast(device_type=pred.device.type, enabled=False):
         p = pred.float()
         t = target.float()
@@ -153,7 +180,7 @@ def _sobel_grads(x: Tensor) -> tuple[Tensor, Tensor]:
     return out[:, 0::2], out[:, 1::2]
 
 
-def _fft_phase_coherence(p: Tensor, t: Tensor) -> float:
+def _fft_phase_coherence_per_sample(p: Tensor, t: Tensor) -> Tensor:
     fp = torch.fft.rfft2(p, norm="ortho")
     ft = torch.fft.rfft2(t, norm="ortho")
     cross = fp * torch.conj(ft)
@@ -161,25 +188,39 @@ def _fft_phase_coherence(p: Tensor, t: Tensor) -> float:
     amp_t = torch.abs(ft)
     mask = torch.ones_like(amp_t)
     mask[..., 0, 0] = 0.0
-    num = (cross.real / (amp_p * amp_t + 1e-8)) * amp_t * mask
-    den = (amp_t * mask).sum().clamp_min(1e-8)
-    return float((num.sum() / den).clamp(0.0, 1.0).item())
+    num = ((cross.real / (amp_p * amp_t + 1e-8)) * amp_t * mask).sum(dim=(1, 2, 3))
+    den = (amp_t * mask).sum(dim=(1, 2, 3)).clamp_min(1e-8)
+    p_coh = (num / den).clamp(0.0, 1.0)
+    # Smoothly approach 1.0 when both images are near-constant (no non-DC variance cliff).
+    p_energy = (amp_p.pow(2) * mask).mean(dim=(1, 2, 3))
+    t_energy = (amp_t.pow(2) * mask).mean(dim=(1, 2, 3))
+    eps_var = 1e-6
+    w_flat = eps_var / (p_energy + t_energy + eps_var)
+    return (w_flat + (1.0 - w_flat) * p_coh).clamp(0.0, 1.0)
+
+
+def _fft_phase_coherence(p: Tensor, t: Tensor) -> float:
+    return float(_fft_phase_coherence_per_sample(p, t).mean().item())
+
+
+def _lap_var_per_sample(x: Tensor) -> Tensor:
+    if x.shape[-2] < 3 or x.shape[-1] < 3:
+        return torch.zeros((x.shape[0],), device=x.device, dtype=torch.float32)
+    lap = x[..., :-2, 1:-1] + x[..., 2:, 1:-1] + x[..., 1:-1, :-2] + x[..., 1:-1, 2:] - 4.0 * x[..., 1:-1, 1:-1]
+    return lap.var(dim=(1, 2, 3), unbiased=False)
 
 
 def _lap_var(x: Tensor) -> float:
-    if x.shape[-2] < 3 or x.shape[-1] < 3:
-        return 0.0
-    lap = x[..., :-2, 1:-1] + x[..., 2:, 1:-1] + x[..., 1:-1, :-2] + x[..., 1:-1, 2:] - 4.0 * x[..., 1:-1, 1:-1]
-    return float(lap.var(unbiased=False).item())
+    return float(_lap_var_per_sample(x).mean().item())
 
 
-def _ms_ssim_score(p: Tensor, t: Tensor, *, data_range: float = 1.0) -> float:
+def _ms_ssim_score_per_sample(p: Tensor, t: Tensor, *, data_range: float | Tensor = 1.0) -> Tensor:
     weights = [0.3474, 0.3651, 0.2875]
-    scores = []
+    scores: list[Tensor] = []
     cp, ct = p, t
     for i, _w in enumerate(weights):
         s, _ = ssim_2pass_components(cp, ct, k=5, sigma=1.0, data_range=data_range)
-        scores.append(float(s.mean().clamp(0.0, 1.0).item()))
+        scores.append(s.clamp(0.0, 1.0))
         if i + 1 < len(weights) and cp.shape[-2] >= 10 and cp.shape[-1] >= 10:
             cp = F.avg_pool2d(cp, 2)
             ct = F.avg_pool2d(ct, 2)
@@ -187,10 +228,14 @@ def _ms_ssim_score(p: Tensor, t: Tensor, *, data_range: float = 1.0) -> float:
             break
     ws = weights[: len(scores)]
     wsum = sum(ws)
-    prod = 1.0
+    prod = torch.ones((p.shape[0],), device=p.device, dtype=torch.float32)
     for s, w in zip(scores, ws):
-        prod *= max(s, 0.0) ** (w / wsum)
-    return float(prod)
+        prod = prod * s.clamp_min(0.0).pow(w / wsum)
+    return prod
+
+
+def _ms_ssim_score(p: Tensor, t: Tensor, *, data_range: float | Tensor = 1.0) -> float:
+    return float(_ms_ssim_score_per_sample(p, t, data_range=data_range).mean().item())
 
 
 def _rgb_to_ycbcr255(x: Tensor) -> Tensor:
@@ -206,26 +251,37 @@ def compute_cqi(pred: Image.Image | np.ndarray | Tensor, target: Image.Image | n
     """Calibrated pixel Composite Quality Index in [0, 100] (exact=100, pure noise ~0.7)."""
     p = _to_bchw01(pred)
     t = _to_bchw01(target)
-    if p.shape != t.shape:
+    if t.device != p.device:
+        t = t.to(p.device)
+    if p.shape[0] == 0 or t.shape[0] == 0:
+        raise ValueError("compute_cqi requires a non-empty batch")
+    if p.shape[0] != t.shape[0] or p.shape[1] != t.shape[1]:
+        raise ValueError(f"compute_cqi shape mismatch: pred={tuple(p.shape)} target={tuple(t.shape)}")
+    if p.shape[-2:] != t.shape[-2:]:
         t = F.interpolate(t, size=p.shape[-2:], mode="bilinear", align_corners=False)
-    if float((p - t).abs().max().item()) < 1e-7:
-        return 100.0
-    s_val = _ms_ssim_score(p, t, data_range=1.0)
-    de = float((_rgb_to_ycbcr255(p) - _rgb_to_ycbcr255(t)).pow(2).sum(dim=1).sqrt().mean().item())
-    c_val = math.exp(-de / 35.0)
+    exact = (p - t).abs().amax(dim=(1, 2, 3)) < 1e-7
+    s_b = _ms_ssim_score_per_sample(p, t, data_range=1.0)
+    de_b = (_rgb_to_ycbcr255(p) - _rgb_to_ycbcr255(t)).pow(2).sum(dim=1).sqrt().mean(dim=(1, 2))
+    c_b = torch.exp(-de_b / 35.0)
     pgx, pgy = _sobel_grads(p)
     tgx, tgy = _sobel_grads(t)
-    dot = (pgx * tgx + pgy * tgy).sum()
+    dot_b = (pgx * tgx + pgy * tgy).mean(dim=(1, 2, 3))
+    p_ms_b = (pgx * pgx + pgy * pgy).mean(dim=(1, 2, 3))
+    t_ms_b = (tgx * tgx + tgy * tgy).mean(dim=(1, 2, 3))
+    eps_g = 1e-4
+    cos_b = ((dot_b + eps_g * eps_g) / (torch.sqrt(p_ms_b + eps_g * eps_g) * torch.sqrt(t_ms_b + eps_g * eps_g))).clamp(0.0, 1.0)
     p_mag = torch.sqrt(pgx * pgx + pgy * pgy + 1e-12)
     t_mag = torch.sqrt(tgx * tgx + tgy * tgy + 1e-12)
-    cos = float((dot / (p_mag.pow(2).sum().sqrt() * t_mag.pow(2).sum().sqrt() + 1e-8)).clamp(0.0, 1.0).item())
-    mag_err = float((p_mag - t_mag).abs().mean().item())
-    mag_ref = max(float(t_mag.mean().item()), 0.05)
-    e_val = cos * math.exp(-mag_err / mag_ref)
-    p_val = _fft_phase_coherence(p, t)
-    vp, vt = _lap_var(p.mean(dim=1, keepdim=True)), _lap_var(t.mean(dim=1, keepdim=True))
-    l_val = math.exp(-0.5 * abs(math.log((vp + 1e-6) / (vt + 1e-6))))
-    score = 100.0 * (s_val ** 0.25) * (c_val ** 0.25) * (e_val ** 0.20) * (p_val ** 0.15) * (l_val ** 0.15)
+    mag_err_b = (p_mag - t_mag).abs().mean(dim=(1, 2, 3))
+    mag_ref_b = t_mag.mean(dim=(1, 2, 3)).clamp_min(0.05)
+    e_b = cos_b * torch.exp(-mag_err_b / mag_ref_b)
+    p_b = _fft_phase_coherence_per_sample(p, t)
+    vp_b = _lap_var_per_sample(p.mean(dim=1, keepdim=True))
+    vt_b = _lap_var_per_sample(t.mean(dim=1, keepdim=True))
+    l_b = torch.exp(-0.5 * torch.abs(torch.log((vp_b + 1e-6) / (vt_b + 1e-6))))
+    score_b = 100.0 * (s_b ** 0.25) * (c_b ** 0.25) * (e_b ** 0.20) * (p_b ** 0.15) * (l_b ** 0.15)
+    score_b = torch.where(exact, torch.full_like(score_b, 100.0), score_b)
+    score = float(score_b.mean().item())
     return round(score, 2) if round_score else score
 
 
@@ -237,21 +293,37 @@ def compute_latent_cqi(pred: Tensor, target: Tensor) -> float:
         p = p.unsqueeze(0)
     if t.ndim == 3:
         t = t.unsqueeze(0)
-    if float((p - t).abs().max().item()) < 1e-7:
-        return 100.0
+    if p.ndim != 4 or t.ndim != 4 or p.shape != t.shape:
+        raise ValueError(f"compute_latent_cqi requires matching 3D/4D shapes, got {tuple(p.shape)} vs {tuple(t.shape)}")
+    if p.shape[0] == 0:
+        raise ValueError("compute_latent_cqi requires a non-empty batch")
+    if t.device != p.device:
+        t = t.to(p.device)
+    exact = (p - t).abs().amax(dim=(1, 2, 3)) < 1e-7
     data_range = (t.std(dim=(1, 2, 3), keepdim=True) * 6.0).clamp_min(1.0)
-    s_val = _ms_ssim_score(p, t, data_range=data_range)
+    s_b = _ms_ssim_score_per_sample(p, t, data_range=data_range)
     pf = p.flatten(2) - p.flatten(2).mean(dim=-1, keepdim=True)
     tf = t.flatten(2) - t.flatten(2).mean(dim=-1, keepdim=True)
-    corr = (pf * tf).sum(dim=-1) / (pf.norm(dim=-1) * tf.norm(dim=-1) + 1e-8)
-    c_val = float(corr.mean().clamp(0.0, 1.0).item())
+    eps_c = 1e-3
+    pf_ms = pf.pow(2).mean(dim=-1)
+    tf_ms = tf.pow(2).mean(dim=-1)
+    cov = (pf * tf).mean(dim=-1)
+    corr = ((cov + eps_c * eps_c) / (torch.sqrt(pf_ms + eps_c * eps_c) * torch.sqrt(tf_ms + eps_c * eps_c))).clamp(0.0, 1.0)
+    c_b = corr.mean(dim=-1)
     pgx, pgy = _sobel_grads(p)
     tgx, tgy = _sobel_grads(t)
+    dot_b = (pgx * tgx + pgy * tgy).mean(dim=(1, 2, 3))
+    p_ms_b = (pgx * pgx + pgy * pgy).mean(dim=(1, 2, 3))
+    t_ms_b = (tgx * tgx + tgy * tgy).mean(dim=(1, 2, 3))
+    eps_g = 1e-4
+    cos_b = ((dot_b + eps_g * eps_g) / (torch.sqrt(p_ms_b + eps_g * eps_g) * torch.sqrt(t_ms_b + eps_g * eps_g))).clamp(0.0, 1.0)
     pm = torch.sqrt(pgx * pgx + pgy * pgy + 1e-12)
     tm = torch.sqrt(tgx * tgx + tgy * tgy + 1e-12)
-    cos = float(((pgx * tgx + pgy * tgy).sum() / (pm.pow(2).sum().sqrt() * tm.pow(2).sum().sqrt() + 1e-8)).clamp(0.0, 1.0).item())
-    e_val = cos * math.exp(-float((pm - tm).abs().mean().item()) / max(float(tm.mean().item()), 0.05))
-    p_val = _fft_phase_coherence(p, t)
-    vp, vt = _lap_var(p), _lap_var(t)
-    h_val = math.exp(-0.5 * abs(math.log((vp + 1e-6) / (vt + 1e-6))))
-    return round(100.0 * (s_val ** 0.25) * (c_val ** 0.20) * (e_val ** 0.20) * (p_val ** 0.15) * (h_val ** 0.20), 2)
+    e_b = cos_b * torch.exp(-(pm - tm).abs().mean(dim=(1, 2, 3)) / tm.mean(dim=(1, 2, 3)).clamp_min(0.05))
+    p_b = _fft_phase_coherence_per_sample(p, t)
+    vp_b = _lap_var_per_sample(p)
+    vt_b = _lap_var_per_sample(t)
+    h_b = torch.exp(-0.5 * torch.abs(torch.log((vp_b + 1e-6) / (vt_b + 1e-6))))
+    score_b = 100.0 * (s_b ** 0.25) * (c_b ** 0.20) * (e_b ** 0.20) * (p_b ** 0.15) * (h_b ** 0.20)
+    score_b = torch.where(exact, torch.full_like(score_b, 100.0), score_b)
+    return round(float(score_b.mean().item()), 2)

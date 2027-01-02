@@ -1,5 +1,5 @@
 """Tests for Full Research Report upgrades, SC-HFR latent, medium-only captions, fresh random subsets,
-Kaggle Secrets scanner, pure-Python MEGA v1/v2 encrypted sync, Kaggle 3h Guard, and API/UI."""
+Kaggle Secrets scanner, pure-Python MEGA v1/v2 encrypted sync, optional lab timer, and API/UI."""
 from __future__ import annotations
 
 import hashlib
@@ -352,7 +352,7 @@ def test_projects_hf_kaggle_api_and_no_gdrive_or_mega_ui(tmp_path, monkeypatch):
     for forbidden in ("Google Drive", "Google OAuth", "driveClientId", "driveClientSecret", "Open Google Sign-In", "/api/gdrive", "/api/mega", "megaManualForm"):
         assert forbidden not in html, f"Found leftover UI text: {forbidden}"
     for required in (
-        "Hugging Face Hub", "Kaggle 3-Hour Session Guard", "Fixed SC-HFR",
+        "Hugging Face Hub", "Lab timer &amp; Kaggle Secrets", "Fixed SC-HFR",
         "Re-roll random", "randomEachTime", "tuningPanel", "postTestCard",
         "runEvalBtn", "saveSettingsBtn", "resetDefaultsBtn", "optHfKeep",
     ):

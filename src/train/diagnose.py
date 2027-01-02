@@ -16,7 +16,27 @@ from src.model.dit import build_dit
 from src.model.flow import flow_loss, validation_velocity_mse
 from src.model.sample import decode_latents, generate_images
 from src.tiny import TinyTextEncoder, TinyVAE
-from src.train.checkpoint import list_checkpoints
+from src.train.checkpoint import _canonical_state_dict, list_checkpoints
+
+
+def _move_to(obj, device: torch.device) -> None:
+    if obj is not None and hasattr(obj, "to_device"):
+        obj.to_device(device)
+
+
+def _move_cpu(obj) -> None:
+    if obj is not None and hasattr(obj, "to_cpu"):
+        obj.to_cpu()
+
+
+def _sanitize_json(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
 
 
 def _make_grid(rows: list[list[Image.Image]], row_labels: list[str] | None = None, cell: int | None = None) -> Image.Image:
@@ -83,27 +103,34 @@ def run_diagnosis(
     if not manifest:
         raise ValueError(f"Missing manifest.json in {data_dir}")
     store = ShardStore(data_dir, manifest)
-    text_enc, vae = _load_helpers(c, dev)
+    text_enc, vae = _load_helpers(c, torch.device("cpu"))
     scale = float(manifest.get("scaling_factor", vae.config.scaling_factor))
     checks: list[dict[str, Any]] = []
     images_saved: list[str] = []
+    state = None
 
     try:
         # 1. VAE encode & decode up to 16 validation images.
         orig_imgs, dec_imgs, psnrs, sharp_orig, sharp_dec = [], [], [], [], []
         val_dir = data_dir / "val_images"
         vae_pool = [it for it in manifest.get("val_items", []) if (val_dir / f"{it['id']}.png").is_file()][:16]
-        for it in vae_pool:
-            with Image.open(val_dir / f"{it['id']}.png") as im:
-                orig = im.convert("RGB").copy()
-            x = torch.from_numpy(np.asarray(orig, dtype=np.uint8).copy()).permute(2, 0, 1).unsqueeze(0)
-            m_lat, _ = vae.encode(x)
-            dec = decode_latents(vae, m_lat.to(dev) * scale)[0]
-            orig_imgs.append(orig)
-            dec_imgs.append(dec)
-            psnrs.append(_psnr(orig, dec))
-            sharp_orig.append(laplacian_variance(orig))
-            sharp_dec.append(laplacian_variance(dec))
+        _move_to(vae, dev)
+        try:
+            for it in vae_pool:
+                with Image.open(val_dir / f"{it['id']}.png") as im:
+                    orig = im.convert("RGB").copy()
+                x = torch.from_numpy(np.array(orig, dtype=np.uint8, copy=True)).permute(2, 0, 1).unsqueeze(0)
+                m_lat, _ = vae.encode(x)
+                dec = decode_latents(vae, m_lat.to(dev) * scale)[0]
+                orig_imgs.append(orig)
+                dec_imgs.append(dec)
+                psnrs.append(_psnr(orig, dec))
+                sharp_orig.append(laplacian_variance(orig))
+                sharp_dec.append(laplacian_variance(dec))
+        finally:
+            _move_cpu(vae)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         if orig_imgs:
             p = out_dir / "vae_roundtrip.png"
             _make_grid([orig_imgs[:8], dec_imgs[:8]], ["original", "vae decoded"]).save(p)
@@ -159,29 +186,33 @@ def run_diagnosis(
         # 3. Images, steps, and cycles actually trained.
         ckpt_path = None
         state = None
-        failure = "No checkpoint found."
+        failures: list[str] = []
         if train_dir and train_dir.is_dir():
             for cand in list_checkpoints(train_dir) + [train_dir / "checkpoints" / "last.pt"]:
-                if not cand.is_file():
+                if not cand.is_file() or cand.is_symlink():
                     continue
+                saved = None
                 try:
                     saved = torch.load(cand, weights_only=True, map_location="cpu", mmap=True)
                     if (not isinstance(saved, dict) or not {"step", "data_pos", "model", "ema"} <= saved.keys()
                             or not isinstance(saved.get("scheduler"), dict)):
-                        failure = f"Incomplete checkpoint {cand.name}"
+                        failures.append(f"Incomplete checkpoint {cand.name}")
                         continue
                     if (saved.get("manifest_hash") != manifest["manifest_hash"]
                             or saved.get("model_config_hash") != digest(c["model"], 20)
                             or ("time_shift" in saved and saved["time_shift"] != float(c["train"].get("time_shift", 0.0)))
                             or (c.get("project_id") and saved.get("project_id") != c["project_id"])
                             or saved.get("flow_convention", "noise_t1_data_t0") != "noise_t1_data_t0"):
-                        failure = "Checkpoint and selected dataset, architecture, project, time shift or flow convention differ."
+                        failures.append(f"{cand.name}: dataset, architecture, project, time shift or flow convention differ")
                         continue
                     ckpt_path, state = cand, saved
-                    del saved
+                    saved = None
                     break
                 except (OSError, ValueError, RuntimeError, EOFError, pickle.UnpicklingError) as exc:
-                    failure = f"Unreadable checkpoint {cand.name} ({type(exc).__name__})"
+                    failures.append(f"Unreadable checkpoint {cand.name} ({type(exc).__name__})")
+                finally:
+                    del saved
+        failure = " | ".join(failures) if failures else "No checkpoint found."
         if ckpt_path is not None:
             n_train = len(manifest["train_items"])
             step = int(state["step"])
@@ -218,24 +249,43 @@ def run_diagnosis(
                 ),
             })
 
-            raw_net = build_dit(c["model"], repa=bool(c["model"].get("repa") or float(c["train"].get("repa_weight", 0)) > 0)).to(dev).eval()
-            ema_net = build_dit(c["model"], repa=bool(c["model"].get("repa") or float(c["train"].get("repa_weight", 0)) > 0)).to(dev).eval()
-            raw_net.load_state_dict(state["model"])
-            ema_net.load_state_dict(state["ema"])
+            # Offload helpers to CPU and reuse a single DiT slot on GPU to avoid VRAM spikes.
+            _move_cpu(text_enc)
+            _move_cpu(vae)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            repa_flag = bool(c["model"].get("repa") or float(c["train"].get("repa_weight", 0)) > 0)
+            eval_net = build_dit(c["model"], repa=repa_flag).to(dev).eval()
             prompts = list(c["score"]["prompts"][:4])
             seed = int(c["score"]["seed"])
             s_steps = int(c["sample"]["steps"])
-            raw_imgs = generate_images(c, raw_net, text_enc, vae, prompts, seed=seed, steps=s_steps, guidance=float(c["sample"]["guidance"]), device=dev)
-            del raw_net
-            ema_imgs = generate_images(c, ema_net, text_enc, vae, prompts, seed=seed, steps=s_steps, guidance=float(c["sample"]["guidance"]), device=dev)
+            guid = float(c["sample"]["guidance"])
+
+            def _gen_with_state(sd: dict[str, Any], prompt_list: list[str], *, steps: int, guidance: float, shared_noise: bool = False):
+                eval_net.load_state_dict(_canonical_state_dict(sd))
+                _move_to(text_enc, dev)
+                _move_to(vae, dev)
+                try:
+                    return generate_images(
+                        c, eval_net, text_enc, vae, prompt_list,
+                        seed=seed, steps=steps, guidance=guidance,
+                        shared_noise=shared_noise,
+                        autoguidance_weight=(0.0 if shared_noise else None),
+                        device=dev,
+                    )
+                finally:
+                    _move_cpu(text_enc)
+                    _move_cpu(vae)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+            raw_imgs = _gen_with_state(state["model"], prompts, steps=s_steps, guidance=guid)
+            ema_imgs = _gen_with_state(state["ema"], prompts, steps=s_steps, guidance=guid)
             p_re = out_dir / "raw_vs_ema.png"
             rows, labels = [raw_imgs, ema_imgs], ["raw", "ema"]
             if "ema_fast" in state:
-                fast_net = build_dit(c["model"], repa=bool(c["model"].get("repa") or float(c["train"].get("repa_weight", 0)) > 0)).to(dev).eval()
-                fast_net.load_state_dict(state["ema_fast"])
-                rows.append(generate_images(c, fast_net, text_enc, vae, prompts, seed=seed, steps=s_steps, guidance=float(c["sample"]["guidance"]), device=dev))
+                rows.append(_gen_with_state(state["ema_fast"], prompts, steps=s_steps, guidance=guid))
                 labels.append(f"ema_{c['train'].get('ema_decay_fast', .999)}")
-                del fast_net
             _make_grid(rows, labels).save(p_re)
             images_saved.append(p_re.name)
             r_sh = sorted(laplacian_variance(i) for i in raw_imgs)[len(raw_imgs) // 2]
@@ -251,49 +301,61 @@ def run_diagnosis(
             swapped_fast = False
             try:
                 if "ema_fast" in state and best_ema_val is not None and abs(float(best_ema_val) - float(fast_ema_val)) < 1e-6:
-                    ema_net.load_state_dict(state["ema_fast"])
                     swapped_fast = True
             except (TypeError, ValueError):
                 pass
+            selected_sd = _canonical_state_dict(state["ema_fast"] if swapped_fast else state["ema"])
             convention = state.get("flow_convention")
             saved_shift = state.get("time_shift")
             del state
+            state = None
+            eval_net.load_state_dict(selected_sd)
+            del selected_sd
+
             # 6. Sampler vs training step sweep (10, 40, 100 on real; 2, 4, 8 on tiny).
             sf_match = abs(scale - float(vae.config.scaling_factor)) < 1e-5
             step_list = [2, 4, 8] if c.get("tiny") else [10, 40, 100]
-            sweep_rows = [
-                generate_images(c, ema_net, text_enc, vae, prompts[:2], seed=seed, steps=st_n, guidance=float(c["sample"]["guidance"]), device=dev)
-                for st_n in step_list
-            ]
-            p_st = out_dir / "sampler_steps.png"
-            _make_grid(sweep_rows, [f"steps={n}" for n in step_list]).save(p_st)
-            images_saved.append(p_st.name)
-            ema_tag = f"ema_fast({fast_ema_val})" if swapped_fast else "ema"
-            checks.append({
-                "name": "Sampler vs training",
-                "status": "FAIL" if not sf_match else ("PASS" if convention and saved_shift is not None else "WARN"),
-                "detail": f"weights={ema_tag}, flow={convention or 'unspecified'}, checkpoint time shift={saved_shift}, scaling_factor match={sf_match} ({scale} vs {vae.config.scaling_factor}), sweep={step_list} ({p_st.name})",
-            })
+            _move_to(text_enc, dev)
+            _move_to(vae, dev)
+            try:
+                sweep_rows = [
+                    generate_images(c, eval_net, text_enc, vae, prompts[:2], seed=seed, steps=st_n, guidance=guid, device=dev)
+                    for st_n in step_list
+                ]
+                p_st = out_dir / "sampler_steps.png"
+                _make_grid(sweep_rows, [f"steps={n}" for n in step_list]).save(p_st)
+                images_saved.append(p_st.name)
+                ema_tag = f"ema_fast({fast_ema_val})" if swapped_fast else "ema"
+                checks.append({
+                    "name": "Sampler vs training",
+                    "status": "FAIL" if not sf_match else ("PASS" if convention and saved_shift is not None else "WARN"),
+                    "detail": f"weights={ema_tag}, flow={convention or 'unspecified'}, checkpoint time shift={saved_shift}, scaling_factor match={sf_match} ({scale} vs {vae.config.scaling_factor}), sweep={step_list} ({p_st.name})",
+                })
 
-            # 7. Prompt sensitivity & CFG sweep (2 very different prompts, guidance 1,2,4,6,8).
-            p1, p2 = "a bright red apple on a white wooden table", "a deep blue night sky over snowy mountains"
-            cfgs = [1.0, 2.0, 4.0, 6.0, 8.0]
-            row1, row2, diffs = [], [], []
-            for g in cfgs:
-                im1, im2 = generate_images(c, ema_net, text_enc, vae, [p1, p2], seed=seed, steps=s_steps,
-                                           guidance=g, shared_noise=True, autoguidance_weight=0.0, device=dev)
-                row1.append(im1)
-                row2.append(im2)
-                diffs.append(round(float(np.mean(np.abs(np.asarray(im1, dtype=np.float32) - np.asarray(im2, dtype=np.float32)))), 2))
-            p_cfg = out_dir / "cfg_sweep.png"
-            _make_grid([row1, row2], ["prompt A (red)", "prompt B (blue)"]).save(p_cfg)
-            images_saved.append(p_cfg.name)
-            checks.append({
-                "name": "Prompt sensitivity / CFG sweep",
-                "status": "PASS" if max(diffs) > 1.0 else "FAIL",
-                "detail": f"Shared initial noise, CFG {cfgs} mean pixel differences={diffs} ({p_cfg.name})",
-            })
-            del ema_net
+                # 7. Prompt sensitivity & CFG sweep (2 very different prompts, guidance 1,2,4,6,8).
+                p1, p2 = "a bright red apple on a white wooden table", "a deep blue night sky over snowy mountains"
+                cfgs = [1.0, 2.0, 4.0, 6.0, 8.0]
+                row1, row2, diffs = [], [], []
+                for g in cfgs:
+                    im1, im2 = generate_images(c, eval_net, text_enc, vae, [p1, p2], seed=seed, steps=s_steps,
+                                               guidance=g, shared_noise=True, autoguidance_weight=0.0, device=dev)
+                    row1.append(im1)
+                    row2.append(im2)
+                    diffs.append(round(float(np.mean(np.abs(np.asarray(im1, dtype=np.float32) - np.asarray(im2, dtype=np.float32)))), 2))
+                p_cfg = out_dir / "cfg_sweep.png"
+                _make_grid([row1, row2], ["prompt A (red)", "prompt B (blue)"]).save(p_cfg)
+                images_saved.append(p_cfg.name)
+                checks.append({
+                    "name": "Prompt sensitivity / CFG sweep",
+                    "status": "PASS" if max(diffs) > 1.0 else "FAIL",
+                    "detail": f"Shared initial noise, CFG {cfgs} mean pixel differences={diffs} ({p_cfg.name})",
+                })
+            finally:
+                _move_cpu(text_enc)
+                _move_cpu(vae)
+                del eval_net
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
         else:
             for nm in ("Precision (fp32 weights/EMA)", "Raw vs EMA weights", "Sampler vs training", "Prompt sensitivity / CFG sweep"):
                 checks.append({"name": nm, "status": "SKIP", "detail": "No checkpoint provided."})
@@ -309,7 +371,10 @@ def run_diagnosis(
             raise ValueError("The overfit diagnostic requires training images and a positive step count")
         ov_rows = [store.get_item(it["shard"], it["row"], flipped=False) for it in ov_items]
         ov_net = build_dit(c["model"], repa=False).to(dev)
+        ov_net.grad_checkpointing = True
+        use_amp = dev.type == "cuda"
         ov_opt = torch.optim.AdamW(ov_net.parameters(), lr=1e-3 if c.get("tiny") else 3e-4)
+        ov_scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=4096.0)
         z_all = torch.stack([r["mean"] for r in ov_rows]).to(dev, dtype=torch.float32) * scale
         max_len = max(len(r["emb"]) for r in ov_rows)
         h_all = torch.zeros((len(ov_rows), max_len, int(c["model"]["text_dim"])), dtype=torch.float32, device=dev)
@@ -318,7 +383,11 @@ def run_diagnosis(
             h_all[i, : len(r["emb"])] = r["emb"].to(dev, dtype=torch.float32)
             m_all[i, : len(r["emb"])] = True
         rng = torch.Generator(device=dev).manual_seed(42)
-        bs = min(len(ov_rows), 16)
+        bs = min(len(ov_rows), 4 if use_amp else 16)
+        t_shift = float(c["train"].get("time_shift", 0.0))
+        min_snr_g = float(c["train"].get("min_snr_gamma", 0.0))
+        dir_w = float(c["train"].get("direction_loss_weight", 0.0))
+
         @torch.no_grad()
         def fixed_mse():
             was_train = ov_net.training
@@ -328,7 +397,8 @@ def run_diagnosis(
                 total = torch.zeros((), device=dev)
                 for i in range(0, len(ov_rows), bs):
                     z = z_all[i:i + bs]
-                    total += len(z) * validation_velocity_mse(ov_net, z, h_all[i:i + bs], m_all[i:i + bs], rng=probe)
+                    with torch.autocast("cuda", enabled=use_amp, dtype=torch.float16):
+                        total += len(z) * validation_velocity_mse(ov_net, z, h_all[i:i + bs], m_all[i:i + bs], rng=probe)
                 return (total / len(ov_rows)).item()
             finally:
                 ov_net.train(was_train)
@@ -338,12 +408,18 @@ def run_diagnosis(
         for step_i in range(overfit_steps):
             idx = torch.arange(step_i * bs, step_i * bs + bs, device=dev) % len(ov_rows)
             ov_opt.zero_grad(set_to_none=True)
-            loss = flow_loss(ov_net, z_all[idx], h_all[idx], m_all[idx], rng=rng)
-            loss.backward()
+            with torch.autocast("cuda", enabled=use_amp, dtype=torch.float16):
+                loss = flow_loss(
+                    ov_net, z_all[idx], h_all[idx], m_all[idx], rng=rng,
+                    time_shift=t_shift, min_snr_gamma=min_snr_g, direction_weight=dir_w,
+                )
+            ov_scaler.scale(loss).backward()
+            ov_scaler.unscale_(ov_opt)
             torch.nn.utils.clip_grad_norm_(ov_net.parameters(), 1.0)
-            ov_opt.step()
+            ov_scaler.step(ov_opt)
+            ov_scaler.update()
         final_mse = fixed_mse()
-        ov_ok = final_mse < initial_mse * 0.7
+        ov_ok = math.isfinite(initial_mse) and math.isfinite(final_mse) and final_mse < initial_mse * 0.7
         checks.append({
             "name": f"Overfit {len(ov_rows)} images (no EMA/dropout)",
             "status": "PASS" if ov_ok else "FAIL",
@@ -353,9 +429,10 @@ def run_diagnosis(
         # 9. Test page display check.
         checks.append(_check_web_display())
     finally:
+        del state
         store.close()
 
-    report = {"checks": checks, "images": images_saved, "out_dir": str(out_dir)}
+    report = _sanitize_json({"checks": checks, "images": images_saved, "out_dir": str(out_dir)})
     write_json(out_dir / "diagnosis.json", report)
     return report
 

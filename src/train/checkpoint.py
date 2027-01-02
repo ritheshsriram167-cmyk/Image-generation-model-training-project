@@ -1,6 +1,8 @@
 """Full training checkpoints (keep 3), atomic async saving, weights_only=True RNG serialization."""
 import copy
+import gc
 import math
+import time
 import zipfile
 import os
 import random
@@ -12,6 +14,32 @@ import numpy as np
 import torch
 
 from src.config import check_disk, digest, read_json
+
+
+def _safe_unlink(path: Path) -> None:
+    """Unlink with gc.collect() + retry to handle transient Windows mmap locks."""
+    for attempt in range(8):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 7:
+                raise
+            gc.collect()
+            time.sleep(0.02 * (attempt + 1))
+
+
+def _safe_replace(src: Path, dst: Path) -> None:
+    """Replace with gc.collect() + retry to handle transient Windows mmap locks."""
+    for attempt in range(8):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 7:
+                raise
+            gc.collect()
+            time.sleep(0.02 * (attempt + 1))
 
 
 def checkpoints_dir(train_dir: Path) -> Path:
@@ -163,12 +191,19 @@ def snapshot_checkpoint(
     return snap
 
 
-def write_named_checkpoint(train_dir: Path, name: str, src_path_or_state: Path | dict) -> Path:
+def write_named_checkpoint(train_dir: Path, name: str, src_path_or_state: Path | dict, *, c: dict | None = None) -> Path:
     """Atomically publish last.pt, best.pt, or autoguidance.pt (exempt from step-*.pt pruning)."""
     import shutil
     if name not in ("last", "best", "autoguidance"):
         raise ValueError(f"Unsupported named checkpoint: {name}")
     ckpt_dir = checkpoints_dir(train_dir)
+    if c is not None:
+        if isinstance(src_path_or_state, Path):
+            est_bytes = src_path_or_state.stat().st_size
+        else:
+            est_mult = 6 if "ema_fast" in src_path_or_state else 5
+            est_bytes = sum(t.numel() * t.element_size() for t in src_path_or_state["model"].values()) * est_mult
+        check_disk(c, ckpt_dir, extra_gb=est_bytes / 2**30)
     dest = ckpt_dir / f"{name}.pt"
     tmp = dest.with_suffix(f".{os.getpid()}.{threading.get_ident()}.part")
     try:
@@ -179,11 +214,20 @@ def write_named_checkpoint(train_dir: Path, name: str, src_path_or_state: Path |
         with zipfile.ZipFile(tmp) as archive:
             if archive.testzip() is not None:
                 raise ValueError(f"Corrupted {name}.pt write")
+        loaded = torch.load(tmp, weights_only=True, map_location="cpu", mmap=True)
+        try:
+            if not isinstance(loaded, dict) or "step" not in loaded or "model" not in loaded:
+                raise ValueError(f"Invalid {name}.pt readback")
+            if isinstance(src_path_or_state, dict):
+                if loaded.get("step") != src_path_or_state.get("step") or loaded.get("manifest_hash") != src_path_or_state.get("manifest_hash"):
+                    raise ValueError(f"{name}.pt readback mismatch")
+        finally:
+            del loaded
         with tmp.open("r+b") as stream:
             os.fsync(stream.fileno())
-        tmp.replace(dest)
+        _safe_replace(tmp, dest)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        _safe_unlink(tmp)
         raise
     return dest
 
@@ -224,14 +268,16 @@ def write_checkpoint(
                 raise ValueError("Corrupted checkpoint write")
         # Prove the file can be read by the restricted loader before publish/prune.
         loaded = torch.load(tmp, weights_only=True, map_location="cpu", mmap=True)
-        if loaded["step"] != step or loaded["manifest_hash"] != state["manifest_hash"]:
-            raise ValueError("Checkpoint readback mismatch")
-        del loaded
+        try:
+            if loaded["step"] != step or loaded["manifest_hash"] != state["manifest_hash"]:
+                raise ValueError("Checkpoint readback mismatch")
+        finally:
+            del loaded
         with tmp.open("r+b") as stream:
             os.fsync(stream.fileno())
-        tmp.replace(dest)
+        _safe_replace(tmp, dest)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        _safe_unlink(tmp)
         raise
     if backup_cb:
         backup_cb(dest, step)
@@ -241,6 +287,7 @@ def write_checkpoint(
         if candidate == dest:
             current.append(candidate)
             continue
+        prior = None
         try:
             prior = torch.load(candidate, weights_only=True, map_location="cpu", mmap=True)
             if (prior.get("manifest_hash") == state["manifest_hash"]
@@ -248,9 +295,10 @@ def write_checkpoint(
                     and prior.get("scheduler",{}).get("topology") == state["scheduler"].get("topology")
                     and 0 <= prior["step"] < step and candidate.stem == f"step-{prior['step']:09d}"):
                 current.append(candidate)
-            del prior
         except Exception as exc:
             print(f"Preserving unrecognized checkpoint {candidate.name}: {exc}",flush=True)
+        finally:
+            del prior
     pending_doc = read_json(train_dir / "hf_pending.json", {}) or {}
     held_paths = {str(Path(p).resolve()) for p in (pending_doc.get("paths") or ()) if p}
     for old in current[keep:]:
@@ -258,7 +306,7 @@ def write_checkpoint(
             continue
         if str(old.resolve()) in held_paths:
             continue
-        old.unlink(missing_ok=True)
+        _safe_unlink(old)
     # The numbered checkpoint has already been verified and is only ever replaced atomically.
     publish_verified_checkpoint(train_dir, "last", dest)
     print(f"Checkpoint saved: {dest.name}", flush=True)
@@ -277,11 +325,12 @@ def _validate_adamw_opt(opt: dict, params: list, state: dict, optimizer=None) ->
         if not (0 < g["lr"] < math.inf and 0 < g["eps"] < math.inf and len(g["betas"]) == 2
                 and all(0 <= b < 1 for b in g["betas"]) and 0 <= g["weight_decay"] < math.inf):
             raise ValueError("Invalid optimizer hyperparameters")
+    check_shapes = optimizer is not None or len(opt["param_groups"]) == 1
     for idx, p in zip(ids, params):
         if idx in opt["state"]:
             moments = opt["state"][idx]
             for name in ("exp_avg", "exp_avg_sq"):
-                if moments[name].shape != p.shape or not torch.isfinite(moments[name]).all():
+                if (check_shapes and moments[name].shape != p.shape) or not torch.isfinite(moments[name]).all():
                     raise ValueError("Invalid optimizer moments")
             if not 0 <= float(moments["step"]) < math.inf or (moments["exp_avg_sq"] < 0).any():
                 raise ValueError("Invalid optimizer step")
@@ -347,13 +396,23 @@ def _validate_state(state, net, optimizer, scaler):
     if isinstance(opt, dict) and opt.get("kind") == "combined_muon_adamw":
         if optimizer is not None and not hasattr(optimizer, "muon"):
             raise ValueError("Checkpoint uses Muon+AdamW; switch train.optimizer to muon.")
+        if not {"adamw", "muon"} <= opt.keys():
+            raise ValueError("Incomplete Muon+AdamW optimizer state")
+        for part_name in ("adamw", "muon"):
+            if not isinstance(opt[part_name], dict) or not {"param_groups", "state"} <= opt[part_name].keys():
+                raise ValueError(f"Invalid {part_name} optimizer state")
         if optimizer is not None:
-            _validate_adamw_opt(opt["adamw"], list(optimizer.adamw.param_groups[0]["params"]), state, optimizer.adamw)
+            adam_params = [p for g in optimizer.adamw.param_groups for p in g["params"]]
+            _validate_adamw_opt(opt["adamw"], adam_params, state, optimizer.adamw)
             muon_opt = opt["muon"]
             muon_params = [p for g in optimizer.muon.param_groups for p in g["params"]]
             ids = [i for g in muon_opt["param_groups"] for i in g["params"]]
             if len(ids) != len(muon_params) or len(set(ids)) != len(ids) or not set(muon_opt["state"]).issubset(ids):
                 raise ValueError("Invalid Muon optimizer layout")
+            if state["step"] and state["scheduler"].get("topology") and set(ids) != set(muon_opt["state"]):
+                raise ValueError("Missing Muon optimizer state")
+            if [len(g["params"]) for g in muon_opt["param_groups"]] != [len(g["params"]) for g in optimizer.muon.param_groups]:
+                raise ValueError("Muon optimizer groups changed")
             for g in muon_opt["param_groups"]:
                 if not (0 < g["lr"] < math.inf and 0 <= g["weight_decay"] < math.inf and 0 <= g["momentum"] < 1):
                     raise ValueError("Invalid Muon hyperparameters")
@@ -363,21 +422,31 @@ def _validate_state(state, net, optimizer, scaler):
                     if buf.shape != p.shape or buf.dtype != p.dtype or not torch.isfinite(buf).all():
                         raise ValueError("Invalid Muon momentum buffer")
         else:
-            if not {"adamw", "muon"} <= opt.keys():
-                raise ValueError("Incomplete Muon+AdamW optimizer state")
-            for part_name in ("adamw", "muon"):
-                if not isinstance(opt[part_name], dict) or not {"param_groups", "state"} <= opt[part_name].keys():
-                    raise ValueError(f"Invalid {part_name} optimizer state")
-            for g in opt["muon"]["param_groups"]:
+            muon_opt = opt["muon"]
+            ids = [i for g in muon_opt["param_groups"] for i in g["params"]]
+            if len(set(ids)) != len(ids) or not set(muon_opt["state"]).issubset(ids):
+                raise ValueError("Invalid Muon optimizer layout")
+            if state["step"] and state["scheduler"].get("topology") and set(ids) != set(muon_opt["state"]):
+                raise ValueError("Missing Muon optimizer state")
+            for g in opt["adamw"]["param_groups"]:
+                if not (0 < g["lr"] < math.inf and 0 < g["eps"] < math.inf and len(g["betas"]) == 2
+                        and all(0 <= b < 1 for b in g["betas"]) and 0 <= g["weight_decay"] < math.inf):
+                    raise ValueError("Invalid AdamW optimizer hyperparameters")
+            for st_entry in opt["adamw"]["state"].values():
+                for name in ("exp_avg", "exp_avg_sq"):
+                    if name not in st_entry or not torch.isfinite(st_entry[name]).all():
+                        raise ValueError("Invalid optimizer moments")
+            for g in muon_opt["param_groups"]:
                 if not (0 < g["lr"] < math.inf and 0 <= g["weight_decay"] < math.inf and 0 <= g["momentum"] < 1):
                     raise ValueError("Invalid Muon hyperparameters")
-            for st_entry in opt["muon"]["state"].values():
+            for st_entry in muon_opt["state"].values():
                 if "momentum_buffer" in st_entry and not torch.isfinite(st_entry["momentum_buffer"]).all():
                     raise ValueError("Invalid Muon momentum buffer")
     else:
         if optimizer is not None and hasattr(optimizer, "muon"):
             raise ValueError("Checkpoint uses AdamW; switch train.optimizer to adamw.")
-        _validate_adamw_opt(opt, list(net.parameters()), state, optimizer)
+        adam_params = [p for g in optimizer.param_groups for p in g["params"]] if optimizer is not None else list(net.parameters())
+        _validate_adamw_opt(opt, adam_params, state, optimizer)
     if scaler is not None:
         copy.deepcopy(scaler).load_state_dict(state["scaler"])
     rng = state["rng"]
@@ -403,6 +472,7 @@ def load_checkpoint(
     topology: dict | None = None,
     ema_fast=None,
     allow_extend_horizon: bool = False,
+    verify_zip: bool = True,
 ) -> dict:
     failures = []
     candidates = [path] if path is not None else list_checkpoints(train_dir)
@@ -418,9 +488,10 @@ def load_checkpoint(
         if file is None or not file.is_file():
             continue
         try:
-            with zipfile.ZipFile(file) as archive:
-                if archive.testzip() is not None:
-                    raise ValueError("Checkpoint checksum error")
+            if verify_zip:
+                with zipfile.ZipFile(file) as archive:
+                    if archive.testzip() is not None:
+                        raise ValueError("Checkpoint checksum error")
             state = torch.load(file, weights_only=True, map_location="cpu")
             if path is None and file.name.startswith("step-") and file.stem != f"step-{state['step']:09d}":
                 raise ValueError("Checkpoint filename and saved step disagree")
@@ -444,8 +515,7 @@ def load_checkpoint(
                     raise ValueError("Training topology or recipe changed. Start a new run.")
                 # A new split starts its own schedule. A small pilot may have capped
                 # the auto batch below the best usable size for the full dataset.
-                resize = (new_dataset and c["model"].get("architecture") == "nn4_umem"
-                          and c["train"]["batch_per_gpu"] == "auto")
+                resize = (new_dataset and c["train"]["batch_per_gpu"] == "auto")
                 if old and old["batch"] != topology["batch"] and not resize and not (
                         topology.get("oom") and topology["batch"] < old["batch"]):
                     raise ValueError("Effective batch changed. Restore the original batch.")

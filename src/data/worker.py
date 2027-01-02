@@ -1,5 +1,6 @@
 """GPU worker: persistent CPU decode/preprocess pool, Florence-2, SD-VAE (encode+decode), T5 FP32->FP16."""
 import gc
+import hashlib
 import io
 import math
 import os
@@ -17,7 +18,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 
-from src.config import image_wh, check_disk, cpu_count, read_json, write_json
+from src.config import image_wh, check_disk, read_json, worker_cpu_count, write_json
 from src.data.coordinator import clear_zip_cache, read_raw_bytes
 from src.data.shards import claim_work_unit, mark_unit_done, pack_embeddings, save_empty_embedding, save_shard
 from src.model.dino import RealDINOv2, TinyDINOv2, laplacian_variance
@@ -117,7 +118,11 @@ def color_thumb_hex(im: Image.Image) -> str:
 def to_rgb_white(im: Image.Image) -> Image.Image:
     if im.mode == "RGB" and "transparency" not in im.info:
         return im
-    if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+    if im.mode in ("I;16", "I;16B", "I;16L", "I;16N"):
+        arr = np.asarray(im, dtype=np.float32)
+        arr = np.clip(arr / 256.0, 0.0, 255.0).astype(np.uint8)
+        return Image.fromarray(arr, mode="L").convert("RGB")
+    if im.mode in ("RGBA", "LA", "PA") or (im.mode in ("P", "RGB", "L") and "transparency" in im.info):
         rgba = im.convert("RGBA")
         bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
         return Image.alpha_composite(bg, rgba).convert("RGB")
@@ -136,7 +141,6 @@ def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb:
     PNG encoding is deferred to the writer thread and performed ONLY for kept val/review images."""
     data, err = read_raw_bytes(item["path"], int(item.get("member", -1)), int(max_file_mb) * 2**20)
     if data is not None and item.get("sha256"):
-        import hashlib
         if hashlib.sha256(data).hexdigest() != item["sha256"]:
             raise ValueError("Source changed after inventory. Refresh and prepare again.")
     if err is not None or data is None:
@@ -186,7 +190,7 @@ def decode_and_crop(item: dict, image_size: int, caption_size: int, max_file_mb:
             if embedded_caption:
                 out["embedded_caption"] = embedded_caption
             return out
-    except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError, Image.DecompressionBombError, struct.error, OverflowError):
+    except (OSError, ValueError, SyntaxError, EOFError, zlib.error, IndexError, Image.DecompressionBombError, struct.error, OverflowError, NotImplementedError):
         return {"ok": False, "reason": "corrupt", "item": item}
 
 
@@ -217,9 +221,10 @@ class RealCaptioner:
             tok.padding_side = "left"
             if getattr(tok, "pad_token", None) is None and getattr(tok, "eos_token", None) is not None:
                 tok.pad_token = tok.eos_token
+        self._dtype = torch.float16 if device.type == "cuda" else torch.float32
         net = None
         for attn in ("sdpa", "eager"):
-            for dtype_kw in ({"dtype": torch.float16}, {"torch_dtype": torch.float16}):
+            for dtype_kw in ({"dtype": self._dtype}, {"torch_dtype": self._dtype}):
                 try:
                     net = Florence2ForConditionalGeneration.from_pretrained(name, revision=revision, attn_implementation=attn, **dtype_kw)
                     break
@@ -228,32 +233,35 @@ class RealCaptioner:
             if net is not None:
                 break
         if net is None:
-            net = Florence2ForConditionalGeneration.from_pretrained(name, revision=revision, torch_dtype=torch.float16, attn_implementation="eager")
+            net = Florence2ForConditionalGeneration.from_pretrained(name, revision=revision, torch_dtype=self._dtype, attn_implementation="eager")
         self.net = net.eval().requires_grad_(False).to(device)
-        self.batch_size = self._auto_batch(c)
+        self.base_batch_size, self.batch_size = self._auto_batch(c)
 
-    def _auto_batch(self, c: dict) -> int:
+    def _auto_batch(self, c: dict) -> tuple[int, int]:
         raw = c["caption"]["batch_size"]
         if str(raw).isdigit():
-            return max(1, int(raw))
+            bs = max(1, int(raw))
+            return bs, bs
         if self.device.type != "cuda":
-            return 8
-        total_gb = torch.cuda.get_device_properties(self.device).total_memory / 2**30
-        base = 48 if total_gb >= 20 else (32 if total_gb >= 12 else 16)
+            base = 8
+        else:
+            total_gb = torch.cuda.get_device_properties(self.device).total_memory / 2**30
+            base = 48 if total_gb >= 20 else (32 if total_gb >= 12 else 16)
         beams = max(1, int(c["caption"].get("num_beams", 1)))
-        return max(1, base // beams)
+        return base, max(1, base // beams)
 
     def preprocess(self, images: list[Image.Image], *, task: str | None = None) -> dict:
         active_task = task or self.task
         inputs = self.processor(text=[active_task] * len(images), images=images, padding=True, return_tensors="pt")
         pin = self.device.type == "cuda"
+        dtype = getattr(self, "_dtype", torch.float16 if self.device.type == "cuda" else torch.float32)
         out: dict[str, Any] = {
             "_task": active_task,
             "_image_sizes": [tuple(im.size) for im in images],
         }
         for k, v in inputs.items():
             if torch.is_tensor(v):
-                t = v.to(torch.float16) if v.is_floating_point() else v
+                t = v.to(dtype) if v.is_floating_point() else v
                 if pin and t.device.type == "cpu":
                     try:
                         t = t.pin_memory()
@@ -268,8 +276,9 @@ class RealCaptioner:
     def caption_inputs(self, inputs: dict, *, num_beams: int = 1, no_repeat_ngram_size: int = 4) -> list[str]:
         active_task = str(inputs.get("_task") or self.task)
         img_sizes = inputs.get("_image_sizes") or []
+        dtype = getattr(self, "_dtype", torch.float16 if self.device.type == "cuda" else torch.float32)
         moved = {
-            k: (v.to(self.device, dtype=torch.float16 if v.is_floating_point() else v.dtype, non_blocking=True)
+            k: (v.to(self.device, dtype=dtype if v.is_floating_point() else v.dtype, non_blocking=True)
                 if torch.is_tensor(v) else v)
             for k, v in inputs.items()
             if not str(k).startswith("_")
@@ -348,6 +357,12 @@ class RealTextEncoder:
 
     @torch.inference_mode()
     def encode_padded(self, texts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
+        if not texts:
+            dim = int(getattr(self.encoder.config, "d_model", 0) or getattr(self.encoder.config, "hidden_size", 0))
+            return (
+                torch.empty((0, 0, dim), dtype=torch.float32, device=self.device),
+                torch.empty((0, 0), dtype=torch.bool, device=self.device),
+            )
         positions = {text: i for i, text in enumerate(dict.fromkeys(texts))}
         batch = self.tok(list(positions), max_length=self.max_tokens, truncation=True, padding=True, return_tensors="pt")
         ids = batch["input_ids"].to(self.device, dtype=torch.long, non_blocking=True)
@@ -378,7 +393,7 @@ class RealVAE:
         if self.device.type != "cuda":
             return 8
         total_gb = torch.cuda.get_device_properties(self.device).total_memory / 2**30
-        baseline = 48 if total_gb >= 12 else 16
+        baseline = 32 if total_gb >= 20 else (24 if total_gb >= 12 else 12)
         return max(1, baseline * 256**2 // max(256**2, math.prod(image_wh(c))))
 
     def to_device(self, device: torch.device) -> None:
@@ -426,8 +441,9 @@ class RealTAESD:
     def __init__(self, c: dict, device: torch.device):
         from diffusers import AutoencoderTiny
         name = c.get("sample", {}).get("taesd_model", "madebyollin/taesd")
+        revision = c.get("sample", {}).get("taesd_revision")
         self.device = device
-        self.taesd = AutoencoderTiny.from_pretrained(name).eval().requires_grad_(False).to(device)
+        self.taesd = AutoencoderTiny.from_pretrained(name, revision=revision).eval().requires_grad_(False).to(device)
         self.config = type("Cfg", (), {"scaling_factor": 1.0})()
 
     def to_device(self, device: torch.device) -> None:
@@ -541,8 +557,8 @@ def process_unit(
     val_frac = float(c["data"].get("val_fraction", 0.02))
     coord_meta = read_json(run_dir / "coordinator.json", {}) or {}
     total_est = int(coord_meta.get("accepted") or len(items))
-    # Higher safety margin so heavy filtering cannot leave verify_run() short of validation/pair PNGs.
-    png_prob = 1.0 if total_est <= 1000 else min(1.0, max(0.06, val_frac * 2.5, 500.0 / max(1, total_est)))
+    # Cap excess raw PNG writes on huge runs while retaining safety margin for val + pair samples.
+    png_prob = 1.0 if total_est <= 1000 else min(1.0, max(val_frac * 1.5, 300.0 / max(1, total_est)))
     cap_bs = max(1, getattr(captioner, "batch_size", 8)) if captioner is not None else 8
     vae_bs = max(1, getattr(vae, "batch_size", 8))
     min_chunk = 8 if c.get("tiny") else (64 if captioner is None and cap_mode == "external_only" else 32)
@@ -553,17 +569,22 @@ def process_unit(
 
     from src.data.labels import clean_external_caption
 
+    def _valid_normalized_ext(raw_val) -> str | None:
+        cleaned = clean_external_caption(raw_val)
+        if not cleaned:
+            return None
+        med = medium_caption(cleaned)
+        return cleaned if (med and external_caption_ok(med)) else None
+
     def _item_has_ext_cap(it: dict) -> bool:
         if cap_mode == "florence":
             return False
-        cand = clean_external_caption(it.get("caption"))
-        return bool(cand and external_caption_ok(cand))
+        return _valid_normalized_ext(it.get("caption")) is not None
 
     def _entry_ext_cap(entry: dict) -> str | None:
         if cap_mode == "florence":
             return None
-        cand = clean_external_caption(entry["item"].get("caption") or entry.get("embedded_caption"))
-        return cand if (cand and external_caption_ok(cand)) else None
+        return _valid_normalized_ext(entry["item"].get("caption") or entry.get("embedded_caption"))
 
     def _ensure_captioner():
         nonlocal captioner, cap_bs, can_overlap_cap
@@ -631,6 +652,7 @@ def process_unit(
     kept_means, kept_logvars = [], []
     kept_fmeans, kept_flogvars = [], []
     kept_dino_patch, kept_dino_cls = [], []
+    kept_flip_dino_patch, kept_flip_dino_cls = [], []
     kept_flip_ok = []
     med_seqs = []
     min_sharp = float(c["data"].get("min_sharpness", 0.0))
@@ -785,7 +807,7 @@ def process_unit(
                     vae_out, vae_bs = _run_adaptive(
                         list(range(len(valid_entries))),
                         vae_bs,
-                        lambda idxs: list(zip(*vae.encode(x[idxs[0]:idxs[-1]+1]))),
+                        lambda idxs: list(zip(*vae.encode(x[idxs]))),
                         "VAE",
                     )
                     vae.batch_size = vae_bs
@@ -794,6 +816,8 @@ def process_unit(
 
                     # Encode flipped latents ONLY for flip_ok rows (aligned per index; pre-encoding RGB flip per K4!).
                     flip_map: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+                    flip_indices: list[int] = []
+                    fx = None
                     if flips:
                         flip_indices = [i for i, (_, _, f_ok) in enumerate(valid_entries) if f_ok]
                         if flip_indices:
@@ -801,7 +825,7 @@ def process_unit(
                             f_out, vae_bs = _run_adaptive(
                                 list(range(len(flip_indices))),
                                 vae_bs,
-                                lambda idxs: list(zip(*vae.encode(fx[idxs[0]:idxs[-1]+1]))),
+                                lambda idxs: list(zip(*vae.encode(fx[idxs]))),
                                 "VAE-flip",
                             )
                             vae.batch_size = vae_bs
@@ -821,6 +845,7 @@ def process_unit(
                     med_embs = [by_text[t] for t in med_texts]
 
                     dino_patches = dino_clss = None
+                    flip_dino_map: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
                     if dino is not None:
                         report("dino",before,decoded=processed,captioned=processed,latents=processed,text_encoded=processed)
                         raw_dbs = c.get("dino", {}).get("batch_size", "auto")
@@ -829,12 +854,23 @@ def process_unit(
                         d_out, d_bs = _run_adaptive(
                             list(range(len(valid_entries))),
                             max(1, d_bs),
-                            lambda idxs: list(zip(*dino.extract(x[idxs[0]:idxs[-1]+1]))),
+                            lambda idxs: list(zip(*dino.extract(x[idxs]))),
                             "DINOv2",
                         )
                         dino.safe_batch = d_bs
                         dino_patches = [p.to(torch.float16).cpu() for p, _ in d_out]
                         dino_clss = [cls.to(torch.float16).cpu() for _, cls in d_out]
+                        if flips and flip_indices and fx is not None:
+                            fd_out, d_bs = _run_adaptive(
+                                list(range(len(flip_indices))),
+                                max(1, d_bs),
+                                lambda idxs: list(zip(*dino.extract(fx[idxs]))),
+                                "DINOv2-flip",
+                            )
+                            dino.safe_batch = d_bs
+                            for local_k, orig_k in enumerate(flip_indices):
+                                fp, fcls = fd_out[local_k]
+                                flip_dino_map[orig_k] = (fp.to(torch.float16).cpu(), fcls.to(torch.float16).cpu())
 
                     for idx, (entry, med, f_ok) in enumerate(valid_entries):
                         m, lv = means[idx], logvars[idx]
@@ -864,7 +900,8 @@ def process_unit(
                             else:
                                 f_ok = False
                         if dino is not None and dino_patches is not None and dino_clss is not None:
-                            if not (torch.isfinite(dino_patches[idx]).all() and torch.isfinite(dino_clss[idx]).all()):
+                            dp, dcls = dino_patches[idx], dino_clss[idx]
+                            if not (torch.isfinite(dp).all() and torch.isfinite(dcls).all()):
                                 rejected_count += 1
                                 meta_rows.append({
                                     "id": entry["item"]["id"], "sha256": entry["item"]["sha256"],
@@ -872,6 +909,14 @@ def process_unit(
                                     "kept": False, "reason": "non_finite_dino",
                                 })
                                 continue
+                            fdp, fdcls = dp, dcls
+                            if flips and f_ok and idx in flip_dino_map:
+                                cand_fdp, cand_fdcls = flip_dino_map[idx]
+                                if torch.isfinite(cand_fdp).all() and torch.isfinite(cand_fdcls).all():
+                                    fdp, fdcls = cand_fdp, cand_fdcls
+                                else:
+                                    f_ok = False
+                                    fm, flv = m, lv
                         kept_means.append(m)
                         kept_logvars.append(lv)
                         if flips:
@@ -880,6 +925,9 @@ def process_unit(
                         if dino is not None and dino_patches is not None and dino_clss is not None:
                             kept_dino_patch.append(dino_patches[idx])
                             kept_dino_cls.append(dino_clss[idx])
+                            if flips:
+                                kept_flip_dino_patch.append(fdp)
+                                kept_flip_dino_cls.append(fdcls)
                         kept_flip_ok.append(f_ok)
                         med_seqs.append(me16)
                         img_id = entry["item"]["id"]
@@ -888,8 +936,7 @@ def process_unit(
                         if png_prob >= 1.0:
                             kept_png_jobs.append((img_id, entry["vae_arr"]))
                         else:
-                            import hashlib as _hl
-                            hv = int.from_bytes(_hl.sha256(f"{split_seed}:{entry['item']['sha256']}".encode("utf8")).digest()[:4], "big") / (2**32)
+                            hv = int.from_bytes(hashlib.sha256(f"{split_seed}:{entry['item']['sha256']}".encode("utf8")).digest()[:4], "big") / (2**32)
                             if hv <= png_prob:
                                 kept_png_jobs.append((img_id, entry["vae_arr"]))
                         meta_row = {
@@ -937,13 +984,21 @@ def process_unit(
         if dino is not None and kept_dino_patch:
             tensors["dino_patch"] = torch.stack(kept_dino_patch, dim=0).contiguous()
             tensors["dino_cls"] = torch.stack(kept_dino_cls, dim=0).contiguous()
+            if flips and len(kept_flip_dino_patch) == len(kept_dino_patch):
+                tensors["flip_dino_patch"] = torch.stack(kept_flip_dino_patch, dim=0).contiguous()
+                tensors["flip_dino_cls"] = torch.stack(kept_flip_dino_cls, dim=0).contiguous()
 
     def _write_one_png(job: tuple[str, np.ndarray]) -> None:
         img_id, arr_uint8 = job
         png_bytes = _encode_png(Image.fromarray(arr_uint8))
-        tmp = preview_dir / f"{img_id}.{os.getpid()}.{threading.get_ident()}.part"
-        tmp.write_bytes(png_bytes)
-        tmp.replace(preview_dir / f"{img_id}.png")
+        dst = preview_dir / f"{img_id}.png"
+        tmp = dst.with_name(f"{dst.name}.{os.getpid()}.{threading.get_ident()}.part")
+        try:
+            tmp.write_bytes(png_bytes)
+            tmp.replace(dst)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def _finish_write():
         # Defer PNG compression exclusively to kept images, parallelized across encode_pool when supplied.
@@ -1006,7 +1061,7 @@ def run_worker(
     use_tiny = bool(c.get("tiny"))
     if gpu_index is not None and torch.cuda.is_available() and not use_tiny:
         torch.cuda.set_device(gpu_index)
-        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.benchmark = False
         device = torch.device("cuda", gpu_index)
         worker_id = f"gpu{gpu_index}"
     else:
@@ -1044,7 +1099,7 @@ def run_worker(
             dino = RealDINOv2(c, device)
         gpus = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
         # High reader concurrency overlaps FUSE network reads & PNG zlib writes on Kaggle T4 x2.
-        cores = max(1, cpu_count() // gpus)
+        cores = max(1, worker_cpu_count() // gpus)
         num_loaders = min(32, max(12, cores * 8))
         num_encoders = min(8, max(2, cores * 2))
         if device.type == "cuda":
@@ -1127,6 +1182,8 @@ def run_worker(
         _write_heartbeat(run_dir,worker_id,"",0,0,"finished")
         return totals
     finally:
+        for fut in pending_writes:
+            fut.cancel()
         from src.data.coordinator import close_all_zip_caches
         close_all_zip_caches()
         del captioner, vae, text_enc, dino
@@ -1147,11 +1204,12 @@ def compare_beams(c: dict, run_dir: Path, limit: int = 200, *, bench_ngram: bool
             for r in read_json(p)["items"] if r["id"] in ids and not r.get("hf_temp")]
     random.Random(seed).shuffle(rows)
     images = []
+    img_width, img_height = image_wh(c)
     try:
         for item in rows:
             if len(images) >= limit:
                 break
-            rec = decode_and_crop(item, settings["image_size"], settings["caption_image_size"], settings["max_file_mb"])
+            rec = decode_and_crop(item, img_height, settings["caption_image_size"], settings["max_file_mb"], image_width=img_width)
             if rec["ok"]:
                 images.append(rec["cap_im"])
     finally:
@@ -1169,13 +1227,14 @@ def compare_beams(c: dict, run_dir: Path, limit: int = 200, *, bench_ngram: bool
         raise ValueError("No images available for beam comparison.")
     device = torch.device("cuda", 0) if torch.cuda.is_available() and not c.get("tiny") else torch.device("cpu")
     cap = TinyCaptioner(c, device) if c.get("tiny") else RealCaptioner(c, device)
-    bs = max(1, getattr(cap, "batch_size", 8))
+    base_bs = max(1, getattr(cap, "base_batch_size", getattr(cap, "batch_size", 8)))
 
     def _run_mode(beams: int, ngram: int) -> dict:
         t0 = time.monotonic()
         texts = []
-        for pos in range(0, len(images), max(1, bs // max(1, beams))):
-            chunk = images[pos : pos + max(1, bs // max(1, beams))]
+        step_bs = max(1, base_bs // max(1, beams))
+        for pos in range(0, len(images), step_bs):
+            chunk = images[pos : pos + step_bs]
             try:
                 raw = cap.caption_batch(chunk, num_beams=beams, no_repeat_ngram_size=ngram)
             except TypeError:

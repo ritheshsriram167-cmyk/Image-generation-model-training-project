@@ -36,6 +36,9 @@ class StateStore:
             "subset_id": None,
             "data_run_id": None,
             "train_run_id": None,
+            "stop_requested": False,
+            "stop_reason": None,
+            "resume_pending": False,
             "train_when_ready": False,
             "model_exports": {},
             "final_model_id": None,
@@ -98,12 +101,20 @@ class StateStore:
 
     def invalidate_selection(self, datasets: list[str], subset_id: str | None = None) -> None:
         with self._lock:
+            clean_ds = sorted(set(datasets))
             self.data.update({
                 "stage": "not_started",
-                "datasets": sorted(set(datasets)),
+                "datasets": clean_ds,
                 "subset_id": subset_id,
                 "data_run_id": None,
                 "train_run_id": None,
+                "stop_requested": False,
+                "stop_reason": None,
+                "resume_pending": False,
+                "train_when_ready": False,
+                "force": False,
+                "eval_running": False,
+                "eval_error": None,
                 "completed_step": None,
                 "final_model_id": None,
                 "export_error": None,
@@ -111,7 +122,7 @@ class StateStore:
                 "restarts": 0,
                 "prep": {
                     "stage": "not_started",
-                    "datasets": sorted(set(datasets)),
+                    "datasets": clean_ds,
                     "total": 0,
                     "eta": None,
                     "error": None,

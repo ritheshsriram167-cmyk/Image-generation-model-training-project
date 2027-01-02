@@ -1,9 +1,9 @@
-"""Precision Kaggle 3-hour session guard, secret checker, status beacon & official API handoff.
+"""Optional Kaggle session guard, secret checker, status beacon & official API handoff.
 
 Strictly follows Kaggle platform policies:
 - Uses official `kaggle_secrets.UserSecretsClient` and official `KaggleApi` only.
 - NEVER spoofs activity, bypasses idle limits, or defeats platform controls.
-- Tracks exact remaining time against the 3-hour session cutoff, flushes a verified
+- Tracks exact remaining time against a configured session cutoff, flushes a verified
   checkpoint + specs + calibration JSON to Hugging Face Hub before cutoff, emits structured handoff
   messages (console, HF Hub `specs/session_handoff_*.json`, and optional push notifications),
   and optionally triggers the next clean session via `kaggle kernels push` ONLY when
@@ -19,6 +19,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -136,7 +137,7 @@ class KaggleGuard:
             f"Version={ver_label} step={step:,} | Loss={(metrics or {}).get('loss')} | CQI={(metrics or {}).get('cqi')} | L-CQI={(metrics or {}).get('l_cqi')}",
             f"HF_HUB={'CONNECTED' if (hf_status or {}).get('connected') else 'DISCONNECTED'} | "
             f"Free={storage.get('free_label', 'N/A')} / {storage.get('total_label', 'N/A')}",
-            f"Session elapsed={elapsed_s // 60}m | remaining={(str(int(remaining_s) // 60) + 'm') if remaining_s is not None else 'unlimited'}",
+            f"Session elapsed={elapsed_s // 60}m | remaining={(str(int(remaining_s) // 60) + 'm') if remaining_s is not None else 'lab timer off'}",
             f"Secrets detected ({len(found_secret_names)}): {', '.join(found_secret_names) or 'none'}",
         ]
         if note:
@@ -174,6 +175,12 @@ class KaggleGuard:
         delivered: list[str] = []
         text = beacon["message"]
         client = self._http()
+        def _is_https_url(url: str) -> bool:
+            try:
+                p = urlparse(str(url or "").strip())
+                return p.scheme == "https" and bool(p.hostname)
+            except Exception:
+                return False
         try:
             if notify.get("NTFY_TOPIC"):
                 topic = re.sub(r"[^A-Za-z0-9._-]", "", notify["NTFY_TOPIC"])
@@ -188,7 +195,7 @@ class KaggleGuard:
                             delivered.append("ntfy")
                     except Exception:
                         pass
-            if notify.get("DISCORD_WEBHOOK_URL"):
+            if notify.get("DISCORD_WEBHOOK_URL") and _is_https_url(notify["DISCORD_WEBHOOK_URL"]):
                 try:
                     r = client.post(notify["DISCORD_WEBHOOK_URL"], json={"content": text[:1900]})
                     if r.status_code < 400:
@@ -203,7 +210,7 @@ class KaggleGuard:
                         delivered.append("telegram")
                 except Exception:
                     pass
-            if notify.get("WEBHOOK_URL"):
+            if notify.get("WEBHOOK_URL") and _is_https_url(notify["WEBHOOK_URL"]):
                 try:
                     r = client.post(notify["WEBHOOK_URL"], json=beacon)
                     if r.status_code < 400:
@@ -226,6 +233,7 @@ class KaggleGuard:
         metrics: dict[str, Any] | None = None,
         note: str = "",
         notify_remote: bool = True,
+        upload_hf: bool = True,
     ) -> dict[str, Any]:
         """Persist, log, optionally upload to Hugging Face Hub, and push a precision status/handoff beacon."""
         hf_st = hf_sync.public_status() if hf_sync is not None else None
@@ -238,27 +246,31 @@ class KaggleGuard:
             metrics=metrics,
             note=note,
         )
-        write_json(self.handoff_path, beacon)
-        with self._lock:
-            self._last_beacon = beacon
         print(beacon["message"], flush=True)
 
-        if hf_sync is not None and hf_sync.is_connected():
+        if hf_sync is not None and upload_hf and event != "heartbeat" and hf_sync.is_connected():
+            kg = scan_kaggle_secrets(_use_kaggle=False)
             try:
                 hf_sync.upload_session_handoff((project or {}).get("id"), beacon)
                 beacon["hf_logged"] = True
             except Exception as exc:
                 beacon["hf_logged"] = False
-                beacon["hf_log_error"] = scrub_secrets(str(exc))
+                beacon["hf_log_error"] = scrub_secrets(
+                    str(exc),
+                    extra=(kg["hf_token"], *kg["notify"].values()),
+                )
 
         if notify_remote:
             channels = self._deliver_notifications(beacon)
             beacon["notified_channels"] = channels
             with self._lock:
                 self._last_notify_status = f"Sent via {', '.join(channels)}" if channels else "Console & HF Hub only"
+        write_json(self.handoff_path, beacon)
+        with self._lock:
+            self._last_beacon = beacon
         return beacon
 
-    def trigger_official_kernel_resume(self, *, resume_count: int = 0, reason: str = "3h session limit") -> dict[str, Any]:
+    def trigger_official_kernel_resume(self, *, resume_count: int = 0, reason: str = "configured session limit") -> dict[str, Any]:
         """Optionally push the configured Kaggle notebook for a clean fresh run via official Kaggle API."""
         with self._op_lock:
             with self._lock:
@@ -304,7 +316,10 @@ class KaggleGuard:
                     "reason": scrub_secrets(reason),
                 }
             except Exception as exc:
-                msg = scrub_secrets(str(exc), extra=(kg["key"], kg["api_token"]))
+                msg = scrub_secrets(
+                    str(exc),
+                    extra=(kg["key"], kg["api_token"], kg["hf_token"], *kg["notify"].values()),
+                )
                 with self._lock:
                     self._api_error = msg
                 return {"triggered": False, "reason": msg}

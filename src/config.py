@@ -1,5 +1,6 @@
 """Configuration loading, validation, runtime paths, and Kaggle environment setup."""
 import math
+import re
 import time
 import copy
 import hashlib
@@ -8,6 +9,7 @@ import os
 import shutil
 import tempfile
 import threading
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -131,20 +133,29 @@ def worker_env(base_env: dict[str, str] | None = None, *, world: int = 1) -> dic
     """Build subprocess environment declaring the core split, clamping BLAS/OMP threads, and scrubbing secrets."""
     env = dict(os.environ if base_env is None else base_env)
     # Always strip account/notification secret aliases from GPU/data worker subprocesses.
-    secret_prefixes = ("HF_TOKEN", "HF_REPO", "HUGGINGFACE_", "HUGGING_FACE_", "KAGGLE_API", "KAGGLE_TOKEN", "KAGGLE_USER", "KAGGLE_KEY", "KAGGLE_KERNEL",
-                       "NTFY_", "DISCORD_WEBHOOK", "TELEGRAM_", "WEBHOOK_URL", "LAB_WEBHOOK_URL")
+    secret_prefixes = (
+        "HF_TOKEN", "HF_REPO", "HUGGINGFACE_", "HUGGING_FACE_",
+        "KAGGLE_API", "KAGGLE_TOKEN", "KAGGLE_USER", "KAGGLE_KEY",
+        "KAGGLE_KERNEL", "KAGGLE_IAP_", "KAGGLE_NOTEBOOK_",
+        "NTFY_", "DISCORD_WEBHOOK", "TELEGRAM_", "WEBHOOK_URL", "LAB_WEBHOOK_URL",
+    )
+    exact_secrets = {
+        "HF_TOKEN", "HF_REPO_ID", "HF_REPO", "HF_API_TOKEN", "HUGGINGFACE_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_REPO_ID",
+        "KAGGLE_API_TOKEN", "KAGGLE_TOKEN", "KAGGLE_USERNAME", "KAGGLE_USER",
+        "KAGGLE_KEY", "KAGGLE KEY", "KAGGLE_KERNEL_SLUG", "KAGGLE_NOTEBOOK_SLUG",
+        "KAGGLE_IAP_TOKEN", "KAGGLE_USER_SECRETS_TOKEN",
+        "LAB_AUTO_RESUME_KERNEL", "LAB_NOTEBOOK_SECRET_FD", "LAB_NOTEBOOK_SECRET_PROTOCOL",
+        "LAB_SECRET_SNAPSHOT",
+        "NTFY_TOPIC", "DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+        "WEBHOOK_URL", "LAB_WEBHOOK_URL",
+    }
     for key in list(env.keys()):
         norm = key.strip().upper()
-        if norm in ("HF_TOKEN", "HF_REPO_ID", "HF_REPO", "HF_API_TOKEN", "HUGGINGFACE_TOKEN", "HUGGING_FACE_HUB_TOKEN",
-                    "HUGGINGFACE_REPO_ID", "KAGGLE_API_TOKEN", "KAGGLE_TOKEN", "KAGGLE_USERNAME",
-                    "KAGGLE_KEY", "KAGGLE KEY", "KAGGLE_KERNEL_SLUG",
-                    "LAB_AUTO_RESUME_KERNEL", "LAB_NOTEBOOK_SECRET_FD", "LAB_NOTEBOOK_SECRET_PROTOCOL",
-                    "NTFY_TOPIC", "DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
-                    "WEBHOOK_URL", "LAB_WEBHOOK_URL") or (
-                    "LAB_SECRET_SNAPSHOT" in env and any(norm.startswith(p) for p in secret_prefixes)):
+        if norm in exact_secrets or (
+            norm != "KAGGLE_KERNEL_RUN_TYPE" and any(norm.startswith(p) for p in secret_prefixes)
+        ):
             env.pop(key, None)
-    if "LAB_SECRET_SNAPSHOT" in env:
-        env.pop("HF_TOKEN", None)
     plan = core_plan()
     n_workers = worker_cpu_count()
     threads = str(max(1, n_workers // max(1, int(world))))
@@ -217,7 +228,9 @@ def pin_scan_thread() -> None:
     try:
         os.sched_setaffinity(0, cpus)
         if hasattr(os, "nice"):
-            os.nice(1)
+            cur = os.nice(0)
+            if cur < 1:
+                os.nice(1 - cur)
     except OSError:
         pass
 
@@ -237,7 +250,7 @@ def read_json(path: Path, default: Any = None) -> Any:
 
 def write_json(path: Path, obj: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         with tmp.open("w", encoding="utf8") as fh:
             fh.write(json.dumps(obj, allow_nan=False, indent=None))
@@ -335,6 +348,22 @@ def validate_config(c: dict) -> None:
         if (type(v) not in ((int,) if integer else (int, float)) or not math.isfinite(v)
                 or v < 0 or (not zero and v == 0)):
             raise ValueError(f"Invalid {key}: {v}")
+    def finite_float(v, key) -> float:
+        if type(v) not in (int, float) or not math.isfinite(v):
+            raise ValueError(f"Invalid {key}: {v}")
+        return float(v)
+    def opt_bool(section_dict: dict, key: str, label: str) -> None:
+        if key in section_dict and type(section_dict[key]) is not bool:
+            raise ValueError(f"{label} must be a boolean: {section_dict[key]!r}")
+    def non_empty_str(v, key: str) -> None:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(f"Invalid {key}: must be a non-empty string")
+    def opt_non_empty_str(v, key: str) -> None:
+        if v is not None:
+            non_empty_str(v, key)
+    def seed_int(v, key: str) -> None:
+        if type(v) is not int or v < 0:
+            raise ValueError(f"Invalid {key}: must be a non-negative integer")
     for section, keys in {
         "data": "image_size caption_image_size min_short_side max_file_mb max_pixels work_unit_images prefetch_batches",
         "model": "latent heads width patch depth text_dim", "text": "max_tokens",
@@ -344,6 +373,52 @@ def validate_config(c: dict) -> None:
     }.items():
         for key in keys.split():
             positive(c[section].get(key, 1), key)
+    if "port" in c["server"]:
+        port = c["server"]["port"]
+        if type(port) is not int or not (1 <= port <= 65535):
+            raise ValueError(f"Invalid server.port: {port!r}")
+    if "min_free_gb" in d:
+        positive(d["min_free_gb"], "data.min_free_gb", zero=True, integer=False)
+    if "revision" in d:
+        positive(d["revision"], "data.revision", zero=True)
+    for k in ("hf_split", "hf_column"):
+        if k in d:
+            non_empty_str(d[k], f"data.{k}")
+    for k in ("hf_caption_column", "hf_label_column", "hf_revision"):
+        if k in d:
+            opt_non_empty_str(d[k], f"data.{k}")
+    if "sources" in d:
+        if not isinstance(d["sources"], list):
+            raise ValueError("data.sources must be a list")
+        for entry in d["sources"]:
+            if isinstance(entry, str):
+                non_empty_str(entry, "data.sources[]")
+            elif isinstance(entry, dict):
+                non_empty_str(entry.get("id"), "data.sources[].id")
+            else:
+                raise ValueError(f"Invalid data.sources entry: {entry!r}")
+    for k in ("split_seed", "sample_seed"):
+        if k in d:
+            seed_int(d[k], f"data.{k}")
+    if "seed" in t:
+        seed_int(t["seed"], "train.seed")
+    if "seed" in c["score"]:
+        seed_int(c["score"]["seed"], "score.seed")
+    for k in ("use_folder_labels", "preserve_embedded_text", "flips", "random_each_time"):
+        opt_bool(d, k, f"data.{k}")
+    opt_bool(c["text"], "length_buckets", "text.length_buckets")
+    opt_bool(c["score"], "cache_features", "score.cache_features")
+    if "dino" in c:
+        opt_bool(c["dino"], "cache_features", "dino.cache_features")
+    for k in ("landscape_360", "swiglu", "rmsnorm", "rope_2d", "qk_norm", "adaln_single", "fused_qkv", "long_skip", "dual_stream", "repa"):
+        opt_bool(m, k, f"model.{k}")
+    if m.get("landscape_360", False) and int(m["latent"]) != 45:
+        raise ValueError("model.landscape_360=true requires model.latent == 45 (360p).")
+    for k in ("optimizer_cpu", "ema_cpu", "dual_ema", "grad_checkpointing", "compile", "group_shard_reads", "show_results_after_training"):
+        opt_bool(t, k, f"train.{k}")
+    for k in ("hf_archive_logs", "hf_archive_graphs"):
+        opt_bool(c["storage"], k, f"storage.{k}")
+    opt_bool(c, "tiny", "tiny")
     if c["data"].get("scan_workers", "auto") != "auto":
         positive(c["data"]["scan_workers"], "scan_workers")
     for key in ("warmup_steps", "kid_every", "preview_every", "first_save", "preview_steps"):
@@ -361,45 +436,60 @@ def validate_config(c: dict) -> None:
         raise ValueError("train.optimizer must be adamw or muon")
     if t.get("optimizer", "adamw") == "muon" and bool(t.get("optimizer_cpu", False)):
         raise ValueError("train.optimizer='muon' cannot be combined with train.optimizer_cpu=true.")
-    if t.setdefault("loss_type", "sc_hfr_latent") != "sc_hfr_latent":
+    if t.get("loss_type", "sc_hfr_latent") != "sc_hfr_latent":
         raise ValueError("Only Fixed SC-HFR is supported. Set train.loss_type to sc_hfr_latent.")
     for key in ("min_snr_gamma", "time_shift"):
         positive(t.get(key, 0.0), key, zero=True, integer=False)
     positive(t.get("ema_update_every", 1), "ema_update_every")
     positive(t.get("weight_decay", 0.0), "weight_decay", zero=True, integer=False)
     positive(t.get("muon_lr", 1e-4), "muon_lr", integer=False)
-    if not (0 <= float(t.get("muon_momentum", 0.95)) < 1):
+    if not (0 <= finite_float(t.get("muon_momentum", 0.95), "train.muon_momentum") < 1):
         raise ValueError("train.muon_momentum must be in [0, 1)")
     for key in ("direction_loss_weight", "repa_weight", "perceptual_weight"):
         positive(t.get(key, 0.0), key, zero=True, integer=False)
     if t.get("perceptual_weight", 0.0):
         raise ValueError("Perceptual training is not implemented. Set train.perceptual_weight to 0.")
-    if not (0 <= float(t.get("repa_off_after", 0.8)) <= 1 and 0 <= float(t.get("perceptual_start_frac", 0.9)) <= 1):
+    if not (0 <= finite_float(t.get("repa_off_after", 0.8), "train.repa_off_after") <= 1
+            and 0 <= finite_float(t.get("perceptual_start_frac", 0.9), "train.perceptual_start_frac") <= 1):
         raise ValueError("repa_off_after and perceptual_start_frac must be in [0, 1]")
-    if not (0 <= float(t.get("autoguidance_frac", 0.125)) <= 1):
+    if not (0 <= finite_float(t.get("autoguidance_frac", 0.125), "train.autoguidance_frac") <= 1):
         raise ValueError("autoguidance_frac must be in [0, 1]")
-    if not (0 <= float(t.get("ema_decay_fast", 0.999)) <= 1):
+    if not (0 <= finite_float(t.get("ema_decay_fast", 0.999), "train.ema_decay_fast") <= 1):
         raise ValueError("ema_decay_fast must be in [0, 1]")
     if str(c["caption"].get("mode", "auto")).lower() not in ("auto", "florence", "external_only", "hybrid"):
         raise ValueError("caption.mode must be auto, florence, external_only, or hybrid")
+    if "label_mode" in c["caption"] and c["caption"]["label_mode"] != "medium":
+        raise ValueError("caption.label_mode must be 'medium'")
+    for k in ("model", "task"):
+        if k in c["caption"]:
+            non_empty_str(c["caption"][k], f"caption.{k}")
+    if "model" in c["score"]:
+        non_empty_str(c["score"]["model"], "score.model")
+    if "model" in c["text"]:
+        non_empty_str(c["text"]["model"], "text.model")
+    if "model" in c["vae"]:
+        non_empty_str(c["vae"]["model"], "vae.model")
     if str(d.get("subset_balance", "uniform_union")).lower() not in ("uniform_union", "balanced"):
         raise ValueError("data.subset_balance must be uniform_union or balanced")
     if d.get("per_source_cap") is not None:
         positive(d["per_source_cap"], "per_source_cap")
     positive(d.get("min_per_source", 0), "min_per_source", zero=True)
+    if d.get("per_source_cap") is not None and int(d.get("min_per_source", 0)) > int(d["per_source_cap"]):
+        raise ValueError("data.per_source_cap must be >= data.min_per_source")
     positive(d.get("min_sharpness", 0.0), "min_sharpness", zero=True, integer=False)
     positive(c["score"].get("prompt_accuracy_images", 100), "prompt_accuracy_images")
     if c["sample"].get("sampler", "euler") not in ("euler", "heun", "ab2", "am2_pc"):
         raise ValueError("sample.sampler must be euler, heun, ab2, or am2_pc")
-    guidance_val = float(c["sample"].get("guidance", 0.0))
-    if not math.isfinite(guidance_val) or not (0.0 <= guidance_val <= 20.0):
+    guidance_val = finite_float(c["sample"].get("guidance", 0.0), "sample.guidance")
+    if not (0.0 <= guidance_val <= 20.0):
         raise ValueError("sample.guidance must be finite and in [0, 20]")
-    if not (0.0 <= float(c["sample"].get("rescale_cfg", 0.0)) <= 1.0):
+    if not (0.0 <= finite_float(c["sample"].get("rescale_cfg", 0.0), "sample.rescale_cfg") <= 1.0):
         raise ValueError("sample.rescale_cfg must be in [0, 1]")
     if c["sample"].get("preview_decoder", "sd") not in ("sd", "taesd"):
         raise ValueError("sample.preview_decoder must be sd or taesd")
     iv = c["sample"].get("guidance_interval", [0.0, 1.0])
-    if not isinstance(iv, (list, tuple)) or len(iv) != 2 or not (0.0 <= float(iv[0]) <= float(iv[1]) <= 1.0):
+    if (not isinstance(iv, (list, tuple)) or len(iv) != 2
+            or not (0.0 <= finite_float(iv[0], "sample.guidance_interval[0]") <= finite_float(iv[1], "sample.guidance_interval[1]") <= 1.0)):
         raise ValueError("sample.guidance_interval must be [low, high] inside [0, 1]")
     positive(c["sample"].get("autoguidance_weight", 0.0), "autoguidance_weight", zero=True, integer=False)
     positive(c["sample"].get("best_of", 1), "best_of")
@@ -421,7 +511,7 @@ def validate_config(c: dict) -> None:
         positive(c["dino"].get("image_size", 224), "dino.image_size")
         if c["dino"].get("batch_size", "auto") != "auto":
             positive(c["dino"]["batch_size"], "dino.batch_size")
-        if not (-1.0 <= float(c["dino"].get("copy_threshold", 0.92)) <= 1.0):
+        if not (-1.0 <= finite_float(c["dino"].get("copy_threshold", 0.92), "dino.copy_threshold") <= 1.0):
             raise ValueError("dino.copy_threshold must be in [-1, 1]")
         if (bool(c["dino"].get("cache_features")) or float(t.get("repa_weight", 0.0)) > 0.0) and int(c["dino"].get("dim", 768)) != int(m.get("repa_dim", 768)):
             raise ValueError("dino.dim must equal model.repa_dim when REPA or DINO caching is enabled")
@@ -437,6 +527,8 @@ def validate_config(c: dict) -> None:
     for k in ("max_hours", "stop_margin_minutes"):
         positive(session[k], k, zero=True, integer=False)
     if session["max_hours"] and session["stop_margin_minutes"] >= session["max_hours"] * 60:
+        raise ValueError("Session margin must leave time to work")
+    elif not session["max_hours"] and session.get("remaining_seconds") is not None and session["remaining_seconds"] > 0 and session["stop_margin_minutes"] >= session["remaining_seconds"] / 60:
         raise ValueError("Session margin must leave time to work")
     if t.get("lr_schedule", "hold_cosine") not in ("hold_cosine", "cosine", "wsd"):
         raise ValueError("Invalid LR schedule")
@@ -456,21 +548,22 @@ def validate_config(c: dict) -> None:
         for field in ("conv_ch", "mem_slots"):
             positive(m[field], "model." + field)
         positive(m["mlp_ratio"], "model.mlp_ratio", integer=False)
-    if not 0 <= float(t.get("caption_delta_weight", 0)) <= 1:
+    if not 0 <= finite_float(t.get("caption_delta_weight", 0), "train.caption_delta_weight") <= 1:
         raise ValueError("caption_delta_weight must be between 0 and 1")
     if d["image_size"] != m["latent"] * 8:
         raise ValueError("data.image_size must equal model.latent * 8")
     if m["patch"] > m["latent"] or m["width"] % m["heads"] != 0 or m["width"] % 4 != 0:
         raise ValueError("Check model patch size and width/head divisibility")
-    if not (0 < d["val_fraction"] < 1):
+    if not (0 < finite_float(d["val_fraction"], "data.val_fraction") < 1):
         raise ValueError("data.val_fraction must be between 0 and 1")
-    if d["max_aspect_ratio"] < 1 or d["work_unit_images"] < 1 or d["min_short_side"] < 1:
+    if finite_float(d["max_aspect_ratio"], "data.max_aspect_ratio") < 1 or d["work_unit_images"] < 1 or d["min_short_side"] < 1:
         raise ValueError("Check data image size and work_unit_images")
     if t["total_steps"] < 1 or t["grad_accum"] < 1 or t["lr"] <= 0 or t["final_lr"] <= 0:
         raise ValueError("Check train step count, grad_accum, lr, and final_lr")
     if c["storage"]["backup"] not in ("auto", "hf", "kaggle", "working", "none"):
         raise ValueError("storage.backup must be one of auto, hf, kaggle, working, none")
-    if not (0 <= t["caption_dropout"] <= 1 and 0 <= t["ema_decay"] <= 1):
+    if not (0 <= finite_float(t["caption_dropout"], "train.caption_dropout") <= 1
+            and 0 <= finite_float(t["ema_decay"], "train.ema_decay") <= 1):
         raise ValueError("Probabilities and ema_decay must be in [0, 1]")
 
 
@@ -506,41 +599,87 @@ def resolve_output_dir(c: dict) -> Path:
     return resolve_scratch(c) / "output"
 
 
-def with_image_size(c: dict, size: int, *, default_size=None, min_side=None) -> dict:
+def with_image_size(c: dict, size: int, *, default_size=None, min_side=None, landscape: bool | None = None) -> dict:
     default_size = c["data"]["image_size"] if default_size is None else default_size
     min_side = c["data"]["min_short_side"] if min_side is None else min_side
     sizes = sorted({default_size, *TRAINING_SIZES})
     if type(size) is not int or size not in sizes:
         raise ValueError(f"Unsupported training size. Choose one of {sizes}.")
+    if landscape is not None and type(landscape) is not bool:
+        raise ValueError("landscape must be a bool or None.")
     minimum = min(min_side, size) if size < default_size else min_side
-    if size > default_size and minimum < size:
-        import warnings
+    new_model = dict(c["model"], latent=size // 8)
+    if size != 360:
+        new_model["landscape_360"] = False
+    elif landscape is not None:
+        new_model["landscape_360"] = landscape
+    is_land = bool(new_model.get("landscape_360", False) and size == 360)
+    if minimum < size and (size > default_size or is_land):
+        target_desc = "640x360 landscape" if is_land else str(size)
         warnings.warn(
-            f"Image size {size} exceeds default {default_size} while min_short_side={minimum}; smaller sources will be upscaled unless min_short_side is raised.",
+            f"Image size {target_desc} with min_short_side={minimum} will upscale smaller sources unless min_short_side is raised.",
             RuntimeWarning,
             stacklevel=2,
         )
-    cfg = dict(c, data=dict(c["data"], image_size=size, min_short_side=minimum),
-               model=dict(c["model"], latent=size // 8))
+    cfg = dict(c, data=dict(c["data"], image_size=size, min_short_side=minimum), model=new_model)
     validate_config(cfg)
     return cfg
 
 
+_SOURCE_OVERRIDE_ALIASES = {
+    "split": "hf_split",
+    "image_column": "hf_column",
+    "caption_column": "hf_caption_column",
+    "label_column": "hf_label_column",
+}
+
+
+def _normalized_source_overrides(c: dict, dataset_ids: set[str]) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for entry in c["data"].get("sources") or []:
+        if not isinstance(entry, dict):
+            continue
+        sid = str(entry.get("id", "")).strip()
+        if not sid or sid not in dataset_ids:
+            continue
+        norm: dict[str, Any] = {}
+        for k, v in entry.items():
+            if k == "id" or v is None:
+                continue
+            norm[_SOURCE_OVERRIDE_ALIASES.get(k, k)] = v
+        if norm:
+            out[sid] = norm
+    return out
+
+
 def run_id(c: dict, dataset_ids: list[str], subset: dict | None = None) -> str:
+    ds_set = set(dataset_ids)
+    lh, lw = latent_hw(c["model"])
+    p = c["model"]["patch"]
+    data_excl = {
+        "min_free_gb", "input_root", "sources",
+        "scan_workers", "prefetch_batches", "work_unit_images",
+        "random_each_time", "sample_seed",
+    }
+    dino_grid = patch_grid(lh, p) if lh == lw else [patch_grid(lh, p), patch_grid(lw, p)]
     payload = {
         "schema": 2,
         "inventory": c.get("inventory"),
-        "datasets": sorted(set(dataset_ids)),
+        "datasets": sorted(ds_set),
         "subset": subset["id"] if subset else None,
-        "data": {k: v for k, v in c["data"].items() if k not in ("min_free_gb", "input_root", "sources")},
+        "data": {k: v for k, v in c["data"].items() if k not in data_excl},
         "caption": {k: v for k, v in c["caption"].items() if k != "batch_size"},
-        "text": c["text"],
+        "text": {k: v for k, v in c["text"].items() if k != "length_buckets"},
+        "text_dim": int(c["model"]["text_dim"]),
         "vae": {k: v for k, v in c["vae"].items() if k != "batch_size"},
         "dino": (dict({k: v for k, v in c["dino"].items() if k not in ("batch_size", "copy_threshold")},
-                      patch_grid=patch_grid(c["model"]["latent"], c["model"]["patch"]))
+                      patch_grid=dino_grid)
                  if c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0 else None),
         "tiny": bool(c.get("tiny")),
     }
+    src_ov = _normalized_source_overrides(c, ds_set)
+    if src_ov:
+        payload["source_overrides"] = src_ov
     if image_wh(c)[0] != c["data"]["image_size"]:
         payload["image_width"] = image_wh(c)[0]
     payload["label_mode"] = "medium"
@@ -588,6 +727,8 @@ def train_run_id(c: dict, data_run_id: str) -> str:
         "muon_momentum": c["train"].get("muon_momentum"),
         "batch_per_gpu": c["train"].get("batch_per_gpu", "auto"),
         "grad_accum": c["train"].get("grad_accum", 1),
+        "total_steps": int(c["train"]["total_steps"]),
+        "patience": int(c["train"].get("patience", 6)),
         "direction_loss_weight": c["train"].get("direction_loss_weight", 0.0),
         "repa_weight": c["train"].get("repa_weight", 0.0),
         "repa_off_after": c["train"].get("repa_off_after", 0.8),
@@ -614,15 +755,28 @@ def check_disk(c: dict, path: Path, extra_gb: float = 0.0) -> float:
 
 
 def record_timing(root, phase, seconds):
-    path = root / f"{phase}_times.json"
-    write_json(path, read_json(path, [])[-63:] + [seconds])
+    path = Path(root) / f"{phase}_times.json"
+    prev = read_json(path, [])
+    if not isinstance(prev, list):
+        prev = []
+    cleaned = [float(x) for x in prev if type(x) in (int, float) and math.isfinite(x)]
+    if type(seconds) in (int, float) and math.isfinite(seconds):
+        cleaned.append(float(seconds))
+    write_json(path, cleaned[-64:])
 
 
 def session_budget(c: dict) -> dict:
     """The supervisor computes these monotonic deadlines once for all local children."""
-    if "budget" in c:
-        return c["budget"]
     session = c["session"]
+    needs_upload = c["storage"]["backup"] != "none" or is_kaggle()
+    budget_key = (
+        session.get("max_hours"),
+        session.get("remaining_seconds"),
+        session.get("stop_margin_minutes"),
+        needs_upload,
+    )
+    if "budget" in c and c.get("_budget_key") == budget_key:
+        return c["budget"]
     now = time.monotonic()
     seconds = float(session["max_hours"]) * 3600
     if session.get("remaining_seconds") is not None:
@@ -631,15 +785,19 @@ def session_budget(c: dict) -> dict:
             raise ValueError("Invalid remaining_seconds")
         seconds = min(seconds, remaining) if seconds else remaining
     elif not seconds:
+        c["_budget_key"] = budget_key
         c["budget"] = dict(start=now, end=None, stop=None)
         return c["budget"]
     def p95(phase):
-        values = sorted(read_json(resolve_scratch(c)/f"{phase}_times.json", []))
+        raw_vals = read_json(resolve_scratch(c)/f"{phase}_times.json", [])
+        if not isinstance(raw_vals, list):
+            return 0.0
+        values = sorted(x for x in raw_vals if type(x) in (int, float) and math.isfinite(x))
         return values[math.ceil(.95*len(values))-1] if values else 0.
     # Prior observations only ever increase the operator's reserve (include HF Hub uploads on Kaggle too).
-    needs_upload = c["storage"]["backup"] != "none" or is_kaggle()
     recovery = p95("save") + (2 * p95("upload") if needs_upload else 0.0)
     reserve = max(float(session["stop_margin_minutes"]) * 60, 1.25 * recovery)
+    c["_budget_key"] = budget_key
     c["budget"] = dict(start=now, end=now + seconds, stop=now + max(0, seconds - reserve))
     return c["budget"]
 
@@ -674,6 +832,12 @@ def setup_runtime(c: dict) -> dict:
             sub_dir.mkdir(parents=True, exist_ok=True)
             os.environ[var] = str(sub_dir)
         tempfile.tempdir = str(scratch / "tmp")
+    # Set allocator/NCCL/runtime env vars BEFORE importing torch so CUDA/NCCL init picks them up.
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    os.environ.setdefault("PYTHONUNBUFFERED", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
     gpus = 1
     try:
         import torch
@@ -685,10 +849,5 @@ def setup_runtime(c: dict) -> dict:
     os.environ.setdefault("MKL_NUM_THREADS", threads)
     os.environ.setdefault("OPENBLAS_NUM_THREADS", threads)
     os.environ.setdefault("NUMEXPR_NUM_THREADS", threads)
-    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    os.environ.setdefault("PYTHONUNBUFFERED", "1")
-    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
     c["runtime"] = {"scratch": str(scratch), "input_root": str(resolve_input_root(c)), "output_dir": str(resolve_output_dir(c))}
     return c

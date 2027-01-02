@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import zipfile
+import zlib
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from PIL import Image
 
 MAX_CAPTION_CHARS = 4096
 MAX_META_BYTES = 64 * 1024 * 1024
+MAX_TOTAL_META_BYTES = 128 * 1024 * 1024
 MAX_SIDECAR_BYTES = 64 * 1024
 _IMAGE_KEYS = ("file_name", "filename", "image", "image_path", "path", "file", "name")
 _TEXT_KEYS = ("caption", "captions", "text", "prompt", "description", "label", "labels", "title")
@@ -61,11 +63,15 @@ def detect_hf_caption_column(columns: list[str], preferred: str | None = None, l
 
 
 def _norm_rel(path_str: str) -> str:
-    return path_str.replace("\\", "/").lstrip("./").strip().lower()
+    s = path_str.replace("\\", "/").strip()
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lower()
 
 
-def _parse_metadata_rows(rows: list[dict[str, Any]]) -> dict[str, str]:
+def _parse_metadata_rows(rows: list[dict[str, Any]], *, prefix: str = "") -> dict[str, str]:
     out: dict[str, str] = {}
+    exact_keys: set[str] = set()
     base_map: dict[str, str] = {}
     ambiguous: set[str] = set()
     for row in rows:
@@ -80,20 +86,28 @@ def _parse_metadata_rows(rows: list[dict[str, Any]]) -> dict[str, str]:
         if not cap:
             continue
         norm = _norm_rel(str(fname))
+        if prefix and not norm.startswith(prefix):
+            prefixed = _norm_rel(prefix + norm)
+            out[prefixed] = cap
+            exact_keys.add(prefixed)
         out[norm] = cap
-        base = Path(norm).name
+        exact_keys.add(norm)
+        base = os.path.basename(norm)
         if base in ambiguous:
             continue
         if base in base_map and base_map[base] != norm:
             ambiguous.add(base)
-            out.pop(base, None)
+            # Preserve an exact root-level entry (e.g. "1.jpg") even if "sub/1.jpg" also exists.
+            if base not in exact_keys:
+                out.pop(base, None)
         else:
             base_map[base] = norm
-            out[base] = cap
+            if base not in exact_keys:
+                out[base] = cap
     return out
 
 
-def _parse_coco_json(obj: dict[str, Any]) -> dict[str, str]:
+def _parse_coco_json(obj: dict[str, Any], *, prefix: str = "") -> dict[str, str]:
     images = obj.get("images")
     annots = obj.get("annotations")
     if not isinstance(images, list) or not isinstance(annots, list):
@@ -103,6 +117,7 @@ def _parse_coco_json(obj: dict[str, Any]) -> dict[str, str]:
         if isinstance(im, dict) and im.get("id") is not None and im.get("file_name"):
             id_to_name[im["id"]] = _norm_rel(str(im["file_name"]))
     out: dict[str, str] = {}
+    exact_keys: set[str] = set()
     base_map: dict[str, str] = {}
     ambiguous: set[str] = set()
     for ann in annots:
@@ -112,21 +127,28 @@ def _parse_coco_json(obj: dict[str, Any]) -> dict[str, str]:
         cap = clean_external_caption(ann.get("caption") or ann.get("text"))
         if not fname or not cap:
             continue
-        if fname not in out:
+        if prefix and not fname.startswith(prefix):
+            prefixed = _norm_rel(prefix + fname)
+            if prefixed not in exact_keys:
+                out[prefixed] = cap
+                exact_keys.add(prefixed)
+        if fname not in exact_keys:
             out[fname] = cap
-        base = Path(fname).name
+            exact_keys.add(fname)
+        base = os.path.basename(fname)
         if base in ambiguous:
             continue
         if base in base_map and base_map[base] != fname:
             ambiguous.add(base)
-            out.pop(base, None)
-        elif base not in out:
+            if base not in exact_keys:
+                out.pop(base, None)
+        elif base not in exact_keys:
             base_map[base] = fname
             out[base] = cap
     return out
 
 
-def _parse_jsonl_text(text: str) -> dict[str, str]:
+def _parse_jsonl_text(text: str, *, prefix: str = "") -> dict[str, str]:
     rows: list[dict[str, Any]] = []
     for line in text.splitlines():
         line = line.strip()
@@ -138,13 +160,13 @@ def _parse_jsonl_text(text: str) -> dict[str, str]:
                 rows.append(obj)
         except ValueError:
             continue
-    return _parse_metadata_rows(rows)
+    return _parse_metadata_rows(rows, prefix=prefix)
 
 
-def _parse_csv_text(text: str) -> dict[str, str]:
+def _parse_csv_text(text: str, *, prefix: str = "") -> dict[str, str]:
     try:
         reader = csv.DictReader(io.StringIO(text))
-        return _parse_metadata_rows(list(reader))
+        return _parse_metadata_rows(list(reader), prefix=prefix)
     except Exception:
         return {}
 
@@ -154,6 +176,7 @@ def index_folder_captions(root: Path) -> dict[str, str]:
     if not root.is_dir():
         return {}
     found: dict[str, str] = {}
+    total_bytes = 0
     candidates = [
         root / "metadata.jsonl",
         root / "metadata.csv",
@@ -169,8 +192,10 @@ def index_folder_captions(root: Path) -> dict[str, str]:
             continue
         seen_paths.add(p)
         try:
-            if p.stat().st_size > MAX_META_BYTES:
+            sz = p.stat().st_size
+            if sz > MAX_META_BYTES or total_bytes + sz > MAX_TOTAL_META_BYTES:
                 continue
+            total_bytes += sz
             text = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
@@ -199,32 +224,48 @@ def index_folder_captions(root: Path) -> dict[str, str]:
 
 
 def index_zip_captions(zf: zipfile.ZipFile) -> dict[str, str]:
-    """Index .txt sidecars and metadata JSONL/CSV/COCO JSON inside a ZIP archive (bounded)."""
+    """Index .txt sidecars and metadata JSONL/CSV/COCO JSON inside a ZIP archive (bounded RAM)."""
     out: dict[str, str] = {}
+    total_bytes = 0
     for info in zf.infolist():
-        if info.is_dir() or info.flag_bits & 1:
+        if info.is_dir() or (info.flag_bits & 1):
             continue
         norm = _norm_rel(info.filename)
-        base = Path(norm).name
-        if base.startswith("._") or "__macosx" in norm:
+        parts = norm.split("/")
+        base = parts[-1]
+        if base.startswith("._") or "__macosx" in parts:
             continue
+        prefix = (norm.rsplit("/", 1)[0] + "/") if "/" in norm else ""
         try:
             if norm.endswith(".txt") and info.file_size <= MAX_SIDECAR_BYTES:
-                cap = clean_external_caption(zf.read(info))
+                if total_bytes + info.file_size > MAX_TOTAL_META_BYTES:
+                    continue
+                raw = zf.read(info)
+                total_bytes += len(raw)
+                cap = clean_external_caption(raw)
                 if cap:
                     stem_key = norm[:-4]
                     out.setdefault(f"__txt__:{stem_key}", cap)
             elif base in ("metadata.jsonl", "metadata.csv", "captions.csv") and info.file_size <= MAX_META_BYTES:
-                txt = zf.read(info).decode("utf-8", errors="ignore")
-                parsed = _parse_jsonl_text(txt) if base.endswith(".jsonl") else _parse_csv_text(txt)
+                if total_bytes + info.file_size > MAX_TOTAL_META_BYTES:
+                    continue
+                raw = zf.read(info)
+                total_bytes += len(raw)
+                txt = raw.decode("utf-8", errors="ignore")
+                parsed = _parse_jsonl_text(txt, prefix=prefix) if base.endswith(".jsonl") else _parse_csv_text(txt, prefix=prefix)
                 for k, v in parsed.items():
                     out.setdefault(k, v)
             elif base.startswith("captions") and base.endswith(".json") and info.file_size <= MAX_META_BYTES:
-                obj = json.loads(zf.read(info).decode("utf-8", errors="ignore"))
-                parsed = _parse_coco_json(obj) if isinstance(obj, dict) else (_parse_metadata_rows(obj) if isinstance(obj, list) else {})
+                if total_bytes + info.file_size > MAX_TOTAL_META_BYTES:
+                    continue
+                raw = zf.read(info)
+                total_bytes += len(raw)
+                obj = json.loads(raw.decode("utf-8", errors="ignore"))
+                parsed = (_parse_coco_json(obj, prefix=prefix) if isinstance(obj, dict)
+                          else (_parse_metadata_rows(obj, prefix=prefix) if isinstance(obj, list) else {}))
                 for k, v in parsed.items():
                     out.setdefault(k, v)
-        except (OSError, ValueError, zipfile.BadZipFile):
+        except (OSError, ValueError, zipfile.BadZipFile, zlib.error, NotImplementedError):
             continue
     return out
 
@@ -238,6 +279,7 @@ class SidecarDirCache:
     def __init__(self, max_dirs: int = 4096):
         self._max_dirs = max(1, int(max_dirs))
         self._lock = threading.Lock()
+        self._gen = 0
         self._dirs: OrderedDict[str, dict[str, str]] = OrderedDict()
         self._inflight: dict[str, threading.Event] = {}
 
@@ -256,38 +298,44 @@ class SidecarDirCache:
                 if ev is None:
                     ev = threading.Event()
                     self._inflight[parent] = ev
+                    gen = self._gen
                     owner = True
                     break
                 owner = False
             ev.wait()
         if table is None and owner:
             scanned: dict[str, str] = {}
+            ok = False
             try:
-                with os.scandir(parent) as entries:
-                    for entry in entries:
-                        try:
-                            en = entry.name
-                            if en.lower().endswith(".txt") and entry.is_file(follow_symlinks=False):
-                                scanned[os.path.splitext(en)[0].lower()] = en
-                        except OSError:
-                            continue
-            except OSError:
-                scanned = {}
-            with self._lock:
-                self._dirs[parent] = scanned
-                self._dirs.move_to_end(parent)
-                while len(self._dirs) > self._max_dirs:
-                    self._dirs.popitem(last=False)
-                done_ev = self._inflight.pop(parent, None)
-            if done_ev is not None:
-                done_ev.set()
+                try:
+                    with os.scandir(parent) as entries:
+                        for entry in entries:
+                            try:
+                                en = entry.name
+                                if en.lower().endswith(".txt") and entry.is_file(follow_symlinks=False):
+                                    scanned[os.path.splitext(en)[0].lower()] = en
+                            except OSError:
+                                continue
+                except OSError:
+                    scanned = {}
+                ok = True
+            finally:
+                with self._lock:
+                    if ok and self._gen == gen:
+                        self._dirs[parent] = scanned
+                        self._dirs.move_to_end(parent)
+                        while len(self._dirs) > self._max_dirs:
+                            self._dirs.popitem(last=False)
+                    if self._inflight.get(parent) is ev:
+                        self._inflight.pop(parent, None)
+                ev.set()
             table = scanned
         exact = table.get(stem_lower)
         if not exact:
             return None
         txt = Path(parent) / exact
         try:
-            if txt.stat().st_size > MAX_SIDECAR_BYTES:
+            if not txt.is_file() or txt.stat().st_size > MAX_SIDECAR_BYTES:
                 return None
             return clean_external_caption(txt.read_text(encoding="utf-8", errors="ignore"))
         except OSError:
@@ -295,6 +343,7 @@ class SidecarDirCache:
 
     def clear(self) -> None:
         with self._lock:
+            self._gen += 1
             self._dirs.clear()
             for ev in self._inflight.values():
                 ev.set()
@@ -309,7 +358,7 @@ def _fast_rel(image_path: str, root: Path | None, root_resolved: str | None) -> 
         prefix = root_resolved if root_resolved.endswith(os.sep) else (root_resolved + os.sep)
         if image_path.startswith(prefix):
             rel = image_path[len(prefix):]
-            if ".." not in rel.split(os.sep):
+            if ".." not in re.split(r"[\\/]", rel):
                 return rel
     try:
         if not root.is_dir():

@@ -21,7 +21,7 @@ from src.train.diagnostic_pool import choose_photos, load_model, publish_status,
 from src.config import pin_worker_thread, read_json, write_json
 from src.data.coordinator import read_raw_bytes
 from src.data.labels import clean_external_caption, read_sidecar_caption
-from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, normalize_caption, to_rgb_white
+from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, medium_caption, normalize_caption, to_rgb_white
 from src.metrics import compute_cqi
 from src.model.dit import build_dit
 from src.model.flow import SCHFRCalibration, flow_losses
@@ -60,6 +60,7 @@ def _configure_cuda_backends() -> None:
 def _read_image(row, source, data, *, size):
     path, member, expected = row
     limit = data["max_file_mb"] * 2**20
+    skip_external = bool(data.get("_skip_external_captions"))
     caption = None
     if source is not None:
         ds, column = source
@@ -68,11 +69,11 @@ def _read_image(row, source, data, *, size):
         raw = val.get("bytes")
         if raw is None and val.get("path"):
             raw, _ = read_raw_bytes(val["path"], -1, limit)
-        if column:
+        if column and not skip_external:
             caption = clean_external_caption(example.get(column))
     else:
         raw, _ = read_raw_bytes(path, member, limit)
-        if member < 0 and raw:
+        if member < 0 and raw and not skip_external:
             caption = read_sidecar_caption(path)
     if not raw or len(raw) > limit:
         return None
@@ -120,6 +121,47 @@ def _fit_code(vae, mean, target, offset, baseline, steps):
     return best, score
 
 
+def _chunked_vae_encode(vae, padded_np, *, batch_size: int = 4):
+    means, logvars = [], []
+    bs = max(1, int(batch_size))
+    n = padded_np.shape[0]
+    i = 0
+    while i < n:
+        chunk = padded_np[i : min(n, i + bs)]
+        try:
+            m, lv = vae.encode(torch.from_numpy(chunk))
+        except torch.cuda.OutOfMemoryError:
+            if bs == 1:
+                raise
+            bs = max(1, bs // 2)
+            torch.cuda.empty_cache()
+            continue
+        means.append(m.detach().cpu())
+        logvars.append(lv.detach().cpu())
+        i += chunk.shape[0]
+    return torch.cat(means, dim=0), torch.cat(logvars, dim=0)
+
+
+def _chunked_vae_decode_cpu(vae, latents, *, batch_size: int = 2):
+    outs = []
+    bs = max(1, int(batch_size))
+    n = latents.shape[0]
+    i = 0
+    while i < n:
+        chunk = latents[i : min(n, i + bs)]
+        try:
+            dec = vae.decode(chunk)
+        except torch.cuda.OutOfMemoryError:
+            if bs == 1:
+                raise
+            bs = max(1, bs // 2)
+            torch.cuda.empty_cache()
+            continue
+        outs.append(dec.detach().cpu())
+        i += chunk.shape[0]
+    return torch.cat(outs, dim=0)
+
+
 def _prepare(cfg, work, status):
     started = time.monotonic()
     plan = read_json(work / "candidates.json")
@@ -129,18 +171,21 @@ def _prepare(cfg, work, status):
         ds, _, column = hf_dataset(plan["hf"], cfg["data"])
         source = ds, column
     master = tuple(cfg["sizes"]["480"])
+    fresh_florence = str(cfg.get("caption", {}).get("mode", "florence")).lower() == "florence"
+    caption_data = {**cfg["data"], "_skip_external_captions": fresh_florence}
     status("Picking two distinct source photos")
-    picked = choose_photos(plan, source, cfg["data"], master, 2, _read_image)
+    picked = choose_photos(plan, source, caption_data, master, 2, _read_image)
     photos, captions, hashes, _, sizes = map(list, zip(*picked))
     missing = [i for i, text in enumerate(captions) if not text]
     if missing:
         status("Captioning the selected photos")
         captioner = load_model(RealCaptioner, cfg, "caption", DEVICE)
-        for i, text in zip(missing, captioner.caption_batch([photos[i] for i in missing]), strict=True):
+        num_beams = int(cfg.get("caption", {}).get("num_beams", 3))
+        for i, text in zip(missing, captioner.caption_batch([photos[i] for i in missing], num_beams=num_beams), strict=True):
             captions[i] = text
         del captioner
         torch.cuda.empty_cache()
-    prompts = [normalize_caption(t) for t in captions]
+    prompts = [medium_caption(t) if fresh_florence else normalize_caption(t) for t in captions]
     if any(not t.strip() for t in prompts):
         raise ValueError("The source photos need usable captions.")
     # Shortened captions and empty prompts can assign two different photos to the same text.
@@ -172,13 +217,13 @@ def _prepare(cfg, work, status):
         # Preserve the exact requested width. The 8x VAE needs a multiple of eight.
         extra = -width % 8
         padded = np.pad(rgb, ((0,0),(0,0),(extra//2,extra-extra//2),(0,0)), mode="edge")
-        mean, logvar = vae.encode(torch.from_numpy(padded))
+        mean, logvar = _chunked_vae_encode(vae, padded, batch_size=4)
         if not torch.isfinite(mean).all() or not torch.isfinite(logvar).all():
             raise FloatingPointError(f"Non-finite cached VAE features at {height}p")
         if mean.shape[1:] != (4, height//8, padded.shape[2]//8):
             raise ValueError("The fidelity test needs the project's four-channel 8x VAE.")
         latents = mean.to(DEVICE)
-        reconstructed = vae.decode(latents)
+        reconstructed = _chunked_vae_decode_cpu(vae, latents, batch_size=2).to(DEVICE)
         if not torch.isfinite(reconstructed).all():
             raise FloatingPointError("Non-finite VAE round trip")
         recon = ((reconstructed.clamp(-1,1)+1)*127.5).round().byte()[:,:,:,extra//2:extra//2+width]
@@ -268,7 +313,11 @@ class FidelityStage:
         return z, self.h[:n], self.mask[:n], draws
 
     def _update(self, elapsed):
-        progress = min(1., elapsed / self.end)
+        if float(self.cfg.get("limit_s") or 0) > 0:
+            progress = min(1., elapsed / max(1., self.end))
+        else:
+            max_c = int(self.cfg.get("max_cycles") or MAX_CYCLES or 1000)
+            progress = min(1., (self.step + 1) / max(1, max_c))
         self.lr = lr_at_step(self.cfg["schedule"], self.step+1, progress=progress)
         self.opt.param_groups[0]["lr"] = self.lr
         z, hidden, mask, draws = self._training_batch()
@@ -355,7 +404,10 @@ class FidelityStage:
 def _hash_weights(net):
     digest = hashlib.sha256()
     for p in net.parameters():
-        digest.update(p.detach().cpu().contiguous().numpy())
+        t = p.detach().cpu().contiguous()
+        if t.dtype == torch.bfloat16:
+            t = t.view(torch.uint8)
+        digest.update(t.numpy())
     return digest.hexdigest()
 
 

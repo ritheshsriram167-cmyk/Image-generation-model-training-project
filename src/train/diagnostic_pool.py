@@ -129,7 +129,7 @@ def choose_photos(plan, source, data, size, count, reader):
     root = Path(plan["root"]) if plan.get("root") else None
     metadata = None
     for (path, member, _), item in sorted(chosen.values(), key=lambda v: v[1][3]):
-        if not item[1] and member < 0 and root is not None and root.is_dir():
+        if not item[1] and member < 0 and root is not None and root.is_dir() and not data.get("_skip_external_captions"):
             from src.data.labels import index_folder_captions, lookup_caption
             if metadata is None:
                 metadata = index_folder_captions(root)
@@ -186,13 +186,58 @@ def _fit_one(vae, fit, z, target, offset, baseline, steps):
     return z, float(baseline), True
 
 
+def _write_helper_pid(work: Path, pid: int) -> None:
+    tmp = work / "helper.pid.tmp"
+    tmp.write_text(str(int(pid)), encoding="utf-8")
+    os.replace(tmp, work / "helper.pid")
+
+
+def _helper_alive(work: Path) -> bool:
+    if (work / "helper_failed").exists():
+        return False
+    pid_file = work / "helper.pid"
+    if not pid_file.is_file():
+        return True
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return True
+    if pid <= 0:
+        return True
+    alive = True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        alive = False
+    except PermissionError:
+        alive = True
+    except OSError:
+        alive = False
+    if alive and os.name == "posix":
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.is_file():
+            try:
+                raw = stat_path.read_text(encoding="utf-8", errors="ignore")
+                rparen = raw.rfind(")")
+                if rparen >= 0 and raw[rparen + 2 : rparen + 3] == "Z":
+                    alive = False
+            except OSError:
+                pass
+    if not alive:
+        try:
+            (work / "helper_failed").touch()
+        except OSError:
+            pass
+    return alive
+
+
 def refine_photos(cfg, work, status, vae, fit, z, target, offset, scores, height):
     """GPU 0 works from the front. GPU 1 can claim the tail while warming its VAE."""
     import torch
     steps = int(cfg.get("fit_steps", 12))
     fitted, fallback = list(scores), []
     waiting = {}
-    if cfg.get("pool_size", 1) > 1 and steps:
+    if cfg.get("pool_size", 1) > 1 and steps and _helper_alive(work):
         # Keep the first photo local. The second worker never consumes a partial file.
         for i in reversed(range(1, len(scores))):
             job = work / f"refine_{height}_{i:03d}.pt"
@@ -220,12 +265,17 @@ def refine_photos(cfg, work, status, vae, fit, z, target, offset, scores, height
     for i, job in waiting.items():
         result = job.with_name("result_" + job.name)
         limit = time.monotonic()+180
-        status(f"Collecting {height}p photo {i+1} from GPU 1")
-        while not result.exists() and time.monotonic() < limit and not (work/"helper_failed").exists():
-            time.sleep(.05)
+        if not result.exists() and _helper_alive(work):
+            status(f"Collecting {height}p photo {i+1} from GPU 1")
+            while not result.exists() and time.monotonic() < limit and _helper_alive(work):
+                time.sleep(.05)
         if result.exists():
             apply(i, torch.load(result, weights_only=True, map_location="cpu"))
         else:
+            try:
+                job.unlink(missing_ok=True)
+            except OSError:
+                pass
             status(f"Retrying {height}p photo {i+1} locally")
             apply(i, _fit_one(vae, fit, z[i:i+1], target[i:i+1], offset, scores[i], steps))
     return fitted, sorted(fallback)
@@ -247,6 +297,7 @@ def shared_inputs(cfg, work, slot, cache_file, status, prepare, save, load, make
             raise
 
     try:
+        _write_helper_pid(work, os.getpid())
         status("Loading the second VAE during shared input preparation")
         vae = make_vae()
         status("Ready to help refine training photos")

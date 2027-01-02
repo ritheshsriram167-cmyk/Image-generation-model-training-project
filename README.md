@@ -69,11 +69,15 @@ MEGA uses a **rolling 10-model retention policy** (`storage.mega_keep_versions: 
 
 Raw dataset images and prepared shards are strictly blocked from MEGA upload (including inside `graphs/`). All training/learning-speed/evaluation hyperparameters are adjustable in the **Training** tab (`GET`/`POST /api/settings`) with one-click reset to **Large-Dataset Defaults**, and on-demand post-training tests run via **`POST /api/eval/run`**.
 
-## Storage, Random Subsets & 3-Hour Kaggle Session Guard
+## Storage, Random Subsets & Lab Timer and Recovery
 
 On Kaggle, prepared datasets, caches, logs and temporary recovery checkpoints stay under `/kaggle/temp`. The **Datasets** tab defaults to fresh random sampling on every confirm (`random_each_time: true`), so selecting `10%` pulls a brand-new random 10% uniformly across the entire dataset (never the first 10%). **SC-HFR Latent** (`sc_hfr_latent`) adds the hierarchical multi-scale Sobel/Laplacian/progressive-FFT/FP32-SSIM loss, coarse-to-fine curriculum, reflective self-correction pass, and calibrated 16-bin timestep weighting.
 
-The default session budget (`session.max_hours: 3.0`, `stop_margin_minutes: 15`) flushes the latest verified checkpoint, specs, calibration JSON, and a precision handoff beacon (console + MEGA `specs/session_handoff_*.json` + optional `NTFY_TOPIC` / `DISCORD_WEBHOOK_URL` / `TELEGRAM_BOT_TOKEN`+`TELEGRAM_CHAT_ID` / `WEBHOOK_URL` push secrets) before the 3-hour cutoff. If `KAGGLE_KERNEL_SLUG` plus `KAGGLE_API_TOKEN` (or `KAGGLE_USERNAME` + `KAGGLE_KEY`) are enabled in Kaggle Secrets, the guard can also trigger the next clean run via the official `kaggle kernels push` API once MEGA verification succeeds.
+Training has no local time limit by default (`session.max_hours: 0`, `SESSION_MAX_HOURS = 0.0`). Kaggle may still terminate the session. Replace older launcher cells that force a three-hour budget. To plan a pause, set a positive launcher hour limit or provide `session.remaining_seconds`. Set `SESSION_MAX_HOURS = None` to use the project hour limit. The budget starts at backend startup and includes preparation. The lab reserves at least 15 minutes by default for saving and handoff. The dashboard counts down to the pause. Keep a verified backup outside temporary storage before leaving a run unattended.
+
+A timed pause or graceful backend shutdown during training can resume at the next startup with the same project, saved lab state, confirmed selection, prepared data and compatible checkpoint. Manual stops stay stopped. For older runs, choose **Resume training** with the original selection. A new Kaggle session may require restoring the project checkpoint and preparing the identical subset again. Selecting a new random subset changes the data.
+
+The trainer uses one worker per visible GPU. It retries transient worker failures within `server.max_worker_restarts` (default 3). The GPUs share the smaller safe batch size. When the probe cannot fit the EMA weights alongside training, the trainer retries sizing with EMA on CPU. The lean profile explicitly offloads the optimizer too. Preserve the same optimizer and GPU count when resuming.
 
 Copy [the full YAML](configs/default.yaml) before tuning. Set `session.remaining_seconds` to the budget left after environment setup. A null value starts the configured timer at runtime setup.
 

@@ -38,7 +38,8 @@ def tensors_ok(c, path, n):
         side, width = latent_hw(c["model"])
         latent = ["mean","logvar"] + (["flip_mean","flip_logvar"] if c["data"]["flips"] else [])
         want_dino = bool(c.get("dino", {}).get("cache_features") or c["train"].get("repa_weight", 0) > 0)
-        dino_keys = ["dino_patch", "dino_cls"] if want_dino else []
+        want_flip_dino = want_dino and bool(c["data"]["flips"])
+        dino_keys = (["dino_patch", "dino_cls"] + (["flip_dino_patch", "flip_dino_cls"] if want_flip_dino else [])) if want_dino else []
         present = set(f.keys())
         if present != set(latent + dino_keys + ["flip_ok", "med_emb", "med_off"]):
             raise ValueError("Invalid shard keys")
@@ -48,13 +49,21 @@ def tensors_ok(c, path, n):
                 raise ValueError(f"Invalid {k}")
         if want_dino:
             dino_dim = int(c.get("dino", {}).get("dim", 768))
+            gh = patch_grid(side, c["model"]["patch"])
+            gw = patch_grid(width, c["model"]["patch"])
             dp = f.get_tensor("dino_patch")
             dc = f.get_tensor("dino_cls")
-            grid = patch_grid(side, c["model"]["patch"])
-            if dp.shape != (n, grid * grid, dino_dim) or dp.dtype != torch.float16 or not _finite(dp):
+            if dp.shape != (n, gh * gw, dino_dim) or dp.dtype != torch.float16 or not _finite(dp):
                 raise ValueError("Invalid dino_patch")
             if dc.shape != (n, dino_dim) or dc.dtype != torch.float16 or not torch.isfinite(dc).all():
                 raise ValueError("Invalid dino_cls")
+            if want_flip_dino:
+                fdp = f.get_tensor("flip_dino_patch")
+                fdc = f.get_tensor("flip_dino_cls")
+                if fdp.shape != (n, gh * gw, dino_dim) or fdp.dtype != torch.float16 or not _finite(fdp):
+                    raise ValueError("Invalid flip_dino_patch")
+                if fdc.shape != (n, dino_dim) or fdc.dtype != torch.float16 or not torch.isfinite(fdc).all():
+                    raise ValueError("Invalid flip_dino_cls")
         flips = f.get_tensor("flip_ok")
         if flips.shape != (n,) or flips.dtype != torch.bool:
             raise ValueError("Invalid flips")
@@ -83,8 +92,11 @@ def reconcile(c, root, coord, existing=None, progress=None):
     required = set()
     def _check_unit(item: tuple[str, str]):
         uid, fingerprint = item
-        rows = read_json(units / "expected" / (uid + ".json"))["items"]
+        exp_doc = read_json(units / "expected" / (uid + ".json"))
         marker = read_json(units / "done" / (uid + ".done"))
+        if not isinstance(exp_doc, dict) or not isinstance(exp_doc.get("items"), list) or not isinstance(marker, dict):
+            raise ValueError(f"Invalid unit ledger or marker {uid}")
+        rows = exp_doc["items"]
         ids = [(r["id"], r["sha256"]) for r in rows]
         if (not ids or digest(ids, 64) != fingerprint or marker["unit_id"] != uid
                 or marker["sha256s"] != [h for _, h in ids] or marker["meta"] != uid + ".meta.json"):
@@ -92,9 +104,14 @@ def reconcile(c, root, coord, existing=None, progress=None):
         meta = root / "shards" / marker["meta"]
         meta_hash = checksum(meta)
         results = read_json(meta)
+        if not isinstance(results, list):
+            raise ValueError(f"Invalid unit metadata {uid}")
         if sorted(ids) != sorted((r["id"], r["sha256"]) for r in results):
             raise ValueError("Unit rows do not match inventory")
         kept = [r for r in results if r["kept"]]
+        if str(c["caption"].get("mode", "florence")).lower() == "florence":
+            if any(r.get("label_source") != "florence_fresh" for r in kept):
+                raise ValueError(f"Unit {uid} contains non-fresh labels under caption.mode='florence'")
         n = len(kept)
         if (n != marker["kept"] or n + marker["rejected"] != len(rows)
                 or [r["row"] for r in kept] != list(range(n))
@@ -143,12 +160,13 @@ def reconcile(c, root, coord, existing=None, progress=None):
                 hashes[shard_name] = shard_hash
     if len(seen) != coord["accepted"] or len(seen) != total_expected_rows:
         raise ValueError("Accepted inputs missing or duplicated")
-    if required != {p.name for p in (root/"shards").iterdir() if p.suffix in (".safetensors",".json")}:
+    if required != {p.name for p in (root/"shards").iterdir() if p.suffix in (".safetensors", ".json", ".part", ".tmp")}:
         raise ValueError("Orphaned or missing shard")
     for name in ("empty_text.safetensors","scaling_factor.json","coordinator.json"):
         hashes[name] = checksum(root/name)
-    sf = read_json(root/"scaling_factor.json")["scaling_factor"]
-    if not math.isfinite(sf) or sf <= 0:
+    sf_doc = read_json(root/"scaling_factor.json")
+    sf = sf_doc.get("scaling_factor") if isinstance(sf_doc, dict) else None
+    if type(sf) not in (int, float) or not math.isfinite(sf) or sf <= 0:
         raise ValueError("Invalid VAE scale")
     with safe_open(str(root/"empty_text.safetensors"),framework="pt",device="cpu") as f:
         x = f.get_tensor("emb")
@@ -162,10 +180,11 @@ def reconcile(c, root, coord, existing=None, progress=None):
 
 def seal(root, m, hashes, c):
     images = {}
+    val_root = (root / "val_images").resolve()
     for item in m["val_items"]:
         name = item["id"] + ".png"
         p = root / "val_images" / name
-        if p.parent != root / "val_images" or not p.is_file():
+        if p.resolve().parent != val_root or not p.is_file():
             raise ValueError("Missing validation image")
         images[name] = checksum(p)
         with Image.open(p) as im:

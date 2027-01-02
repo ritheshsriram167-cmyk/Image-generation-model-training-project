@@ -20,12 +20,23 @@ class _Dedup:
         bits = int(hex_hash, 16)
         rgb = bytes.fromhex(thumb_hex) if thumb_hex else b""
         buckets = [tbl.setdefault((bits >> (i * 16)) & 0xFFFF, []) for i, tbl in enumerate(self.bands)]
+        seen_buckets: set[int] = set()
+        seen_recs: set[int] = set()
         for bucket in buckets:
-            for other, other_rgb in bucket[-256:]:
+            bid = id(bucket)
+            if bid in seen_buckets:
+                continue
+            seen_buckets.add(bid)
+            for rec_other in bucket[-256:]:
+                rid = id(rec_other)
+                if rid in seen_recs:
+                    continue
+                seen_recs.add(rid)
+                other, other_rgb = rec_other
                 if (bits ^ other).bit_count() <= self.threshold:
                     if not rgb or not other_rgb:
                         return True
-                    if sum(abs(a - b) for a, b in zip(rgb, other_rgb)) <= 6 * len(rgb):
+                    if len(rgb) == len(other_rgb) and sum(abs(a - b) for a, b in zip(rgb, other_rgb)) <= 6 * len(rgb):
                         return True
         rec = (bits, rgb)
         for bucket in buckets:
@@ -145,53 +156,84 @@ def _verify(c, run_dir, force, progress):
         raise ValueError(f"Need at least 2 usable images after verification (got {len(kept_entries)}).")
 
     # K3 fix: freeze validation split strictly on data.split_seed (independent of train.seed).
-    # Prefer entries whose candidate PNG exists so heavy filtering can never crash seal() with Missing validation image.
+    # Smooth target_val without an abrupt jump at n_kept=200.
     val_frac = float(c["data"]["val_fraction"])
     split_seed = int(c["data"].get("split_seed", 42))
     n_kept = len(kept_entries)
-    if n_kept >= 200:
-        target_val = min(n_kept // 2, max(100, round(n_kept * val_frac)))
-    else:
-        target_val = min(n_kept - 1, max(1, round(n_kept * val_frac)))
-    with_png = [e for e in kept_entries if (cand_dir / f"{e['id']}.png").is_file()]
-    without_png = [e for e in kept_entries if not (cand_dir / f"{e['id']}.png").is_file()]
+    target_val = min(n_kept // 2, max(1, round(n_kept * val_frac)))
+    cand_exists = cand_dir.is_dir()
+    with_png = [e for e in kept_entries if cand_exists and (cand_dir / f"{e['id']}.png").is_file()]
+    without_png = [e for e in kept_entries if not (cand_exists and (cand_dir / f"{e['id']}.png").is_file())]
     key_fn = lambda e: hashlib.sha256(f"{split_seed}:{e['sha256']}".encode("utf8")).hexdigest()
-    # Keep deterministic split order; when enough saved PNGs exist, sample val from them so seal() always succeeds.
-    if len(with_png) >= target_val:
+
+    # Preserve committed val_items & pairs.json when re-verifying after candidates/ was already deleted.
+    preserving_committed = bool(existing and not with_png and existing.get("val_items"))
+    if preserving_committed:
+        kept_by_id = {e["id"]: e for e in kept_entries}
+        existing_val_ids = {e["id"] for e in existing["val_items"] if isinstance(e, dict) and e.get("id")}
+        if existing_val_ids <= set(kept_by_id) and all((val_dir / f"{vid}.png").is_file() for vid in existing_val_ids):
+            val_ids = existing_val_ids
+        else:
+            raise ValueError("Committed validation split no longer matches rebuilt entries or val_images/.")
+    elif len(with_png) >= target_val:
         scored_val = sorted(with_png, key=key_fn)[:target_val]
+        val_ids = {e["id"] for e in scored_val}
     else:
         scored_val = sorted(with_png, key=key_fn) + sorted(without_png, key=key_fn)[: max(0, target_val - len(with_png))]
-    val_ids = {e["id"] for e in scored_val}
+        val_ids = {e["id"] for e in scored_val}
     train_items = [e for e in kept_entries if e["id"] not in val_ids]
     val_items = [e for e in kept_entries if e["id"] in val_ids]
 
     def _link_or_copy(src: Path, dst: Path) -> None:
+        if src.resolve() == dst.resolve():
+            return
         dst.unlink(missing_ok=True)
         try:
             os.link(src, dst)
         except OSError:
             shutil.copyfile(src, dst)
 
-    for e in val_items:
-        src_png = cand_dir / f"{e['id']}.png"
-        dst_png = val_dir / f"{e['id']}.png"
-        if src_png.is_file():
-            _link_or_copy(src_png, dst_png)
+    if not preserving_committed:
+        for e in val_items:
+            src_png = cand_dir / f"{e['id']}.png"
+            dst_png = val_dir / f"{e['id']}.png"
+            if src_png.is_file():
+                _link_or_copy(src_png, dst_png)
 
-    pair_pool = with_png if len(with_png) >= min(50, len(kept_entries)) else (with_png or kept_entries)
-    sample_pairs = random.Random(42).sample(pair_pool, min(50, len(pair_pool)))
-    pairs_json = []
-    for e in sample_pairs:
-        src_png = cand_dir / f"{e['id']}.png"
-        dst_png = pairs_dir / f"{e['id']}.png"
-        if src_png.is_file():
-            _link_or_copy(src_png, dst_png)
-        if dst_png.is_file():
-            pairs_json.append([e["id"], e["medium"], e["source"]])
-    write_json(pairs_dir / "pairs.json", pairs_json)
+    pairs_path = pairs_dir / "pairs.json"
+    existing_pairs = read_json(pairs_path) if preserving_committed else None
+    keep_existing_pairs = (
+        preserving_committed
+        and isinstance(existing_pairs, list)
+        and bool(existing_pairs)
+        and all(
+            isinstance(row, list) and len(row) >= 1 and isinstance(row[0], str)
+            and (pairs_dir / f"{row[0]}.png").resolve().parent == pairs_dir.resolve()
+            and (pairs_dir / f"{row[0]}.png").is_file()
+            for row in existing_pairs
+        )
+    )
+    if not keep_existing_pairs:
+        if preserving_committed:
+            pair_pool = [e for e in kept_entries if (pairs_dir / f"{e['id']}.png").is_file()]
+        else:
+            pair_pool = with_png if len(with_png) >= min(50, len(kept_entries)) else (with_png or kept_entries)
+        sample_pairs = random.Random(42).sample(pair_pool, min(50, len(pair_pool)))
+        pairs_json = []
+        for e in sample_pairs:
+            src_png = cand_dir / f"{e['id']}.png"
+            dst_png = pairs_dir / f"{e['id']}.png"
+            if not preserving_committed and src_png.is_file():
+                _link_or_copy(src_png, dst_png)
+            if dst_png.is_file():
+                pairs_json.append([e["id"], e["medium"], e["source"]])
+        write_json(pairs_path, pairs_json)
 
     sf_doc = read_json(run_dir / "scaling_factor.json", {})
-    scaling_factor = float(sf_doc.get("scaling_factor", 0.5 if c.get("tiny") else 0.18215))
+    raw_sf = sf_doc.get("scaling_factor", 0.5 if c.get("tiny") else 0.18215) if isinstance(sf_doc, dict) else (0.5 if c.get("tiny") else 0.18215)
+    if type(raw_sf) not in (int, float):
+        raise ValueError("Invalid scaling_factor type")
+    scaling_factor = float(raw_sf)
 
     sharp_vals = sorted(e["sharpness"] for e in kept_entries if e.get("sharpness") is not None)
     sharp_stats = None

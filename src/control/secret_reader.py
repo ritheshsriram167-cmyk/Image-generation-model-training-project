@@ -62,10 +62,16 @@ def error_kind(exc):
     return "service_error"
 
 
+import re
+
+_INVISIBLE_CHARS_RE = re.compile(r"[\ufeff\u200b\u200c\u200d\u200e\u200f\u2060]")
+
+
 def clean(key, raw):
-    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+    if not isinstance(raw, str) or "\x00" in raw:
         return ""
-    return raw.strip()
+    stripped = _INVISIBLE_CHARS_RE.sub("", raw).strip()
+    return stripped
 
 
 # A timed-out lookup may still run inside Kaggle's SDK. Isolate it from unrelated
@@ -114,7 +120,12 @@ class Reader:
 
     def _notebook(self, label):
         if self.legacy is not None:
-            return self.legacy.get(label, ""), "found" if label in self.legacy else "unavailable"
+            if label not in self.legacy:
+                return "", "unavailable"
+            val = self.legacy.get(label)
+            if val is None or (isinstance(val, str) and not _INVISIBLE_CHARS_RE.sub("", val).strip()):
+                return "", "missing"
+            return val, "found"
         tag = os.urandom(16)
         end = min(self.deadline, time.monotonic() + 4.0)
         try:

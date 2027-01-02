@@ -64,7 +64,7 @@ class ProjectStore:
                     "latest_step": versions[0]["step"] if versions else 0,
                     "latest_hf_synced": bool(versions and versions[0].get("hf_file_id")),
                 })
-            items.sort(key=lambda r: float(r.get("updated_at", 0.0)), reverse=True)
+            items.sort(key=lambda r: float(r.get("updated_at") or 0.0), reverse=True)
             return {"active_id": idx.get("active_id"), "projects": items}
 
     def get_active(self) -> dict[str, Any] | None:
@@ -148,13 +148,17 @@ class ProjectStore:
             if existing:
                 rec = dict(existing)
                 rec["hf_repo_id"] = remote.get("hf_repo_id") or rec.get("hf_repo_id")
-                rec["updated_at"] = max(float(rec.get("updated_at", 0.0)), float(remote.get("updated_at", now)))
+                rec["updated_at"] = max(float(rec.get("updated_at") or 0.0), float(remote.get("updated_at") or now))
                 if remote.get("model_config") and not rec.get("model_config"):
                     rec["model_config"] = dict(remote["model_config"])
             else:
-                size = int(remote.get("image_size") or 256)
-                if size < 16 or size > 2048 or size % 8 != 0:
-                    size = 256
+                raw_size = remote.get("image_size")
+                try:
+                    size = int(raw_size) if raw_size is not None else 360
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Unsupported remote project image_size: {raw_size}") from exc
+                if size not in ALLOWED_IMAGE_SIZES and size != 32:
+                    raise ValueError(f"Unsupported remote project image_size: {raw_size} (allowed: {ALLOWED_IMAGE_SIZES}).")
                 loss_t = str(remote.get("loss_type") or "sc_hfr_latent")
                 if loss_t != "sc_hfr_latent":
                     loss_t = "sc_hfr_latent"
@@ -162,7 +166,7 @@ class ProjectStore:
                     "id": pid,
                     "name": str(remote.get("name") or pid),
                     "image_size": size,
-                    "arch_preset": str(remote.get("arch_preset") or "t4_dit_v2"),
+                    "arch_preset": str(remote.get("arch_preset") or "nn4_umem"),
                     "loss_type": loss_t,
                     "model_config": dict(remote.get("model_config") or {}),
                     "model_dir": str(mdir),
@@ -211,6 +215,7 @@ class ProjectStore:
             idx["active_id"] = project_id
             idx["projects"][project_id]["updated_at"] = time.time()
             self._save_index(idx)
+            write_json(self.root / project_id / "project.json", idx["projects"][project_id])
             return dict(idx["projects"][project_id])
 
     def update_project(self, project_id: str, **fields) -> dict[str, Any]:
@@ -255,6 +260,7 @@ class ProjectStore:
         metrics: dict[str, Any] | None = None,
         hf_file_id: str | None = None,
         version_override: int | None = None,
+        filename_override: str | None = None,
     ) -> dict[str, Any]:
         """Append a new immutable version record (never deletes prior version entries)."""
         stat = ckpt_path.stat()
@@ -279,7 +285,7 @@ class ProjectStore:
                 "version": next_v,
                 "label": f"v{next_v:04d}",
                 "step": int(step),
-                "filename": ckpt_path.name,
+                "filename": filename_override or ckpt_path.name,
                 "hf_filename": f"v{next_v:04d}_step-{int(step):09d}.pt",
                 "sha256": sha,
                 "size_bytes": size_b,

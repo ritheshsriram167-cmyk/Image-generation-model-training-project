@@ -8,7 +8,7 @@ import signal
 import time
 import traceback
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 import pickle
 from pathlib import Path
@@ -218,6 +218,10 @@ def _resume_batch(train_dir: Path, manifest_hash: str, world: int, accum: int) -
     return None
 
 
+class _BatchMemoryError(RuntimeError):
+    pass
+
+
 def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: int | None = None) -> int:
     """Resolve batch_per_gpu='auto' at worst-case text.max_tokens with EMA/DDP headroom."""
     raw = c["train"]["batch_per_gpu"]
@@ -332,7 +336,7 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
     del net, opt, ema_buf, ema_buf2
     torch.cuda.empty_cache()
     if best is None:
-        raise RuntimeError("No probed batch fits the required memory reserve. Configure a smaller batch.")
+        raise _BatchMemoryError("No batch fits the GPU memory reserve. Try optimizer_cpu or reduce resolution.")
     print(f"Auto batch_per_gpu selected (seq_len={seq_len}): {best} ({best_tps:.1f} img/s probe)", flush=True)
     return best
 
@@ -384,6 +388,33 @@ def _swap_in_ema_across_ranks(net, ema, *, rank: int, multi: bool):
 def _restore_live_weights(net, saved_live: dict[str, torch.Tensor]) -> None:
     base_net = unwrap_model(net)
     base_net.load_state_dict(saved_live)
+
+
+@contextmanager
+def _ema_for_inference(net, ema, offloaded):
+    """Reuse the existing GPU allocation for rank-zero inference under memory pressure."""
+    if not offloaded:
+        yield ema
+        return
+    base = unwrap_model(net)
+    was_training = base.training
+    saved = _swap_in_ema_across_ranks(base, ema, rank=0, multi=False)
+    try:
+        yield base.eval()
+    finally:
+        _restore_live_weights(base, saved)
+        base.train(was_training)
+
+
+def _ema_copy(net, model_config, repa, offloaded):
+    if not offloaded:
+        return copy.deepcopy(net).eval().requires_grad_(False)
+    # Copy directly into CPU storage without briefly duplicating the model on CUDA.
+    with torch.random.fork_rng(devices=[]):
+        target = build_dit(model_config, repa=repa)
+    target.load_state_dict(net.state_dict())
+    target.grad_checkpointing = net.grad_checkpointing
+    return target.eval().requires_grad_(False)
 
 
 def _shutdown_loader(loader: DataLoader | None) -> None:
@@ -483,7 +514,7 @@ def train_loop(
         _write_heartbeat(train_dir, rank, 0, 0, "checking_data")
         def checking(done):
             nonlocal last_check
-            if (train_dir / "user_stop").exists() or (train_dir / "cancel").exists():
+            if any((train_dir / name).exists() for name in ("user_stop", "stop", "cancel")):
                 raise InterruptedError("Stopped during shard verification")
             if time.monotonic() - last_check >= 1:
                 _write_heartbeat(train_dir, rank, 0, 0, f"Checking shards · {done}")
@@ -539,29 +570,42 @@ def train_loop(
     }
     if m.get("architecture") == "nn4_umem":
         batch_key["manifest_hash"] = manifest["manifest_hash"]
+    offload_ema = bool(amp and t.get("ema_cpu", False))
     if (isinstance(choice, dict) and t["batch_per_gpu"] == "auto"
             and all(choice.get(k) == v for k, v in batch_key.items())
             and type(choice.get("batch")) is int and choice["batch"] > 0):
         batch_size = choice["batch"]
+        offload_ema |= bool(amp and choice.get("offload_ema"))
     else:
         limit = max(1, rows_per_cycle // (world * accum)) if t.get("cycles") is not None else None
         saved = (_resume_batch(train_dir, manifest["manifest_hash"], world, accum)
                  if t["batch_per_gpu"] == "auto" and m.get("architecture") == "nn4_umem" else None)
-        batch_size = saved or choose_batch_size(c, dev, world=world, limit=limit)
+        try:
+            batch_size = saved or choose_batch_size(c, dev, world=world, limit=limit)
+        except _BatchMemoryError:
+            if not amp or offload_ema:
+                raise
+            offload_ema = True
+            probe = dict(c, train=dict(t, ema_cpu=True))
+            batch_size = choose_batch_size(probe, dev, world=world, limit=limit)
     if oom_batch_file.is_file():
         oom_state = read_json(oom_batch_file, {})
         saved_bs = (oom_state.get("batch_per_gpu")
                     if oom_state.get("manifest_hash", manifest["manifest_hash"]) == manifest["manifest_hash"] else None)
+        if isinstance(saved_bs, int) and saved_bs > 0 and amp and oom_state.get("offload_ema"):
+            offload_ema = True
         if isinstance(saved_bs, int) and 1 <= saved_bs < batch_size:
             batch_size = saved_bs
             if main:
                 print(f"Resuming with reduced batch_per_gpu={batch_size} from prior OOM.", flush=True)
     if multi:
-        bs_tensor = torch.tensor([batch_size], device=dev, dtype=torch.int32)
+        # Both ranks must use the smaller safe batch. Only rank zero owns EMA.
+        bs_tensor = torch.tensor([batch_size, int(not offload_ema)], device=dev, dtype=torch.int32)
         dist.all_reduce(bs_tensor, op=dist.ReduceOp.MIN)
-        batch_size = int(bs_tensor.item())
+        batch_size, keep_on_device = bs_tensor.tolist()
+        offload_ema = not keep_on_device
     if main:
-        write_json(train_dir / "batch.json", {**batch_key, "batch": batch_size})
+        write_json(train_dir / "batch.json", {**batch_key, "batch": batch_size, "offload_ema": offload_ema})
     effective = batch_size * world * accum
     if main and str(t["batch_per_gpu"]) == "auto" and abs(effective - 128) >= 64:
         print(
@@ -574,7 +618,8 @@ def train_loop(
     repa_weight = float(t.get("repa_weight", 0.0))
     dir_weight = float(t.get("direction_loss_weight", 0.0))
     dual_ema = bool(t.get("dual_ema", False))
-    net = build_dit(m, repa=(repa_weight > 0.0 or bool(m.get("repa", False)))).to(dev)
+    repa = repa_weight > 0.0 or bool(m.get("repa", False))
+    net = build_dit(m, repa=repa).to(dev)
     net.grad_checkpointing = bool(t.get("grad_checkpointing", False))
     delta_weight = float(t.get("caption_delta_weight", 0.0))
     raw_cycles = t.get("cycles")
@@ -602,9 +647,28 @@ def train_loop(
             flush=True,
         )
 
-    ema_dev = torch.device("cpu") if (amp and bool(t.get("ema_cpu", False))) else dev
-    ema = copy.deepcopy(net).eval().requires_grad_(False).to(ema_dev) if main else None
-    ema_fast = copy.deepcopy(net).eval().requires_grad_(False).to(ema_dev) if (main and dual_ema) else None
+    ema = ema_fast = None
+    if main:
+        if amp and not offload_ema:
+            free, total = torch.cuda.mem_get_info(dev)
+            ema_bytes = sum(p.numel() * p.element_size() for p in net.parameters()) * (1 + int(dual_ema))
+            offload_ema = free < ema_bytes + total * 0.15
+        try:
+            ema = _ema_copy(net, m, repa, offload_ema)
+            if dual_ema:
+                ema_fast = _ema_copy(net, m, repa, offload_ema)
+        except torch.cuda.OutOfMemoryError:
+            if not amp or offload_ema:
+                raise
+            ema = ema_fast = None
+            offload_ema = True
+        if ema is None:
+            torch.cuda.empty_cache()
+            ema = _ema_copy(net, m, repa, True)
+            if dual_ema:
+                ema_fast = _ema_copy(net, m, repa, True)
+        print(f"EMA on {'CPU (offloaded)' if offload_ema else dev} | "
+              f"optimizer on {'CPU' if t.get('optimizer_cpu') else dev}", flush=True)
     optimizer = _build_optimizer(net, t, float(t["lr"]), amp)
     ema_updater = EMAUpdater(unwrap_model(net), ema, optimizer) if main else None
     ema_fast_updater = EMAUpdater(unwrap_model(net), ema_fast, optimizer) if (main and ema_fast is not None) else None
@@ -632,6 +696,8 @@ def train_loop(
         force=force, gen=gen, topology=topology(), ema_fast=ema_fast,
         allow_extend_horizon=(raw_cycles is not None),
     )
+    if c.get("require_training_checkpoint") and loaded.get("path") is None:
+        raise RuntimeError("Recovery checkpoint disappeared. Restore it before resuming training.")
     step = loaded["step"]
     attempts = loaded["attempts"]
     data_pos = loaded["data_pos"]
@@ -736,7 +802,9 @@ def train_loop(
 
     if t.get("compile") and amp and hasattr(torch, "compile"):
         net = torch.compile(net, dynamic=True)
-    wrapped = DDP(net, device_ids=[rank] if amp else None, gradient_as_bucket_view=True) if multi else net
+    # NN4 only registers fixed timestep frequencies, identical across ranks.
+    wrapped = DDP(net, device_ids=[rank] if amp else None, gradient_as_bucket_view=True,
+                  broadcast_buffers=m.get("architecture") != "nn4_umem") if multi else net
 
     scaling_factor = _resolve_scaling_factor(c, data_run_dir, manifest)
     scaling_factor_ref[0] = float(scaling_factor)
@@ -876,9 +944,21 @@ def train_loop(
         return save_pool.submit(commit)
 
     stop_requested = False
+    halt_reason = None
+
+    def stop_cause():
+        if (train_dir / "user_stop").exists():
+            return "user"
+        if (train_dir / "cancel").exists():
+            return "watchdog"
+        if session_deadline is not None and time.monotonic() >= session_deadline:
+            return "lab_timer"
+        if (train_dir / "stop").exists():
+            return "controller"
+        return None
+
     def cancelled():
-        return ((train_dir/"user_stop").exists() or (train_dir/"cancel").exists()
-                or (session_deadline is not None and time.monotonic() >= session_deadline))
+        return stop_cause() is not None
 
     def kid_progress():
         if cancelled():
@@ -896,7 +976,7 @@ def train_loop(
 
     results_doc: dict[str, Any] = read_json(train_dir / "eval" / "results.json", {})
     pending_save: Future | None = None
-    use_async_ema = main and ema is not None and ema_dev != dev
+    use_async_ema = main and ema is not None and offload_ema
     try:
         with ThreadPoolExecutor(1) as save_pool, (ThreadPoolExecutor(1) if use_async_ema else nullcontext(None)) as ema_pool:
             optimizer.zero_grad(set_to_none=True)
@@ -1004,7 +1084,11 @@ def train_loop(
                             raise RuntimeError(f"CUDA OOM on rank {rank} at minimum batch_per_gpu=1; enable grad_checkpointing or optimizer_cpu.")
                         # Do NOT enter an NCCL collective after an asymmetric single-rank backward failure.
                         # Persist the smaller batch and exit so controller restarts DDP cleanly on all ranks.
-                        write_json(oom_batch_file, {"manifest_hash": manifest["manifest_hash"], "batch_per_gpu": new_bs, "rank": rank, "pending_restart": True})
+                        write_json(oom_batch_file, {
+                            "manifest_hash": manifest["manifest_hash"], "batch_per_gpu": new_bs,
+                            "rank": rank, "attempt": c.get("attempt"), "pending_restart": True,
+                            "offload_ema": True,
+                        })
                         raise RuntimeError(f"CUDA OOM on rank {rank}; saved reduced batch_per_gpu={new_bs} for DDP restart.")
                     if oom_shrinks > 3 or batch_size <= 1:
                         raise RuntimeError("CUDA OOM persisted after shrinking batch_per_gpu 3 times.")
@@ -1236,13 +1320,14 @@ def train_loop(
                         if now - last_hb >= min(2,c["server"].get("heartbeat_seconds", 8)) or (not max_cycles_mode and step == total_steps):
                             _write_heartbeat(train_dir, rank, step, total_steps)
                             last_hb = now
-                        stop_requested = ((train_dir/"user_stop").exists() or (train_dir/"cancel").exists()
-                                          or (train_dir/"stop").exists())
+                        halt_reason = stop_cause()
+                        stop_requested = halt_reason is not None
                         if now - last_disk >= 2:
                             last_disk = now
                             try:
                                 check_disk(c, train_dir)
                             except OSError as exc:
+                                halt_reason = "disk_space"
                                 print(f"Disk guard triggered: {exc}", flush=True)
                                 stop_requested = True
                         due = events(t, local_step, now, last_ckpt_time, stop=stop_requested, deadline=session_deadline,
@@ -1273,14 +1358,8 @@ def train_loop(
                 if main and due & Event.REQUEST and not cancelled():
                     _write_heartbeat(train_dir,rank,step,total_steps,"generating")
                     _finish_ema()
-                    moved_req = selected_ema is not None and ema_dev != dev
-                    if moved_req:
-                        selected_ema.to(dev)
-                    try:
-                        evaluator.serve_requests(selected_ema, train_dir, manifest_hash=manifest["manifest_hash"], model_step=step)
-                    finally:
-                        if moved_req:
-                            selected_ema.to(ema_dev)
+                    with _ema_for_inference(net, selected_ema, offload_ema) as model:
+                        evaluator.serve_requests(model, train_dir, manifest_hash=manifest["manifest_hash"], model_step=step)
                 val_loss = clip_val = clip_top1 = clip_error = kid_val = None
                 if do_eval or do_kid:
                     _finish_ema()
@@ -1391,18 +1470,12 @@ def train_loop(
                     _finish_ema()
                     _write_heartbeat(train_dir, rank, step, total_steps, "samples")
                     prompts = c["score"]["prompts"]
-                    moved_ema = ema_dev != dev
-                    if moved_ema:
-                        selected_ema.to(dev)
-                    try:
+                    with _ema_for_inference(net, selected_ema, offload_ema) as model:
                         imgs = evaluator.samples(
-                            selected_ema, prompts, int(c["score"]["seed"]),
+                            model, prompts, int(c["score"]["seed"]),
                             int(c["sample"]["steps"] if do_score else (t.get("preview_steps") or c["sample"]["steps"])), float(c["sample"]["guidance"]),
                             use_preview_decoder=(do_preview and not do_score and c["sample"].get("preview_decoder") == "taesd"),
                         )
-                    finally:
-                        if moved_ema:
-                            selected_ema.to(ema_dev)
                     if do_preview:
                         write_json(train_dir / "eval" / "samples.json", {
                             "step": step,
@@ -1427,24 +1500,19 @@ def train_loop(
                     ensure_helpers()
                     _finish_ema()
                     _write_heartbeat(train_dir, rank, step, total_steps, "results")
-                    moved_ema = ema_dev != dev
-                    if moved_ema:
-                        selected_ema.to(dev)
                     try:
-                        results_doc = evaluator.quality_results(
-                            selected_ema, eval_store, data_run_dir, manifest,
-                            step=step, cycle=cycle, val_loss=val_loss, kid_val=kid_val, best_ema=best_ema_name,
-                            progress=report_progress,
-                        )
+                        with _ema_for_inference(net, selected_ema, offload_ema) as model:
+                            results_doc = evaluator.quality_results(
+                                model, eval_store, data_run_dir, manifest,
+                                step=step, cycle=cycle, val_loss=val_loss, kid_val=kid_val, best_ema=best_ema_name,
+                                progress=report_progress,
+                            )
                     except InterruptedError:
                         if not cancelled():
                             raise
                         deferred |= int(Event.REPORT)
                     else:
                         write_json(train_dir / "eval" / "results.json", results_doc)
-                    finally:
-                        if moved_ema:
-                            selected_ema.to(ema_dev)
 
                 if run_report or (not stop_now and due & (Event.REQUEST|Event.VALIDATE|Event.PREVIEW|Event.SCORE|Event.KID|Event.SAVE)):
                     late_stop = torch.tensor(int(main and cancelled()), device=dev)
@@ -1579,6 +1647,8 @@ def train_loop(
                        queue_age_s=max([0]+[time.time()-p.stat().st_mtime for p in (train_dir/"requests").glob("request-*.json")]),
                        step_seconds=durations))
         final_status = "stopped" if stop_requested else "finished"
+        if main and stop_requested:
+            halt_reason = halt_reason or stop_cause() or "controller"
         if main:
             from src.train.checkpoint import list_checkpoints
             final_file = train_dir / "checkpoints" / f"step-{step:09d}.pt"
@@ -1588,12 +1658,12 @@ def train_loop(
                 raise RuntimeError("Missing final checkpoint")
             if backup_cb:
                 backup_cb(final_file, step)
-            write_json(train_dir / "exit_status.json", {"status":final_status,"step":step,"total":total_steps,
+            write_json(train_dir / "exit_status.json", {"status":final_status,"step":step,"total":total_steps,"stop_reason":halt_reason,
                        "dataset_start_step": dataset_start,
                        "cycle": cycle, "total_cycles": total_cycles,
                        "data_pos":data_pos,"attempts":attempts,"phase_seconds":times,
                        "step_seconds":durations if c.get("benchmark") else []})
-        return {"step": step, "total": total_steps, "cycle": cycle, "total_cycles": total_cycles, "status": final_status}
+        return {"step": step, "total": total_steps, "cycle": cycle, "total_cycles": total_cycles, "status": final_status, "stop_reason": halt_reason}
     except BaseException:
         if pending_save is not None:
             try:
@@ -1673,7 +1743,26 @@ def launch_ddp(c: dict, data_run_dir: Path, train_dir: Path, *, force: bool = Fa
             c, data_run_dir, train_dir, rank=rank, world=world, device=dev,
             force=force, backup_cb=backup_cb, is_pending_upload=is_pending, session_deadline=deadline,
         )
-    except Exception:
+    except Exception as exc:
+        # torchrun returns the same exit code for most failures. Keep the cause
+        # per rank so a secondary NCCL disconnect cannot hide a bad checkpoint.
+        if c.get("supervised"):
+            import errno
+            transient = isinstance(exc, (TimeoutError, ConnectionError)) or (
+                isinstance(exc, OSError) and exc.errno in {errno.EAGAIN, errno.EINTR, errno.ETIMEDOUT}
+            ) or type(exc).__name__ in {"DistNetworkError", "DistStoreError"} or any(
+                token in str(exc).lower() for token in (
+                    "watchdog caught collective operation timeout", "nccl system error",
+                    "connection closed by peer", "connection reset by peer", "nccl remote error",
+                    "cuda error: the launch timed out", "dataloader worker (pid(s)"
+                )
+            )
+            try:
+                write_json(train_dir / f"worker_exit_{rank}.json", {
+                    "attempt": c.get("attempt"), "type": type(exc).__name__, "transient": transient,
+                })
+            except OSError:
+                pass
         traceback.print_exc()
         raise
     finally:

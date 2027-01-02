@@ -30,7 +30,7 @@ from src.train.diagnostic_pool import (
 from src.config import pin_worker_thread, read_json, write_json
 from src.data.coordinator import read_raw_bytes
 from src.data.labels import clean_external_caption, read_sidecar_caption
-from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, normalize_caption, to_rgb_white
+from src.data.worker import RealCaptioner, RealTextEncoder, RealVAE, medium_caption, normalize_caption, to_rgb_white
 from src.metrics import compute_cqi
 from src.model.architectures import (
     ARCH_META,
@@ -69,6 +69,25 @@ def _configure_cuda_backends() -> None:
         pass
 
 
+def _available_host_ram_gib() -> float | None:
+    try:
+        import psutil
+        return float(psutil.virtual_memory().available) / 2**30
+    except Exception:
+        pass
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return float(int(parts[1]) * 1024) / 2**30
+        except OSError:
+            pass
+    return None
+
+
 def _make_adamw_grouped(net: torch.nn.Module, *, lr: float, weight_decay: float, offload_cpu: bool):
     """Exclude norms, biases, gates, register tokens & memory banks from weight decay."""
     no_decay_tokens = ("bias", "norm", "cond_gate", "skip_gates", "v_res_logit", "reg_tokens", "memory_bank", "final_table")
@@ -81,13 +100,13 @@ def _make_adamw_grouped(net: torch.nn.Module, *, lr: float, weight_decay: float,
             no_decay_p.append(p)
         else:
             decay_p.append(p)
-    if offload_cpu:
-        return CPUAdamW(net.parameters(), lr=lr, weight_decay=weight_decay)
     groups = []
     if decay_p:
         groups.append({"params": decay_p, "weight_decay": weight_decay})
     if no_decay_p:
         groups.append({"params": no_decay_p, "weight_decay": 0.0})
+    if offload_cpu:
+        return CPUAdamW(groups, lr=lr)
     try:
         return torch.optim.AdamW(groups, lr=lr, fused=True)
     except (TypeError, RuntimeError):
@@ -97,13 +116,17 @@ def _make_adamw_grouped(net: torch.nn.Module, *, lr: float, weight_decay: float,
 def _hash_weights(net: torch.nn.Module) -> str:
     digest = hashlib.sha256()
     for p in net.parameters():
-        digest.update(p.detach().cpu().contiguous().numpy())
+        t = p.detach().cpu().contiguous()
+        if t.dtype == torch.bfloat16:
+            t = t.view(torch.uint8)
+        digest.update(t.numpy())
     return digest.hexdigest()
 
 
 def _read_photo(row, source, data, *, size: tuple[int, int]):
     path, member, expected = row
     limit = data["max_file_mb"] * 2**20
+    skip_external = bool(data.get("_skip_external_captions"))
     caption = None
     if source is not None:
         ds, column = source
@@ -112,11 +135,11 @@ def _read_photo(row, source, data, *, size: tuple[int, int]):
         raw = val.get("bytes")
         if raw is None and val.get("path"):
             raw, _ = read_raw_bytes(val["path"], -1, limit)
-        if column:
+        if column and not skip_external:
             caption = clean_external_caption(example.get(column))
     else:
         raw, _ = read_raw_bytes(path, member, limit)
-        if member < 0 and raw:
+        if member < 0 and raw and not skip_external:
             caption = read_sidecar_caption(path)
     if not raw or len(raw) > limit:
         return None
@@ -198,7 +221,9 @@ def _prepare_shared(cfg: dict, work: Path, status):
         ds, _, column = hf_dataset(plan["hf"], cfg["data"])
         source = ds, column
     status(f"Selecting {max_photos} distinct 360p photos")
-    picked = choose_photos(plan, source, cfg["data"], size, max_photos, _read_photo)
+    fresh_florence = str(cfg.get("caption", {}).get("mode", "florence")).lower() == "florence"
+    caption_data = {**cfg["data"], "_skip_external_captions": fresh_florence}
+    picked = choose_photos(plan, source, caption_data, size, max_photos, _read_photo)
     photos, captions, hashes, upscaled, sizes = map(list, zip(*picked))
 
     # Write exact 360p reference crops concurrently for side-by-side contact sheets.
@@ -215,16 +240,17 @@ def _prepare_shared(cfg: dict, work: Path, status):
     if missing:
         status(f"Captioning {len(missing)} selected photo(s)")
         captioner = load_model(RealCaptioner, cfg, "caption", DEVICE)
+        num_beams = int(cfg.get("caption", {}).get("num_beams", 3))
         cap_bs = max(1, min(8, len(missing)))
         for s_i in range(0, len(missing), cap_bs):
             sub_idx = missing[s_i : s_i + cap_bs]
-            sub_out = captioner.caption_batch([photos[i] for i in sub_idx])
+            sub_out = captioner.caption_batch([photos[i] for i in sub_idx], num_beams=num_beams)
             for i, txt in zip(sub_idx, sub_out, strict=True):
                 captions[i] = txt
         del captioner
         gc.collect()
         torch.cuda.empty_cache()
-    prompts = [normalize_caption(t) for t in captions]
+    prompts = [medium_caption(t) if fresh_florence else normalize_caption(t) for t in captions]
     if any(not t.strip() for t in prompts):
         raise ValueError("Selected photos need usable captions.")
 
@@ -395,21 +421,67 @@ class ArenaStage:
         self._parent_ref = parent_state
         self.net = self.ema = self.opt = self.scaler = self.ema_updater = None
         self._init_model(parent_state)
-        # Exercise the first, intermediate and final retained-graph traversals.
+        clean_sd = (
+            {k: v.detach().clone() for k, v in parent_state.items()}
+            if parent_state is not None
+            else (None if self.offload_cpu else {k: v.detach().cpu().clone() for k, v in self.net.state_dict().items()})
+        )
+        # Exercise configured retained-graph passes (or up to 4 passes for recomputing modes).
         # Warm-up never contributes to the measured model or work counters.
         configured = self.backward_passes
         try:
-            self.backward_passes = min(3 if self.backward_mode == "repeat_graph" else 2, configured)
+            self.backward_passes = configured if self.backward_mode == "repeat_graph" else min(4, configured)
             self._probe()
         finally:
             self.backward_passes = configured
-        self._free_models()
-        self._init_model(parent_state)
+        if not self._reset_after_probe(clean_sd):
+            self._free_models()
+            self._init_model(parent_state)
+        del clean_sd
         self._parent_ref = None
         self.parent_loaded = parent_state is not None
         self.initial_hash = _hash_weights(self.net)
         self.size_info = model_size_report(self.net)
         torch.cuda.synchronize()
+
+    def _reset_after_probe(self, clean_sd: dict | None) -> bool:
+        if clean_sd is None:
+            return False
+        self.net.load_state_dict(clean_sd)
+        if self.offload_cpu:
+            ema_sd = self.ema.state_dict()
+            self.ema.load_state_dict({k: v.detach().to(device="cpu", dtype=ema_sd[k].dtype) for k, v in clean_sd.items()})
+            if hasattr(self.opt, "inner"):
+                self.opt.inner.state.clear()
+                with torch.no_grad():
+                    flat_params = [p for g in self.opt.param_groups for p in g["params"]]
+                    for p, master in zip(flat_params, self.opt.masters, strict=True):
+                        master.copy_(p.detach().float())
+            else:
+                self.opt.state.clear()
+        else:
+            self.ema.load_state_dict(clean_sd)
+            self.opt.state.clear()
+        for group in self.opt.param_groups:
+            group["lr"] = 1e-4
+        self.opt.zero_grad(set_to_none=True)
+        self.grad_scale = 1024.0
+        self.scaler = torch.amp.GradScaler("cuda", init_scale=self.grad_scale)
+        self.cal = SCHFRCalibration(DEVICE)
+        self.step = 0
+        self.opt_steps = 0
+        self.total_backward_passes = 0
+        self.accepted_passes = 0
+        self.backward_calls = 0
+        self.loss_evaluations = 0
+        self.pass_progress = None
+        self.img_passes = 0
+        self.skipped = 0
+        self.consecutive_skips = 0
+        self.elapsed = 0.0
+        self.last_loss_t = None
+        self.lr = 0.0
+        return True
 
     def _free_models(self) -> None:
         self.net = self.ema = self.opt = self.scaler = self.ema_updater = None
@@ -767,6 +839,7 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
     next_ping = start
     stale = 0
     best = best_state = best_images = None
+    best_state_bf16 = False
     milestones: dict[str, dict] = {}
     scoring_s = 0.0
     torch.cuda.reset_peak_memory_stats()
@@ -845,14 +918,32 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
             if best is None or entry["minimum"] > best["minimum"]:
                 best = entry
                 if best_state is None:
-                    best_state = {
-                        k: (
-                            v.detach().to("cpu", dtype=(torch.bfloat16 if v.is_floating_point() else v.dtype)).clone()
-                            if stage.offload_cpu
-                            else v.detach().clone()
-                        )
-                        for k, v in stage.ema.state_dict().items()
-                    }
+                    use_bf16 = False
+                    if stage.offload_cpu:
+                        sd_ref = stage.ema.state_dict()
+                        fp32_gib = sum(v.numel() * 4 for v in sd_ref.values() if v.is_floating_point()) / 2**30
+                        avail_gib = _available_host_ram_gib()
+                        if avail_gib is not None and avail_gib < fp32_gib + 4.0:
+                            use_bf16 = True
+                            emit(
+                                "Low RAM fallback",
+                                **spec,
+                                cycles=stage.step,
+                                train_s=stage.elapsed,
+                                note=f"Available host RAM ({avail_gib:.1f} GiB) below FP32 snapshot need ({fp32_gib + 4.0:.1f} GiB); storing best_state in bfloat16 and re-scoring on save.",
+                            )
+                            print(
+                                f"[{spec['id']}] Low host RAM ({avail_gib:.1f} GiB available < {fp32_gib + 4.0:.1f} GiB); falling back to bfloat16 best_state.",
+                                flush=True,
+                            )
+                        best_state_bf16 = use_bf16
+                        best_state = {
+                            k: v.detach().to("cpu", dtype=(torch.bfloat16 if (use_bf16 and v.is_floating_point()) else v.dtype)).clone()
+                            for k, v in sd_ref.items()
+                        }
+                        del sd_ref
+                    else:
+                        best_state = {k: v.detach().clone() for k, v in stage.ema.state_dict().items()}
                 else:
                     for k, v in stage.ema.state_dict().items():
                         src = v.detach().to(dtype=best_state[k].dtype) if best_state[k].dtype != v.dtype else v.detach()
@@ -912,7 +1003,10 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
         ema_sd = stage.ema.state_dict()
         stage.ema.load_state_dict({k: v.to(device=ema_dev, dtype=ema_sd[k].dtype) for k, v in best_state.items()})
         del ema_sd
-    _, best_images = _call_score(want_images=True)
+    rescored, best_images = _call_score(want_images=True)
+    if best_state_bf16 and best is not None:
+        # Match best / sweep[0] strictly to the rounded bfloat16 weights actually saved & returned.
+        best = {**best, **{k: rescored[k] for k in ("steps", "cqi", "minimum", "mean", "sharpness_pct", "ms_image")}}
     sweep = [{k: best[k] for k in ("steps", "cqi", "minimum", "mean", "sharpness_pct", "ms_image")}]
     if not manual and best_state is not None:
         for st in (4, 8, 16):
@@ -955,6 +1049,7 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
         "initial_hash": getattr(stage, "initial_hash", None),
         "grad_checkpointing": stage.use_grad_ckpt,
         "cpu_offload": stage.offload_cpu,
+        "best_state_dtype": "bfloat16" if best_state_bf16 else "float32",
         "micro_bs": stage.micro_bs,
         "backward_passes": bw_p,
         "backward_mode": bw_m,

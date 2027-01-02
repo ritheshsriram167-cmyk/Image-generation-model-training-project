@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from safetensors import SafetensorError
 
 from src.config import ROOT, core_plan, read_json, resolve_input_root
-from src.control.backup import scrub
+from src.control.secrets_scanner import scrub_secrets as scrub
 from src.control.controller import Controller
 from src.control.models import list_exported_models
 from src.data.catalog import discover_inputs
@@ -140,6 +140,7 @@ class TrainStartBody(TrainingOptions):
     selection: str | None = None
     cycles: int | Literal["max"] | None = None
     add_cycles: int | None = Field(default=None, ge=1)
+    resume_only: bool = False
 
 
 class ManualHfConnectBody(BaseModel):
@@ -433,11 +434,11 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     async def train_start(body: TrainStartBody):
         if any(not d or not d.strip() or "\x00" in d for d in body.datasets):
             raise HTTPException(400, "Invalid dataset identifier.")
-        extra = body.model_dump(exclude={"datasets", "image_size", "force", "selection", "cycles", "add_cycles", "loss_type", "lr_schedule", "ema_update_every"}, exclude_none=True)
+        extra = body.model_dump(exclude={"datasets", "image_size", "force", "selection", "cycles", "add_cycles", "resume_only", "loss_type", "lr_schedule", "ema_update_every"}, exclude_none=True)
         try:
             return await asyncio.to_thread(
                 ctrl.start_train, body.datasets, force=body.force, selection=body.selection,
-                cycles=body.cycles, add_cycles=body.add_cycles, image_size=body.image_size,
+                cycles=body.cycles, add_cycles=body.add_cycles, image_size=body.image_size, resume_only=body.resume_only,
                 loss_type=body.loss_type, lr_schedule=body.lr_schedule, ema_update_every=body.ema_update_every,
                 extra_train_options=extra or None,
             )
@@ -584,12 +585,15 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     @app.post("/api/hf/connect")
     async def hf_connect(request: Request):
         # Strictly one-time Kaggle secret scan: never re-scans HF_TOKEN after startup check.
-        info = await asyncio.to_thread(ctrl.hf.auto_connect, from_env=False)
+        info = await asyncio.to_thread(ctrl.hf.auto_connect, from_env=False, force=True)
         if info.get("connected"):
-            try:
-                await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
-            except Exception as exc:
-                ctrl.log(f"HF Hub scan after connect skipped: {scrub(str(exc))}")
+            if starting:
+                ctrl.log("HF Hub scan after connect deferred until startup recovery finishes.")
+            else:
+                try:
+                    await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
+                except Exception as exc:
+                    ctrl.log(f"HF Hub scan after connect skipped: {scrub(str(exc))}")
         request.state.remember_lab = bool(info.get("connected"))
         return info
 
@@ -598,9 +602,14 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         origin = req.headers.get("origin", "").strip()
         if not origin:
             return
-        ohost = (urlparse(origin).hostname or "").lower()
+        parsed_o = urlparse(origin)
+        if parsed_o.scheme not in ("http", "https"):
+            raise HTTPException(403, "Cross-origin credential submission rejected.")
+        ohost = (parsed_o.hostname or "").lower()
         host_hdr = req.headers.get("host", "").strip()
         rhost = (urlparse(f"http://{host_hdr}").hostname or "").lower() if host_hdr else ""
+        if not ohost or not rhost:
+            raise HTTPException(403, "Cross-origin credential submission rejected.")
         loopback = ("127.0.0.1", "localhost", "::1")
         if ohost != rhost and not (ohost in loopback and rhost in loopback):
             raise HTTPException(403, "Cross-origin credential submission rejected.")
@@ -618,11 +627,14 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             ctrl.log(f"HF Hub manual connect validation failed: {scrub(str(exc))}")
             raise HTTPException(400, str(exc)) from exc
         if info.get("connected"):
-            ctrl.log(f"HF Hub connected via session-only manual token ({info.get('repo_id') or 'private repo'}).")
-            try:
-                await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
-            except Exception as exc:
-                ctrl.log(f"HF Hub scan after manual connect skipped: {scrub(str(exc))}")
+            ctrl.log(f"HF Hub connected and saved token to private vault ({info.get('repo_id') or 'private repo'}; portable on-demand reconnect).")
+            if starting:
+                ctrl.log("HF Hub scan after manual connect deferred until startup recovery finishes.")
+            else:
+                try:
+                    await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
+                except Exception as exc:
+                    ctrl.log(f"HF Hub scan after manual connect skipped: {scrub(str(exc))}")
         else:
             step = info.get("failed_step") or info.get("manual_last_step") or "connect"
             kind = info.get("manual_last_kind") or ""
@@ -634,8 +646,8 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     @app.post("/api/hf/manual-clear")
     async def hf_manual_clear(request: Request):
         _check_same_origin(request)
-        info = await asyncio.to_thread(ctrl.hf.clear_manual_credentials)
-        ctrl.log("Manual HF Hub token cleared from session memory.")
+        info = await asyncio.to_thread(ctrl.hf.clear_manual_credentials, delete_vault=True)
+        ctrl.log("Manual HF Hub token cleared from session memory and private vault.")
         return info
 
     @app.get("/api/secrets/manual")
@@ -668,7 +680,7 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
         if canon in ("HF_TOKEN", "HF_REPO_ID") and not hf_info.get("manual_active"):
             if scan_hf_secrets(_use_kaggle=False)["configured"]:
                 hf_info = await asyncio.to_thread(ctrl.hf.auto_connect, from_env=True)
-                if hf_info.get("connected"):
+                if hf_info.get("connected") and not starting:
                     try:
                         await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
                     except Exception as exc:
@@ -716,12 +728,21 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
     async def secrets_manual_clear(request: Request):
         _check_same_origin(request)
         from src.control.secrets_scanner import clear_manual_secrets, list_manual_secrets
+        before_entries = list_manual_secrets()
+        had_hf = any(e.get("canonical_key") in ("HF_TOKEN", "HF_REPO_ID") for e in before_entries)
+        had_kaggle = any(e.get("canonical_key") in ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN") for e in before_entries)
         cleared = clear_manual_secrets()
-        ctrl.log("All manual secrets cleared from session memory.")
         hf_info = ctrl.hf.public_status()
-        if cleared and not hf_info.get("manual_active"):
+        if hf_info.get("has_saved_token"):
+            ctrl.log("All manual secrets cleared from session memory (saved HF Hub vault remains stored until cleared via HF Hub Disconnect/Clear).")
+        else:
+            ctrl.log("All manual secrets cleared from session memory.")
+        if had_hf and not hf_info.get("manual_active"):
             hf_info = await asyncio.to_thread(ctrl.hf.auto_connect, from_env=True)
-        kaggle_info = await asyncio.to_thread(ctrl.kaggle_guard.scan_and_verify_api, from_env=True) if cleared else ctrl.kaggle_guard.public_status()
+        kaggle_info = (
+            await asyncio.to_thread(ctrl.kaggle_guard.scan_and_verify_api, from_env=True)
+            if had_kaggle else ctrl.kaggle_guard.public_status()
+        )
         return {
             "ok": True,
             "cleared": cleared,

@@ -144,9 +144,7 @@ figure img{width:100%;border-radius:8px;display:block;height:auto;object-fit:con
 .tierList{display:flex;flex-direction:column;gap:5px;margin-top:9px}
 .tier{font-size:12px;line-height:1.4;padding:5px 8px;border-radius:7px;background:#f4f9ff;border:1px solid #d5e6f8;overflow-wrap:anywhere}
 .tier b{display:inline-block;font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;padding:1px 6px;border-radius:4px;margin-right:6px;color:#fff}
-.tier.short b{background:#0b72e7}
 .tier.med b{background:#2d8a68}
-.tier.long b{background:#52618c}
 .modelFile{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
 .modelFile>div{min-width:0;flex:1 1 240px}
 .modelFile strong{display:block;font-size:15px;overflow-wrap:anywhere}
@@ -238,7 +236,7 @@ tr:last-child td{border-bottom:none}
     </div>
     <div>
       <span class="badge blue" id="bannerVersion">v0000</span>
-      <span class="badge" id="bannerSessionGuard">3h Guard</span>
+      <span class="badge" id="bannerSessionGuard">Lab timer</span>
       <button class="btn ghost sm" id="bannerHfBtn">Projects &amp; HF Hub</button>
     </div>
   </div>
@@ -265,6 +263,7 @@ tr:last-child td{border-bottom:none}
     </div>
     <span class="resolutionHint" id="sizeHint" aria-live="polite"></span>
     <small id="sizeRun" style="margin-top:4px"></small>
+    <p id="trainingRecovery" role="status" hidden></p>
     <p id="trainingBudget" style="margin-top:8px"></p>
     <small id="pairedTraining"></small>
   </div>
@@ -522,7 +521,7 @@ tr:last-child td{border-bottom:none}
         <button class="btn ghost sm" id="hfRestoreBtn" disabled>Recover Latest + Calibrate</button>
       </div>
       <details id="hfManualBox" open style="margin-top:12px;padding:11px 12px;border:1px solid var(--line);border-radius:10px;background:#f4f9ff">
-        <summary style="cursor:pointer;color:var(--blue);font-weight:700;font-size:13px">Manual Hugging Face Token (session-only memory)</summary>
+        <summary style="cursor:pointer;color:var(--blue);font-weight:700;font-size:13px">Saved Hugging Face Token (portable on-demand reconnect)</summary>
         <form id="hfManualForm" autocomplete="off" style="margin-top:10px">
           <label for="hfManualToken" style="margin-bottom:8px">Hugging Face Token (Write scope, masked)
             <input id="hfManualToken" type="password" autocomplete="new-password" spellcheck="false" placeholder="hf_..." required>
@@ -531,10 +530,10 @@ tr:last-child td{border-bottom:none}
             <input id="hfManualRepo" type="text" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="192" placeholder="owner/image-training-lab">
           </label>
           <div class="controls" style="margin:6px 0">
-            <button class="btn sm" id="hfManualConnectBtn" type="submit">Connect manually (memory only)</button>
-            <button class="btn danger sm" id="hfManualClearBtn" type="button" hidden>Clear manual token</button>
+            <button class="btn sm" id="hfManualConnectBtn" type="submit">Save &amp; connect token</button>
+            <button class="btn danger sm" id="hfManualClearBtn" type="button" hidden>Clear saved token</button>
           </div>
-          <small style="margin:4px 0 0;color:var(--dim)">Held in server memory for this session only — never written to Kaggle Secrets, files, logs, or Git. Cleared on Clear or restart.</small>
+          <small style="margin:4px 0 0;color:var(--dim)">Saved in a private <code>0600</code> vault outside Git &amp; Kaggle Output so uploads reconnect automatically on demand (zero continuous pings). Note: Kaggle wipes <code>/kaggle/temp</code> when a VM is deleted—attach <code>HF_TOKEN</code> in Kaggle Secrets for cross-VM persistence.</small>
         </form>
       </details>
       <p id="hfMsg" role="status"></p>
@@ -550,11 +549,11 @@ tr:last-child td{border-bottom:none}
 
   <div class="card compact">
     <div class="sectionTitle">
-      <h3>Kaggle 3-Hour Session Guard &amp; Secrets Scanner</h3>
+      <h3>Lab timer &amp; Kaggle Secrets</h3>
       <span class="badge" id="kaggleApiBadge">Checking Kaggle Secrets…</span>
     </div>
     <div class="grid stats" style="margin-bottom:10px">
-      <div class="card stat" style="padding:12px;box-shadow:none"><small>Session Remaining (3h guard)</small><b id="kgRemaining">–</b><div class="sub" id="kgElapsed">Elapsed: –</div></div>
+      <div class="card stat" style="padding:12px;box-shadow:none"><small>Time until lab pause</small><b id="kgRemaining">–</b><div class="sub" id="kgElapsed">Elapsed: –</div></div>
       <div class="card stat" style="padding:12px;box-shadow:none"><small>Kaggle API Auth</small><b id="kgUser">–</b><div class="sub" id="kgResumeMode">Checking kernel slug…</div></div>
       <div class="card stat" style="padding:12px;box-shadow:none"><small>Last Handoff Beacon</small><b id="kgBeaconEvent">–</b><div class="sub" id="kgNotifyState">Console &amp; HF Hub logs</div></div>
     </div>
@@ -1200,12 +1199,19 @@ function draw(id,data,a){
   line();x.strokeStyle=a;x.lineWidth=2;x.lineJoin="round";x.stroke();
   const e=p[p.length-1];x.fillStyle=a;x.beginPath();x.arc(e[0],e[1],3.5,0,7);x.fill();
 }
-let requestedSecretCheck=null;
+let requestedSecretCheck=null,hfManualUserClosed=false;
+$("hfManualBox").querySelector("summary").addEventListener("click",()=>{setTimeout(()=>{hfManualUserClosed=!$("hfManualBox").open},0)});
 function renderSecretChips(containerId,secretsObj,keys){
   const el=$(containerId);if(!el)return;
   const diag=s.kaggle_guard?.secret_diag||s.hf?.secret_diag||{};
   const nodes=keys.map(k=>{
     const info=secretsObj?.[k]||{},state=diag.labels?.[k];
+    if(!info.found&&containerId==="hfSecretChips"&&k==="HF_TOKEN"&&s.hf?.has_saved_token){
+      return node("span","✓ HF_TOKEN · saved vault","secretChip ok");
+    }
+    if(!info.found&&containerId==="hfSecretChips"&&k==="HF_REPO_ID"&&s.hf?.connected&&s.hf?.repo_id){
+      return node("span","✓ HF_REPO_ID · "+(s.hf?.has_saved_token?"saved vault":"default repo"),"secretChip ok");
+    }
     const cached=diag.cached_names?.includes(k);
     const optional=!["HF_TOKEN","KAGGLE_USERNAME","KAGGLE_KEY"].includes(k);
     const source=info.source==="manual"?"manual (memory)":info.source==="env"?"environment":info.source==="notebook"?"notebook":"Kaggle";
@@ -1225,18 +1231,19 @@ function renderProjectsAndHf(busy){
   $("sideProjName").textContent=active?active.name:"No project selected";
   $("sideProjMeta").textContent=active?sizeLabel(active.image_size)+" · "+(hf.latest_version||"v0000")+(hf.connected?" · HF ON":" · Local"):"Click to create project";
   $("bannerProjTitle").textContent=active?"Persistent Model: "+active.name:"Persistent Model: No Project Active";
+  const savedRemote=hf.last_synced_version?"Last HF Hub sync "+hf.last_synced_version+" at step "+fmt(hf.last_synced_step):"No HF Hub checkpoint sync recorded";
   $("bannerProjDesc").textContent=active
-    ?"Always trains the SAME model (fixed "+sizeLabel(active.image_size)+" px · "+(s.checkpoint_minutes||10)+"-min HF Hub sync: weights, specs & calibration only)."
-    :"Create a project or scan HF Hub so every session resumes the exact same model.";
+    ?sizeLabel(active.image_size)+" px · "+savedRemote+(hf.sync_busy?" · Sync in progress":"")
+    :"Without an active project, checkpoints stay in temporary storage on Kaggle.";
   $("bannerVersion").textContent=hf.latest_version||"v0000";
-  $("bannerSessionGuard").textContent=sess.remaining_s!=null?"3h Guard: "+fmtDur(sess.remaining_s):"3h Guard: active";
+  $("bannerSessionGuard").textContent=sess.remaining_s!=null?"Lab pause in "+fmtDur(sess.remaining_s):"Lab timer off";
   $("bannerSessionGuard").className="badge "+(sess.ending?"bad":(sess.remaining_s!=null&&sess.remaining_s<1200)?"warn":"ok");
 
   const diag=kg.secret_diag||hf.secret_diag||{};
   if(requestedSecretCheck!==null&&(diag.last_poll>requestedSecretCheck.previous||Date.now()>requestedSecretCheck.until))requestedSecretCheck=null;
   const manualFail=!hf.connected&&!!hf.manual_last_error&&hf.last_attempt_source==="manual";
   const checking=!connected||!s.hf||(s.kaggle&&!diag.hf_scan_done&&!diag.last_poll&&!hf.configured&&!hf.manual_active&&!manualFail);
-  const manualTag=(hf.manual_active||hf.auth_source==="manual_secrets")&&hf.connected?" · Manual (memory)":"";
+  const manualTag=hf.connected?(hf.has_saved_token||hf.auth_source==="manual"?" · Saved vault":(hf.manual_active||hf.auth_source==="manual_secrets"?" · Manual":"")):"";
   const hfLabel=checking?"Checking once…":hf.connected?"Connected"+(hf.account?" · "+hf.account:"")+manualTag:
     hf.connecting?"Connecting…":manualFail?"Manual token failed":hf.configured?(hf.error?"Connection failed":"Token detected"):
     diag.hf_scan_done?"Not found (scan off)":"Token missing";
@@ -1265,7 +1272,8 @@ function renderProjectsAndHf(busy){
   const diagRows=Array.isArray(hf.login_diag)?hf.login_diag:[];
   const hasDiag=diagRows.length>0||!!hf.manual_last_error;
   $("hfDiagWrap").hidden=!hasDiag;
-  if(manualFail||!hf.connected)$("hfManualBox").open=true;
+  const hasHfCreds=!!(hf.connected||hf.configured||hf.has_saved_token);
+  if((manualFail||!hasHfCreds)&&!hfManualUserClosed)$("hfManualBox").open=true;
   const nextHfDiagKey=JSON.stringify([hf.last_attempt_at,hf.last_attempt_source,hf.last_attempt_ok,hf.manual_last_error,diagRows]);
   if(hasDiag&&nextHfDiagKey!==hfDiagKey){
     hfDiagKey=nextHfDiagKey;
@@ -1290,17 +1298,17 @@ function renderProjectsAndHf(busy){
   $("secretPollStatus").textContent=diag.hf_scan_done
     ?"One-time startup secret scan complete · automatic HF_TOKEN scanning is permanently disabled for this session."
     :"One-time startup check pending · will never poll repeatedly.";
-  $("hfReconnectBtn").disabled=$("hfReconnectTop").disabled=pending||!connected||!!hf.connecting||!hf.configured;
-  $("hfReconnectBtn").textContent=hf.configured?"Reconnect":"No token cached";
-  $("hfScanBtn").disabled=busy||!hf.connected;
+  $("hfReconnectBtn").disabled=$("hfReconnectTop").disabled=pending||!connected||!!hf.connecting||!hasHfCreds;
+  $("hfReconnectBtn").textContent=hasHfCreds?"Reconnect":"No token saved";
+  $("hfScanBtn").disabled=busy||!hasHfCreds;
   $("hfManualConnectBtn").disabled=pending||!connected||!!hf.connecting;
-  $("hfManualClearBtn").hidden=!hf.manual_active;
+  $("hfManualClearBtn").hidden=!(hf.manual_active||hf.has_saved_token);
   $("hfManualClearBtn").disabled=pending||!connected;
   for(const b of [$("hfSyncBtn"),$("hfSyncTop"),$("hfRestoreBtn"),$("hfRestoreTop")]){
-    b.disabled=busy||!hf.connected||!active;
+    b.disabled=busy||!hasHfCreds||!active;
   }
 
-  // Kaggle 3h session guard card
+  // Optional local session timer
   const apiIssue=diag.failed_names?.some(k=>k.startsWith("KAGGLE_"));
   const kgManualTag=kg.api_verified&&kg.manual_api_active?" · Manual (memory)":"";
   $("kaggleApiBadge").textContent=kg.api_verified?"Kaggle API verified"+kgManualTag:kg.verifying?"Verifying…":
@@ -1308,7 +1316,7 @@ function renderProjectsAndHf(busy){
     checking?"Checking secrets…":apiIssue?"Lookup incomplete":"API credentials missing";
   $("kaggleApiBadge").className="badge "+(kg.api_verified?"ok":kg.api_configured||apiIssue?"warn":"");
   $("kgSecretStatus").textContent=kg.error||(apiIssue&&!kg.api_configured?diag.hint:"");
-  $("kgRemaining").textContent=sess.remaining_s!=null?fmtDur(sess.remaining_s):"Unlimited";
+  $("kgRemaining").textContent=sess.remaining_s!=null?fmtDur(sess.remaining_s):"Off · Kaggle limits apply";
   $("kgElapsed").textContent="Elapsed: "+fmtDur(sess.elapsed_s||0);
   $("kgUser").textContent=kg.username||(kg.api_configured?"Configured":"–");
   $("kgResumeMode").textContent=kg.auto_resume_enabled?"Auto-push: "+kg.kernel_slug:"Optional: set KAGGLE_KERNEL_SLUG";
@@ -1359,7 +1367,9 @@ function renderProjectsAndHf(busy){
         const card=document.createElement("div");
         card.className="projCard"+(active?.id===p.id?" active":"");
         const left=document.createElement("div");
-        const method=p.arch_preset==="nn4_umem"?"NN4 U-MemDiT · SC-HFR":(p.loss_type||"Fixed SC-HFR");
+        const archLbl=p.arch_preset==="nn4_umem"?"NN4 U-MemDiT":(p.arch_preset==="t4_dit_v2"?"T4-DiT-v2":"");
+        const lossLbl=p.loss_type==="sc_hfr_latent"?"Fixed SC-HFR":(p.loss_type||"Fixed SC-HFR");
+        const method=archLbl?(archLbl+" · "+lossLbl):lossLbl;
         left.append(node("strong",p.name),node("small",sizeLabel(p.image_size,p.model_config?.landscape_360??(p.arch_preset==="nn4_umem"))+" px · "+method+" · "+p.version_count+" version(s) · step "+fmt(p.latest_step)));
         const btn=node("button",active?.id===p.id?"Active":"Switch");
         btn.className="btn sm "+(active?.id===p.id?"ghost":"");
@@ -1454,7 +1464,7 @@ function render(){
   $("backupRetry").hidden=!backup.pending||backup.state==="off";
   $("backupRetry").disabled=busy;
   $("backupLink").hidden=!backup.model;
-  if(backup.model)$("backupLink").href="https://www.kaggle.com/datasets/"+backup.model;
+  if(backup.model)$("backupLink").href="https://www.kaggle.com/datasets/"+String(backup.model).split("/").map(encodeURIComponent).join("/");
   const count=fmt(p.done||0)+(p.total&&p.listing_complete?" of "+fmt(p.total):"");
   const check=s.input_check;
   const checking=check?check.phase+(check.done||check.total?" · "+fmt(check.done)+(check.total?" / "+fmt(check.total):""):""):"";
@@ -1474,11 +1484,22 @@ function render(){
   $("prepCompute").textContent=[checking?check.source:actionLabel,p.cpus?p.cpus+" CPU cores":"",util,p.eta?"ETA "+p.eta:""].filter(Boolean).join(" · ");
   $("space").textContent=s.free!=null?s.free+" GiB free":"";
   $("profileNote").textContent=s.profile?s.profile+" profile · "+phaseName("captioning")+" · checkpoint every "+(s.checkpoint_minutes||10)+" min":"";
-  $("start").textContent=same&&!ready?"Prepare & train":s.project&&s.stage==="finished"&&s.default_cycles!=="max"?"Train 1 more cycle":"Start training";
-  $("start").disabled=busy||!same||(ready&&s.stage==="finished"&&!s.project&&s.default_cycles!=="max"&&s.step>=s.total);
+  const canResume=ready&&s.resume_available;
+  const timerEnded=!!s.session?.ending;
+  const stopLabels={lab_timer:"Lab timer reached",shutdown:"Backend shut down",disk_space:"Low disk space. Free space before resuming",user:"Stopped manually",watchdog:"Worker stopped responding"};
+  const recovery=$("trainingRecovery");
+  const recoveryText=timerEnded?"Lab timer reached. Restart the lab with a fresh budget to continue.":
+    canResume?((stopLabels[s.stop_reason]||"Training paused")+" · Saved checkpoint "+s.checkpoint+(s.resume_pending?" · Automatic recovery on next lab start":"")):
+    s.running&&s.kaggle&&!s.project?"No active project. This run only saves to temporary storage.":
+    s.running&&s.kaggle&&!s.hf?.connected?"HF Hub disconnected. New checkpoints are local until sync succeeds.":
+    s.running&&s.kaggle&&s.checkpoint&&!s.hf?.last_synced_version?"No HF Hub checkpoint sync recorded yet. Check the Projects tab before leaving this run unattended.":"";
+  recovery.hidden=!recoveryText;
+  recovery.textContent=recoveryText;
+  $("start").textContent=same&&!ready?"Prepare & train":canResume?"Resume training":s.project&&s.stage==="finished"&&s.default_cycles!=="max"?"Train 1 more cycle":"Start training";
+  $("start").disabled=busy||timerEnded||!same||(ready&&s.stage==="finished"&&!s.project&&s.default_cycles!=="max"&&s.step>=s.total);
   for(const id of ["lrSched","emaK"])$(id).disabled=busy;
   $("stop").disabled=(!s.running&&s.job!=="prepare")||pending;
-  $("prepare").disabled=busy||!same||ready;
+  $("prepare").disabled=busy||timerEnded||!same||ready;
   $("prepare").textContent=p.stage==="failed"&&same&&!resized?"Resume & retry preparation":"Start captioning & encoding";
   $("goTrain").hidden=!ready;
   $("prepLogBox").hidden=!(s.job==="prepare"||same&&p.stage==="failed"||s.error);
@@ -1504,7 +1525,7 @@ function render(){
   $("cqi").textContent=Number.isFinite(res.cqi)?res.cqi.toFixed(1)+"%":"–";
   $("lcqi").textContent=Number.isFinite(res.l_cqi)?res.l_cqi.toFixed(1)+"%":"–";
   $("top1").textContent=Number.isFinite(res.prompt_top1_pct)?res.prompt_top1_pct.toFixed(1)+"%":"–";
-  $("eta").textContent=finished?"Complete":s.open_ended?"Open-ended":s.eta||"–";
+  $("eta").textContent=finished?"Complete":canResume?"Paused":s.open_ended?"Open-ended":s.eta||"–";
   $("gpu").textContent=s.gpu?.length?s.gpu.join("% / ")+"%":"– / –";
   $("memory").textContent=s.memory?.join(" / ")||"–";
   $("speed").textContent=s.throughput!=null?s.throughput.toFixed(2):"–";
@@ -1651,6 +1672,7 @@ async function poll(){
     if(key!==sampleRun){
       $("save").disabled=true;$("msg").textContent="";
       $("out").width=d.image_width||d.image_size||640;$("out").height=d.image_size||360;
+      updateCanvasDisplay();
       $("samples").replaceChildren(node("p","Samples appear at each checkpoint."));
       $("preview").replaceChildren();sampleRun=key;reviewKey="";
       losses=[];clips=[];valLosses=[];speeds=[];chartsDirty=true;
@@ -1700,7 +1722,8 @@ async function poll(){
       if(d.plan&&d.prep.stage==="ready"&&reviewKey!==key&&!previewBusy&&$("data").classList.contains("on"))void refreshPreview(key);
     }
     const diagSig=(d.diagnostics?.run_id||"")+":"+(d.diagnostics?.phase||"")+":"+(d.diagnostics?.done||0);
-    if($("sysTest").classList.contains("on")&&(d.diagnostics?.running||diagSig!==diagLastRunId)&&!diagBusy){
+    const viewingLive=!diagSelectedRun||diagSelectedRun===d.diagnostics?.run_id;
+    if($("sysTest").classList.contains("on")&&viewingLive&&(d.diagnostics?.running||diagSig!==diagLastRunId)&&!diagBusy){
       diagLastRunId=diagSig;
       void refreshDiagnostics(diagSelectedRun);
     }else if(d.diagnostics?.run_id&&!diagData&&!diagBusy){
@@ -1768,6 +1791,7 @@ function startJob(train){
   const body={datasets:[...selected],selection:s.plan.id,image_size};
   if(train)Object.assign(body,{lr_schedule:$("lrSched").value,ema_update_every:Number($("emaK").value)});
   if(train&&s.prep.stage==="ready"&&image_size===s.image_size){
+    if(s.resume_available)body.resume_only=true;
     if(s.project&&s.stage==="finished"&&s.default_cycles!=="max")body.add_cycles=1;
     return action("train/start",body);
   }
@@ -1860,7 +1884,7 @@ $("hfManualForm").onsubmit=async e=>{
   const repo_id=$("hfManualRepo").value.trim();
   if(!token){$("hfMsg").className="err";$("hfMsg").textContent="Enter a Hugging Face token (Write scope).";return}
   $("hfMsg").className="";
-  $("hfMsg").textContent="Connecting to Hugging Face Hub using session-only memory…";
+  $("hfMsg").textContent="Verifying and saving Hugging Face token to private vault…";
   // Clear token from the DOM right away so it never lingers in browser form state.
   $("hfManualToken").value="";
   const res=repo_id?await action("hf/manual-connect",{token,repo_id}):await action("hf/manual-connect",{token});
@@ -1868,13 +1892,13 @@ $("hfManualForm").onsubmit=async e=>{
     const free=res.storage?.free_label||"";
     const total=res.storage?.total_label||"";
     $("hfMsg").className="ok";
-    $("hfMsg").textContent="HF Hub connected ("+(res.repo_id||"private repo")+", memory only)!"+(total?" Storage: "+free+" free of "+total+".":"");
+    $("hfMsg").textContent="HF Hub connected & token saved ("+(res.repo_id||"private repo")+")! Auto-reconnects on every output."+(total?" Storage: "+free+" free of "+total+".":"");
   }else{
     $("hfMsg").className="err";
     const step=res?.failed_step||res?.manual_last_step;
     const prefix=step?"["+step+"] ":"";
     $("hfMsg").textContent=prefix+(res?.error||notice||"Manual HF Hub connection failed. See diagnostics below.");
-    $("hfManualBox").open=true;
+    hfManualUserClosed=false;$("hfManualBox").open=true;
   }
 };
 $("hfManualClearBtn").onclick=async()=>{
@@ -1883,7 +1907,7 @@ $("hfManualClearBtn").onclick=async()=>{
   const res=await action("hf/manual-clear",{});
   $("hfManualToken").value="";
   $("hfManualRepo").value="";
-  $("hfMsg").textContent=res?"Manual HF Hub token cleared from server memory.":notice;
+  $("hfMsg").textContent=res?"Manual HF Hub token cleared from memory and saved vault.":notice;
 };
 $("hfDiagCopyBtn").onclick=async()=>{
   const text=($("hfDiagSummary").textContent+"\n"+$("hfDiagLog").textContent).trim();
@@ -1950,6 +1974,9 @@ function fillSettingsForm(st){
 function readSettingsForm(){
   const rawBatch=$("optBatch").value.trim().toLowerCase();
   const rawCyc=$("optCycles").value.trim().toLowerCase();
+  if(rawCyc!==""&&rawCyc!=="max"&&(!Number.isFinite(Number(rawCyc))||Number(rawCyc)<=0||!Number.isInteger(Number(rawCyc)))){
+    throw new Error("Passes per image must be a positive whole number, 'max', or blank.");
+  }
   return {
     train:{
       lr_schedule:$("lrSched").value,
@@ -1989,8 +2016,10 @@ function readSettingsForm(){
   };
 }
 $("saveSettingsBtn").onclick=async()=>{
+  let payload;
+  try{payload=readSettingsForm()}catch(e){$("settingsMsg").textContent=e.message;return}
   $("settingsMsg").textContent="Saving hyperparameters…";
-  const res=await action("settings",readSettingsForm());
+  const res=await action("settings",payload);
   if(res){fillSettingsForm(res);$("settingsMsg").textContent="Saved! lr="+res.train.lr+", schedule="+res.train.lr_schedule+", HF Hub keep last "+res.storage.hf_keep_versions+" models."}
   else $("settingsMsg").textContent=notice;
 };
@@ -2166,7 +2195,7 @@ function renderFidelity(view,activeRun){
   $("fidelityResult").hidden=!f;
   if(!f){renderStageControls(view);return}
   const live=f.live||f.partial;
-  const stopLabel={target:"90% reached",plateau:"5 checks without improvement",max_cycles:"Max cycles (10,000)",limit:"Time limit",manual:"Completed manually"};
+  const stopLabel={target:"90% reached",plateau:"5 checks without improvement",max_cycles:"Max cycles (10,000)",limit:"Time limit",manual:"Completed manually",oom:"VRAM OOM"};
   const current=f.cases.findIndex(spec=>spec.id===live?.id);
   const slots=Object.entries(f.live_slots||{});
   if(endingStage&&f.rows.some(row=>view.run_id+"/"+row.id===endingStage)){
@@ -2250,7 +2279,7 @@ function renderDiagnostics(){
   $("diagStateBadge").textContent=phase==="pausing"?"Pausing active task…":
     phase==="cancelling"?"Stopping test…":
     phase==="fidelity"?"Measuring fidelity":
-    view.running||phase==="running"?"Running "+fmt(view.done||0)+" / "+fmt(view.total||11):
+    view.running||phase==="running"?"Running "+fmt(view.done||0)+" / "+fmt(view.total||12):
     phase==="done"?(view.counts?.FAIL>0?"Checks failed":"Complete"):phase==="cancelled"?"Stopped":phase==="failed"?"Failed":"Idle";
   $("diagGpuBadge").textContent=connected?(s.gpu?.length?s.gpu.length+" GPU":"CPU only"):"Connecting…";
   const c=view.counts;

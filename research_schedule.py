@@ -23,7 +23,12 @@ def forecast(c, rows, batch, world):
     total = math.ceil(budget / effective) if budget else t["total_steps"]
     if unlimited:
         total = max(total, t.get("eval_every_cycles", 25) * math.ceil(rows / effective))
-    warmup = min(t["warmup_steps"], max(1, total // 2))
+    lr_cfg = t
+    if c.get("model", {}).get("architecture") == "nn4_umem" and not unlimited:
+        # Match train.py: short selections should not spend half the run warming up.
+        warm = min(t["warmup_steps"], max(1, math.ceil(0.05 * total)))
+        lr_cfg = dict(t, warmup_steps=warm)
+    warmup = min(lr_cfg["warmup_steps"], max(1, total // 2))
     every = t.get("eval_every_cycles", 25)
     report = t.get("results_every_cycles", 0)
     first_eval = math.ceil(rows * every / effective) if cycles is not None else t["eval_every"]
@@ -46,7 +51,7 @@ def forecast(c, rows, batch, world):
     for step in sorted(x for x in points if 0 < x <= total):
         images = step * effective
         progress = min(1.0, images / budget) if budget else None
-        lr = lr_at_step(t, step, total_override=total, no_decay=unlimited, progress=progress)
+        lr = lr_at_step(lr_cfg, step, total_override=total, no_decay=unlimited, progress=progress)
         prev, cycle = (images - effective) // rows, images // rows
         final = not unlimited and step == total
         flags = periodic_events(t, step, final=final,

@@ -30,11 +30,14 @@ EXPERIMENTS: dict[str, dict] = {
                 "optimizer": "adamw",
                 "direction_loss_weight": 0.0,
                 "repa_weight": 0.0,
+                "caption_delta_weight": 0.0,
                 "dual_ema": False,
                 "min_snr_gamma": 0.0,
                 "time_shift": 0.0,
             },
             "model": {
+                "architecture": "t4_dit_v2",
+                "landscape_360": False,
                 "swiglu": False,
                 "rmsnorm": False,
                 "rope_2d": False,
@@ -120,13 +123,18 @@ def run_experiment(name: str, base_cfg: dict, data_dir: Path, out_root: Path, st
     base_manifest = read_json(data_dir / "manifest.json", {})
     if not base_manifest.get("manifest_hash"):
         raise ValueError("Experiments require a verified preparation manifest")
-    base_cfg = with_image_size(base_cfg, base_manifest.get("image_size", base_cfg["data"]["image_size"]))
+    manifest_size = base_manifest.get("image_size", base_cfg["data"]["image_size"])
+    manifest_width = base_manifest.get("image_width")
+    if manifest_width is not None and int(manifest_width) != int(manifest_size):
+        raise ValueError(
+            f"The E0-E7 ablation suite uses square t4_dit_v2, but data_dir is {manifest_width}x{manifest_size}. "
+            "Pass a square prepared data_dir matching data.image_size."
+        )
+    base_cfg = with_image_size(base_cfg, manifest_size)
     base_cfg = _deep_merge(base_cfg, EXPERIMENTS["E0"]["overrides"])
     if name in ("E2", "E3", "E4", "E5", "E6"):
         base_cfg = _deep_merge(base_cfg, EXPERIMENTS["E1"]["overrides"])
     c = _deep_merge(base_cfg, spec["overrides"])
-    if name == "E4" and c == _deep_merge(base_cfg, EXPERIMENTS["E1"]["overrides"]):
-        return {"run": name, "status": "skipped", "desc": "E1 already enables all E4 architecture options", "duplicate_of": "E1"}
     if name != "E7" and c["train"].get("optimizer") == "muon" and not hasattr(torch.optim, "Muon"):
         return {"run": name, "status": "skipped", "desc": "This PyTorch build lacks the requested Muon optimizer"}
     c["train"]["cycles"] = None

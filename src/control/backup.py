@@ -14,20 +14,23 @@ from src.config import is_kaggle, record_timing, read_json, resolve_output_dir, 
 
 
 def scrub(text: str, extra: tuple[str, ...] = ()) -> str:
-    cleaned = str(text or "")
     try:
-        from src.control.secrets_scanner import manual_secret_values
-        manual_vals = manual_secret_values()
+        from src.control.secrets_scanner import scrub_secrets
+        return scrub_secrets(text, extra=extra, max_len=260)
     except Exception:
-        manual_vals = ()
-    for val in (*manual_vals, *extra):
-        if val and len(val) >= 3:
-            cleaned = cleaned.replace(val, "[REDACTED]")
-    cleaned = re.sub(r"hf_[A-Za-z0-9]{10,}", "[REDACTED]", cleaned)
-    cleaned = re.sub(r"KGAT_[A-Za-z0-9_-]+", "[REDACTED]", cleaned)
-    cleaned = re.sub(r"(?i)(bearer|token|key|password|authorization)([:= ]+)[^\s,;\"']+", r"\1\2[REDACTED]", cleaned)
-    cleaned = re.sub(r"https?://\S+", "[URL]", cleaned)
-    return " ".join(cleaned.split())[:220]
+        cleaned = str(text or "")
+        for val in extra:
+            if val and len(val) >= 3:
+                cleaned = cleaned.replace(val, "[REDACTED]")
+        cleaned = re.sub(r"hf_[A-Za-z0-9_-]{8,}", "[REDACTED]", cleaned)
+        cleaned = re.sub(r"KGAT_[A-Za-z0-9_-]+", "[REDACTED]", cleaned)
+        cleaned = re.sub(r"https?://(?:www\.)?ntfy\.sh/[^/\s\"'?,;)]+", "https://ntfy.sh/[REDACTED]", cleaned)
+        cleaned = re.sub(r"ntfy\.sh/[^/\s\"'?,;)]+", "ntfy.sh/[REDACTED]", cleaned)
+        cleaned = re.sub(r"https?://[^\s\"']*(?:webhook|hook)[^\s\"']*", "[REDACTED_URL]", cleaned, flags=re.I)
+        cleaned = re.sub(r"(?i)(bearer|secret|passwd|password|api[_-]?key|token|authorization|sid|mfa|totp)([:= ]+)[^\s,;\"']+", r"\1\2[REDACTED]", cleaned)
+        cleaned = re.sub(r"(?i)\bkey([:=]+)[^\s,;\"']+", r"key\1[REDACTED]", cleaned)
+        cleaned = re.sub(r"https?://\S+", "[URL]", cleaned)
+        return " ".join(cleaned.split())[:260]
 
 
 def _read_secret(name: str) -> str:
@@ -596,11 +599,11 @@ class BackupManager:
             send.close()
             cred_recv.close()
             try:
-                cred_send.send(creds)
-            finally:
-                cred_send.close()
-                creds.clear()
-            try:
+                try:
+                    cred_send.send(creds)
+                finally:
+                    cred_send.close()
+                    creds.clear()
                 if not recv.poll(self._remaining()):
                     raise TimeoutError("Remote backup deadline exceeded")
                 ok, result = recv.recv()
@@ -608,6 +611,11 @@ class BackupManager:
                     raise RuntimeError(result)
                 return result
             finally:
+                try:
+                    cred_send.close()
+                except OSError:
+                    pass
+                creds.clear()
                 recv.close()
                 p.join(2)
                 if p.is_alive():
@@ -634,6 +642,7 @@ class BackupManager:
             if path.parent != self.spool_dir or _sha256_file(path) != row["sha256"]:
                 raise ValueError("Staged upload checksum mismatch")
             files.append((path,_safe_rel(row["rel"])))
+        marker = None
         if doc["publish"]:
             # Immutable objects. Publish the index only after every payload succeeds.
             index = {"schema":1,"kind":kind,"run":self.run_key,"id":doc["id"],
@@ -642,56 +651,62 @@ class BackupManager:
             marker = self.spool_dir/(doc["id"]+".commit")
             write_json(marker,index)
             files += [(marker,"commits/"+doc["id"]+".json")]
-        if self.backend_name == "kaggle":
-            ref = self.backend.upload_batch(files,kind=kind)
-            # Verify committed generations (publish=True); avoid re-downloading the whole dataset on incremental chunks.
-            if doc["publish"]:
-                with tempfile.TemporaryDirectory(dir=self.spool_dir) as tmp:
-                    self.backend.restore(Path(tmp),kind=kind)
-                    for p,rel in files:
-                        if _sha256_file(Path(tmp)/rel) != _sha256_file(p):
-                            raise ValueError("Kaggle verification failed")
-        elif self.backend_name == "hf":
-            from huggingface_hub import hf_hub_download
-            repo = self.backend.model_repo if kind=="model" else self.backend.data_repo
-            for p,rel in files:
-                remote = f"{self.run_key}/{rel}"
-                ref = self.backend.upload_file(p,remote,kind=kind)
-                actual = hf_hub_download(repo_id=repo,filename=remote,repo_type="model" if kind=="model" else "dataset",
-                                         token=self.backend.token)
-                if _sha256_file(Path(actual)) != _sha256_file(p):
-                    raise ValueError("HF verification failed")
-        else:
-            base = self.backend/"backup"/self.run_key
-            for p,rel in files:
-                dest = base/rel
-                if not dest.resolve().is_relative_to(base.resolve()):
-                    raise ValueError("Invalid local backup destination")
-                dest.parent.mkdir(parents=True,exist_ok=True)
-                part = dest.with_suffix("."+doc["id"]+".part")
-                try:
-                    if not dest.exists() or _sha256_file(dest) != _sha256_file(p):
-                        shutil.copyfile(p,part)
-                        if _sha256_file(part) != _sha256_file(p):
-                            raise ValueError("Backup verification failed")
-                        part.replace(dest)
-                finally:
-                    part.unlink(missing_ok=True)
-                ref = str(dest)
-            if doc["publish"]:
-                keep = max(2,self.c["train"]["keep_checkpoints"])
-                commits = sorted((base/"commits").glob("job-*.json"),reverse=True)
-                if len(commits)>keep:
-                    retained = {h for p in commits[:keep] for h in read_json(p)["objects"].values()}
-                    for old in commits[keep:]:
-                        obsolete = set(read_json(old)["objects"].values()) - retained
-                        old.unlink()
-                        for key in obsolete:
-                            if re.fullmatch("[0-9a-f]{64}",key):
-                                (base/"objects"/key).unlink(missing_ok=True)
-        if doc["publish"]:
-            marker.unlink(missing_ok=True)
-        return ref
+        try:
+            if self.backend_name == "kaggle":
+                ref = self.backend.upload_batch(files,kind=kind)
+                # Verify committed generations (publish=True); avoid re-downloading the whole dataset on incremental chunks.
+                if doc["publish"]:
+                    with tempfile.TemporaryDirectory(dir=self.spool_dir) as tmp:
+                        self.backend.restore(Path(tmp),kind=kind)
+                        for p,rel in files:
+                            if _sha256_file(Path(tmp)/rel) != _sha256_file(p):
+                                raise ValueError("Kaggle verification failed")
+            elif self.backend_name == "hf":
+                from huggingface_hub import hf_hub_download
+                repo = self.backend.model_repo if kind=="model" else self.backend.data_repo
+                for p,rel in files:
+                    remote = f"{self.run_key}/{rel}"
+                    ref = self.backend.upload_file(p,remote,kind=kind)
+                    actual = hf_hub_download(repo_id=repo,filename=remote,repo_type="model" if kind=="model" else "dataset",
+                                             token=self.backend.token)
+                    if _sha256_file(Path(actual)) != _sha256_file(p):
+                        raise ValueError("HF verification failed")
+            else:
+                base = self.backend/"backup"/self.run_key
+                for p,rel in files:
+                    dest = base/rel
+                    if not dest.resolve().is_relative_to(base.resolve()):
+                        raise ValueError("Invalid local backup destination")
+                    dest.parent.mkdir(parents=True,exist_ok=True)
+                    part = dest.with_suffix("."+doc["id"]+".part")
+                    try:
+                        if not dest.exists() or _sha256_file(dest) != _sha256_file(p):
+                            shutil.copyfile(p,part)
+                            if _sha256_file(part) != _sha256_file(p):
+                                raise ValueError("Backup verification failed")
+                            part.replace(dest)
+                    finally:
+                        part.unlink(missing_ok=True)
+                    ref = str(dest)
+                if doc["publish"]:
+                    keep = max(2,self.c["train"]["keep_checkpoints"])
+                    commits = sorted((base/"commits").glob("job-*.json"),reverse=True)
+                    if len(commits)>keep:
+                        def _commit_objs(cp: Path) -> set[str]:
+                            raw = read_json(cp, None)
+                            objs = raw.get("objects") if isinstance(raw, dict) else None
+                            return set(objs.values()) if isinstance(objs, dict) else set()
+                        retained = set().union(*(_commit_objs(p) for p in commits[:keep]))
+                        for old in commits[keep:]:
+                            obsolete = _commit_objs(old) - retained
+                            old.unlink(missing_ok=True)
+                            for key in obsolete:
+                                if isinstance(key, str) and re.fullmatch("[0-9a-f]{64}",key):
+                                    (base/"objects"/key).unlink(missing_ok=True)
+            return ref
+        finally:
+            if marker is not None:
+                marker.unlink(missing_ok=True)
 
     def retry_pending(self):
         with self._lock:
@@ -739,8 +754,12 @@ class BackupManager:
                     raise ValueError("Invalid restore location")
                 out.parent.mkdir(parents=True,exist_ok=True)
                 part = out.with_name(out.name+".restore-part")
-                shutil.copyfile(p,part)
-                part.replace(out)
+                try:
+                    shutil.copyfile(p,part)
+                    part.replace(out)
+                except BaseException:
+                    part.unlink(missing_ok=True)
+                    raise
             return len(files)
 
     def _remaining(self):
@@ -749,10 +768,12 @@ class BackupManager:
         return max(0,min(timeout,end-time.monotonic())) if end else timeout
 
     def close(self,wait=True):
-        self._closed = True
-        if wait and self._future is not None:
+        with self._lock:
+            self._closed = True
+            fut = self._future
+        if wait and fut is not None:
             try:
-                self._future.result(timeout=self._remaining()+1)
+                fut.result(timeout=self._remaining()+1)
             except TimeoutError:
                 with self._lock:
                     self.status.update(state="error",error="Shutdown deadline. Upload journal retained.")

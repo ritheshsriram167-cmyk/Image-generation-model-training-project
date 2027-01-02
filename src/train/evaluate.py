@@ -87,6 +87,7 @@ class Evaluator:
             self.scaling_factor = 0.5 if c.get("tiny") else 0.18215
         self.scorer = None
         self.processor = None
+        self.taesd = None
         self.inception = None
         self.inc_transform = None
         self._real_cache = {}
@@ -99,14 +100,19 @@ class Evaluator:
             if err is not None:
                 raise err
             return None
-        flag = torch.tensor([1 if err is not None else 0], device=self.device, dtype=torch.int32)
+        code = 2 if isinstance(err, InterruptedError) else (1 if err is not None else 0)
+        flag = torch.tensor([code], device=self.device, dtype=torch.int32)
         dist.all_reduce(flag, op=dist.ReduceOp.MAX)
-        if int(flag.item()) == 0:
+        max_code = int(flag.item())
+        if max_code == 0:
             return None
         msg_list = [f"rank {self.rank}: {type(err).__name__}: {err}" if err is not None else ""]
         gathered: list[str] = [""] * self.world
         dist.all_gather_object(gathered, msg_list[0])
-        return " | ".join(m for m in gathered if m) or "peer evaluation error"
+        joined = " | ".join(m for m in gathered if m) or "peer evaluation error"
+        if max_code == 2:
+            raise InterruptedError(joined)
+        return joined
 
     @torch.no_grad()
     def validation_loss(self, net, store: ShardStore, manifest: dict, *, heartbeat_cb=None) -> float | None:
@@ -173,15 +179,19 @@ class Evaluator:
     ) -> list[Image.Image]:
         was_training = net.training
         net.eval()
-        taesd = None
+        taesd_active = False
         active_vae = self.vae
         try:
             _move_to(self.text_enc, self.device)
             if use_preview_decoder and not self.c.get("tiny"):
                 try:
-                    from src.data.worker import RealTAESD
-                    taesd = RealTAESD(self.c, self.device)
-                    active_vae = taesd
+                    if self.taesd is None:
+                        from src.data.worker import RealTAESD
+                        self.taesd = RealTAESD(self.c, self.device)
+                    else:
+                        _move_to(self.taesd, self.device)
+                    active_vae = self.taesd
+                    taesd_active = True
                 except Exception:
                     active_vae = self.vae
             _move_to(active_vae, self.device)
@@ -201,9 +211,8 @@ class Evaluator:
             return images
         finally:
             _move_cpu(self.text_enc)
-            if taesd is not None:
-                _move_cpu(taesd)
-                del taesd
+            if taesd_active:
+                _move_cpu(self.taesd)
             else:
                 _move_cpu(self.vae)
             if was_training:
@@ -248,6 +257,8 @@ class Evaluator:
     @torch.inference_mode()
     def siglip_logits(self, prompts: list[str], images: list[Image.Image]) -> torch.Tensor:
         """Return (len(images), len(prompts)) similarity logits for prompt-accuracy & best-of-N."""
+        if not prompts or not images:
+            return torch.empty((len(images), len(prompts)), dtype=torch.float32)
         if self.c.get("tiny"):
             n_im, n_p = len(images), len(prompts)
             im_vecs = []
@@ -333,6 +344,8 @@ class Evaluator:
         val_loss: float | None = None,
         kid_val: float | None = None,
         best_ema: str | None = None,
+        kid_score_active: bool = False,
+        best_score: float | None = None,
         progress: Callable[[int,int],None] | None = None,
     ) -> dict:
         """Compute QUALITY_PROMPT.md §5 Results panel metrics (best-of-4 strictly OFF)."""
@@ -342,19 +355,26 @@ class Evaluator:
             it for it in manifest.get("val_items", [])
             if (val_dir / f"{it['id']}.png").is_file() and str(it.get("caption", "")).strip()
         ][:limit]
+        has_kid_val = kid_val is not None and math.isfinite(kid_val)
+        has_val_loss = val_loss is not None and math.isfinite(val_loss)
+        if has_kid_val:
+            score_val, score_src = round(-kid_val, 6), "negative_kid"
+        elif not kid_score_active and has_val_loss:
+            score_val, score_src = round(-val_loss, 6), "negative_val_loss"
+        else:
+            score_val, score_src = None, ("negative_kid" if kid_score_active else None)
         out: dict = {
             "step": int(step),
             "cycle": int(cycle),
             "n_eval": len(items),
             "image_size": self.c["data"]["image_size"],
+            "image_wh": list(image_wh(self.c)),
             "best_ema": best_ema,
-            "val_loss": round(val_loss, 6) if (val_loss is not None and math.isfinite(val_loss)) else None,
-            "kid": round(kid_val, 6) if (kid_val is not None and math.isfinite(kid_val)) else None,
-            "score": (
-                round(-kid_val, 6) if (kid_val is not None and math.isfinite(kid_val))
-                else (round(-val_loss, 6) if (val_loss is not None and math.isfinite(val_loss)) else None)
-            ),
-            "score_source": "negative_kid" if (kid_val is not None and math.isfinite(kid_val)) else ("negative_val_loss" if (val_loss is not None and math.isfinite(val_loss)) else None),
+            "val_loss": round(val_loss, 6) if has_val_loss else None,
+            "kid": round(kid_val, 6) if has_kid_val else None,
+            "score": score_val,
+            "score_source": score_src,
+            "best_score": round(best_score, 6) if (best_score is not None and math.isfinite(best_score)) else None,
             "prompt_top1_pct": None,
             "prompt_top5_pct": None,
             "real_top1_pct": None,
@@ -516,15 +536,16 @@ class Evaluator:
                             cls_tensor = store._open(sh_name).get_tensor("dino_cls")
                             idx_t = torch.as_tensor(row_ids, dtype=torch.long)
                             train_vecs.append(cls_tensor[idx_t].float())
-                        else:
-                            train_vecs.extend(store.dino_cls(sh_name, r).float().unsqueeze(0) for r in row_ids)
                     t_mat = torch.cat(train_vecs, dim=0) if train_vecs else None
                 else:
                     for idx, it in enumerate(cand_items):
                         if progress and idx % 256 == 0:
                             progress(work - 1, work)
                         if store.has_dino(it["shard"]):
-                            train_vecs.append(store.dino_cls(it["shard"], it["row"]).float())
+                            try:
+                                train_vecs.append(store.dino_cls(it["shard"], it["row"]).float())
+                            except (KeyError, RuntimeError):
+                                continue
                     t_mat = torch.stack(train_vecs, dim=0) if train_vecs else None
                 if t_mat is not None and t_mat.shape[0] > 0:
                     t_mat = torch.nn.functional.normalize(t_mat, dim=-1, eps=1e-6)
@@ -556,7 +577,7 @@ class Evaluator:
             dim = 64 if self.c.get("tiny") else 2048
             return torch.empty((0, dim), dtype=torch.float32)
         if self.c.get("tiny"):
-            return torch.stack([torch.from_numpy(np.asarray(im, dtype=np.float32)).flatten()[:64] for im in imgs])
+            return torch.stack([torch.from_numpy(np.array(im, dtype=np.float32, copy=True)).flatten()[:64] for im in imgs])
 
         # Prefer torch-fidelity / torchmetrics Inception features when installed, else torchvision Inception-v3.
         if self.inception is None:
@@ -580,13 +601,13 @@ class Evaluator:
             for i in range(0, len(imgs), 8):
                 sub = imgs[i : i + 8]
                 if self.inc_transform is None:
-                    x = torch.stack([torch.from_numpy(np.asarray(im, dtype=np.uint8)).permute(2, 0, 1) for im in sub]).to(self.device)
-                    with torch.autocast("cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
+                    x = torch.stack([torch.from_numpy(np.array(im, dtype=np.uint8, copy=True)).permute(2, 0, 1) for im in sub]).to(self.device)
+                    with torch.autocast("cuda", enabled=False):
                         feat = self.inception(x)
                 else:
                     x = torch.stack([self.inc_transform(im) for im in sub]).to(self.device)
-                    with torch.autocast("cuda", enabled=(self.device.type == "cuda"), dtype=torch.float16):
-                        feat = self.inception(x)
+                    with torch.autocast("cuda", enabled=False):
+                        feat = self.inception(x.float())
                 chunks.append(feat.float().cpu())
             return torch.cat(chunks, dim=0).contiguous()
         finally:
@@ -709,14 +730,29 @@ class Evaluator:
 
             if heartbeat_cb:
                 heartbeat_cb()
-            cache_key = (manifest.get("manifest_hash"), tuple(real_indices), bool(self.c.get("tiny")))
-            if self.c["score"].get("cache_features") and cache_key in self._real_cache:
+            cache_key = (
+                manifest.get("manifest_hash"),
+                tuple(real_indices),
+                bool(self.c.get("tiny")),
+                self.kid_backend,
+                self.c["score"].get("model"),
+            )
+            if self.c["score"].get("cache_features") and self.kid_backend is not None and cache_key in self._real_cache:
                 real_feats = self._real_cache[cache_key]
             else:
                 real_feats = self._extract_features(real_imgs)
                 if self.c["score"].get("cache_features") and manifest.get("manifest_hash"):
-                    self._real_cache = {cache_key:real_feats}
+                    resolved_key = (
+                        manifest.get("manifest_hash"),
+                        tuple(real_indices),
+                        bool(self.c.get("tiny")),
+                        self.kid_backend,
+                        self.c["score"].get("model"),
+                    )
+                    self._real_cache = {resolved_key: real_feats}
             fake_feats = self._extract_features(fake_imgs)
+        except InterruptedError as exc:
+            err = exc
         except Exception as exc:
             err = exc
         finally:
@@ -729,6 +765,8 @@ class Evaluator:
                 net.train()
             _maybe_empty_cache(self.device)
 
+        if isinstance(err, InterruptedError) and not multi:
+            raise err
         if not multi and err is not None:
             print(f"KID unavailable ({type(err).__name__})", flush=True)
             return None
@@ -812,7 +850,7 @@ class Evaluator:
                 int(body.get("seed", 42)),
                 int(body.get("steps", s_cfg["steps"])),
                 float(body.get("cfg", s_cfg["guidance"])),
-                sampler=body.get("sampler") or s_cfg.get("sampler", "euler"),
+                sampler=body.get("sampler") or s_cfg.get("sampler", "am2_pc"),
                 guidance_interval=tuple(body.get("guidance_interval") or s_cfg.get("guidance_interval", (0.0, 1.0))),
                 rescale_cfg=body.get("rescale_cfg"),
                 guide_net=guide_net,

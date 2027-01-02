@@ -1,10 +1,11 @@
 """Deterministic CPU stand-in models for --tiny offline end-to-end verification."""
 import hashlib
-from pathlib import Path
 
 import numpy as np
 import torch
 from PIL import Image
+
+from src.config import image_wh, latent_hw
 
 
 class TinyCaptioner:
@@ -44,11 +45,9 @@ class TinyCaptioner:
             parts = body.split(". ")
             medium = parts[0].strip()
             words = medium.split()
-            short = " ".join(w for w in words if w.lower() not in ("a", "an", "the", "pattern"))[:48].strip()
             # Keep short focused on core subject/color: e.g. "bright red scene"
             toks = [w for w in words if w.lower() not in ("a", "an", "the", "pattern")]
-            if len(toks) > 3:
-                short = " ".join(toks[:3])
+            short = " ".join(toks[:3] if len(toks) > 3 else toks)[:48].strip()
             triples.append((short or medium, medium, raw))
         return triples
 
@@ -70,23 +69,29 @@ class TinyTextEncoder:
     @torch.inference_mode()
     def encode(self, texts: list[str]) -> list[torch.Tensor]:
         results = []
+        cap = max(0, self.max_tokens - 1)
         for text in texts:
-            words = [w for w in text.strip().split() if w][: self.max_tokens]
-            if not words:
-                words = ["<empty>"]
-            embs = torch.stack([self._word_vec(w) for w in words], dim=0).to(self.device)
-            results.append(embs)
+            words = [w for w in text.strip().split() if w][:cap]
+            # Append trailing EOS token matching the T5 contract expected by _caption_pairs.
+            words.append("</s>")
+            embs = torch.stack([self._word_vec(w) for w in words], dim=0)
+            results.append(embs.cpu())
         return results
 
     @torch.inference_mode()
     def encode_padded(self, texts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
         seqs = self.encode(texts)
+        if not seqs:
+            return (
+                torch.empty((0, 0, self.dim), dtype=torch.float32, device=self.device),
+                torch.empty((0, 0), dtype=torch.bool, device=self.device),
+            )
         max_len = max(s.shape[0] for s in seqs)
         hidden = torch.zeros((len(seqs), max_len, self.dim), dtype=torch.float32, device=self.device)
         mask = torch.zeros((len(seqs), max_len), dtype=torch.bool, device=self.device)
         for i, seq in enumerate(seqs):
             n = seq.shape[0]
-            hidden[i, :n] = seq
+            hidden[i, :n] = seq.to(self.device)
             mask[i, :n] = True
         return hidden, mask
 
@@ -98,17 +103,23 @@ class TinyVAE:
 
     def __init__(self, c: dict, device: torch.device | None = None):
         self.device = device or torch.device("cpu")
-        self.latent = int(c["model"]["latent"])
-        self.image_size = int(c["data"]["image_size"])
+        self.latent_h, self.latent_w = latent_hw(c["model"])
+        self.latent = self.latent_h  # backwards-compatible alias for square configs
+        self.image_w, self.image_h = image_wh(c)
+        self.image_size = self.image_h
         self.config = type("Cfg", (), {"scaling_factor": self.scaling_factor})()
 
     @torch.inference_mode()
     def encode(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # x: [B, 3, H, W] in [0, 255] (or [-1, 1] if float already normalized)
+        # Accepts [B, 3, H, W] (or NHWC) in uint8/float [0, 255], float [0, 1], or normalized [-1, 1].
+        if x.ndim == 4 and x.shape[-1] == 3 and x.shape[1] != 3:
+            x = x.permute(0, 3, 1, 2).contiguous()
         xf = x.float()
-        if x.dtype == torch.uint8 or xf.max() > 1.5:
+        if x.dtype == torch.uint8 or (xf.numel() > 0 and xf.max() > 1.5):
             xf = xf / 127.5 - 1.0
-        pooled = torch.nn.functional.adaptive_avg_pool2d(xf, (self.latent, self.latent))
+        elif xf.numel() > 0 and xf.min() >= 0.0:
+            xf = xf * 2.0 - 1.0
+        pooled = torch.nn.functional.adaptive_avg_pool2d(xf, (self.latent_h, self.latent_w))
         lum = pooled.mean(dim=1, keepdim=True)
         mean = torch.cat([pooled, lum], dim=1) * 1.2
         logvar = torch.full_like(mean, -6.0)
@@ -116,10 +127,10 @@ class TinyVAE:
 
     @torch.inference_mode()
     def decode(self, z: torch.Tensor) -> torch.Tensor:
-        # z: [B, 4, latent, latent] already divided by scaling_factor
+        # z: [B, 4, latent_h, latent_w] already divided by scaling_factor
         rgb = z[:, :3].float() / 1.2
         return torch.nn.functional.interpolate(
-            rgb, size=(self.image_size, self.image_size), mode="bilinear", align_corners=False
+            rgb, size=(self.image_h, self.image_w), mode="bilinear", align_corners=False
         ).clamp(-1.0, 1.0)
 
 
@@ -142,5 +153,7 @@ class TinyScorer:
                 s += 0.3 * (g - 0.5 * (r + b))
             elif "blue" in pl:
                 s += 0.3 * (b - 0.5 * (r + g))
+            elif "yellow" in pl:
+                s += 0.3 * (0.5 * (r + g) - b)
             vals.append(float(np.clip(s, 0.0, 1.0)))
         return sum(vals) / max(1, len(vals))

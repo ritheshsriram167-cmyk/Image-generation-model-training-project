@@ -14,7 +14,7 @@ import torch
 import yaml
 from PIL import Image
 
-from src.config import ROOT, load_config, resolve_scratch, setup_runtime, worker_env
+from src.config import ROOT, image_wh, load_config, resolve_scratch, setup_runtime, worker_env
 from src.control.monitor import HardwareMonitor
 from src.data.coordinator import coordinate
 from src.data.verify import verify_run
@@ -22,12 +22,13 @@ from src.data.worker import run_worker
 from src.train.train import train_loop
 
 
-def _generate_synthetic_images(folder: Path, count: int, size: int) -> None:
+def _generate_synthetic_images(folder: Path, count: int, size_wh: int | tuple[int, int]) -> None:
     folder.mkdir(parents=True, exist_ok=True)
+    target_wh = (size_wh, size_wh) if isinstance(size_wh, int) else (int(size_wh[0]), int(size_wh[1]))
     rng = np.random.default_rng(99)
     for i in range(count):
         pixels = rng.integers(0,256,(16,16,3),dtype=np.uint8)
-        Image.fromarray(pixels).resize((size,size),Image.Resampling.BICUBIC).save(folder/f"img_{i:07d}.jpg",quality=85)
+        Image.fromarray(pixels).resize(target_wh,Image.Resampling.BICUBIC).save(folder/f"img_{i:07d}.jpg",quality=85)
 
 
 class _GpuPoller:
@@ -127,7 +128,7 @@ def run_benchmark(tiny=False, images=None, steps=None, dataset=None, *, compile_
     c["data"]["input_root"]=str(resolve_input_root(c))
     c["storage"].update(scratch_dir=str(bench),backup="none",restore_run_id="")
     c["train"].update(cycles=None, total_steps=steps, compile=compile_model, eval_every=10**9, score_every=10**9,
-                      kid_every=0, checkpoint_every=steps)
+                      kid_every=0, checkpoint_every=steps, show_results_after_training=False)
     c["score"].update(validation_batch=validation_batch,cache_features=cache_features)
     c["train"].update(group_shard_reads=group_shard_reads, lr_schedule=lr_schedule)
     c["text"]["length_buckets"] = length_buckets
@@ -144,7 +145,7 @@ def run_benchmark(tiny=False, images=None, steps=None, dataset=None, *, compile_
     monitor=HardwareMonitor(bench)
     if not dataset:
         synthetic=bench/"data"/"synth"
-        _generate_synthetic_images(synthetic,images,64 if tiny else 320)
+        _generate_synthetic_images(synthetic,images,(64, 64) if tiny else image_wh(c))
         dataset=str(synthetic)
     row=scan_source(c,dataset)
     plan=make_plan(c,[row],"count",min(images,row["images"]))
@@ -167,8 +168,8 @@ def run_benchmark(tiny=False, images=None, steps=None, dataset=None, *, compile_
             try:
                 ctrl.start_background_services()
                 ctrl.catalog.rows[dataset]=row
-                ctrl.confirm_selection([dataset],"count",plan["count"],{dataset:row["version"]})
-                ctrl.start_prepare([dataset],selection=plan["id"],train_when_ready=True)
+                confirmed = ctrl.confirm_selection([dataset],"count",plan["count"],{dataset:row["version"]},random_seed=False)
+                ctrl.start_prepare([dataset],selection=confirmed["id"],train_when_ready=True)
                 while ctrl.is_busy():
                     if time.perf_counter()-start>7200:
                         raise TimeoutError("Controller benchmark timeout")
@@ -237,15 +238,21 @@ def run_benchmark(tiny=False, images=None, steps=None, dataset=None, *, compile_
     durations=status["step_seconds"]
     steady=durations[5:] or durations
     phase=status["phase_seconds"]
+    effective_batch = int(stats.get("effective_batch") or (stats["batch_per_gpu"] * max(1, gpus) * c["train"]["grad_accum"]))
+    trained_images = int(stats.get("trained_images", status["step"] * effective_batch))
     report.update(prep_by_worker=dict(work),images_found=counts["found"],images_kept=counts["kept"],
-                  train_steps=status["step"],train_batch_per_gpu=stats["batch_per_gpu"],attempts=status["attempts"],
-                  consumed_images=status["data_pos"],data_wait_pct=stats["data_wait_pct"],phase_seconds=dict(phase,upload=0),
+                  train_steps=status["step"],train_batch_per_gpu=stats["batch_per_gpu"],effective_batch=effective_batch,
+                  attempts=status["attempts"],data_pos=status["data_pos"],consumed_images=status["data_pos"],
+                  trained_images=trained_images,clean_step_images=status["step"]*effective_batch,
+                  skipped_images=max(0,status["data_pos"]-trained_images),
+                  data_wait_pct=stats["data_wait_pct"],phase_seconds=dict(phase,upload=0),
                   step_p50_ms=float(np.percentile(steady,50)*1000),step_p95_ms=float(np.percentile(steady,95)*1000),
                   loss=stats["loss"],validation=stats.get("val"),hardware=monitor.snapshot(),
                   ranks=[read_json(train/f"rank-{i}.json") for i in range(max(1,gpus))])
     if not overlap:
         report.update(worker_img_per_s=counts["encoded"]/report["worker_s"],
                       train_img_per_s=status["data_pos"]/report["train_s"],
+                      clean_train_img_per_s=trained_images/report["train_s"],
                       save_eval_pct=100*(phase["save"]+phase["evaluation"])/report["train_s"])
     if use_profiler:
         report["profiler_top_ops"]=_profile_summary(c,data,train,dev)

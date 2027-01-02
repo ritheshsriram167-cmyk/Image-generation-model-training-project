@@ -9,12 +9,13 @@ from src.config import core_plan, cpu_quota, free_disk_gb, is_kaggle
 
 
 class HardwareMonitor:
-    def __init__(self, scratch_dir: Path, max_hours: float = 11.0, stop_margin_minutes: float = 30.0):
+    def __init__(self, scratch_dir: Path, max_hours: float = 0.0, stop_margin_minutes: float = 15.0):
         self.scratch_dir = scratch_dir
         self.started_at = time.monotonic()
         self.max_seconds = max(0.0, max_hours * 3600.0)
         self.margin_seconds = max(0.0, stop_margin_minutes * 60.0)
         self._last_poll = 0.0
+        self._lock = threading.Lock()
         self._sampling = threading.Lock()
         self._gpu_util: list[int] | None = None
         self._gpu_mem: list[float] = [0.0, 0.0]
@@ -37,10 +38,12 @@ class HardwareMonitor:
                     utils.append(int(float(parts[0])))
                     mems.append(round(float(parts[1]) / 1024.0, 2))
             if utils:
-                self._gpu_util = utils
-                self._gpu_mem = mems
+                with self._lock:
+                    self._gpu_util = utils
+                    self._gpu_mem = mems
         except (OSError, ValueError, subprocess.SubprocessError):
-            self._gpu_util = None
+            with self._lock:
+                self._gpu_util = None
 
     def _sample_container_cpu(self) -> bool:
         # /proc/stat may cover the entire host rather than the notebook's CPU allocation.
@@ -63,7 +66,8 @@ class HardwareMonitor:
             available = core_plan()["total"]
             capacity = min(available, quota or available)
             usage = (seconds - previous[1]) / ((now - previous[0]) * capacity)
-            self._cpu_pct = round(min(100.0, 100.0 * usage), 1)
+            with self._lock:
+                self._cpu_pct = round(min(100.0, 100.0 * usage), 1)
         return True
 
     def _sample_cpu(self) -> None:
@@ -77,7 +81,8 @@ class HardwareMonitor:
                 if self._prev_cpu is not None:
                     delta = total - self._prev_cpu[0]
                     if delta > 0:
-                        self._cpu_pct = round(100 * (1-(idle.value-self._prev_cpu[1])/delta),1)
+                        with self._lock:
+                            self._cpu_pct = round(100 * (1-(idle.value-self._prev_cpu[1])/delta),1)
                 self._prev_cpu = total,idle.value
                 return
         stat_file = Path("/proc/stat")
@@ -91,16 +96,19 @@ class HardwareMonitor:
                     d_total = total - self._prev_cpu[0]
                     d_idle = idle - self._prev_cpu[1]
                     if d_total > 0:
-                        self._cpu_pct = round(100.0 * (d_total - d_idle) / d_total, 1)
+                        with self._lock:
+                            self._cpu_pct = round(100.0 * (d_total - d_idle) / d_total, 1)
                 self._prev_cpu = (total, idle)
                 return
             except (OSError, ValueError, IndexError):
                 pass
         try:
             load = os.getloadavg()[0]
-            self._cpu_pct = round(min(100.0, 100.0 * load / max(1, core_plan()["total"])), 1)
+            with self._lock:
+                self._cpu_pct = round(min(100.0, 100.0 * load / max(1, core_plan()["total"])), 1)
         except (AttributeError, OSError):
-            self._cpu_pct = 0.0
+            with self._lock:
+                self._cpu_pct = 0.0
 
     def _refresh(self):
         try:
@@ -111,8 +119,11 @@ class HardwareMonitor:
 
     def snapshot(self) -> dict:
         now = time.monotonic()
-        if (now - self._last_poll >= 3.0 or not self._last_poll) and self._sampling.acquire(False):
-            self._last_poll = now
+        with self._lock:
+            due = (now - self._last_poll >= 3.0 or not self._last_poll)
+        if due and self._sampling.acquire(False):
+            with self._lock:
+                self._last_poll = now
             try:
                 threading.Thread(target=self._refresh, daemon=True).start()
             except BaseException:
@@ -121,10 +132,14 @@ class HardwareMonitor:
         elapsed = now - self.started_at
         remaining = max(0.0, self.max_seconds - self.margin_seconds - elapsed) if self.max_seconds > 0 else None
         free_gb = round(free_disk_gb(self.scratch_dir), 2)
+        with self._lock:
+            gpu_util = list(self._gpu_util) if self._gpu_util is not None else None
+            gpu_mem = list(self._gpu_mem)
+            cpu_pct = self._cpu_pct
         return {
-            "gpu": self._gpu_util,
-            "gpu_mem": self._gpu_mem,
-            "cpu_pct": self._cpu_pct,
+            "gpu": gpu_util,
+            "gpu_mem": gpu_mem,
+            "cpu_pct": cpu_pct,
             "free_gb": free_gb,
             "session_elapsed_s": round(elapsed),
             "session_remaining_s": round(remaining) if remaining is not None else None,

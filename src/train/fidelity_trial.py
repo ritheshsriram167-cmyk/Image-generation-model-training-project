@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw
 
 from src.config import ROOT, read_json, session_budget, worker_env, write_json
 from src.data.catalog import allowed_roots, sampled_rows, validate_source
-from src.train.diagnostic_pool import _discover_gpus, _monitor_all, plan_groups
+from src.train.diagnostic_pool import _discover_gpus, _monitor_all, _write_helper_pid, plan_groups
 from src.train.system_test import FIDELITY_PROTOCOL, _kill_proc_quiet, scrub_diag
 
 PATIENCE = 5
@@ -138,9 +138,11 @@ def _accept(runner, work, report, row, usage):
     runner.add_check("fidelity", _describe(row), "PASS" if hit else "WARN",
                      f"{reason}. {detail}", elapsed_s=row["stage_s"])
     if row.get("manual_end"):
-        following = report["cases"][len(report["rows"]):]
+        finished_ids = {r["id"] for r in report["rows"]}
+        active_ids = {st["id"] for st in (report.get("live_slots") or {}).values() if isinstance(st, dict) and st.get("id")}
+        following = [c for c in report["cases"] if c["id"] not in finished_ids and c["id"] not in active_ids]
         runner.log(f"{_describe(row)} · completed manually. " +
-                   (f"Starting {_describe(following[0])}." if following else "Plan complete. Preparing the report."))
+                   (f"Starting {_describe(following[0])}." if following else "Remaining stages continue." if active_ids else "Plan complete. Preparing the report."))
 
 
 def _plot_progress(runner, trace):
@@ -253,6 +255,7 @@ def _supervise(runner, work, cfg, report, devices):
     checkpoints = _CheckpointLog(cases)
     usage = {s["id"]: [] for s in cases}
     collected_ids: set[str] = set()
+    failed_slots: list[str] = []
     procs: dict[int, subprocess.Popen] = {}
     previous: dict[int, dict] = {}
     slot_change: dict[int, float] = {}
@@ -309,6 +312,8 @@ def _supervise(runner, work, cfg, report, devices):
                 break
             procs[s] = _launch(work, active_devs[s], slot=s, world=n_workers,
                                cache_file=cache_file if n_workers >= 2 else None, task_file=work/f"task_{s}.json")
+            if s == 1:
+                _write_helper_pid(work, procs[s].pid)
             slot_change[s] = time.monotonic()
             _sync_procs()
 
@@ -347,7 +352,14 @@ def _supervise(runner, work, cfg, report, devices):
                     if code:
                         tail = scrub_diag((work/f"worker_{s}.log").read_text(encoding="utf8",errors="replace")[-3500:], runner.secrets) if (work/f"worker_{s}.log").is_file() else ""
                         runner.log(f"[GPU {s}] Fidelity worker failed ({code})\n{tail}")
-                        raise RuntimeError(f"Fidelity worker GPU {s} exited ({code}). See the diagnostic log.")
+                        failed_slots.append(f"GPU {s} (exit {code})")
+                        if s == 0 and not cache_file.exists() and n_workers > 1:
+                            raise RuntimeError(f"Shared image preparation failed ({code}). See GPU 0 log.")
+                        if s == 1:
+                            (work / "helper_failed").touch()
+                        runner.add_check("fidelity", f"GPU {s} worker", "WARN", f"Worker exited ({code}); slot disabled.")
+                    elif s == 1 and not cache_file.exists():
+                        (work / "helper_failed").touch()
                     done_slots.append(s)
                     continue
                 if state != previous.get(s):
@@ -406,10 +418,16 @@ def _supervise(runner, work, cfg, report, devices):
                 log_at = now + 20
             if procs:
                 runner.cancel.wait(.4)
+        if failed_slots and not report["rows"]:
+            raise RuntimeError(f"All fidelity workers failed: {', '.join(failed_slots)}")
         if len(report["rows"]) != len(cases) and not runner.cancel.is_set() and not report.get("interrupted"):
             collect()
             if len(report["rows"]) != len(cases):
-                raise RuntimeError("Missing fidelity results after worker exit.")
+                if failed_slots:
+                    report["interrupted"] = f"Incomplete fidelity run: {len(report['rows'])}/{len(cases)} stages ({', '.join(failed_slots)})"
+                    runner.add_check("fidelity", "Fidelity completeness", "WARN", report["interrupted"])
+                else:
+                    raise RuntimeError("Missing fidelity results after worker exit.")
     finally:
         runner.fidelity_advance = None
         for p in list(procs.values()):

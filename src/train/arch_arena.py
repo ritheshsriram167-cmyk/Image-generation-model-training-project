@@ -18,7 +18,7 @@ from src.data.catalog import allowed_roots, sampled_rows, validate_source
 from src.model.arch_sim import format_blueprint_markdown, simulate_blueprints
 from src.model.architectures import ARCH_META, ARCH_ORDER, FIVE_GB_BYTES, SCALE_ORDER, TARGET_360P_SIZE
 from src.train.diagnostic_pool import (
-    ARENA_PROTOCOL, BW_MODES, DEFAULT_MAX_CYCLES, PATIENCE, _discover_gpus, _monitor_all, plan_groups,
+    ARENA_PROTOCOL, BW_MODES, DEFAULT_MAX_CYCLES, PATIENCE, _discover_gpus, _monitor_all, _write_helper_pid, plan_groups,
 )
 from src.train.system_test import _kill_proc_quiet, _read_ram_info, scrub_diag
 
@@ -281,7 +281,10 @@ def _rank_rows(rows: list[dict[str, Any]], photo_counts: list[int]) -> dict[str,
         })
     leaderboard.sort(key=lambda x: (x["incomplete"], -x["composite_score"], -x["cycles_per_s"]))
     winner = leaderboard[0] if leaderboard else None
-    fastest = max([x for x in leaderboard if not x["incomplete"]] or leaderboard, key=lambda x: x["cycles_per_s"]) if leaderboard else None
+    fast_candidates = [x for x in leaderboard if not x["incomplete"] and x["cycles_per_s"] > 0]
+    if not fast_candidates:
+        fast_candidates = [x for x in leaderboard if x["cycles_per_s"] > 0]
+    fastest = max(fast_candidates, key=lambda x: x["cycles_per_s"]) if fast_candidates else None
     return {"winner": winner, "fastest": fastest, "leaderboard": leaderboard}
 
 
@@ -663,6 +666,8 @@ def _run_arena_cases(
                     work, active_devs[s], slot=s, world=n_workers,
                     cache_file=cache_file if n_workers > 1 else None,
                     task_file=work/f"task_{s}.json", log_path=worker_logs[s])
+                if s == 1:
+                    _write_helper_pid(work, procs[s].pid)
                 slot_last_change[s] = time.monotonic()
                 _sync_active_procs()
 
@@ -693,8 +698,11 @@ def _run_arena_cases(
                             failed_slots.append(f"GPU {s} (exit {code})")
                             if s == 0 and not cache_file.exists() and n_workers > 1:
                                 raise RuntimeError(f"Shared image preparation failed ({code}). See GPU 0 log.")
-                            (work / "helper_failed").touch()
+                            if s == 1:
+                                (work / "helper_failed").touch()
                             runner.add_check("arch_arena", f"GPU {s} worker", "WARN", f"Worker exited ({code}); slot disabled.")
+                        elif s == 1 and not cache_file.exists():
+                            (work / "helper_failed").touch()
                         done_slots.append(s)
                         continue
                     if state != prev_snap.get(s):

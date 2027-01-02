@@ -48,6 +48,8 @@ def _read_model_info(path, model_id, inode, modified_ns, size):
 
 def _publish(source: Path, dest: Path):
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_symlink():
+        raise ValueError("Refusing to write model to a symlink destination")
     try:
         os.link(source, dest)
         return
@@ -75,6 +77,8 @@ def list_exported_models(c) -> list[dict]:
         return []
     rows = []
     for p in out.glob("image-lab-*.safetensors"):
+        if p.is_symlink():
+            continue
         mid = p.stem.removeprefix("image-lab-")
         try:
             rows.append(model_info(c, mid))
@@ -91,8 +95,10 @@ def export_final(c, data_dir, train_dir, step):
         raise ValueError("Missing prepared data manifest")
 
     checkpoint = train_dir / "checkpoints" / f"step-{step:09d}.pt"
-    if not checkpoint.is_file():
+    if checkpoint.is_symlink() or not checkpoint.is_file():
         checkpoint = train_dir / "checkpoints" / "last.pt"
+    if checkpoint.is_symlink() or not checkpoint.is_file():
+        raise FileNotFoundError("Final checkpoint file is unavailable or a symlink")
     state = torch.load(checkpoint, weights_only=True, map_location="cpu", mmap=True)
     if (state.get("step") != step or state.get("manifest_hash") != manifest["manifest_hash"]
             or state.get("model_config_hash") != digest(c["model"], 20)):
@@ -113,6 +119,8 @@ def export_final(c, data_dir, train_dir, step):
     run_tag = train_dir.name if re.fullmatch(r"[0-9a-f]{16}", train_dir.name) else digest(str(train_dir), 16)
     model_id = f"{run_tag}-s{step}-{fingerprint.hexdigest()[:12]}"
     dest = model_path(c, model_id)
+    if dest.is_symlink():
+        raise ValueError("Refusing to write model to a symlink destination")
     if dest.exists():
         return model_info(c, model_id)
     architecture = dict(c["model"])

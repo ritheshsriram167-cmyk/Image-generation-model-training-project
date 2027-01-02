@@ -1,6 +1,7 @@
 """Single controller owning job serialization, isolated worker procs, backup restore, watchdog & generate queue."""
 import copy
 import gc
+import re
 import shutil
 import tempfile
 from filelock import FileLock, Timeout
@@ -13,14 +14,15 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from src.config import image_wh, legacy_model, DEFAULT_CONFIG, ROOT, TRAINING_SIZES, core_plan, load_config, read_json, resolve_scratch, run_id, train_run_id, validate_config, with_image_size, worker_cpu_count, worker_env, write_json
-from src.control.backup import BackupManager, scrub
+from src.control.backup import BackupManager
+from src.control.secrets_scanner import scrub_secrets as scrub
 from src.control.kaggle_guard import KaggleGuard
 from src.control.hf_sync import HfSync
 from src.control.models import export_final, list_exported_models, model_info, model_path
@@ -85,6 +87,23 @@ def _terminate_proc(proc: subprocess.Popen | None, grace_s: float = 10.0) -> Non
                 raise RuntimeError("Child is still alive. Cannot release its claims.") from exc
 
 
+def _read_checkpoint_step(path: Path) -> int:
+    if path.is_symlink() or not path.is_file():
+        return 0
+    try:
+        import torch
+        meta = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+        step = int(meta.get("step") or 0) if isinstance(meta, dict) else 0
+        del meta
+        return max(0, step)
+    except Exception:
+        return 0
+
+
+class _TransientWorkerExit(RuntimeError):
+    """An interrupted worker that can retry after all ranks have exited."""
+
+
 class Controller:
     """Only one heavy GPU job runs at a time; state.json persists every transition."""
 
@@ -140,6 +159,7 @@ class Controller:
         self._stage_proc = None
         self._coord_thread = None
         self._stop_event = threading.Event()
+        self._cancel_confirm = threading.Event()
         self._active_thread: threading.Thread | None = None
         self._active_proc: subprocess.Popen | None = None
         self._prep_procs: list[subprocess.Popen] = []
@@ -156,7 +176,12 @@ class Controller:
         self.kaggle_guard = KaggleGuard(self.scratch, use_kaggle_secrets=False)
         self._hf_pool = ThreadPoolExecutor(1, thread_name_prefix="hf-sync")
         self._hf_sync_lock = threading.Lock()
+        self._hf_pending_lock = threading.Lock()
+        self._hf_pending_counts: dict[Path, dict[str, int]] = {}
+        self._hf_futures: list[Any] = []
         self._hf_queued = 0
+        self._aux_threads: list[threading.Thread] = []
+        self._startup_restore_lock = threading.Lock()
         self._handoff_done = False
         self._last_beacon_at = 0.0
         self._presets: list[str] = list(c["data"].get("sources", []))
@@ -303,7 +328,9 @@ class Controller:
         if rec:
             self.c["project_id"] = rec["id"]
             self.c["train"].update(self._training_options(rec))
-        if rec or saved.get("stage") in ("listing", "processing", "verifying", "training") or saved.get("train_when_ready"):
+        interrupted = saved.get("train_run_id") and saved.get("stage") in ("stopped", "failed")
+        if (rec or interrupted or saved.get("train_when_ready") or
+                saved.get("stage") in ("listing", "processing", "verifying", "training")):
             self.c["train"].update(self._training_options(saved.get("training_options") or {}))
         if isinstance(saved.get("sample_options"), dict):
             self.c["sample"].update({k: v for k, v in saved["sample_options"].items() if k in ADJUSTABLE_SAMPLE_KEYS and v is not None})
@@ -323,6 +350,8 @@ class Controller:
             cfg = self._project_config(rec) if rec else self._size_config(saved["image_size"])
             self.c.update(data=cfg["data"], model=cfg["model"])
             self.c["train"]["caption_delta_weight"] = self._delta_weight if cfg["model"].get("architecture") == "nn4_umem" else 0.0
+            if cfg["model"].get("architecture") == "nn4_umem" and float(self.c["train"].get("repa_weight") or 0.0) > 0.0:
+                self.c["train"]["repa_weight"] = 0.0
 
     def _claim(self):
         if self._closing:
@@ -419,11 +448,12 @@ class Controller:
                     return
                 diag = secret_diagnostics()
                 if changed.intersection({"KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"}):
-                    job = self._secret_jobs.get("api")
-                    if not (job and job.is_alive()) and not self._closing:
-                        job = threading.Thread(target=self._refresh_account, args=("api",), name="api-auth", daemon=True)
-                        self._secret_jobs["api"] = job
-                        job.start()
+                    with self._lock:
+                        job = self._secret_jobs.get("api")
+                        if not (job and job.is_alive()) and not self._closing:
+                            job = threading.Thread(target=self._refresh_account, args=("api",), name="api-auth", daemon=True)
+                            self._secret_jobs["api"] = job
+                            job.start()
                 if diag["hf_scan_done"] and not self.hf.is_connected():
                     self.log("HF_TOKEN one-time scan already completed; add HF_TOKEN manually in Projects & HF Hub.")
             except Exception:
@@ -485,7 +515,10 @@ class Controller:
                     local_step = int(local_ckpts[0].stem.split("-", 1)[1])
                 except (ValueError, IndexError):
                     local_step = 0
-            has_local = bool(local_ckpts or (proj_ckpts / "last.pt").is_file())
+            last_pt = proj_ckpts / "last.pt"
+            if last_pt.is_file() and local_step <= 0:
+                local_step = _read_checkpoint_step(last_pt)
+            has_local = bool(local_ckpts or last_pt.is_file())
             should_restore = not has_local
             if has_local:
                 try:
@@ -566,10 +599,12 @@ class Controller:
                 self.log(f"Auto-resume paused: {exc}")
                 if "requested_sources" in self.c:
                     raise
-        elif st.get("stage") == "training" and st.get("datasets"):
-            self.log("Resuming interrupted training from state.json…")
+        elif st.get("datasets") and (st.get("stage") == "training" or
+                                     (st.get("stage") == "stopped" and st.get("resume_pending"))):
+            self.log("Checking saved training state for automatic recovery…")
             try:
-                self.start_train(st["datasets"], force=force, _recover=True)
+                self.start_train(st["datasets"], force=force and not st.get("resume_pending"),
+                                 _recover=True, selection=st.get("subset_id"))
                 self.resumed_on_startup = True
             except Exception as exc:
                 self.state.update(stage="stopped", error=str(exc))
@@ -579,6 +614,10 @@ class Controller:
 
     def _try_startup_restore(self) -> None:
         """Restore persisted data/checkpoints from remote backup when local scratch lacks them."""
+        with self._startup_restore_lock:
+            self._try_startup_restore_locked()
+
+    def _try_startup_restore_locked(self) -> None:
         if self.c["storage"].get("backup","auto")=="none" or (self.c.get("tiny") and self.c["storage"]["backup"]!="working"):
             return
         st = self.state.get()
@@ -683,12 +722,33 @@ class Controller:
                 except Exception as exc:
                     raise RuntimeError(f"Training restore failed: {exc}") from exc
 
+    def _track_aux_thread(self, th: threading.Thread) -> threading.Thread:
+        with self._lock:
+            self._aux_threads = [t for t in self._aux_threads if t.is_alive()]
+            self._aux_threads.append(th)
+        th.start()
+        return th
+
+    def _wait_hf_pool(self, timeout: float = 120.0) -> None:
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        while True:
+            with self._lock:
+                futs = [f for f in self._hf_futures if not f.done()]
+                self._hf_futures = futs
+            if not futs:
+                return
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return
+            futures_wait(futs, timeout=rem)
+
     def shutdown(self) -> None:
         self.catalog.close()
         with self._lock:
             self._closing = True
             self._watchdog_stop.set()
             self._secret_wake.set()
+            self._cancel_confirm.set()
             self._diag_stop.set()
             for r in list(self._diag_runner_ref):
                 procs_to_kill = list(getattr(r, "active_procs", None) or [])
@@ -701,7 +761,7 @@ class Controller:
                     except Exception:
                         pass
             if self._active_kind:
-                self.stop()
+                self.stop(reason="shutdown")
             th = self._active_thread
             diag_th = self._diag_thread
         grace = self.c["server"].get("shutdown_grace",90)
@@ -710,8 +770,10 @@ class Controller:
         if th:
             th.join(timeout=grace)
             if th.is_alive():
-                for proc in (self._active_proc,self._stage_proc,*self._prep_procs):
-                    _terminate_proc(proc,grace_s=3)
+                with self._lock:
+                    procs = (self._active_proc, self._stage_proc, *list(self._prep_procs))
+                for proc in procs:
+                    _terminate_proc(proc, grace_s=3)
                 th.join(timeout=10)
                 if th.is_alive():
                     raise RuntimeError("Shutdown incomplete. Worker still owns the run.")
@@ -719,16 +781,23 @@ class Controller:
             diag_th.join(timeout=30)
             if diag_th.is_alive():
                 raise RuntimeError("Shutdown incomplete. Diagnostics still owns the scratch directory.")
-        if (self._active_kind or self._generating or self._confirming
+        with self._lock:
+            still_busy = (
+                self._active_kind or self._generating or self._confirming
                 or (self._coord_thread is not None and self._coord_thread.is_alive())
                 or any(p is not None and p.poll() is None for p in
-                       (self._active_proc,self._stage_proc,*self._prep_procs))):
+                       (self._active_proc, self._stage_proc, *list(self._prep_procs)))
+            )
+        if still_busy:
             raise RuntimeError("Shutdown incomplete. The active operation still owns the scratch directory.")
         if self._watchdog_thread:
             self._watchdog_thread.join(timeout=5)
         if self._secret_thread:
             self._secret_thread.join(timeout=2)
-        for job in list(self._secret_jobs.values()):
+        with self._lock:
+            secret_jobs = list(self._secret_jobs.values())
+            aux_threads = list(self._aux_threads)
+        for job in secret_jobs:
             job.join(timeout=2)
         if self._bootstrap_thread and self._bootstrap_thread.is_alive():
             self._bootstrap_thread.join(timeout=10)
@@ -736,16 +805,22 @@ class Controller:
             bk.close(wait=True)
             if bk._future is not None and not bk._future.done():
                 raise RuntimeError("Backup worker is still active. Retaining controller lease.")
+        self._wait_hf_pool(timeout=min(120.0, max(5.0, float(grace))))
         try:
             self._hf_pool.shutdown(wait=True, cancel_futures=False)
         except TypeError:
             self._hf_pool.shutdown(wait=True)
-        if self._kaggle and not self._handoff_done and not self.c.get("offline_benchmark"):
+        handoff_on_sigint = os.getenv("LAB_HANDOFF_ON_SIGINT", "0").strip().lower() in ("1", "true", "yes")
+        if self._kaggle and not self._handoff_done and not self.c.get("offline_benchmark") and (self.expired() or handoff_on_sigint):
             try:
-                self._perform_session_handoff(reason="controller shutdown")
+                self._perform_session_handoff(reason="configured lab timer reached" if self.expired() else "controller shutdown")
             except Exception:
                 pass
-        self.hf.clear_manual_credentials()
+        for aux_t in aux_threads:
+            if aux_t.is_alive() and aux_t is not threading.current_thread():
+                aux_t.join(timeout=10)
+        # Preserve .private/hf_credentials.json across graceful shutdowns, SIGINT/SIGTERM, and auto-update restarts.
+        self.hf.clear_manual_credentials(delete_vault=False)
         from src.control.secrets_scanner import clear_manual_secrets
         clear_manual_secrets()
         if self._lease.is_locked:
@@ -764,14 +839,15 @@ class Controller:
                 proc = self._active_proc
                 preps = list(self._prep_procs)
             if self.expired():
-                self.stop()
+                self.stop(reason="lab_timer")
                 if not self._handoff_done and not self.c.get("offline_benchmark"):
-                    threading.Thread(
+                    t = threading.Thread(
                         target=self._perform_session_handoff,
-                        kwargs={"reason": "3h session cutoff reached", "wait_for_job": True},
+                        kwargs={"reason": "configured lab timer reached", "wait_for_job": True},
                         name="session-handoff",
                         daemon=True,
-                    ).start()
+                    )
+                    self._track_aux_thread(t)
                 continue
             if kind in (None, "export", "eval", "diagnostics"):
                 self._last_stall_hb = None
@@ -781,13 +857,13 @@ class Controller:
                 self._last_beacon_at = time.monotonic()
                 def _bg_beacon():
                     try:
-                        if self.hf.is_connected():
-                            self.hf.refresh_storage()
+                        # Portable HF Hub mode: zero continuous background pings/commits to Hugging Face.
                         if self._kaggle:
-                            self._emit_kaggle_beacon("heartbeat", notify_remote=False)
+                            self._emit_kaggle_beacon("heartbeat", notify_remote=False, upload_hf=False)
                     except Exception:
                         pass
-                threading.Thread(target=_bg_beacon, name="watchdog-beacon", daemon=True).start()
+                t = threading.Thread(target=_bg_beacon, name="watchdog-beacon", daemon=True)
+                self._track_aux_thread(t)
             active_dir = self._train_dir(st) if kind == "train" else self._data_dir(st)
             heartbeat = st.get("last_heartbeat") or st["updated_at"]
             stamps = []
@@ -833,22 +909,31 @@ class Controller:
             self._last_stall_hb = hb_ts
             restarts = int(st.get("restarts", 0)) + 1
             self.log(f"Worker heartbeat stale for >{int(timeout_s)}s (restart {restarts}/{max_restarts}).")
+            exhausted = restarts > max_restarts
             with self._lock:
                 if self._attempt != st.get("attempt") or self._active_kind != kind or self._stop_event.is_set():
                     continue
                 self.state.update(restarts=restarts)
-                if restarts > max_restarts:
+                if exhausted:
                     self.state.update(stage="failed", error="Worker retry budget exhausted")
                     self._stop_event.set()
                 if kind == "train":
-                    self._watchdog_restart_train = restarts <= max_restarts
+                    self._watchdog_restart_train = not exhausted
                     if active_dir:
                         (active_dir/"cancel").touch()
                 elif active_dir:
                     (active_dir/"worker_abort").touch()
-            if kind == "train" and proc is not None and not self._watchdog_stop.wait(15):
-                if self._active_proc is proc and self._attempt == st.get("attempt") and not self._stop_event.is_set():
-                    _terminate_proc(proc,grace_s=5)
+            if ((kind == "train" and proc is not None) or (kind == "prepare" and preps)) and not self._watchdog_stop.wait(15):
+                if self._attempt == st.get("attempt") and (exhausted or not self._stop_event.is_set()):
+                    if kind == "train" and proc is not None and self._active_proc is proc:
+                        _terminate_proc(proc, grace_s=5)
+                    elif kind == "prepare" and preps:
+                        for p in preps:
+                            if p is not None and p.poll() is None:
+                                try:
+                                    _terminate_proc(p, grace_s=5)
+                                except Exception:
+                                    pass
             # The stage supervisor enforces its own independent progress deadline.
 
     def log(self, msg: str) -> None:
@@ -862,6 +947,7 @@ class Controller:
     def read_logs(self, session_id: str) -> list[str]:
         if not self.log_file.is_file():
             return []
+        evicted_key = None
         with self._log_lock, self.log_file.open("rb") as fh:
             stat = os.fstat(fh.fileno())
             seen = self._log_sessions.get(session_id)
@@ -879,10 +965,12 @@ class Controller:
                     lines.append(line.decode("utf8",errors="replace").rstrip())
             self._log_sessions[session_id] = (stat.st_ino,fh.tell())
             if len(self._log_sessions)>128:
-                key = next(iter(self._log_sessions))
-                self._log_sessions.pop(key)
-                self._sample_sessions.pop(key,None)
-            return lines
+                evicted_key = next(iter(self._log_sessions))
+                self._log_sessions.pop(evicted_key)
+        if evicted_key is not None:
+            with self._lock:
+                self._sample_sessions.pop(evicted_key, None)
+        return lines
 
     def dataset_names(self, *, discover_fn=None) -> list[str]:
         explicit = list(dict.fromkeys(
@@ -920,7 +1008,7 @@ class Controller:
         expected = plan["total"] if plan else 0
         started = time.monotonic()
         def report(name, count):
-            if self._closing or self.expired() or (self._active_kind and self._stop_event.is_set()):
+            if self._closing or self.expired() or (self._active_kind and self._stop_event.is_set()) or (self._confirming and self._cancel_confirm.is_set()):
                 raise InterruptedError("Input check cancelled or out of time")
             self._inventory_status = dict(phase=phase, source=name, done=count, total=expected,
                                           elapsed=round(time.monotonic()-started,1))
@@ -937,6 +1025,7 @@ class Controller:
             self._claim()
             if self.is_busy() or self._confirming:
                 raise RuntimeError("A job or confirmation is active.")
+            self._cancel_confirm.clear()
             self._confirming = True
         try:
             ids = sorted(set(dataset_ids))
@@ -989,16 +1078,22 @@ class Controller:
         self.c["train"]["caption_delta_weight"] = self._delta_weight if cfg["model"].get("architecture") == "nn4_umem" else 0.0
         self.c["train"].update(self._option_defaults)
         self.c["train"].update(self._training_options(rec))
+        if cfg["model"].get("architecture") == "nn4_umem" and float(self.c["train"].get("repa_weight") or 0.0) > 0.0:
+            self.c["train"]["repa_weight"] = 0.0
+            self.log("NN4 U-MemDiT does not support a REPA projection head; reset repa_weight to 0.0.")
         if st.get("project_id") == rec["id"]:
             return
         reusable = (old_shape == image_wh(cfg) and st.get("image_size") == size and st.get("data_run_id")
                     and st.get("prep", {}).get("stage") == "ready")
+        if not reusable:
+            self.plan = None
+            self.confirmation_file.unlink(missing_ok=True)
         changes = {} if reusable else dict(data_run_id=None, datasets=[], subset_id=None,
             prep=dict(stage="not_started", datasets=[], total=0, counts={}, reasons={}, error=None))
         self.state.update(project_id=rec["id"], image_size=size, train_run_id=f"project-{rec['id']}",
                           stage="ready" if reusable else "not_started", training_options=self._training_options(self.c["train"]),
                           final_model_id=None, completed_step=None, export_error=None, error=None,
-                          train_when_ready=False, force=False, stop_requested=False, restarts=0, **changes)
+                          train_when_ready=False, force=False, stop_requested=False, stop_reason=None, resume_pending=False, restarts=0, **changes)
 
     def create_project(self, name: str, *, image_size: int = 360, arch_preset: str = "nn4_umem", loss_type: str = "sc_hfr_latent") -> dict:
         with self._lock:
@@ -1094,22 +1189,27 @@ class Controller:
 
     def scan_and_import_hf_projects(self) -> list[dict]:
         """Scan Hugging Face Hub private repo for all saved projects and import them locally."""
-        remote_projects = self.hf.scan_remote_projects()
-        imported = []
-        active = self.projects.get_active()
-        for idx_i, rp in enumerate(remote_projects):
-            rec = self.projects.import_remote_project(rp, set_active=False)
-            if active is None and idx_i == 0:
-                with self._lock:
-                    st_now = self.state.get()
-                    if (not self._closing and not self.is_busy() and self.projects.get_active() is None
-                            and self.plan is None and not st_now.get("data_run_id")):
-                        cfg = self._project_config(rec)
-                        rec = self.projects.select_project(rec["id"])
-                        self._activate_project(rec, cfg)
-                        active = rec
-            imported.append(rec)
-        return imported
+        with self._startup_restore_lock:
+            remote_projects = self.hf.scan_remote_projects()
+            imported = []
+            active = self.projects.get_active()
+            for idx_i, rp in enumerate(remote_projects):
+                try:
+                    rec = self.projects.import_remote_project(rp, set_active=False)
+                except ValueError as exc:
+                    self.log(f"Skipping unsupported remote HF project '{rp.get('id')}': {scrub(str(exc))}")
+                    continue
+                if active is None and idx_i == 0:
+                    with self._lock:
+                        st_now = self.state.get()
+                        if (not self._closing and not self.is_busy() and self.projects.get_active() is None
+                                and self.plan is None and not st_now.get("data_run_id")):
+                            cfg = self._project_config(rec)
+                            rec = self.projects.select_project(rec["id"])
+                            self._activate_project(rec, cfg)
+                            active = rec
+                imported.append(rec)
+            return imported
 
     def _generate_and_archive_metrics(
         self,
@@ -1135,7 +1235,10 @@ class Controller:
             project_name=(proj or {}).get("name") or train_dir.name,
             post_checks=post_checks,
         )
-        if upload_hf and project_id and self.hf.is_connected():
+        if upload_hf and project_id and self.hf.has_credentials():
+            if not self.hf.ensure_connected():
+                self.log("HF Hub reconnect skipped for metrics archive; training continues locally.")
+                return graphs
             want_logs = bool(self.c["storage"].get("hf_archive_logs", True))
             want_graphs = bool(self.c["storage"].get("hf_archive_graphs", True))
             if want_logs or want_graphs:
@@ -1184,57 +1287,75 @@ class Controller:
             raise FileNotFoundError("Graph image not generated yet.")
         return fp
 
-    def _sync_checkpoint_version(self, project_id: str | None, train_dir: Path, ckpt_path: Path, step: int, stats: dict | None = None) -> dict | None:
+    def _sync_checkpoint_version(
+        self,
+        project_id: str | None,
+        train_dir: Path,
+        ckpt_path: Path,
+        step: int,
+        stats: dict | None = None,
+        *,
+        filename_override: str | None = None,
+    ) -> tuple[dict | None, bool]:
         with self._hf_sync_lock:
             if not project_id or not ckpt_path.is_file():
-                return None
+                return None, False
             if not stats or stats.get("step") != step:
                 stats = read_json(train_dir / "stats.json", {}) or {}
             proj = self.projects.get_project(project_id)
             specs = self._build_model_specs(proj, train_dir, int(step), stats if stats.get("step") == step else {})
-            entry = self.projects.register_version(project_id, ckpt_path, step=int(step), metrics=specs)
-            if not entry.get("hf_file_id") and self.hf.is_connected():
-                cal_doc = self._read_calibration_doc(train_dir)
-                try:
-                    uploaded = self.hf.upload_model_version(
+            entry = self.projects.register_version(
+                project_id, ckpt_path, step=int(step), metrics=specs, filename_override=filename_override,
+            )
+            if entry.get("hf_file_id"):
+                return entry, True
+            if not self.hf.has_credentials():
+                return entry, True
+            if not self.hf.ensure_connected():
+                self.log(f"HF Hub disconnected; saved token could not reconnect for {entry['label']} (continuing training).")
+                return entry, False
+            cal_doc = self._read_calibration_doc(train_dir)
+            try:
+                uploaded = self.hf.upload_model_version(
+                    project_id,
+                    ckpt_path,
+                    version=int(entry["version"]),
+                    step=int(step),
+                    sha256=entry.get("sha256") or None,
+                    specs=specs,
+                    calibration=cal_doc,
+                    project_meta={
+                        "name": (proj or {}).get("name", project_id),
+                        "image_size": (proj or {}).get("image_size", self.c["data"]["image_size"]),
+                        "arch_preset": (proj or {}).get("arch_preset", "t4_dit_v2"),
+                        "loss_type": specs.get("loss_type") or (proj or {}).get("loss_type", "sc_hfr_latent"),
+                        "model_config": (proj or {}).get("model_config") or dict(self.c["model"]),
+                    },
+                    keep_versions=int(self.c["storage"].get("hf_keep_versions", 10)),
+                )
+                if uploaded.get("hf_file_id"):
+                    self.projects.mark_version_synced(
                         project_id,
-                        ckpt_path,
-                        version=int(entry["version"]),
-                        step=int(step),
-                        sha256=entry.get("sha256") or None,
-                        specs=specs,
-                        calibration=cal_doc,
-                        project_meta={
-                            "name": (proj or {}).get("name", project_id),
-                            "image_size": (proj or {}).get("image_size", self.c["data"]["image_size"]),
-                            "arch_preset": (proj or {}).get("arch_preset", "t4_dit_v2"),
-                            "loss_type": specs.get("loss_type") or (proj or {}).get("loss_type", "sc_hfr_latent"),
-                            "model_config": (proj or {}).get("model_config") or dict(self.c["model"]),
-                        },
-                        keep_versions=int(self.c["storage"].get("hf_keep_versions", 10)),
+                        int(entry["version"]),
+                        str(uploaded["hf_file_id"]),
+                        hf_repo_id=uploaded.get("hf_repo_id"),
                     )
-                    if uploaded.get("hf_file_id"):
-                        self.projects.mark_version_synced(
-                            project_id,
-                            int(entry["version"]),
-                            str(uploaded["hf_file_id"]),
-                            hf_repo_id=uploaded.get("hf_repo_id"),
-                        )
-                        entry["hf_file_id"] = uploaded["hf_file_id"]
-                        pruned_n = len(uploaded.get("pruned_versions") or [])
-                        prune_note = f", pruned {pruned_n} older model(s)" if pruned_n else ""
-                        self.log(f"HF Hub synced {entry['label']} (step {step:,}, keep last {self.hf.get_keep_versions()}{prune_note}, permanent logs/specs/graphs).")
-                    if uploaded.get("prune_errors"):
-                        self.log(f"HF Hub prune warning for {entry['label']}: {scrub('; '.join(uploaded['prune_errors']))}")
-                    self._generate_and_archive_metrics(
-                        project_id, train_dir, int(step),
-                        tag=f"{entry['label']}_step-{int(step):09d}",
-                        specs=specs,
-                        upload_hf=True,
-                    )
-                except Exception as exc:
-                    self.log(f"HF Hub upload warning for {entry['label']}: {scrub(str(exc))}")
-            return entry
+                    entry["hf_file_id"] = uploaded["hf_file_id"]
+                    pruned_n = len(uploaded.get("pruned_versions") or [])
+                    prune_note = f", pruned {pruned_n} older model(s)" if pruned_n else ""
+                    self.log(f"HF Hub synced {entry['label']} (step {step:,}, keep last {self.hf.get_keep_versions()}{prune_note}, permanent logs/specs/graphs).")
+                if uploaded.get("prune_errors"):
+                    self.log(f"HF Hub prune warning for {entry['label']}: {scrub('; '.join(uploaded['prune_errors']))}")
+                self._generate_and_archive_metrics(
+                    project_id, train_dir, int(step),
+                    tag=f"{entry['label']}_step-{int(step):09d}",
+                    specs=specs,
+                    upload_hf=True,
+                )
+                return entry, bool(uploaded.get("hf_file_id"))
+            except Exception as exc:
+                self.log(f"HF Hub upload warning for {entry['label']}: {scrub(str(exc))}")
+                return entry, False
 
     def sync_project_hf(self, project_id: str | None = None) -> dict:
         with self._hf_sync_lock:
@@ -1244,9 +1365,7 @@ class Controller:
         proj = self.projects.get_project(project_id) if project_id else self.projects.get_active()
         if not proj:
             raise ValueError("Create or select a project first.")
-        if not self.hf.is_connected() and not self.hf.public_status().get("auto_blocked"):
-            self.hf.auto_connect()
-        if not self.hf.is_connected():
+        if not self.hf.ensure_connected(force_reconnect=True):
             raise RuntimeError(self.hf.public_status().get("error") or "Hugging Face Hub is not connected. Add HF_TOKEN in Projects & HF Hub.")
         mdir = self.projects.model_dir(proj["id"])
         ckpts = list_checkpoints(mdir)
@@ -1260,6 +1379,10 @@ class Controller:
                 step = int(ckpt.stem.split("-", 1)[1])
             except ValueError:
                 step = 0
+        else:
+            ckpt_step = _read_checkpoint_step(ckpt)
+            if ckpt_step > 0:
+                step = ckpt_step
         specs = self._build_model_specs(proj, mdir, step, stats if stats.get("step") == step else {})
         entry = self.projects.register_version(proj["id"], ckpt, step=step, metrics=specs)
         if not entry.get("hf_file_id"):
@@ -1289,6 +1412,8 @@ class Controller:
                     hf_repo_id=uploaded.get("hf_repo_id"),
                 )
                 entry["hf_file_id"] = uploaded["hf_file_id"]
+            if uploaded.get("prune_errors"):
+                self.log(f"HF Hub prune warning for {entry['label']}: {scrub('; '.join(uploaded['prune_errors']))}")
         self._generate_and_archive_metrics(
             proj["id"], mdir, step,
             tag=f"{entry['label']}_step-{step:09d}",
@@ -1314,9 +1439,7 @@ class Controller:
         proj = self.projects.get_project(project_id) if project_id else self.projects.get_active()
         if not proj:
             raise ValueError("Create or select a project first.")
-        if not self.hf.is_connected() and not self.hf.public_status().get("auto_blocked"):
-            self.hf.auto_connect()
-        if not self.hf.is_connected():
+        if not self.hf.ensure_connected(force_reconnect=True):
             raise RuntimeError(self.hf.public_status().get("error") or "Hugging Face Hub is not connected.")
         mdir = self.projects.model_dir(proj["id"])
         dest = mdir / "checkpoints"
@@ -1336,13 +1459,14 @@ class Controller:
         self.log(f"Restored newest valid HF Hub version {restored['name']} (step {restored['step']:,}) for '{proj['name']}'.")
         return restored
 
-    def _emit_kaggle_beacon(self, event: str, *, note: str = "", notify_remote: bool = True) -> dict:
+    def _emit_kaggle_beacon(self, event: str, *, note: str = "", notify_remote: bool = True, upload_hf: bool | None = None) -> dict:
         active = self.projects.get_active()
         vers = self.projects.list_versions(active["id"]) if active else []
         tdir = self._train_dir(self.state.get())
         stats = read_json(tdir / "stats.json", {}) if tdir else {}
         res = read_json(tdir / "eval" / "results.json", {}) if tdir else {}
         metrics = {**stats, **({k: res[k] for k in ("cqi", "l_cqi", "prompt_top1_pct") if res.get(k) is not None} if res else {})}
+        should_upload_hf = (event != "heartbeat") if upload_hf is None else bool(upload_hf)
         return self.kaggle_guard.emit_beacon(
             event,
             hf_sync=self.hf,
@@ -1355,9 +1479,10 @@ class Controller:
             metrics=metrics,
             note=note,
             notify_remote=notify_remote,
+            upload_hf=should_upload_hf,
         )
 
-    def _perform_session_handoff(self, *, reason: str = "3h session cutoff", wait_for_job: bool = False) -> dict:
+    def _perform_session_handoff(self, *, reason: str = "configured lab timer", wait_for_job: bool = False) -> dict:
         with self._lock:
             if self._handoff_done:
                 return {"skipped": True}
@@ -1366,8 +1491,9 @@ class Controller:
         if wait_for_job and active_th is not None and active_th is not threading.current_thread() and active_th.is_alive():
             grace = float(self.c["server"].get("shutdown_grace", 90))
             active_th.join(timeout=grace)
+        self._wait_hf_pool(timeout=60.0)
         active = self.projects.get_active()
-        if active and self.hf.is_connected():
+        if active and self.hf.has_credentials() and self.hf.ensure_connected():
             try:
                 self.sync_project_hf(active["id"])
             except Exception as exc:
@@ -1415,7 +1541,13 @@ class Controller:
 
     def is_busy(self) -> bool:
         with self._lock:
-            return self._active_kind is not None or self._generating or self._confirming or self._diag_waiting
+            return (
+                self._active_kind is not None
+                or self._generating
+                or self._confirming
+                or self._diag_waiting
+                or self._hf_queued > 0
+            )
 
     def _backup_data_tree(self, backup: BackupManager, data_dir: Path) -> None:
         items: list[tuple[Path, str]] = []
@@ -1472,6 +1604,7 @@ class Controller:
             retries = int(previous.get("restarts",0))+1 if _recover else 0
             if retries > self.c["server"]["max_worker_restarts"]:
                 raise RuntimeError("Preparation recovery budget exhausted")
+            self._cancel_confirm.clear()
             self._confirming = True
         try:
             fresh_inventory = self._inspect_inputs(ids, subset, "Checking preparation inputs")
@@ -1505,7 +1638,7 @@ class Controller:
                 self._verified_units = 0
                 self._last_progress_scan = 0.
             self.state.update(
-                stage="listing", force=force, stop_requested=False,
+                stage="listing", force=force, stop_requested=False, stop_reason=None, resume_pending=False,
                 export_error=None, completed_step=None, final_model_id=None,
                 image_size=self.c["data"]["image_size"],
                 prep=dict(stage="listing",datasets=ids,total=0,counts={},reasons={},error=None),
@@ -1601,7 +1734,7 @@ class Controller:
                         next_backup_scan = time.monotonic()+30.
                         self.log(f"Incremental unit backup warning: {exc}")
             if self.expired():
-                self.stop()
+                self.stop(reason="lab_timer")
             if (data_dir / "disk_full").exists():
                 for p in procs:
                     _terminate_proc(p, grace_s=5.0)
@@ -1635,7 +1768,8 @@ class Controller:
             proc = subprocess.Popen([sys.executable,"-u","-m","src.control.stage",str(path)],
                                     cwd=ROOT,stdout=lf,stderr=subprocess.STDOUT,
                                     env=worker_env(world=1),start_new_session=os.name=="posix")
-            self._stage_proc = proc
+            with self._lock:
+                self._stage_proc = proc
             last = None
             deadline = time.monotonic()+self.c["server"].get("startup_timeout",900)
             try:
@@ -1655,7 +1789,8 @@ class Controller:
                 return read_json(data/("manifest.json" if stage=="verify" else "coordinator.json"))
             finally:
                 _terminate_proc(proc,grace_s=3)
-                self._stage_proc=None
+                with self._lock:
+                    self._stage_proc=None
 
     def _run_prepare_job(self, ids: list[str], subset: dict | None, data_dir: Path, train_when_ready: bool) -> None:
         max_restarts = int(self.c["server"]["max_worker_restarts"])
@@ -1708,7 +1843,7 @@ class Controller:
                 while coord_thread.is_alive():
                     coord_thread.join(timeout=.25)
                     if self.expired():
-                        self.stop()
+                        self.stop(reason="lab_timer")
                     if self._stop_event.is_set():
                         break
             self.state.update(stage="processing")
@@ -1752,7 +1887,9 @@ class Controller:
                     release_incomplete_claims(data_dir)
                     raise
                 except Exception as exc:
-                    if any(p.poll() is None for p in self._prep_procs):
+                    with self._lock:
+                        any_alive = any(p.poll() is None for p in self._prep_procs)
+                    if any_alive:
                         self._closing = True
                         raise RuntimeError("Cannot retry while previous workers are alive") from exc
                     if coord_err:
@@ -1838,9 +1975,12 @@ class Controller:
                     self._active_kind = self._active_thread = None
                     return
             try:
-                for p in self._prep_procs:
+                with self._lock:
+                    prep_snapshot = list(self._prep_procs)
+                    stage_p = self._stage_proc
+                for p in prep_snapshot:
                     _terminate_proc(p)
-                if self._stage_proc is not None and self._stage_proc.poll() is None:
+                if stage_p is not None and stage_p.poll() is None:
                     raise RuntimeError("Preparation stage is still running")
                 release_incomplete_claims(data_dir)
             except Exception as exc:
@@ -1868,7 +2008,7 @@ class Controller:
         except BaseException as exc:
             bucket.append(exc)
 
-    def start_train(self,dataset_ids,*,force=False,_recover=False,selection=None,_verified_inventory=None,cycles=None,add_cycles=None,image_size=None,loss_type=None,lr_schedule=None,ema_update_every=None,extra_train_options: dict | None = None):
+    def start_train(self,dataset_ids,*,force=False,_recover=False,resume_only=False,selection=None,_verified_inventory=None,cycles=None,add_cycles=None,image_size=None,loss_type=None,lr_schedule=None,ema_update_every=None,extra_train_options: dict | None = None):
         with self._lock:
             self._claim()
             if self.is_busy():
@@ -1883,7 +2023,15 @@ class Controller:
                     f"Project '{active_proj['name']}' is locked to {pw}x{ph}. "
                     f"Prepare the dataset at {pw}x{ph} or switch projects."
                 )
-            allowed = ("training",) if _recover else ("ready","stopped","finished","failed")
+            planned_resume = bool(_recover and st.get("resume_pending"))
+            resume_only = bool(resume_only or planned_resume)
+            if resume_only and (force or add_cycles is not None):
+                raise ValueError("Cannot change datasets or extend cycles during checkpoint recovery.")
+            if (_recover or resume_only) and (active_proj or {}).get("id") != st.get("project_id"):
+                raise RuntimeError("Active project changed since training was interrupted.")
+            allowed = ("ready", "stopped", "finished", "failed")
+            if _recover:
+                allowed = ("training", "stopped") if planned_resume else ("training",)
             if st["stage"] not in allowed:
                 raise RuntimeError("Prepare the selected dataset before starting training.")
             ids = sorted(set(dataset_ids))
@@ -1896,6 +2044,7 @@ class Controller:
                 raise RuntimeError("Dataset manifest missing.")
             need_scan = _verified_inventory is None
             if need_scan:
+                self._cancel_confirm.clear()
                 self._confirming = True
         if need_scan:
             try:
@@ -1910,36 +2059,34 @@ class Controller:
             self._confirming = False
             if self._closing or self._active_kind is not None or self._generating:
                 raise RuntimeError("Controller state changed during inventory check.")
-            self.c["inventory"] = inv
+            cand = copy.deepcopy(self.c)
+            cand["inventory"] = inv
             binding = read_json(data/"binding.json",{})
-            if run_id(self.c,ids,self.plan) != binding.get("id"):
+            if run_id(cand,ids,self.plan) != binding.get("id"):
                 raise RuntimeError("Dataset fingerprint changed. Prepare the new selection.")
             if loss_type is not None:
                 if loss_type != "sc_hfr_latent":
                     raise ValueError("Only Fixed SC-HFR is supported for training.")
-                self.c["train"]["loss_type"] = loss_type
+                cand["train"]["loss_type"] = loss_type
             if lr_schedule is not None:
                 if lr_schedule not in ("wsd", "hold_cosine", "cosine"):
                     raise ValueError("Unsupported lr_schedule.")
-                self.c["train"]["lr_schedule"] = lr_schedule
+                cand["train"]["lr_schedule"] = lr_schedule
             if ema_update_every is not None:
-                self.c["train"]["ema_update_every"] = max(1, int(ema_update_every))
+                cand["train"]["ema_update_every"] = max(1, int(ema_update_every))
             if extra_train_options:
-                cand = copy.deepcopy(self.c)
                 for k, v in extra_train_options.items():
                     if k in ADJUSTABLE_TRAIN_KEYS and (v is not None or k in ("cycles", "grad_clip")):
                         cand["train"][k] = v
-                validate_config(cand)
-                self.c["train"] = cand["train"]
             if active_proj:
                 tr = f"project-{active_proj['id']}"
                 train = self.projects.model_dir(active_proj["id"])
-                self.c["project_id"] = active_proj["id"]
+                cand["project_id"] = active_proj["id"]
                 # Enforce single-model persistent memory: continue same checkpoint even if dataset manifest changed.
                 manifest_hash = read_json(data / "manifest.json", {}).get("manifest_hash", "")
                 checkpoints = list_checkpoints(train)
                 existing_last = checkpoints[0] if checkpoints else train / "checkpoints" / "last.pt"
-                if existing_last.is_file() and not force:
+                if existing_last.is_file() and not force and not (_recover or resume_only):
                     try:
                         import torch
                         meta = torch.load(existing_last, weights_only=True, map_location="cpu", mmap=True)
@@ -1950,10 +2097,12 @@ class Controller:
                     except Exception:
                         pass
             else:
-                tr = train_run_id(self.c,data.name)
+                tr = train_run_id(cand,data.name)
                 if _recover and st.get("train_run_id") and tr != st["train_run_id"]:
                     raise RuntimeError("Recovery configuration changed")
                 train = self.scratch/"runs"/tr
+            if resume_only and tr != st.get("train_run_id"):
+                raise RuntimeError("Training settings changed. Restore the original run settings to resume.")
             train.mkdir(parents=True,exist_ok=True)
             if add_cycles is not None:
                 cur_cyc = 0
@@ -1965,17 +2114,24 @@ class Controller:
                     if meta.get("manifest_hash") == read_json(data / "manifest.json", {}).get("manifest_hash"):
                         cur_cyc = int(meta.get("scheduler", {}).get("cycle", 0))
                     del meta
-                self.c["train"]["cycles"] = max(1, cur_cyc + int(add_cycles))
+                cand["train"]["cycles"] = max(1, cur_cyc + int(add_cycles))
             elif cycles is not None:
                 if cycles != "max" and (type(cycles) is not int or cycles < 1):
                     raise ValueError("cycles must be a positive integer or 'max'")
-                self.c["train"]["cycles"] = cycles
+                cand["train"]["cycles"] = cycles
+            validate_config(cand)
             if _recover and (st.get("stop_requested") or (train/"user_stop").exists()):
                 raise RuntimeError("Previous owner requested stop")
+            if resume_only and not (list_checkpoints(train) or (train/"checkpoints"/"last.pt").is_file()):
+                raise RuntimeError("Restore the saved checkpoint before resuming this paused run.")
+            self.c["inventory"] = cand["inventory"]
+            self.c["train"] = cand["train"]
+            if active_proj:
+                self.c["project_id"] = active_proj["id"]
             self._stop_event.clear()
             for marker in ("stop","user_stop","sigterm","cancel"):
                 (train/marker).unlink(missing_ok=True)
-            count = st.get("restarts",0)+1 if _recover else 0
+            count = st.get("restarts",0)+1 if _recover and not planned_resume else 0
             if count > self.c["server"]["max_worker_restarts"]:
                 raise RuntimeError("Recovery budget exhausted")
             self._new_attempt()
@@ -1985,11 +2141,12 @@ class Controller:
                                              last_subset_id=st.get("subset_id"), **options)
             self.state.update(stage="training",train_run_id=tr,project_id=active_proj["id"] if active_proj else None,
                               training_options=options,
-                              error=None,stop_requested=False,
+                              error=None,stop_requested=False, stop_reason=None, resume_pending=False,
                               force=force,restarts=count,train_when_ready=False,export_error=None,
                               completed_step=None,final_model_id=None)
             self._active_kind = "train"
-            self._active_thread = threading.Thread(target=self._run_train_job,args=(data,train,force),daemon=True)
+            self._active_thread = threading.Thread(target=self._run_train_job,
+                                                   args=(data, train, force, resume_only), daemon=True)
             try:
                 self._active_thread.start()
             except BaseException:
@@ -2023,51 +2180,86 @@ class Controller:
     def _run_attempt(self,data,train,force,backup):
         import torch
         project_id = self.state.get().get("project_id")
-        pending_lock = threading.Lock()
-        pending_paths: dict[str, int] = {}
+        train_key = train.resolve()
         pending_marker = train / "hf_pending.json"
+        ckpt_state_lock = threading.Lock()
+        inflight_ckpts: set[Path] = set()
+        failed_retry_after: dict[Path, float] = {}
 
-        def _submit_hf_ckpt(ckpt_p: Path, step_val: int, *, cleanup_after: bool = False) -> None:
+        def _dec_pending(ckpt_p: Path, p_key: str, *, drop: bool) -> None:
+            self.hf.remove_pending_path(ckpt_p)
+            if drop:
+                Path(ckpt_p).unlink(missing_ok=True)
+            with self._hf_pending_lock:
+                counts = self._hf_pending_counts.get(train_key)
+                if counts is not None:
+                    rem = counts.get(p_key, 1) - 1
+                    if rem <= 0:
+                        counts.pop(p_key, None)
+                    else:
+                        counts[p_key] = rem
+                    if counts:
+                        write_json(pending_marker, {"paths": sorted(counts.keys())})
+                    else:
+                        self._hf_pending_counts.pop(train_key, None)
+                        pending_marker.unlink(missing_ok=True)
+            with self._lock:
+                self._hf_queued = max(0, self._hf_queued - 1)
+
+        def _submit_hf_ckpt(
+            ckpt_p: Path,
+            step_val: int,
+            *,
+            cleanup_after: bool = False,
+            filename_override: str | None = None,
+            on_result=None,
+        ) -> bool:
             if not project_id:
                 if cleanup_after:
                     Path(ckpt_p).unlink(missing_ok=True)
-                return
+                if on_result is not None:
+                    on_result(False)
+                return False
             p_key = str(Path(ckpt_p).resolve())
             stats_now = read_json(train / "stats.json", {}) or {}
             self.hf.add_pending_path(ckpt_p)
-            with pending_lock:
-                pending_paths[p_key] = pending_paths.get(p_key, 0) + 1
-                write_json(pending_marker, {"paths": sorted(pending_paths.keys())})
+            with self._hf_pending_lock:
+                counts = self._hf_pending_counts.setdefault(train_key, {})
+                counts[p_key] = counts.get(p_key, 0) + 1
+                write_json(pending_marker, {"paths": sorted(counts.keys())})
             with self._lock:
                 self._hf_queued += 1
 
             def _sync_and_clear(
                 pid=project_id, tdir=train, cp=ckpt_p, pk=p_key,
                 sv=int(step_val), stn=stats_now, drop=cleanup_after,
+                fname_ovr=filename_override, cb=on_result,
             ):
+                ok = False
                 try:
-                    return self._sync_checkpoint_version(pid, tdir, cp, sv, stn)
+                    _entry, ok = self._sync_checkpoint_version(pid, tdir, cp, sv, stn, filename_override=fname_ovr)
+                    return _entry
                 except Exception as exc:
                     self.log(f"HF Hub checkpoint upload failed for {cp.name}: {exc}")
+                    ok = False
                     return None
                 finally:
-                    self.hf.remove_pending_path(cp)
-                    if drop:
-                        cp.unlink(missing_ok=True)
-                    with pending_lock:
-                        rem = pending_paths.get(pk, 1) - 1
-                        if rem <= 0:
-                            pending_paths.pop(pk, None)
-                        else:
-                            pending_paths[pk] = rem
-                        if pending_paths:
-                            write_json(pending_marker, {"paths": sorted(pending_paths.keys())})
-                        else:
-                            pending_marker.unlink(missing_ok=True)
-                    with self._lock:
-                        self._hf_queued = max(0, self._hf_queued - 1)
+                    _dec_pending(cp, pk, drop=drop)
+                    if cb is not None:
+                        cb(ok)
 
-            self._hf_pool.submit(_sync_and_clear)
+            try:
+                fut = self._hf_pool.submit(_sync_and_clear)
+            except RuntimeError as exc:
+                self.log(f"HF Hub upload skipped (pool shutting down) for {ckpt_p.name}: {scrub(str(exc))}")
+                _dec_pending(ckpt_p, p_key, drop=cleanup_after)
+                if on_result is not None:
+                    on_result(False)
+                return False
+            with self._lock:
+                self._hf_futures = [f for f in self._hf_futures if not f.done()]
+                self._hf_futures.append(fut)
+            return True
 
         if self.c.get("tiny"):
             from src.train.train import train_loop
@@ -2082,8 +2274,17 @@ class Controller:
             res = train_loop(self.c,data,train,force=force,session_deadline=self.budget["stop"],
                              backup_cb=_on_ckpt,
                              is_pending_upload=lambda p: backup.is_pending(p) or self.hf.is_pending_path(p))
+            self._wait_hf_pool(timeout=60.0)
             return res
         world = torch.cuda.device_count()
+        if world:
+            self.log(f"Training on all {world} visible GPUs, one process per GPU.")
+        else:
+            self.log("No CUDA devices visible. Training will run on CPU.")
+        if self._kaggle and not project_id:
+            self.log("No active project. Checkpoints are local to this run and will be lost if Kaggle clears temporary storage.")
+        elif self._kaggle and not self.hf.has_credentials():
+            self.log("Local checkpoints only until HF Hub connects. Check for a synced version before leaving the lab.")
         cfg = train/f"train-{self._attempt}.yaml"
         cfg.write_text(yaml.safe_dump(self.c),encoding="utf8")
         cmd = [sys.executable,"-u"]
@@ -2101,6 +2302,89 @@ class Controller:
             last_best_mtime = best_pt.stat().st_mtime_ns if best_pt.is_file() else 0
         except OSError:
             last_best_mtime = 0
+
+        def _scan_and_submit(*, is_final: bool = False) -> None:
+            nonlocal last, last_best_mtime
+            now_mono = time.monotonic()
+            stats_now = read_json(train / "stats.json", {}) or {}
+            target_step = int(stats_now.get("dataset_start_step", 0)) + int(self.c["train"]["total_steps"])
+            files = list_checkpoints(train)
+            new_files = sorted(f for f in files if f not in seen_ckpts)
+            for nf in new_files:
+                with ckpt_state_lock:
+                    if nf in inflight_ckpts:
+                        continue
+                    if not is_final and now_mono < failed_retry_after.get(nf, 0.0):
+                        continue
+                last = nf
+                if not is_final and nf.stem != f"step-{target_step:09d}" and not self._stop_event.is_set():
+                    self._queue_model(backup, train, nf)
+                if project_id:
+                    step_num = 0
+                    try:
+                        step_num = int(nf.stem.split("-", 1)[1])
+                    except (ValueError, IndexError):
+                        pass
+                    eff_step = step_num or int(stats_now.get("step", 0))
+                    with ckpt_state_lock:
+                        inflight_ckpts.add(nf)
+                    def _done_ckpt(ok: bool, fp=nf, stp=eff_step):
+                        with ckpt_state_lock:
+                            inflight_ckpts.discard(fp)
+                            if ok:
+                                seen_ckpts.add(fp)
+                                pushed_steps.add(stp)
+                                failed_retry_after.pop(fp, None)
+                            else:
+                                seen_ckpts.discard(fp)
+                                pushed_steps.discard(stp)
+                                failed_retry_after[fp] = time.monotonic() + 30.0
+                    _submit_hf_ckpt(nf, eff_step, on_result=_done_ckpt)
+                else:
+                    seen_ckpts.add(nf)
+            # Also push updated best.pt weights when no step-*.pt was saved for that step.
+            if project_id and best_pt.is_file():
+                try:
+                    cur_best_mtime = best_pt.stat().st_mtime_ns
+                except OSError:
+                    cur_best_mtime = last_best_mtime
+                if cur_best_mtime != last_best_mtime:
+                    snap = train / "checkpoints" / f".hf-best-{secrets.token_hex(4)}.pt"
+                    try:
+                        try:
+                            os.link(best_pt, snap)
+                        except OSError:
+                            shutil.copyfile(best_pt, snap)
+                        # Advance last_best_mtime strictly AFTER link/copy succeeds.
+                        last_best_mtime = cur_best_mtime
+                        try:
+                            meta = torch.load(snap, weights_only=True, map_location="cpu", mmap=True)
+                            best_step = int(meta.get("step") or 0) if isinstance(meta, dict) else 0
+                            del meta
+                        except Exception as exc:
+                            self.log(f"Skipping best.pt HF snapshot (could not read checkpoint step: {type(exc).__name__}).")
+                            snap.unlink(missing_ok=True)
+                            return
+                        with ckpt_state_lock:
+                            already = best_step in pushed_steps
+                        if best_step > 0 and not already:
+                            def _done_best(ok: bool, stp=best_step):
+                                with ckpt_state_lock:
+                                    if ok:
+                                        pushed_steps.add(stp)
+                                    else:
+                                        pushed_steps.discard(stp)
+                            _submit_hf_ckpt(
+                                snap, best_step,
+                                cleanup_after=True,
+                                filename_override="best.pt",
+                                on_result=_done_best,
+                            )
+                        else:
+                            snap.unlink(missing_ok=True)
+                    except OSError:
+                        snap.unlink(missing_ok=True)
+
         with self.log_file.open("ab") as out:
             proc = subprocess.Popen(cmd,cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,
                                     env=worker_env(world=max(1, world)),start_new_session=os.name=="posix")
@@ -2112,73 +2396,39 @@ class Controller:
                         proc.wait(timeout=.5)
                     except subprocess.TimeoutExpired:
                         if self.expired():
-                            self.stop()
+                            self.stop(reason="lab_timer")
                         if self._stop_event.is_set() and time.monotonic()-getattr(self,"_stop_at",0) > self.c["server"].get("shutdown_grace",90):
                             raise TimeoutError("Stop grace expired. Last save may be incomplete.")
                         if self.budget["end"] and time.monotonic()>=self.budget["end"]:
                             raise TimeoutError("Session deadline exceeded")
                         # Push every newly saved step checkpoint in ascending order (never skip rapid saves).
-                        files = list_checkpoints(train)
-                        new_files = sorted(f for f in files if f not in seen_ckpts)
-                        for nf in new_files:
-                            seen_ckpts.add(nf)
-                            last = nf
-                            if nf.stem != f"step-{self.c['train']['total_steps']:09d}" and not self._stop_event.is_set():
-                                self._queue_model(backup, train, nf)
-                            if project_id:
-                                step_num = 0
-                                try:
-                                    step_num = int(nf.stem.split("-", 1)[1])
-                                except (ValueError, IndexError):
-                                    pass
-                                stats_now = read_json(train / "stats.json", {}) or {}
-                                eff_step = step_num or int(stats_now.get("step", 0))
-                                pushed_steps.add(eff_step)
-                                _submit_hf_ckpt(nf, eff_step)
-                        # Also push updated best.pt weights when no step-*.pt was saved for that step.
-                        if project_id and best_pt.is_file():
-                            try:
-                                cur_best_mtime = best_pt.stat().st_mtime_ns
-                            except OSError:
-                                cur_best_mtime = last_best_mtime
-                            if cur_best_mtime != last_best_mtime:
-                                last_best_mtime = cur_best_mtime
-                                best_step = 0
-                                snap = train / "checkpoints" / f".hf-best-{secrets.token_hex(4)}.pt"
-                                try:
-                                    try:
-                                        os.link(best_pt, snap)
-                                    except OSError:
-                                        shutil.copyfile(best_pt, snap)
-                                    try:
-                                        meta = torch.load(snap, weights_only=True, map_location="cpu", mmap=True)
-                                        if isinstance(meta, dict):
-                                            best_step = int(meta.get("step") or 0)
-                                        del meta
-                                    except Exception:
-                                        best_step = int((read_json(train / "stats.json", {}) or {}).get("step", 0))
-                                    if best_step > 0 and best_step not in pushed_steps:
-                                        pushed_steps.add(best_step)
-                                        _submit_hf_ckpt(snap, best_step, cleanup_after=True)
-                                    else:
-                                        snap.unlink(missing_ok=True)
-                                except OSError:
-                                    snap.unlink(missing_ok=True)
+                        _scan_and_submit(is_final=False)
+                # Final scan after worker exit so checkpoints written in the last <0.5s are never missed.
+                _scan_and_submit(is_final=True)
                 result = read_json(train/"exit_status.json",{})
                 cyc_mode = self.c["train"].get("cycles")
                 expected = int(result.get("dataset_start_step", 0)) + self.c["train"]["total_steps"]
                 bad_total = (result.get("total") != expected) if cyc_mode is None else (result.get("total", 0) < 1)
                 bad_done = (result.get("status") == "finished" and cyc_mode != "max" and result.get("step") != result.get("total"))
                 if (proc.returncode or result.get("status") not in ("finished","stopped") or bad_total or bad_done):
-                    raise RuntimeError(f"Training exit {proc.returncode} without a clean result. See logs.")
+                    reports = [read_json(train/f"worker_exit_{r}.json", {}) for r in range(max(1, world))]
+                    reports = [r for r in reports if r.get("attempt") == self._attempt]
+                    transient = (all(r.get("transient") for r in reports) if reports else
+                                 proc.returncode in (-9, -15, 137, 143))
+                    error = _TransientWorkerExit if transient and not (train/"user_stop").exists() else RuntimeError
+                    kinds = ", ".join(sorted({r.get("type", "unknown") for r in reports}))
+                    raise error(f"Training exit {proc.returncode} without a clean result ({kinds or 'worker exit'}). See logs.")
                 ckpt = train/"checkpoints"/f"step-{result['step']:09d}.pt"
                 if not ckpt.is_file():
                     ckpt = train/"checkpoints"/"last.pt"
                 if not ckpt.is_file():
                     raise RuntimeError("No final recovery point")
                 self._queue_model(backup,train,ckpt,True)
-                if ckpt not in seen_ckpts and int(result["step"]) not in pushed_steps:
+                with ckpt_state_lock:
+                    already_done = (ckpt in seen_ckpts or int(result["step"]) in pushed_steps or ckpt in inflight_ckpts)
+                if not already_done:
                     _submit_hf_ckpt(ckpt, int(result["step"]))
+                self._wait_hf_pool(timeout=120.0)
                 return result
             finally:
                 _terminate_proc(proc)
@@ -2187,44 +2437,46 @@ class Controller:
 
     def _publish_model(self, data_dir, train_dir, step):
         try:
+            self._wait_hf_pool(timeout=120.0)
             self.log("Saving final model weights…")
             info = export_final(self.c, data_dir, train_dir, step)
             saved = dict(self.state.get().get("model_exports", {}))
             saved[info["id"]] = info
             pid = self.state.get().get("project_id")
             metrics_done = False
-            if pid and self.hf.is_connected():
-                try:
-                    proj = self.projects.get_project(pid)
-                    m_file = model_path(self.c, info["id"])
-                    specs = self._build_model_specs(proj, train_dir, step)
-                    cal_doc = self._read_calibration_doc(train_dir)
-                    self.hf.upload_final_model(
-                        pid, m_file, model_info=info, specs=specs, calibration=cal_doc,
-                        project_meta={
-                            "name": (proj or {}).get("name", pid),
-                            "image_size": (proj or {}).get("image_size", self.c["data"]["image_size"]),
-                            "arch_preset": (proj or {}).get("arch_preset", "t4_dit_v2"),
-                            "loss_type": specs.get("loss_type") or (proj or {}).get("loss_type", "sc_hfr_latent"),
-                            "model_config": (proj or {}).get("model_config") or dict(self.c["model"]),
-                        },
-                    )
-                    metrics_done = True
-                    self._generate_and_archive_metrics(
-                        pid, train_dir, step, tag=f"final_step-{int(step):09d}", specs=specs, upload_hf=True,
-                    )
-                    self.log(f"HF Hub uploaded final model {info['name']} + permanent logs/metrics/graphs.")
-                except Exception as exc:
-                    self.log(f"HF Hub final model upload warning: {scrub(str(exc))}")
-            if not metrics_done:
-                try:
-                    self._generate_and_archive_metrics(
-                        pid, train_dir, step,
-                        tag=f"final_step-{int(step):09d}",
-                        upload_hf=False,
-                    )
-                except Exception:
-                    pass
+            with self._hf_sync_lock:
+                if pid and self.hf.has_credentials() and self.hf.ensure_connected():
+                    try:
+                        proj = self.projects.get_project(pid)
+                        m_file = model_path(self.c, info["id"])
+                        specs = self._build_model_specs(proj, train_dir, step)
+                        cal_doc = self._read_calibration_doc(train_dir)
+                        self.hf.upload_final_model(
+                            pid, m_file, model_info=info, specs=specs, calibration=cal_doc,
+                            project_meta={
+                                "name": (proj or {}).get("name", pid),
+                                "image_size": (proj or {}).get("image_size", self.c["data"]["image_size"]),
+                                "arch_preset": (proj or {}).get("arch_preset", "t4_dit_v2"),
+                                "loss_type": specs.get("loss_type") or (proj or {}).get("loss_type", "sc_hfr_latent"),
+                                "model_config": (proj or {}).get("model_config") or dict(self.c["model"]),
+                            },
+                        )
+                        metrics_done = True
+                        self._generate_and_archive_metrics(
+                            pid, train_dir, step, tag=f"final_step-{int(step):09d}", specs=specs, upload_hf=True,
+                        )
+                        self.log(f"HF Hub uploaded final model {info['name']} + permanent logs/metrics/graphs.")
+                    except Exception as exc:
+                        self.log(f"HF Hub final model upload warning: {scrub(str(exc))}")
+                if not metrics_done:
+                    try:
+                        self._generate_and_archive_metrics(
+                            pid, train_dir, step,
+                            tag=f"final_step-{int(step):09d}",
+                            upload_hf=False,
+                        )
+                    except Exception:
+                        pass
             self.state.update(stage="finished", completed_step=step, model_exports=saved,
                               final_model_id=info["id"], export_error=None)
             self.log(f"Final model ready: {info['name']} ({info['size_bytes']:,} bytes)")
@@ -2422,7 +2674,7 @@ class Controller:
                 project_id, train_dir, step,
                 tag=f"post_test_step-{step:09d}",
                 post_checks=checks,
-                upload_hf=bool(project_id and self.hf.is_connected()),
+                upload_hf=bool(project_id and self.hf.has_credentials()),
             )
             self.state.update(eval_running=False, eval_error=None, last_eval_at=report["tested_at"])
             self.log(
@@ -2455,7 +2707,7 @@ class Controller:
             raise FileNotFoundError("Model unavailable")
         return model_path(self.c, model_id)
 
-    def _run_train_job(self,data_dir,train_dir,force):
+    def _run_train_job(self,data_dir,train_dir,force,resume_only=False):
         try:
             backup = self._ensure_backup(self.state.get().get("train_run_id") or train_dir.name,kind="model")
             if backup.backend is None and backup.info()["error"]:
@@ -2468,6 +2720,9 @@ class Controller:
                     return
                 result = None
                 failure = None
+                resume_only = bool(resume_only or list_checkpoints(train_dir)
+                                   or (train_dir / "checkpoints" / "last.pt").is_file())
+                self.c["require_training_checkpoint"] = resume_only
                 try:
                     result = self._run_attempt(data_dir,train_dir,force,backup)
                 except Exception as exc:
@@ -2477,9 +2732,15 @@ class Controller:
                     if self._active_proc is not None and self._active_proc.poll() is None:
                         self._closing = True
                         raise RuntimeError("Prior trainer is still running. Recovery blocked.") from failure
-                    restart = self._watchdog_restart_train or (failure and oom.get("pending_restart"))
+                    reduced_batch = bool(failure and oom.get("pending_restart") and
+                                         oom.get("attempt") in (None, self._attempt))
+                    restart = (self._watchdog_restart_train or reduced_batch or
+                               isinstance(failure, _TransientWorkerExit))
+                    if (train_dir/"user_stop").exists():
+                        restart = False
                     if (not failure and result["status"] == "finished" and
                             self.state.get()["stage"] != "failed" and not self.c.get("benchmark")):
+                        self.state.update(stop_reason=None, resume_pending=False)
                         self._active_kind = "export"
                         break
                     if failure and self._stop_event.is_set() and self.state.get()["stage"] != "failed":
@@ -2492,29 +2753,46 @@ class Controller:
                     if not restart or self._stop_event.is_set() or self._closing or self.expired():
                         if failure:
                             raise failure
-                        if self.state.get()["stage"]!="failed":
-                            self.state.update(stage=result["status"])
-                        self.log(f"Training {result['status']} at step {result['step']}/{result['total']}.")
+                        st = self.state.get()
+                        reason = st.get("stop_reason") or result.get("stop_reason")
+                        if result.get("stop_reason") in ("disk_space", "user"):
+                            reason = result["stop_reason"]
+                        if st["stage"] != "failed":
+                            auto = (result["status"] == "stopped" and not st.get("stop_requested")
+                                    and reason in ("lab_timer", "shutdown"))
+                            self.state.update(stage=result["status"], stop_reason=reason, resume_pending=auto)
+                        detail = f" ({reason})" if reason else ""
+                        self.log(f"Training {result['status']}{detail} at step {result['step']}/{result['total']}.")
                         return
                     attempts = self.state.get()["restarts"] + int(not self._watchdog_restart_train)
                     if attempts > self.c["server"]["max_worker_restarts"]:
                         raise RuntimeError("Training retry limit exceeded") from failure
-                    if oom.get("pending_restart"):
+                    if reduced_batch:
                         write_json(train_dir/"oom_batch.json",dict(oom,pending_restart=False))
-                    (train_dir/"cancel").unlink(missing_ok=True)
-                    self._new_attempt()
+                    delay = min(30, 2 ** min(attempts, 5))
+                    why = "stalled heartbeat" if self._watchdog_restart_train else (
+                        "GPU memory pressure" if reduced_batch else str(failure))
                     self.state.update(restarts=attempts)
-                    self.log(f"Training retry {attempts} from committed checkpoint")
+                    self.log(f"Training retry {attempts} in {delay}s after {why}. Will load the latest compatible checkpoint.")
+                self._stop_event.wait(delay)
+                with self._lock:
+                    if self._stop_event.is_set() or self._closing or self.expired() or (train_dir/"user_stop").exists():
+                        self.state.update(stage="stopped")
+                        return
+                    for marker in ("cancel", "sigterm"):
+                        (train_dir/marker).unlink(missing_ok=True)
+                    self._new_attempt()
             self._publish_model(data_dir, train_dir, result["step"])
         except Exception as exc:
-            self.state.update(stage="failed",error=str(exc))
+            self.state.update(stage="failed",error=str(exc),resume_pending=False)
             self.log(f"Training failed: {exc}")
         finally:
             with self._lock:
+                self.c.pop("require_training_checkpoint", None)
                 self._active_kind = self._active_thread = None
                 self._watchdog_restart_train = False
 
-    def stop(self,kind=None,attempt=None):
+    def stop(self,kind=None,attempt=None,*,reason="user"):
         with self._lock:
             if self._active_kind == "diagnostics":
                 if kind in (None, "diagnostics"):
@@ -2524,18 +2802,29 @@ class Controller:
                 self.stop_diagnostics()
                 if kind == "diagnostics":
                     return
+            if self._confirming and self._active_kind is None and kind in (None, "prepare", "train"):
+                self._cancel_confirm.set()
+                self.log("Input check cancellation requested.")
+                return
             if self._active_kind in (None,"export") or (kind and kind!=self._active_kind) or (attempt and attempt!=self._attempt):
                 return
             if self._stop_event.is_set():
-                return
-            self._stop_event.set()
-            self._stop_at = time.monotonic()
-            st = self.state.update(stop_requested=True,train_when_ready=False)
+                # An explicit stop wins even if a timed pause is already saving.
+                if reason != "user" or not self.state.get().get("resume_pending"):
+                    return
+            else:
+                self._stop_event.set()
+                self._stop_at = time.monotonic()
+            automatic = self._active_kind == "train" and reason in ("lab_timer", "shutdown")
+            st = self.state.update(stop_requested=not automatic, train_when_ready=False,
+                                   stop_reason=reason, resume_pending=automatic)
             folder = self._data_dir(st) if self._active_kind=="prepare" else self._train_dir(st)
             if folder and folder.is_dir():
-                for name in ("user_stop","stop"):
-                    (folder/name).touch()
-            self.log("Stop requested. Waiting for a safe boundary.")
+                if not automatic:
+                    (folder/"user_stop").touch()
+                (folder/"stop").touch()
+            cause = {"lab_timer": "Configured lab timer reached", "shutdown": "Backend shutting down"}
+            self.log(cause.get(reason, "Manual stop requested") + ". Waiting for a safe boundary.")
 
     def _load_latest_diag_state(self) -> dict[str, Any]:
         latest = read_json(self._diag_dir / "latest.json", None) if self._diag_dir.is_dir() else None
@@ -2769,12 +3058,19 @@ class Controller:
             raise FileNotFoundError("Diagnostic run not found.")
         if fmt == "zip":
             fp = target / "bundle.zip"
-            return fp, f"lab-diagnostics-{rid}.zip", "application/zip"
-        if fmt == "txt":
+            media = "application/zip"
+            out_name = f"lab-diagnostics-{rid}.zip"
+        elif fmt == "txt":
             fp = target / "summary.md"
-            return fp, f"lab-diagnostics-{rid}-summary.txt", "text/plain; charset=utf-8"
-        fp = target / "report.json"
-        return fp, f"lab-diagnostics-{rid}.json", "application/json"
+            media = "text/plain; charset=utf-8"
+            out_name = f"lab-diagnostics-{rid}-summary.txt"
+        else:
+            fp = target / "report.json"
+            media = "application/json"
+            out_name = f"lab-diagnostics-{rid}.json"
+        if fp.is_symlink() or not fp.resolve().is_relative_to(target):
+            raise FileNotFoundError("Diagnostic file not found.")
+        return fp, out_name, media
 
     def start_diagnostics(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
         from src.train.system_test import options_from_preset
@@ -3183,6 +3479,8 @@ class Controller:
             raise RuntimeError("No checkpoint exists yet. Start training and wait for the first save.")
 
         if self._get_active_kind() == "train":
+            if request_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(request_id)):
+                raise ValueError("Invalid request_id.")
             req_dir = train_dir / "requests"
             req_dir.mkdir(parents=True, exist_ok=True)
             token = request_id or secrets.token_hex(12)
@@ -3367,13 +3665,14 @@ class Controller:
     def _read_logs_cursor(self, cursor: int) -> tuple[list[str], int]:
         if not self.log_file.is_file():
             return [], 0
+        active_kind = self._get_active_kind()
         with self._log_lock, self.log_file.open("rb") as fh:
             fh.seek(0, 2)
             size = fh.tell()
             start = cursor if 0 < cursor <= size else max(0, size - 32000)
             fh.seek(start)
             raw = fh.read(64000)
-            if raw and not raw.endswith(b"\n") and self._get_active_kind() and len(raw) < 64000:
+            if raw and not raw.endswith(b"\n") and active_kind and len(raw) < 64000:
                 cut = raw.rfind(b"\n")
                 if cut >= 0:
                     raw = raw[: cut + 1]
@@ -3404,7 +3703,7 @@ class Controller:
         ckpt_dir = (train_dir / "checkpoints") if train_dir else None
         latest_ckpt = max(ckpt_dir.glob("step-*.pt"), default=None) if ckpt_dir else None
         if latest_ckpt is None and ckpt_dir:
-            for fallback_name in ("best.pt", "last.pt"):
+            for fallback_name in ("last.pt", "best.pt"):
                 cand = ckpt_dir / fallback_name
                 if cand.is_file():
                     latest_ckpt = cand
@@ -3610,6 +3909,10 @@ class Controller:
         hf_pub["version_count"] = len(proj_versions)
         hf_pub["latest_version"] = proj_versions[0]["label"] if proj_versions else None
         hf_pub["latest_step"] = proj_versions[0]["step"] if proj_versions else 0
+        # Local registration happens before upload, including when HF is disconnected.
+        synced = next((v for v in proj_versions if v.get("hf_file_id")), None)
+        hf_pub["last_synced_version"] = synced["label"] if synced else None
+        hf_pub["last_synced_step"] = synced["step"] if synced else None
         kg_pub = self.kaggle_guard.public_status()
         return {
             "run_id": st.get("train_run_id"), "data_run_id": st.get("data_run_id"),
@@ -3618,6 +3921,7 @@ class Controller:
             "kaggle": self._kaggle, "models": models, "export_error": st.get("export_error"),
             "completed_step": st.get("completed_step"), "final_model_id": st.get("final_model_id"),
             "attempt": self._attempt, "stop_requested": st.get("stop_requested",False),
+            "stop_reason": st.get("stop_reason"), "resume_pending": bool(st.get("resume_pending")),
             "backups": {"data":self._data_backup.info() if self._data_backup else disk_data,
                         "model":self._train_backup.info() if self._train_backup else disk_train},
             "queue": {"pending":len(pending),
@@ -3703,6 +4007,8 @@ class Controller:
             "history": history_rows,
             "logs": logs_out,
             "checkpoint": latest_ckpt.stem if latest_ckpt else None,
+            "resume_available": bool(latest_ckpt and latest_ckpt.name != "best.pt" and st.get("train_run_id")
+                                     and st.get("stage") in ("failed", "stopped")),
             "samples": new_samples,
             "prompts": samples_doc.get("prompts") if samples_doc else None,
             "prep": prep,
