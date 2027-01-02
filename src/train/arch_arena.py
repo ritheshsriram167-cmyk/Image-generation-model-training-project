@@ -512,9 +512,9 @@ def _run_arena_cases(
     chains = _group_chains(cases, mode=mode, continue_weights=bool(cfg.get("continue", True)))
     n_workers = min(2, max(1, len(devices)), len(chains))
     if n_workers > 1 and cfg.get("scale") == "max_5gb":
-        # Each offloaded arm keeps Adam moments, EMA, staging and a best state in RAM.
+        # Each offloaded arm keeps Adam moments, EMA, staging, parent, and best state (~30.8 GiB/worker).
         available = _read_ram_info().get("available_gib", 0)
-        if available < 56:
+        if available < 68:
             n_workers = 1
             runner.log(f"5 GB model · {available:g} GiB host RAM available. Serializing CPU-offloaded arms to avoid exhausting RAM.")
     cfg["pool_size"] = n_workers
@@ -655,6 +655,17 @@ def _run_arena_cases(
 
         runner.fidelity_advance = advance
         try:
+            from src.train.diagnostic_pool import order_chains_lpt
+            _arch_cost = {"nn4_umem": 1.35, "nn1_dit": 1.15, "nn2_decoupled": 1.05, "nn3_sana": 0.90}
+            chains = order_chains_lpt(
+                chains,
+                lambda ch: sum(
+                    _arch_cost.get(str(c.get("arch_id", "")), 1.0)
+                    * max(1, int(c.get("count", c.get("photos", 1))))
+                    * max(1, int(c.get("backward_passes", 1)))
+                    for c in ch
+                ),
+            )
             plan_groups(work, chains, n_workers)
             slot_last_change = {}
             runner.current_check = "Starting GPU workers and preparing shared photos"

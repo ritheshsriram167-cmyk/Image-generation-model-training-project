@@ -55,7 +55,9 @@ def _to_bchw01(img: Image.Image | np.ndarray | Tensor) -> Tensor:
         t = t.unsqueeze(0)
     if t.ndim != 4:
         raise ValueError(f"Unsupported image tensor shape: {tuple(img.shape)}")
-    if t.shape[1] == 1:
+    if t.shape[1] == 4:
+        t = t[:, :3]
+    elif t.shape[1] == 1:
         t = t.expand(-1, 3, -1, -1)
     if img.dtype == torch.uint8:
         return (t / 255.0).contiguous()
@@ -188,8 +190,14 @@ def _fft_phase_coherence_per_sample(p: Tensor, t: Tensor) -> Tensor:
     amp_t = torch.abs(ft)
     mask = torch.ones_like(amp_t)
     mask[..., 0, 0] = 0.0
-    num = ((cross.real / (amp_p * amp_t + 1e-8)) * amp_t * mask).sum(dim=(1, 2, 3))
-    den = (amp_t * mask).sum(dim=(1, 2, 3)).clamp_min(1e-8)
+    hp, wf = amp_t.shape[-2], amp_t.shape[-1]
+    mult = torch.full((wf,), 2.0, device=p.device, dtype=torch.float32)
+    mult[0] = 1.0
+    if p.shape[-1] % 2 == 0 and wf > 1:
+        mult[-1] = 1.0
+    mult_mask = mask * mult.view(1, 1, 1, wf)
+    num = ((cross.real / (amp_p * amp_t + 1e-8)) * amp_t * mult_mask).sum(dim=(1, 2, 3))
+    den = (amp_t * mult_mask).sum(dim=(1, 2, 3)).clamp_min(1e-8)
     p_coh = (num / den).clamp(0.0, 1.0)
     # Smoothly approach 1.0 when both images are near-constant (no non-DC variance cliff).
     p_energy = (amp_p.pow(2) * mask).mean(dim=(1, 2, 3))

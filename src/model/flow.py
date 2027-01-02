@@ -696,37 +696,71 @@ def flow_losses(
             base_loss = base_loss + caption_delta_weight * delta
         # Pillar E: Reflective self-correction strictly on low/mid-noise guesses (t <= 0.65).
         if self_correct and z.size(0) >= 1:
-            eligible = (t <= 0.65).nonzero(as_tuple=False).reshape(-1)
-            # Peers with no eligible examples still execute the second forward
-            # with a zero loss contribution. No extra collective or backward.
-            inactive = eligible.numel() == 0
-            if inactive and symmetric_feedback:
-                eligible = torch.zeros(1, device=z.device, dtype=torch.long)
-            if eligible.numel() > 0:
-                k = min(int(eligible.numel()), 2)
-                order = torch.randperm(int(eligible.numel()), device=z.device, generator=rng)[:k]
-                pick = eligible[order]
+            if symmetric_feedback and not defer_self_correct:
+                # Zero-sync fixed-shape selection (avoids .nonzero() implicit CUDA stream sync on DDP steps).
+                elig_mask = t <= 0.65
+                k_req = min(int(z.size(0)), 2)
+                rand_score = torch.rand(z.size(0), device=z.device, dtype=torch.float32, generator=rng)
+                prio = torch.where(elig_mask, rand_score, torch.full_like(rand_score, -1.0))
+                top_vals, top_idx = torch.topk(prio, k_req, sorted=False)
+                active_mask = top_vals >= 0.0
+                best_ok = prio.argmax().expand_as(top_idx)
+                pick = torch.where(active_mask, top_idx, best_ok)
+                any_active = active_mask.any().float()
                 own_guess = z_hat[pick].detach()
                 z_pick = z_target[pick].detach()
                 z_mean = z_pick.mean(dim=(1, 2, 3), keepdim=True)
                 z_std = z_pick.std(dim=(1, 2, 3), keepdim=True).clamp_min(0.5)
                 own_guess = own_guess.clamp(z_mean - 4.0 * z_std, z_mean + 4.0 * z_std)
                 eps2 = torch.randn(own_guess.shape, device=z.device, dtype=torch.float32, generator=rng)
-                t2 = 0.15 + 0.45 * torch.rand(k, device=z.device, dtype=torch.float32, generator=rng)
+                t2 = 0.15 + 0.45 * torch.rand(k_req, device=z.device, dtype=torch.float32, generator=rng)
                 t2_v = t2[:, None, None, None]
                 x_fb = (1.0 - t2_v) * own_guess + t2_v * eps2
                 pick_sobel = [g[pick] for g in t_sobel_cache[:2]] if (t_sobel_cache and len(t_sobel_cache) >= 1) else None
-                if defer_self_correct:
-                    sc_batch = (x_fb, t2, hidden[pick], mask[pick], z_target[pick], pick_sobel, amp_on, amp_dtype)
-                else:
-                    target_net = sc_net if sc_net is not None else net
-                    l_sc = compute_sc_loss(
-                        target_net, x_fb, t2, hidden[pick], mask[pick], z_target[pick],
-                        amp_on=amp_on, amp_dtype=amp_dtype, target_sobel_cache=pick_sobel,
-                    )
-                    if inactive:
-                        l_sc = l_sc * 0.0
-                    base_loss = base_loss + 0.20 * l_sc
+                sc_iw = iw_vec[pick].mean().detach() if iw_vec is not None else None
+                target_net = sc_net if sc_net is not None else net
+                l_sc = compute_sc_loss(
+                    target_net, x_fb, t2, hidden[pick], mask[pick], z_target[pick],
+                    amp_on=amp_on, amp_dtype=amp_dtype, target_sobel_cache=pick_sobel,
+                )
+                if sc_iw is not None:
+                    l_sc = l_sc * sc_iw
+                base_loss = base_loss + 0.20 * (l_sc * any_active)
+            else:
+                eligible = (t <= 0.65).nonzero(as_tuple=False).reshape(-1)
+                # Peers with no eligible examples still execute the second forward
+                # with a zero loss contribution. No extra collective or backward.
+                inactive = eligible.numel() == 0
+                if inactive and symmetric_feedback:
+                    eligible = torch.zeros(1, device=z.device, dtype=torch.long)
+                if eligible.numel() > 0:
+                    k = min(int(eligible.numel()), 2)
+                    order = torch.randperm(int(eligible.numel()), device=z.device, generator=rng)[:k]
+                    pick = eligible[order]
+                    own_guess = z_hat[pick].detach()
+                    z_pick = z_target[pick].detach()
+                    z_mean = z_pick.mean(dim=(1, 2, 3), keepdim=True)
+                    z_std = z_pick.std(dim=(1, 2, 3), keepdim=True).clamp_min(0.5)
+                    own_guess = own_guess.clamp(z_mean - 4.0 * z_std, z_mean + 4.0 * z_std)
+                    eps2 = torch.randn(own_guess.shape, device=z.device, dtype=torch.float32, generator=rng)
+                    t2 = 0.15 + 0.45 * torch.rand(k, device=z.device, dtype=torch.float32, generator=rng)
+                    t2_v = t2[:, None, None, None]
+                    x_fb = (1.0 - t2_v) * own_guess + t2_v * eps2
+                    pick_sobel = [g[pick] for g in t_sobel_cache[:2]] if (t_sobel_cache and len(t_sobel_cache) >= 1) else None
+                    sc_iw = iw_vec[pick].mean().detach() if iw_vec is not None else None
+                    if defer_self_correct:
+                        sc_batch = (x_fb, t2, hidden[pick], mask[pick], z_target[pick], pick_sobel, amp_on, amp_dtype)
+                    else:
+                        target_net = sc_net if sc_net is not None else net
+                        l_sc = compute_sc_loss(
+                            target_net, x_fb, t2, hidden[pick], mask[pick], z_target[pick],
+                            amp_on=amp_on, amp_dtype=amp_dtype, target_sobel_cache=pick_sobel,
+                        )
+                        if sc_iw is not None:
+                            l_sc = l_sc * sc_iw
+                        if inactive:
+                            l_sc = l_sc * 0.0
+                        base_loss = base_loss + 0.20 * l_sc
 
         if direction_weight > 0.0:
             # Smooth augmented-vector cosine cos([p, eps], [t, eps]) in FP32:

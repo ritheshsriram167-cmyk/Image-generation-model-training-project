@@ -42,10 +42,11 @@ _REMOTE_BOOTSTRAP = r'''
 import base64, concurrent.futures, glob, json, os, sys, threading, urllib.error, urllib.request
 from pathlib import Path
 
-if globals().get("__lab_bridge_ver", 0) < 2:
+if globals().get("__lab_bridge_ver", 0) < 3:
     __lab_bridge_lock = globals().get("__lab_bridge_lock") or threading.Lock()
     __lab_bridge_cfg_lock = globals().get("__lab_bridge_cfg_lock") or threading.Lock()
-    __lab_bridge_pool = globals().get("__lab_bridge_pool") or concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="lab-rpc")
+    __lab_fast_pool = globals().get("__lab_fast_pool") or concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="lab-rpc-fast")
+    __lab_slow_pool = globals().get("__lab_slow_pool") or concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="lab-rpc-slow")
     __lab_bridge_cfg = globals().get("__lab_bridge_cfg") or {"port": 8000, "token": "", "ts": 0.0}
     __lab_opener = globals().get("__lab_opener") or urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -182,7 +183,12 @@ if globals().get("__lab_bridge_ver", 0) < 2:
             __lab_emit("LAB_RPC", rid, json.dumps({"s": 502, "ct": "application/json", "cd": "", "b": base64.b64encode(msg).decode("ascii")}))
 
     def __lab_dispatch(rid, method, path, b64_body="", ctype="application/json", timeout_s=35.0, range_hdr=""):
-        __lab_bridge_pool.submit(__lab_do_http, rid, method, path, b64_body, ctype, float(timeout_s), range_hdr)
+        p_base = str(path or "").split("?", 1)[0].rstrip("/")
+        is_fast = method.upper() in ("GET", "HEAD") and p_base in (
+            "/api/ping", "/api/health", "/api/status", "/api/datasets", "/api/projects",
+        )
+        pool = __lab_fast_pool if is_fast else __lab_slow_pool
+        pool.submit(__lab_do_http, rid, method, path, b64_body, ctype, float(timeout_s), range_hdr)
 
     def __lab_heartbeat():
         ok = __lab_load_cfg(probe_live=True)
@@ -192,7 +198,7 @@ if globals().get("__lab_bridge_ver", 0) < 2:
         __lab_emit("LAB_HB", str(port), f"{int(ok)}:{alive}")
 
     __lab_bridge_ready = True
-    __lab_bridge_ver = 2
+    __lab_bridge_ver = 3
 
 __lab_ok = __lab_load_cfg(probe_live=True)
 with __lab_bridge_cfg_lock:

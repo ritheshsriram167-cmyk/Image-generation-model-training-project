@@ -64,17 +64,18 @@ def _rope_2d_freqs(grid_size: int, head_dim: int) -> tuple[Tensor, Tensor]:
 
 
 def _apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
-    # x: [B, H, N, D]; cos/sin are pre-cast to x.dtype once per forward pass.
+    # x: [B, H, N, D]; exploit repeated half-tables from _rope_2d_freqs to avoid cat([-x2, x1]).
     half = x.shape[-1] // 2
     x1, x2 = x[..., :half], x[..., half:]
-    rot = torch.cat([-x2, x1], dim=-1)
     n = x.shape[2]
     c = cos[:, :, :n, :] if cos.ndim == 4 else cos[None, None, :n, :]
     s = sin[:, :, :n, :] if sin.ndim == 4 else sin[None, None, :n, :]
     if c.dtype != x.dtype:
         c = c.to(x.dtype)
         s = s.to(x.dtype)
-    return x * c + rot * s
+    c1, c2 = c[..., :half], c[..., half:]
+    s1, s2 = s[..., :half], s[..., half:]
+    return torch.cat((x1 * c1 - x2 * s1, x2 * c2 + x1 * s2), dim=-1)
 
 
 class SwiGLU(nn.Module):

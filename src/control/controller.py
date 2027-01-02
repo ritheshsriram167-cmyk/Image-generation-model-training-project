@@ -201,6 +201,7 @@ class Controller:
         self._prep_rate_hist: dict[str, tuple[float, int]] = {}
         self._diag_dir = self.scratch / "diagnostics"
         self._diag_history_cache = {}
+        self._best_step_cache: dict[str, tuple[tuple[int, int, int], int]] = {}
         self._diag_stop = threading.Event()
         self._diag_waiting = False
         self._diag_runner_ref: list[Any] = []
@@ -806,10 +807,19 @@ class Controller:
             if bk._future is not None and not bk._future.done():
                 raise RuntimeError("Backup worker is still active. Retaining controller lease.")
         self._wait_hf_pool(timeout=min(120.0, max(5.0, float(grace))))
-        try:
-            self._hf_pool.shutdown(wait=True, cancel_futures=False)
-        except TypeError:
-            self._hf_pool.shutdown(wait=True)
+        with self._lock:
+            hf_still_pending = any(not f.done() for f in self._hf_futures)
+        if hf_still_pending:
+            self.log("HF Hub upload still pending at shutdown timeout; releasing pool without blocking.")
+            try:
+                self._hf_pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                self._hf_pool.shutdown(wait=False)
+        else:
+            try:
+                self._hf_pool.shutdown(wait=True, cancel_futures=False)
+            except TypeError:
+                self._hf_pool.shutdown(wait=True)
         handoff_on_sigint = os.getenv("LAB_HANDOFF_ON_SIGINT", "0").strip().lower() in ("1", "true", "yes")
         if self._kaggle and not self._handoff_done and not self.c.get("offline_benchmark") and (self.expired() or handoff_on_sigint):
             try:
@@ -884,7 +894,7 @@ class Controller:
                     if rec.get("ts") and (not self._attempt or rec["ts"] >= self._job_started):
                         stamp = rec.get("progress_ts",rec["ts"])
                         hb_stage = str(rec.get("stage") or rec.get("phase") or "")
-                        if hb_stage in ("initializing", "checking_data", "batch_probe", "restoring", "helpers") or hb_stage.startswith("loading_"):
+                        if hb_stage in ("initializing", "checking_data", "batch_probe", "restoring", "helpers") or hb_stage.startswith("loading_") or hb_stage.startswith("Checking shards"):
                             stamp += self.c["server"].get("startup_timeout", 900) - timeout_s
                         stamps.append(stamp)
                         active_ids.add(hf.stem)
@@ -1576,6 +1586,8 @@ class Controller:
     def start_prepare(self, dataset_ids: list[str], *, train_when_ready: bool = False, selection: str | None = None, force: bool = False, _recover=False, image_size=None, loss_type=None, lr_schedule=None, ema_update_every=None, extra_train_options: dict | None = None) -> dict:
         with self._lock:
             self._claim()
+            if self.expired():
+                raise InterruptedError("Session time budget is exhausted.")
             if self.is_busy():
                 raise RuntimeError("Another GPU job is already active.")
             ids = sorted(set(dataset_ids))
@@ -1837,6 +1849,9 @@ class Controller:
                 (prev_coord.get("complete") and not prev_coord.get("failed"))
                 or any((data_dir / "units/expected").glob("*.json"))
             )
+            expected_total = int((self.plan or {}).get("count") or self._input_count or 0)
+            if expected_total > 0:
+                write_json(data_dir / "expected_count.json", {"count": expected_total})
             coord_thread.start()
             # An old completion marker must not end a worker before repair requeues its unit.
             if recovering:
@@ -2011,6 +2026,8 @@ class Controller:
     def start_train(self,dataset_ids,*,force=False,_recover=False,resume_only=False,selection=None,_verified_inventory=None,cycles=None,add_cycles=None,image_size=None,loss_type=None,lr_schedule=None,ema_update_every=None,extra_train_options: dict | None = None):
         with self._lock:
             self._claim()
+            if self.expired():
+                raise InterruptedError("Session time budget is exhausted.")
             if self.is_busy():
                 raise RuntimeError("Another GPU job is already active.")
             st = self.state.get()
@@ -2308,15 +2325,22 @@ class Controller:
         before = list_checkpoints(train)
         seen_ckpts = set(before)
         pushed_steps: set[int] = set()
+        inflight_steps: set[int] = set()
+        ckpt_fail_counts: dict[Path, int] = {}
+        best_fail_count = 0
+        max_hf_retries = 5
         last = before[0] if before else None
         best_pt = train / "checkpoints" / "best.pt"
+        uploaded_best_mtime = 0
+        best_retry_after = 0.0
+        best_inflight = False
         try:
-            last_best_mtime = best_pt.stat().st_mtime_ns if best_pt.is_file() else 0
+            uploaded_best_mtime = best_pt.stat().st_mtime_ns if best_pt.is_file() else 0
         except OSError:
-            last_best_mtime = 0
+            uploaded_best_mtime = 0
 
         def _scan_and_submit(*, is_final: bool = False) -> None:
-            nonlocal last, last_best_mtime
+            nonlocal last, uploaded_best_mtime, best_retry_after, best_inflight
             now_mono = time.monotonic()
             stats_now = read_json(train / "stats.json", {}) or {}
             target_step = int(stats_now.get("dataset_start_step", 0)) + int(self.c["train"]["total_steps"])
@@ -2340,17 +2364,32 @@ class Controller:
                     eff_step = step_num or int(stats_now.get("step", 0))
                     with ckpt_state_lock:
                         inflight_ckpts.add(nf)
+                        if eff_step > 0:
+                            inflight_steps.add(eff_step)
                     def _done_ckpt(ok: bool, fp=nf, stp=eff_step):
+                        give_up = False
                         with ckpt_state_lock:
                             inflight_ckpts.discard(fp)
+                            inflight_steps.discard(stp)
                             if ok:
                                 seen_ckpts.add(fp)
                                 pushed_steps.add(stp)
                                 failed_retry_after.pop(fp, None)
+                                ckpt_fail_counts.pop(fp, None)
                             else:
-                                seen_ckpts.discard(fp)
+                                fails = ckpt_fail_counts.get(fp, 0) + 1
+                                ckpt_fail_counts[fp] = fails
                                 pushed_steps.discard(stp)
-                                failed_retry_after[fp] = time.monotonic() + 30.0
+                                if fails >= max_hf_retries:
+                                    seen_ckpts.add(fp)
+                                    failed_retry_after.pop(fp, None)
+                                    give_up = True
+                                else:
+                                    seen_ckpts.discard(fp)
+                                    delay = min(300.0, 30.0 * (2 ** min(fails - 1, 3)))
+                                    failed_retry_after[fp] = time.monotonic() + delay
+                        if give_up:
+                            self.log(f"HF Hub upload gave up after {max_hf_retries} retries for {fp.name}; releasing disk hold.")
                     _submit_hf_ckpt(nf, eff_step, on_result=_done_ckpt)
                 else:
                     seen_ckpts.add(nf)
@@ -2359,33 +2398,51 @@ class Controller:
                 try:
                     cur_best_mtime = best_pt.stat().st_mtime_ns
                 except OSError:
-                    cur_best_mtime = last_best_mtime
-                if cur_best_mtime != last_best_mtime:
+                    cur_best_mtime = uploaded_best_mtime
+                with ckpt_state_lock:
+                    best_busy = best_inflight
+                    best_wait = now_mono < best_retry_after
+                if cur_best_mtime != uploaded_best_mtime and not best_busy and (is_final or not best_wait):
                     snap = train / "checkpoints" / f".hf-best-{secrets.token_hex(4)}.pt"
                     try:
                         try:
                             os.link(best_pt, snap)
                         except OSError:
                             shutil.copyfile(best_pt, snap)
-                        # Advance last_best_mtime strictly AFTER link/copy succeeds.
-                        last_best_mtime = cur_best_mtime
                         try:
                             meta = torch.load(snap, weights_only=True, map_location="cpu", mmap=True)
                             best_step = int(meta.get("step") or 0) if isinstance(meta, dict) else 0
                             del meta
                         except Exception as exc:
-                            self.log(f"Skipping best.pt HF snapshot (could not read checkpoint step: {type(exc).__name__}).")
+                            self.log(f"Skipping best.pt HF snapshot temporarily (could not read checkpoint step: {type(exc).__name__}).")
+                            with ckpt_state_lock:
+                                best_retry_after = time.monotonic() + 30.0
                             snap.unlink(missing_ok=True)
                             return
                         with ckpt_state_lock:
-                            already = best_step in pushed_steps
+                            already = best_step in pushed_steps or best_step in inflight_steps
                         if best_step > 0 and not already:
-                            def _done_best(ok: bool, stp=best_step):
+                            with ckpt_state_lock:
+                                best_inflight = True
+                                inflight_steps.add(best_step)
+                            def _done_best(ok: bool, stp=best_step, mt=cur_best_mtime):
+                                nonlocal uploaded_best_mtime, best_retry_after, best_inflight, best_fail_count
                                 with ckpt_state_lock:
+                                    best_inflight = False
+                                    inflight_steps.discard(stp)
                                     if ok:
                                         pushed_steps.add(stp)
+                                        uploaded_best_mtime = max(uploaded_best_mtime, mt)
+                                        best_retry_after = 0.0
+                                        best_fail_count = 0
                                     else:
                                         pushed_steps.discard(stp)
+                                        best_fail_count += 1
+                                        if best_fail_count >= max_hf_retries:
+                                            uploaded_best_mtime = max(uploaded_best_mtime, mt)
+                                            best_retry_after = 0.0
+                                        else:
+                                            best_retry_after = time.monotonic() + min(300.0, 30.0 * (2 ** min(best_fail_count - 1, 3)))
                             _submit_hf_ckpt(
                                 snap, best_step,
                                 cleanup_after=True,
@@ -2393,8 +2450,12 @@ class Controller:
                                 on_result=_done_best,
                             )
                         else:
+                            if best_step > 0 and best_step in pushed_steps:
+                                uploaded_best_mtime = cur_best_mtime
                             snap.unlink(missing_ok=True)
                     except OSError:
+                        with ckpt_state_lock:
+                            best_retry_after = time.monotonic() + 30.0
                         snap.unlink(missing_ok=True)
 
         with self.log_file.open("ab") as out:
@@ -3125,6 +3186,8 @@ class Controller:
                     "image_size": st.get("image_size") or self.c["data"]["image_size"],
                     "project_id": st.get("project_id"),
                     "train_when_ready": bool(st.get("train_when_ready")),
+                    "force": bool(st.get("force")),
+                    "cycles": self.c["train"].get("cycles"),
                     "step": int((stats_doc or {}).get("step") or 0),
                     "paused_at": time.time(),
                     "resumable": prev_kind in ("train", "prepare") and bool(ds_ids),
@@ -3265,7 +3328,10 @@ class Controller:
         if kind == "prepare":
             res = self.start_prepare(ds_ids, train_when_ready=bool(pj.get("train_when_ready")), selection=selection, image_size=img_size)
         else:
-            res = self.start_train(ds_ids, selection=selection, image_size=img_size)
+            prev_cycles = pj.get("cycles")
+            if prev_cycles is not None:
+                self.c["train"]["cycles"] = prev_cycles
+            res = self.start_train(ds_ids, selection=selection, image_size=img_size, force=bool(pj.get("force")))
         # Only dismiss paused_job metadata AFTER restart succeeds so errors never drop the banner!
         self.dismiss_diag_paused()
         return res
@@ -3685,13 +3751,23 @@ class Controller:
         with self._log_lock, self.log_file.open("rb") as fh:
             fh.seek(0, 2)
             size = fh.tell()
-            start = cursor if 0 < cursor <= size else max(0, size - 32000)
+            reset = not (0 < cursor <= size)
+            start = max(0, size - 32000) if reset else cursor
             fh.seek(start)
             raw = fh.read(64000)
-            if raw and not raw.endswith(b"\n") and active_kind and len(raw) < 64000:
+            if reset and start > 0:
+                nl = raw.find(b"\n")
+                if nl >= 0:
+                    start += nl + 1
+                    raw = raw[nl + 1:]
+                else:
+                    return [], start
+            if raw and not raw.endswith(b"\n") and (active_kind or len(raw) == 64000):
                 cut = raw.rfind(b"\n")
                 if cut >= 0:
                     raw = raw[: cut + 1]
+                elif active_kind:
+                    return [], start
             return raw.decode("utf8", errors="replace").splitlines(), start + len(raw)
 
     def status(self, session_id: str, *, cursor: int | None = None, seen: str | None = None, charts: str | None = None) -> dict[str, Any]:
@@ -3833,7 +3909,16 @@ class Controller:
             prep.setdefault("stages", {})
 
         data_wait = float(stats.get("data_wait_pct", 0.0))
-        bn = self.monitor.bottleneck(hw["gpu"], data_wait, hw["cpu_pct"], hw["free_gb"], st.get("stage", ""))
+        bn = self.monitor.bottleneck(
+            hw["gpu"],
+            data_wait,
+            hw["cpu_pct"],
+            hw["free_gb"],
+            st.get("stage", ""),
+            gpu_mem_util=hw["gpu_mem_util"],
+            gpu_power_w=hw["gpu_power_w"],
+            gpu_throttle=hw["gpu_throttle"],
+        )
         disk_train = None if self._kaggle else read_json(self.scratch / "backup_train_status.json", None)
         disk_data = None if self._kaggle else read_json(self.scratch / "backup_data_status.json", None)
         if active_kind == "train" and self._train_backup is not None:
@@ -3916,8 +4001,31 @@ class Controller:
                         local[p.name] = p.stat().st_size
                 except FileNotFoundError:
                     continue
+            best_pt_step = None
+            has_best_candidate = any(
+                v.get("filename") == "best.pt" and local.get("best.pt", -1) == v.get("size_bytes")
+                for v in proj_versions
+            )
+            best_pt_file = folder / "best.pt"
+            if has_best_candidate and best_pt_file.is_file() and not best_pt_file.is_symlink():
+                try:
+                    bst = best_pt_file.stat()
+                    sig = (int(bst.st_ino), int(bst.st_mtime_ns), int(bst.st_size))
+                    ckey = str(best_pt_file)
+                    hit = self._best_step_cache.get(ckey)
+                    if hit is not None and hit[0] == sig:
+                        best_pt_step = hit[1]
+                    else:
+                        best_pt_step = _read_checkpoint_step(best_pt_file)
+                        self._best_step_cache[ckey] = (sig, best_pt_step)
+                except Exception:
+                    best_pt_step = None
             for version in proj_versions:
-                version["available"] = local.get(version.get("filename"), -1) == version.get("size_bytes")
+                fn = version.get("filename")
+                avail = local.get(fn, -1) == version.get("size_bytes")
+                if avail and fn == "best.pt" and best_pt_step is not None and int(version.get("step") or 0) != best_pt_step:
+                    avail = False
+                version["available"] = avail
         hf_pub = self.hf.public_status()
         with self._lock:
             hf_queued = self._hf_queued
@@ -4030,11 +4138,22 @@ class Controller:
             "prep": prep,
             "perf": {
                 "images_per_sec": ips_val,
+                "steady_ips": stats.get("steady_ips"),
+                "step_ms_p50": stats.get("step_ms_p50"),
+                "step_ms_p95": stats.get("step_ms_p95"),
+                "achieved_tflops": stats.get("achieved_tflops"),
+                "mfu_pct": stats.get("mfu_pct"),
+                "peak_vram_gb": stats.get("peak_vram_gb"),
                 "paired_images_rank0": stats.get("paired_images_rank0"),
                 "batch_per_gpu": stats.get("batch_per_gpu"),
                 "effective_batch": stats.get("effective_batch"),
                 "data_wait_pct": data_wait,
                 "gpu_mem": hw["gpu_mem"],
+                "gpu_mem_util": hw["gpu_mem_util"],
+                "gpu_power_w": hw["gpu_power_w"],
+                "gpu_clock_mhz": hw["gpu_clock_mhz"],
+                "gpu_clock_max_mhz": hw["gpu_clock_max_mhz"],
+                "gpu_throttle": hw["gpu_throttle"],
                 "cpu_pct": hw["cpu_pct"],
                 "bottleneck": bn,
                 "free_gb": hw["free_gb"],

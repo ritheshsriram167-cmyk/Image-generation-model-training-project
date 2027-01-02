@@ -12,7 +12,7 @@ data:
   subset_balance: uniform_union  # uniform_union | balanced (preserves small datasets in multi-source runs)
   per_source_cap: null      # optional max images drawn from any single source
   min_per_source: 0         # optional minimum images per source when available
-  val_fraction: 0.02        # chosen by frozen split_seed hash; at least 100 images when dataset allows
+  val_fraction: 0.02        # chosen by frozen split_seed hash (smooth min(n_kept // 2, max(1, round(n_kept * val_fraction))))
   split_seed: 42            # K3 fix: frozen validation split independent of train.seed
   flips: false              # K4 fix: disabled by default (-7.08 dB penalty if latents mirrored after VAE)
   sample_seed: 42           # fallback seed when random_each_time=false
@@ -51,8 +51,8 @@ score:
     - A watercolor painting of yellow flowers
     - A black cat sitting by a window
   seed: 1701
-  validation_batch: 1
-  cache_features: false
+  validation_batch: 4
+  cache_features: true
   val_images: 64
   kid_images: 100
   prompt_accuracy_images: 100
@@ -97,7 +97,7 @@ train:
   show_results_after_training: true
   results_every_cycles: 0   # full prompt report at completion only, or set a cycle interval
   total_steps: 100000
-  batch_per_gpu: auto
+  batch_per_gpu: auto       # probes fine-grained Tensor-Core ladder (1..192, multiples of 4/8) for fastest safe T4 batch
   grad_accum: 1
   prefetch_factor: 4        # DataLoader batches queued per worker during training
   optimizer: adamw          # adamw | muon

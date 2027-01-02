@@ -216,6 +216,8 @@ def build_runtime_config(folder: Path) -> tuple[Path, int]:
         if sz < int(cfg["data"].get("min_short_side", 256)):
             cfg["data"]["min_short_side"] = sz
         cfg["model"]["latent"] = sz // 8
+        if sz != 360:
+            cfg["model"]["landscape_360"] = False
     if PROFILE == "lean":
         cfg["train"].update(optimizer_cpu=True, ema_cpu=True, grad_checkpointing=True)
         cfg["data"]["work_unit_images"] = 256
@@ -532,15 +534,36 @@ def launch_lab() -> None:
                 show("Installing dependencies…", done=0, total=0)
                 requirements = (folder / "requirements.txt").read_bytes()
                 if installed != requirements:
-                    installed = None
-                    pip_res = sp.run(
-                        [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "-r", "requirements.txt"],
-                        cwd=folder, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=1200,
-                    )
-                    if pip_res.returncode != 0:
-                        tail = " | ".join(pip_res.stdout.splitlines()[-5:])
-                        raise RuntimeError(f"pip install failed: {_scrub(tail)}")
-                    installed = requirements
+                    def _reqs_satisfied(req_bytes: bytes) -> bool:
+                        try:
+                            import importlib.metadata as _md
+                            from packaging.requirements import Requirement
+                            for raw_line in req_bytes.decode("utf-8", errors="ignore").splitlines():
+                                line = raw_line.split("#", 1)[0].strip()
+                                if not line or line.startswith("-"):
+                                    continue
+                                req = Requirement(line)
+                                if req.marker and not req.marker.evaluate():
+                                    continue
+                                ver = _md.version(req.name)
+                                if req.specifier and not req.specifier.contains(ver, prereleases=True):
+                                    return False
+                            return True
+                        except Exception:
+                            return False
+                    if _reqs_satisfied(requirements):
+                        print("[SETUP] All requirements already satisfied; skipping pip install.", flush=True)
+                        installed = requirements
+                    else:
+                        installed = None
+                        pip_res = sp.run(
+                            [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "-r", "requirements.txt"],
+                            cwd=folder, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=1200,
+                        )
+                        if pip_res.returncode != 0:
+                            tail = " | ".join(pip_res.stdout.splitlines()[-5:])
+                            raise RuntimeError(f"pip install failed: {_scrub(tail)}")
+                        installed = requirements
 
                 cfg_file, port = build_runtime_config(folder)
                 scanner = folder / "src/control/secrets_scanner.py"

@@ -141,6 +141,11 @@ def choose_photos(plan, source, data, size, count, reader):
     return picked
 
 
+def order_chains_lpt(chains: list[list[dict]], cost_fn) -> list[list[dict]]:
+    """Order multi-GPU work chains Longest-Processing-Time-First (LPT) to prevent tail stragglers."""
+    return sorted(chains, key=lambda ch: -float(cost_fn(ch)))
+
+
 def plan_groups(work, chains, workers):
     """Reserve one initial chain per GPU. All later chains are first-come, first-served."""
     if not 1 <= workers <= len(chains):

@@ -126,26 +126,36 @@ class Evaluator:
         was_training = net.training
         net.eval()
         try:
-            batch_size = max(1,int(self.c["score"].get("validation_batch",1)))
-            for first in range(0,len(my_items),batch_size):
+            batch_size = max(1, int(self.c["score"].get("validation_batch", 1)))
+            first = 0
+            while first < len(my_items):
                 if heartbeat_cb is not None:
                     heartbeat_cb()
+                chunk = my_items[first : first + batch_size]
                 rows, noises, times = [], [], []
-                for index,item in enumerate(my_items[first:first+batch_size],first):
-                    rec = store.get_item(item["shard"],item["row"],flipped=False)
-                    rng = torch.Generator(device=self.device).manual_seed(seed+self.rank+index*self.world)
-                    noises.append(torch.randn((1,*rec["mean"].shape),device=self.device,generator=rng))
-                    draw = torch.randn(1,device=self.device,generator=rng).sigmoid()
+                for index, item in enumerate(chunk, first):
+                    rec = store.get_item(item["shard"], item["row"], flipped=False)
+                    rng = torch.Generator(device=self.device).manual_seed(seed + self.rank + index * self.world)
+                    noises.append(torch.randn((1, *rec["mean"].shape), device=self.device, generator=rng))
+                    draw = torch.randn(1, device=self.device, generator=rng).sigmoid()
                     times.append(sd3_time_shift(draw, self.c["train"].get("time_shift", 0.0)))
                     rows.append(rec)
-                z = torch.stack([r["mean"] for r in rows]).to(self.device,dtype=torch.float32)*self.scaling_factor
-                emb = torch.nn.utils.rnn.pad_sequence([r["emb"] for r in rows],batch_first=True).to(self.device,dtype=torch.float32)
-                lengths = torch.tensor([len(r["emb"]) for r in rows],device=self.device)
-                mask = torch.arange(emb.shape[1],device=self.device)[None,:] < lengths[:,None]
-                with torch.autocast("cuda",enabled=self.device.type=="cuda",dtype=torch.float16):
-                    loss = validation_velocity_mse(net,z,emb,mask,t=torch.cat(times),noise=torch.cat(noises))
-                total[0] += loss.double()*len(rows)
+                z = torch.stack([r["mean"] for r in rows]).to(self.device, dtype=torch.float32) * self.scaling_factor
+                emb = torch.nn.utils.rnn.pad_sequence([r["emb"] for r in rows], batch_first=True).to(self.device, dtype=torch.float32)
+                lengths = torch.tensor([len(r["emb"]) for r in rows], device=self.device)
+                mask = torch.arange(emb.shape[1], device=self.device)[None, :] < lengths[:, None]
+                try:
+                    with torch.autocast("cuda", enabled=self.device.type == "cuda", dtype=torch.float16):
+                        loss = validation_velocity_mse(net, z, emb, mask, t=torch.cat(times), noise=torch.cat(noises))
+                except RuntimeError as oom_exc:
+                    if batch_size <= 1 or "out of memory" not in str(oom_exc).lower():
+                        raise
+                    batch_size = max(1, batch_size // 2)
+                    _maybe_empty_cache(self.device)
+                    continue
+                total[0] += loss.double() * len(rows)
                 total[1] += len(rows)
+                first += len(chunk)
         except Exception as exc:
             err = exc
         finally:
@@ -698,24 +708,26 @@ class Evaluator:
             my_indices = list(range(self.rank, len(items), self.world))
             real_imgs: list[Image.Image] = []
             fake_imgs: list[Image.Image] = []
-            sample_batch = _sample_batch(self.c, 4)
+            sample_batch = _sample_batch(self.c, 8)
             real_indices = []
-            for start in range(0, len(my_indices), sample_batch):
+            start = 0
+            while start < len(my_indices):
                 if heartbeat_cb:
                     heartbeat_cb()
                 chunk_idxs = my_indices[start : start + sample_batch]
                 valid_idxs = []
+                chunk_reals: list[Image.Image] = []
                 for gi in chunk_idxs:
                     p = val_dir / f"{items[gi]['id']}.png"
                     if p.is_file():
                         with Image.open(p) as im:
-                            real_imgs.append(im.convert("RGB").copy())
+                            chunk_reals.append(im.convert("RGB").copy())
                         valid_idxs.append(gi)
                 if not valid_idxs:
+                    start += len(chunk_idxs)
                     continue
-                real_indices.extend(valid_idxs)
-                fake_imgs.extend(
-                    self._samples_from_embeddings(
+                try:
+                    chunk_fakes = self._samples_from_embeddings(
                         net,
                         active_vae,
                         he_all[valid_idxs],
@@ -726,7 +738,16 @@ class Evaluator:
                         steps,
                         cfg,
                     )
-                )
+                except RuntimeError as oom_exc:
+                    if sample_batch <= 1 or "out of memory" not in str(oom_exc).lower():
+                        raise
+                    sample_batch = max(1, sample_batch // 2)
+                    _maybe_empty_cache(self.device)
+                    continue
+                real_imgs.extend(chunk_reals)
+                real_indices.extend(valid_idxs)
+                fake_imgs.extend(chunk_fakes)
+                start += len(chunk_idxs)
 
             if heartbeat_cb:
                 heartbeat_cb()

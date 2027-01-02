@@ -271,7 +271,8 @@ class RealCaptioner:
     def preprocess(self, images: list[Image.Image], *, task: str | None = None) -> dict:
         active_task = task or self.task
         inputs = self.processor(text=[active_task] * len(images), images=images, padding=True, return_tensors="pt")
-        pin = self.device.type == "cuda" and threading.current_thread() is threading.main_thread()
+        # Safe on CUDA background decode threads; RuntimeError fallback handles unsupported builds.
+        pin = self.device.type == "cuda"
         dtype = getattr(self, "_dtype", torch.float16 if self.device.type == "cuda" else torch.float32)
         out: dict[str, Any] = {
             "_task": active_task,
@@ -423,7 +424,7 @@ class RealVAE:
         self.device = torch.device("cpu")
 
     @torch.inference_mode()
-    def encode(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def encode(self, x: torch.Tensor, *, out_dtype: torch.dtype | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         if x.ndim == 4 and x.shape[-1] == 3 and x.shape[1] != 3:
             x = x.to(self.device, non_blocking=True).permute(0, 3, 1, 2).contiguous()
         else:
@@ -441,13 +442,18 @@ class RealVAE:
                     retry = self.vae.encode(x.index_select(0, idx).float()).latent_dist
                 mean.index_copy_(0, idx, retry.mean.float())
                 logvar.index_copy_(0, idx, retry.logvar.float())
+            if out_dtype is not None:
+                mean, logvar = mean.to(out_dtype), logvar.to(out_dtype)
             return mean.cpu(), logvar.cpu()
         # Retry FP32 in small micro-batches so a single FP16 NaN never OOMs a large batch on T4.
         means_out, logvars_out = [], []
         for i in range(0, x.shape[0], 4):
             dist = self.vae.encode(x[i : i + 4]).latent_dist
-            means_out.append(dist.mean.float().cpu())
-            logvars_out.append(dist.logvar.float().cpu())
+            m_i, lv_i = dist.mean.float(), dist.logvar.float()
+            if out_dtype is not None:
+                m_i, lv_i = m_i.to(out_dtype), lv_i.to(out_dtype)
+            means_out.append(m_i.cpu())
+            logvars_out.append(lv_i.cpu())
         return torch.cat(means_out, dim=0), torch.cat(logvars_out, dim=0)
 
     @torch.inference_mode()
@@ -580,14 +586,27 @@ def process_unit(
     preserve_emb = False if cap_mode == "florence" else bool(c["data"].get("preserve_embedded_text", False))
     split_seed = int(c["data"].get("split_seed", 42))
     val_frac = float(c["data"].get("val_fraction", 0.02))
-    # During streaming preparation the coordinator has not yet counted all rows.
-    total_est = selection_count or int((read_json(run_dir / "coordinator.json", {}) or {}).get("accepted") or len(items))
+    # During streaming preparation the coordinator may not yet have finalized all rows.
+    coord_doc = read_json(run_dir / "coordinator.json", {}) or {}
+    total_est = selection_count or int(
+        coord_doc.get("accepted") or coord_doc.get("expected") or coord_doc.get("found") or len(items)
+    )
     # Cap excess raw PNG writes on huge runs while retaining safety margin for val + pair samples.
-    png_prob = 1.0 if total_est <= 1000 else min(1.0, max(val_frac * 1.5, 300.0 / max(1, total_est)))
+    png_prob = 1.0 if total_est <= 1000 else min(1.0, max(val_frac * 3.0, 500.0 / max(1, total_est)))
     cap_bs = max(1, getattr(captioner, "batch_size", 8)) if captioner is not None else 8
     vae_bs = max(1, getattr(vae, "batch_size", 8))
     min_chunk = 8 if c.get("tiny") else (64 if captioner is None and cap_mode == "external_only" else 32)
-    chunk_sz = max(cap_bs, vae_bs, min_chunk)
+    base_chunk = max(cap_bs, vae_bs, min_chunk)
+    # Align chunk size to lcm(cap_bs, vae_bs) (capped for VRAM) to eliminate tiny [2]-image tail batches.
+    if not c.get("tiny"):
+        align = math.lcm(cap_bs, vae_bs) if captioner is not None else vae_bs
+        if align <= 128:
+            chunk_sz = max(align, ((base_chunk + align - 1) // align) * align)
+        else:
+            chunk_sz = ((base_chunk + vae_bs - 1) // vae_bs) * vae_bs
+        chunk_sz = min(chunk_sz, 128)
+    else:
+        chunk_sz = base_chunk
     per_batch = chunk_sz * ((3 * img_width * img_sz) if cap_mode == "external_only" else (4 * cap_sz**2 + 3 * img_width * img_sz))
     prefetch_batches = min(max(1, int(c["data"].get("prefetch_batches", 6))),
                            max(1, (512 << 20) // max(1, per_batch)))
@@ -824,6 +843,18 @@ def process_unit(
                         valid_entries.append((entry, med_cap, flip_ok))
 
                 if valid_entries:
+                    def _pick_batch(tensor: torch.Tensor, idxs: list[int]) -> torch.Tensor:
+                        # Contiguous slice keeps pinned-memory DMA intact (avoid pageable fancy-index copy).
+                        if idxs and len(idxs) == (idxs[-1] - idxs[0] + 1) and all(idxs[k] == idxs[0] + k for k in range(len(idxs))):
+                            return tensor[idxs[0] : idxs[-1] + 1]
+                        return tensor[idxs]
+
+                    def _encode_vae(tensor: torch.Tensor, idxs: list[int]):
+                        batch_t = _pick_batch(tensor, idxs)
+                        if isinstance(vae, RealVAE):
+                            return vae.encode(batch_t, out_dtype=torch.float16)
+                        return vae.encode(batch_t)
+
                     report("image_encoding",before,decoded=processed,captioned=processed)
                     arr = np.stack([e["vae_arr"] for e, _, _ in valid_entries])
                     x = torch.from_numpy(arr).permute(0, 3, 1, 2).contiguous()
@@ -832,7 +863,7 @@ def process_unit(
                     vae_out, vae_bs = _run_adaptive(
                         list(range(len(valid_entries))),
                         vae_bs,
-                        lambda idxs: list(zip(*vae.encode(x[idxs]))),
+                        lambda idxs: list(zip(*_encode_vae(x, idxs))),
                         "VAE",
                     )
                     vae.batch_size = vae_bs
@@ -847,10 +878,12 @@ def process_unit(
                         flip_indices = [i for i, (_, _, f_ok) in enumerate(valid_entries) if f_ok]
                         if flip_indices:
                             fx = x[flip_indices].flip(-1)
+                            if torch.cuda.is_available() and not c.get("tiny"):
+                                fx = fx.pin_memory()
                             f_out, vae_bs = _run_adaptive(
                                 list(range(len(flip_indices))),
                                 vae_bs,
-                                lambda idxs: list(zip(*vae.encode(fx[idxs]))),
+                                lambda idxs: list(zip(*_encode_vae(fx, idxs))),
                                 "VAE-flip",
                             )
                             vae.batch_size = vae_bs
@@ -879,7 +912,7 @@ def process_unit(
                         d_out, d_bs = _run_adaptive(
                             list(range(len(valid_entries))),
                             max(1, d_bs),
-                            lambda idxs: list(zip(*dino.extract(x[idxs]))),
+                            lambda idxs: list(zip(*dino.extract(_pick_batch(x, idxs)))),
                             "DINOv2",
                         )
                         dino.safe_batch = d_bs
@@ -889,7 +922,7 @@ def process_unit(
                             fd_out, d_bs = _run_adaptive(
                                 list(range(len(flip_indices))),
                                 max(1, d_bs),
-                                lambda idxs: list(zip(*dino.extract(fx[idxs]))),
+                                lambda idxs: list(zip(*dino.extract(_pick_batch(fx, idxs)))),
                                 "DINOv2-flip",
                             )
                             dino.safe_batch = d_bs
@@ -1132,10 +1165,10 @@ def run_worker(
             _write_heartbeat(run_dir,worker_id,"",3,4,"loading_dino")
             dino = RealDINOv2(c, device)
         gpus = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
-        # High reader concurrency overlaps FUSE network reads & PNG zlib writes on Kaggle T4 x2.
+        # Bound reader/encoder thread counts so 2x GPU workers do not oversubscribe 4-vCPU Kaggle VMs.
         cores = max(1, worker_cpu_count() // gpus)
-        num_loaders = min(32, max(12, cores * 8))
-        num_encoders = min(8, max(2, cores * 2))
+        num_loaders = min(12, max(4, cores * 3))
+        num_encoders = min(4, max(2, cores))
         if device.type == "cuda":
             torch.set_num_threads(max(1, cores))
     # Persist VAE scaling_factor once so DDP rank 1 never needs to load SD-VAE during normal training.
@@ -1151,11 +1184,15 @@ def run_worker(
     pending_writes = []
     totals = {"worker_id": worker_id, "units": 0, "kept": 0, "rejected": 0}
     try:
-        selection_count = int((read_json(run_dir / "confirmed.json", {}) or {}).get("count") or 0)
+        selection_count = int(
+            (read_json(run_dir / "confirmed.json", {}) or {}).get("count")
+            or (read_json(run_dir / "expected_count.json", {}) or {}).get("count")
+            or 0
+        )
         # Writers may wait for encoders. Unwind their pools in dependency order.
         with (_WorkerPool(num_loaders) as decode_pool,
               _WorkerPool(num_encoders) as encode_pool,
-              _WorkerPool(1) as pre_pool,
+              _WorkerPool(2) as pre_pool,
               _WorkerPool(1) as writer_pool):
             while True:
                 if _should_abort(run_dir, stop_event):

@@ -304,7 +304,7 @@ class FidelityStage:
         z = self.latents[:n]
         # Keep training draws separate from both evaluation seeds; salt retries after FP16 overflow skips.
         self.rng.manual_seed(self.seed + 1_000_003 + self.step + self.skipped * 997)
-        if self.step % self.cfg["paired_every"] == 0:
+        if n > 1 and self.step % self.cfg["paired_every"] == 0:
             noise = torch.randn(z[:1].shape, device=z.device, generator=self.rng).expand_as(z)
             draws = dict(t=z.new_full((n,), .999), noise=noise)
         else:
@@ -321,7 +321,8 @@ class FidelityStage:
         self.lr = lr_at_step(self.cfg["schedule"], self.step+1, progress=progress)
         self.opt.param_groups[0]["lr"] = self.lr
         z, hidden, mask, draws = self._training_batch()
-        alpha = min(1., progress/.18)
+        # Decouple blur curriculum from wall-clock limit_s so sharp targets arrive by cycle 200.
+        alpha = min(1., (self.step + 1) / 200.0)
         self.opt.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.float16):
             loss, _ = flow_losses(

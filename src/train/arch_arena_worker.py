@@ -587,11 +587,11 @@ class ArenaStage:
             total_t = total_t + loss.detach().float() * (w * repeats)
             sc_b = parts.get("sc_batch")
             if sc_b is not None:
-                sc_batches.append(sc_b)
+                sc_batches.append((sc_b, float(j - i) / float(n)))
         if sc_batches:
-            # Apply deferred self-correction cleanly across the full batch (scaled by 1/len so weight stays 0.20!).
-            sc_w = 0.20 / (float(len(sc_batches)) * float(scale_div))
-            for sc_b in sc_batches:
+            # Weight deferred self-correction by raw microbatch fraction (matches flow_losses/train.py).
+            for sc_b, frac in sc_batches:
+                sc_w = 0.20 * frac / float(scale_div)
                 l_sc = compute_sc_loss(
                     self.net, sc_b[0], sc_b[1], sc_b[2], sc_b[3], sc_b[4],
                     amp_on=sc_b[6], amp_dtype=sc_b[7], target_sobel_cache=sc_b[5],
@@ -649,7 +649,8 @@ class ArenaStage:
             index = self.opt_steps
             now = elapsed + (time.monotonic() - started) if inner else elapsed
             progress = self._schedule_progress(now, index + 1)
-            alpha = min(1.0, progress / 0.18)
+            # Fixed cycle-based blur ramp prevents long wall-clock budgets from blurring memorization stages.
+            alpha = min(1.0, (index + 1) / 200.0)
             self.lr = lr_at_step(schedule, index + 1, progress=progress)
             for group in self.opt.param_groups:
                 group["lr"] = self.lr
@@ -721,7 +722,7 @@ class ArenaStage:
                 torch.cuda.synchronize()
                 return
             except torch.cuda.OutOfMemoryError:
-                if not self.use_grad_ckpt and self.scale == "large":
+                if not self.use_grad_ckpt and self.scale in ("medium", "large"):
                     self.use_grad_ckpt = True
                 elif self.micro_bs > 1:
                     self.micro_bs = max(1, self.micro_bs // 2)
@@ -1005,6 +1006,10 @@ def _run_stage(stage: ArenaStage, spec: dict, work: Path, status, *, trace_name:
     if best_state_bf16 and best is not None:
         # Match best / sweep[0] strictly to the rounded bfloat16 weights actually saved & returned.
         best = {**best, **{k: rescored[k] for k in ("steps", "cqi", "minimum", "mean", "sharpness_pct", "ms_image")}}
+        # Keep milestones consistent when BF16 rounding lowers a previously recorded milestone entry.
+        for mk, mv in list(milestones.items()):
+            if mv.get("cycles") == best.get("cycles"):
+                milestones[mk] = best
     sweep = [{k: best[k] for k in ("steps", "cqi", "minimum", "mean", "sharpness_pct", "ms_image")}]
     if not manual and best_state is not None:
         for st in (4, 8, 16):

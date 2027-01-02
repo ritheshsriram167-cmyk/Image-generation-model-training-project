@@ -229,8 +229,8 @@ def resolve_scan_workers(c: dict | None = None) -> int:
     raw = (c or {}).get("data", {}).get("scan_workers", "auto")
     if type(raw) is int and raw >= 1:
         return raw
-    # High concurrency overlaps FUSE network latency across many large batches off CPU 0.
-    return min(64, max(16, scan_cpu_count() * 12))
+    # Balance FUSE latency hiding against CPU/GIL contention with GPU prep workers.
+    return min(24, max(8, scan_cpu_count() * 4))
 
 
 def _image_row(entry, fingerprint_files):
@@ -388,8 +388,15 @@ def _stat_fingerprint(path: Path, *, max_file_stats: int = 2000) -> str | None:
             child_dirs.sort(reverse=True)
             file_count += len(child_files)
             h.update(f"N\0{len(child_files)}\0{len(child_dirs)}\n".encode("utf8"))
-            for e in child_files:
-                if stated_files < max_file_stats:
+            remaining = max_file_stats - stated_files
+            if remaining > 0 and child_files:
+                stride = max(1, len(child_files) // remaining) if len(child_files) > remaining else 1
+                sample_idxs = set(range(0, len(child_files), stride))
+                sample_idxs.add(len(child_files) - 1)
+            else:
+                sample_idxs = set()
+            for idx_f, e in enumerate(child_files):
+                if stated_files < max_file_stats and idx_f in sample_idxs:
                     fst = e.stat(follow_symlinks=False)
                     stated_files += 1
                     total_size += fst.st_size
@@ -738,6 +745,16 @@ class Catalog:
                 continue
             except Exception as exc:
                 row = dict(id=name, state="failed", error=str(exc), images=0, bytes=0, license="unknown")
+            except BaseException:
+                with self.lock:
+                    self._active.discard(name)
+                    prev = self._prev_ready.pop(name, None)
+                    if prev is not None:
+                        self.rows[name] = prev
+                    else:
+                        self.rows.pop(name, None)
+                    self._drainers = max(0, self._drainers - 1)
+                raise
             with self.lock:
                 self._active.discard(name)
                 if self._closed:

@@ -362,9 +362,9 @@ class HfHubClient:
             try:
                 api.create_repo(repo_id=target, repo_type="model", private=True, exist_ok=True, token=self.token)
                 # exist_ok can succeed on a pre-existing public repository.
-                # Check its actual visibility before accepting any uploads.
-                existing = api.repo_info(repo_id=target, repo_type="model", files_metadata=False, token=self.token)
-                if getattr(existing, "private", None) is not True:
+                # Fetch files_metadata once here so storage_usage reuses the same repo_info response.
+                existing_info = api.repo_info(repo_id=target, repo_type="model", files_metadata=True, token=self.token)
+                if getattr(existing_info, "private", None) is not True:
                     raise HfSyncError("Private repository required for model backups.",
                                       step="ensure_repo", kind="permission")
                 self.private = True
@@ -374,8 +374,8 @@ class HfHubClient:
                     raise
                 # A fine-grained token scoped to one existing repo gets 403 on create_repo even when the repo exists.
                 try:
-                    existing = api.repo_info(repo_id=target, repo_type="model", files_metadata=False, token=self.token)
-                    if getattr(existing, "private", None) is not True:
+                    existing_info = api.repo_info(repo_id=target, repo_type="model", files_metadata=True, token=self.token)
+                    if getattr(existing_info, "private", None) is not True:
                         raise HfSyncError(
                             f"Refusing non-private Hugging Face repo '{target}'. Only private repositories are allowed.",
                             step="ensure_repo",
@@ -396,10 +396,10 @@ class HfHubClient:
             _trace_step(trace, "ensure_repo", False, t0, detail=str(err), kind=err.kind, http_status=err.http_status, hint=err.hint)
             raise err from None
 
-        # 3) Read repo storage usage
+        # 3) Read repo storage usage (reuse repo_info when already fetched)
         t0 = time.monotonic()
         try:
-            usage = self.get_storage_space()
+            usage = self.get_storage_space(repo_info_obj=locals().get("existing_info"))
             _trace_step(
                 trace, "storage_usage", True, t0,
                 detail=f"{usage['used_label']} used / {usage['total_label']} tier ({usage['repo_file_count']} file(s))",
@@ -455,12 +455,12 @@ class HfHubClient:
             })
         return files
 
-    def get_storage_space(self) -> dict[str, Any]:
+    def get_storage_space(self, *, repo_info_obj=None) -> dict[str, Any]:
         api = self._get_api()
         used = 0
         count = 0
         try:
-            info = api.repo_info(repo_id=self.repo_id, repo_type="model", files_metadata=True, token=self.token)
+            info = repo_info_obj if repo_info_obj is not None else api.repo_info(repo_id=self.repo_id, repo_type="model", files_metadata=True, token=self.token)
             self.private = getattr(info, "private", None) is True
             if not self.private:
                 raise HfSyncError("Repository privacy could not be confirmed.", step="storage_usage", kind="permission")

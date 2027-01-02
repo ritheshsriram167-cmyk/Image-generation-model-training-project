@@ -19,11 +19,48 @@ class HardwareMonitor:
         self._sampling = threading.Lock()
         self._gpu_util: list[int] | None = None
         self._gpu_mem: list[float] = [0.0, 0.0]
+        self._gpu_mem_util: list[int] = []
+        self._gpu_power_w: list[float] = []
+        self._gpu_clock_mhz: list[int] = []
+        self._gpu_clock_max_mhz: list[int] = []
+        self._gpu_throttle: list[str] = []
         self._cpu_pct: float = 0.0
         self._prev_cpu: tuple[int, int] | None = None
         self._prev_usage: tuple[float, float] | None = None
 
     def _sample_gpu(self) -> None:
+        ext_fields = "utilization.gpu,utilization.memory,memory.used,power.draw,clocks.sm,clocks.max.sm,clocks_event_reasons.active"
+        try:
+            raw = subprocess.check_output(
+                ["nvidia-smi", f"--query-gpu={ext_fields}", "--format=csv,noheader,nounits"],
+                timeout=2,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            utils, mems, mem_utils, powers, clocks, clocks_max, throttles = [], [], [], [], [], [], []
+            for line in raw.strip().splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 7:
+                    continue
+                utils.append(int(float(parts[0])))
+                mem_utils.append(int(float(parts[1])) if parts[1] not in ("", "N/A", "[N/A]") else 0)
+                mems.append(round(float(parts[2]) / 1024.0, 2))
+                powers.append(round(float(parts[3]), 1) if parts[3] not in ("", "N/A", "[N/A]") else 0.0)
+                clocks.append(int(float(parts[4])) if parts[4] not in ("", "N/A", "[N/A]") else 0)
+                clocks_max.append(int(float(parts[5])) if parts[5] not in ("", "N/A", "[N/A]") else 0)
+                throttles.append(parts[6] if parts[6] not in ("", "N/A", "[N/A]", "0x0000000000000000", "None") else "")
+            if utils:
+                with self._lock:
+                    self._gpu_util = utils
+                    self._gpu_mem = mems
+                    self._gpu_mem_util = mem_utils
+                    self._gpu_power_w = powers
+                    self._gpu_clock_mhz = clocks
+                    self._gpu_clock_max_mhz = clocks_max
+                    self._gpu_throttle = throttles
+                return
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
         try:
             raw = subprocess.check_output(
                 ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
@@ -41,6 +78,11 @@ class HardwareMonitor:
                 with self._lock:
                     self._gpu_util = utils
                     self._gpu_mem = mems
+                    self._gpu_mem_util = []
+                    self._gpu_power_w = []
+                    self._gpu_clock_mhz = []
+                    self._gpu_clock_max_mhz = []
+                    self._gpu_throttle = []
         except (OSError, ValueError, subprocess.SubprocessError):
             with self._lock:
                 self._gpu_util = None
@@ -135,10 +177,20 @@ class HardwareMonitor:
         with self._lock:
             gpu_util = list(self._gpu_util) if self._gpu_util is not None else None
             gpu_mem = list(self._gpu_mem)
+            gpu_mem_util = list(self._gpu_mem_util)
+            gpu_power_w = list(self._gpu_power_w)
+            gpu_clock_mhz = list(self._gpu_clock_mhz)
+            gpu_clock_max_mhz = list(self._gpu_clock_max_mhz)
+            gpu_throttle = list(self._gpu_throttle)
             cpu_pct = self._cpu_pct
         return {
             "gpu": gpu_util,
             "gpu_mem": gpu_mem,
+            "gpu_mem_util": gpu_mem_util,
+            "gpu_power_w": gpu_power_w,
+            "gpu_clock_mhz": gpu_clock_mhz,
+            "gpu_clock_max_mhz": gpu_clock_max_mhz,
+            "gpu_throttle": gpu_throttle,
             "cpu_pct": cpu_pct,
             "free_gb": free_gb,
             "session_elapsed_s": round(elapsed),
@@ -147,11 +199,29 @@ class HardwareMonitor:
         }
 
     @staticmethod
-    def bottleneck(gpu: list[int] | None, data_wait_pct: float, cpu_pct: float, free_gb: float, stage: str) -> str:
+    def bottleneck(
+        gpu: list[int] | None,
+        data_wait_pct: float,
+        cpu_pct: float,
+        free_gb: float,
+        stage: str,
+        *,
+        gpu_mem_util: list[int] | None = None,
+        gpu_power_w: list[float] | None = None,
+        gpu_throttle: list[str] | None = None,
+    ) -> str:
         if free_gb < 2.0:
             return "low disk (<2 GiB)"
         if stage in ("processing", "training") and data_wait_pct >= 15.0:
             return "data loading / CPU I/O"
+        if stage in ("processing", "training") and gpu_throttle and any(t and t not in ("0x0000000000000000", "None") for t in gpu_throttle):
+            if any("Thermal" in t or "Power" in t or "SW_Power" in t for t in gpu_throttle):
+                return "GPU power / thermal throttle"
         if stage in ("processing", "training") and gpu and min(gpu) < 50:
             return "GPU under-utilized" if cpu_pct < 80 else "CPU-bound preprocessing"
+        if stage in ("processing", "training") and gpu and min(gpu) >= 80:
+            low_bw = bool(gpu_mem_util) and max(gpu_mem_util) < 20
+            low_pwr = bool(gpu_power_w) and max(gpu_power_w) < 35.0
+            if low_bw and low_pwr:
+                return "low Tensor/BW intensity (small batch or FP32 launch-bound)"
         return ""

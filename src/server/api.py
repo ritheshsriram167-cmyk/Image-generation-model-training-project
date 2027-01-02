@@ -599,7 +599,8 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
                     await asyncio.to_thread(ctrl.scan_and_import_hf_projects)
                 except Exception as exc:
                     ctrl.log(f"HF Hub scan after connect skipped: {scrub(str(exc))}")
-        request.state.remember_lab = bool(info.get("connected"))
+        if info.get("connected") or ctrl.hf.is_connected():
+            request.state.remember_lab = True
         return info
 
     def _check_same_origin(req: Request) -> None:
@@ -649,7 +650,8 @@ def create_app(c: dict, token: str, *, secure: bool = False) -> FastAPI:
             kind = info.get("manual_last_kind") or ""
             tag = f"step={step}" + (f", kind={kind}" if kind else "")
             ctrl.log(f"HF Hub manual connect failed ({tag}): {scrub(str(info.get('error') or 'Unknown failure'))}")
-        request.state.remember_lab = bool(info.get("connected"))
+        if info.get("connected") or ctrl.hf.is_connected():
+            request.state.remember_lab = True
         return info
 
     @app.post("/api/hf/manual-clear")

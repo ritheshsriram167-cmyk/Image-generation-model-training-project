@@ -230,8 +230,9 @@ def pin_scan_thread() -> None:
         os.sched_setaffinity(0, cpus)
         if hasattr(os, "nice"):
             cur = os.nice(0)
-            if cur < 1:
-                os.nice(1 - cur)
+            # Keep scan threads strictly below GPU/prep workers (nice +10 on shared 4-vCPU hosts).
+            if cur < 12:
+                os.nice(12 - cur)
     except OSError:
         pass
 
@@ -529,8 +530,6 @@ def validate_config(c: dict) -> None:
     for k in ("max_hours", "stop_margin_minutes"):
         positive(session[k], k, zero=True, integer=False)
     if session["max_hours"] and session["stop_margin_minutes"] >= session["max_hours"] * 60:
-        raise ValueError("Session margin must leave time to work")
-    elif not session["max_hours"] and session.get("remaining_seconds") is not None and session["remaining_seconds"] > 0 and session["stop_margin_minutes"] >= session["remaining_seconds"] / 60:
         raise ValueError("Session margin must leave time to work")
     if t.get("lr_schedule", "hold_cosine") not in ("hold_cosine", "cosine", "wsd"):
         raise ValueError("Invalid LR schedule")

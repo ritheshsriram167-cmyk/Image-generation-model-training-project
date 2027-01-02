@@ -303,9 +303,9 @@ tr:last-child td{border-bottom:none}
     <div class="card stat"><small>Validation top-1 retrieval</small><b id="top1">–</b><div class="sub" id="top1Detail"></div></div>
     <div class="card stat"><small>KID (lower is better)</small><b id="kid">–</b><div class="sub" id="kidDetail"></div></div>
     <div class="card stat"><small>Time left</small><b id="eta">–</b></div>
-    <div class="card stat"><small>GPU 0 / GPU 1</small><b id="gpu">– / –</b></div>
-    <div class="card stat"><small>Peak VRAM (GiB)</small><b id="memory">–</b></div>
-    <div class="card stat"><small>Images / sec</small><b id="speed">–</b></div>
+    <div class="card stat"><small>GPU 0 / GPU 1 (kernel %)</small><b id="gpu">– / –</b><div class="sub" id="gpuDetail">NVML active % · power / clock / BW</div></div>
+    <div class="card stat"><small>Peak VRAM (GiB)</small><b id="memory">–</b><div class="sub" id="memDetail">Live memory.used</div></div>
+    <div class="card stat"><small>Images / sec</small><b id="speed">–</b><div class="sub" id="speedDetail">Cumulative · MFU / step ms</div></div>
     <div class="card stat"><small>Learning rate</small><b id="lrVal">–</b></div>
     <div class="card stat"><small>Grad norm</small><b id="gradNorm">–</b></div>
     <div class="card stat"><small>Real top-1 retrieval</small><b id="realTop1">–</b><div class="sub">Sanity ceiling</div></div>
@@ -1527,8 +1527,26 @@ function render(){
   $("top1").textContent=Number.isFinite(res.prompt_top1_pct)?res.prompt_top1_pct.toFixed(1)+"%":"–";
   $("eta").textContent=finished?"Complete":canResume?"Paused":s.open_ended?"Open-ended":s.eta||"–";
   $("gpu").textContent=s.gpu?.length?s.gpu.join("% / ")+"%":"– / –";
-  $("memory").textContent=s.memory?.join(" / ")||"–";
+  const gp=s.perf||{};
+  const gBits=[];
+  if(gp.gpu_power_w?.length)gBits.push(gp.gpu_power_w.map(v=>v.toFixed(0)+"W").join("/"));
+  if(gp.gpu_clock_mhz?.length)gBits.push(gp.gpu_clock_mhz.join("/")+" MHz");
+  if(gp.gpu_mem_util?.length)gBits.push("BW "+gp.gpu_mem_util.join("/")+"%");
+  $("gpuDetail").textContent=gBits.length?gBits.join(" · ")+(gp.bottleneck?" · "+gp.bottleneck:""):(gp.bottleneck||"NVML active % · power / clock / BW");
+  if(Number.isFinite(gp.peak_vram_gb)){
+    $("memory").textContent=gp.peak_vram_gb.toFixed(2);
+    $("memDetail").textContent="Live used: "+(s.memory?.join(" / ")||"–")+" GiB";
+  }else{
+    $("memory").textContent=s.memory?.join(" / ")||"–";
+    $("memDetail").textContent="Live memory.used (alloc peak pending)";
+  }
   $("speed").textContent=s.throughput!=null?s.throughput.toFixed(2):"–";
+  const sBits=[];
+  if(Number.isFinite(gp.steady_ips))sBits.push("steady "+gp.steady_ips.toFixed(1));
+  if(Number.isFinite(gp.mfu_pct))sBits.push(gp.mfu_pct.toFixed(1)+"% MFU");
+  if(Number.isFinite(gp.achieved_tflops))sBits.push(gp.achieved_tflops.toFixed(1)+" TF");
+  if(Number.isFinite(gp.step_ms_p50))sBits.push(gp.step_ms_p50.toFixed(0)+" ms");
+  $("speedDetail").textContent=sBits.length?sBits.join(" · "):"Cumulative · MFU / step ms";
   $("lrVal").textContent=Number.isFinite(s.lr)?s.lr.toExponential(2):"–";
   $("gradNorm").textContent=Number.isFinite(s.grad_norm)?s.grad_norm.toFixed(3):"–";
   $("realTop1").textContent=Number.isFinite(res.real_top1_pct)?res.real_top1_pct.toFixed(1)+"%":"–";

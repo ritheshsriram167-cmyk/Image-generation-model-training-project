@@ -175,7 +175,7 @@ def _draw_series_panel(
         if not pts:
             continue
         coords = [
-            (px0 + (sx - xmin) / xspan * pw, py1 - (sy - ymin) / yspan * ph)
+            (px0 + (0.5 * pw if xmax == xmin else (sx - xmin) / xspan * pw), py1 - (sy - ymin) / yspan * ph)
             for sx, sy in pts
         ]
         if len(coords) >= 2:

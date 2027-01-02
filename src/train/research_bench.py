@@ -714,11 +714,11 @@ def run_generation_showdown(
                     log_fn(f"Second sampler GPU unavailable ({type(exc).__name__}). Using GPU 0.")
     if log_fn:
         log_fn(f"Sampling {len(jobs)} configurations on {len(lanes)} device(s)")
+    # Sort ALL generation jobs descending by NFE (full LPT) so heaviest configs start first.
+    jobs = sorted(jobs, key=lambda j: -_nfe_count(j[0], j[1], j[2], j[4], shift))
     results = [None] * len(jobs)
     pending = SimpleQueue()
-    # Reserve one job per device, then let the next idle worker take the most expensive remaining job.
-    for index in sorted(range(len(lanes), len(jobs)), key=lambda j: -_nfe_count(
-            jobs[j][0], jobs[j][1], jobs[j][2], jobs[j][4], shift)):
+    for index in range(len(lanes), len(jobs)):
         pending.put(index)
 
     @torch.no_grad()

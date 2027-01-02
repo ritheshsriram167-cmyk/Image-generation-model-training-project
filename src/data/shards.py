@@ -201,7 +201,6 @@ class ShardStore:
                 evicted, _ = self._handles.popitem(last=False)
                 self._keys_cache.pop(evicted, None)
                 self._views.pop(evicted, None)
-                self._offset_cache.pop(evicted, None)
             return handle
 
     def _keys(self, shard_name: str) -> frozenset[str]:
@@ -225,7 +224,7 @@ class ShardStore:
             f = self._open(shard_name)
             med_off = f.get_tensor("med_off")
             self._offset_cache[shard_name] = med_off
-            while len(self._offset_cache) > max(256, self._max_open):
+            while len(self._offset_cache) > max(2048, self._max_open * 4):
                 self._offset_cache.popitem(last=False)
             return med_off
 

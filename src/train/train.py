@@ -80,7 +80,9 @@ class _StepShardDataset(Dataset):
 
     def _get_store(self) -> ShardStore:
         if self._store is None:
-            self._store = ShardStore(self.data_run_dir, self.manifest)
+            info = torch.utils.data.get_worker_info()
+            nw = max(1, int(info.num_workers)) if info is not None else 1
+            self._store = ShardStore(self.data_run_dir, self.manifest, num_workers=nw)
         return self._store
 
     def close(self) -> None:
@@ -224,8 +226,52 @@ class _BatchMemoryError(RuntimeError):
     pass
 
 
+def _estimate_image_flops(m: dict, seq_len: int) -> float:
+    """Estimate useful forward+backward FLOPs per image (excluding recompute from grad_checkpointing)."""
+    lh, lw = latent_hw(m)
+    p = max(1, int(m.get("patch", 2)))
+    n_img = patch_grid(lh, p) * patch_grid(lw, p)
+    n_q = n_img + max(0, int(m.get("registers", 0)))
+    w = int(m["width"])
+    d = int(m["depth"])
+    arch = str(m.get("architecture", "t4_dit_v2"))
+    if arch == "nn4_umem":
+        n_kv = max(0, int(m.get("mem_slots", 0))) + max(1, int(seq_len))
+        hidden = max(64, ((int(w * float(m.get("mlp_ratio", 2.5))) + 63) // 64) * 64)
+        lin_params = 8 * w * w + (3 * w * hidden)
+        fwd = 2.0 * d * n_q * lin_params + 4.0 * d * n_q * (n_q + n_kv) * w + 2.0 * d * n_img * hidden * 9
+    else:
+        n_kv = max(1, int(seq_len))
+        hidden = max(64, ((int(w * 8 / 3) + 63) // 64) * 64) if m.get("swiglu") else 4 * w
+        lin_params = 8 * w * w + (3 * w * hidden if m.get("swiglu") else 2 * 4 * w * w)
+        fwd = 2.0 * d * n_q * lin_params + 4.0 * d * n_q * (n_q + n_kv) * w
+    return 3.0 * fwd
+
+
+def _device_fp16_peak_tflops(device: torch.device) -> float | None:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return None
+    name = torch.cuda.get_device_name(device).lower()
+    cap = torch.cuda.get_device_capability(device)
+    if "t4" in name:
+        return 65.0
+    if "a100" in name:
+        return 312.0
+    if "l4" in name:
+        return 121.0
+    if "h100" in name:
+        return 989.0
+    if "p100" in name:
+        return 21.2
+    if cap[0] >= 8:
+        return 150.0
+    if cap == (7, 5):
+        return 65.0
+    return None
+
+
 def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: int | None = None) -> int:
-    """Resolve batch_per_gpu='auto' at worst-case text.max_tokens with EMA/DDP headroom."""
+    """Resolve batch_per_gpu='auto' at worst-case text.max_tokens with fine-grained Tensor-Core candidates."""
     raw = c["train"]["batch_per_gpu"]
     if str(raw).isdigit():
         return max(1, int(raw))
@@ -234,14 +280,16 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
         return min(4, ceiling)
     total_bytes = torch.cuda.get_device_properties(device).total_memory
     seq_len = int(c["text"]["max_tokens"])
-    headroom_ratio = 0.15 if world > 1 else 0.12
+    headroom_ratio = 0.12 if world > 1 else 0.10
     best = None
     best_tps = 0.0
     m = c["model"]
     tokens = math.prod(patch_grid(n, m["patch"]) for n in latent_hw(m))
     first = min(16, ceiling, max(1, 4096 // tokens))
     first = 1 << (first.bit_length() - 1)
-    candidates = [n for n in (1, 2, 4, 8, 16, 32, 48, 64, 80, 96, 128, 160, 192) if first <= n < ceiling]
+    # Fine-grained Tensor-Core-friendly ladder so e.g. 12, 20, 24 are tested instead of skipping 16 -> 32.
+    ladder = (1, 2, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 160, 192)
+    candidates = [n for n in ladder if first <= n < ceiling]
     candidates.append(ceiling)
     fallback = first // 2
     declining = 0
@@ -342,7 +390,11 @@ def choose_batch_size(c: dict, device: torch.device, *, world: int = 1, limit: i
     torch.cuda.empty_cache()
     if best is None:
         raise _BatchMemoryError("No batch fits the GPU memory reserve. Try optimizer_cpu or reduce resolution.")
-    print(f"Auto batch_per_gpu selected (seq_len={seq_len}): {best} ({best_tps:.1f} img/s probe)", flush=True)
+    peak_tf = _device_fp16_peak_tflops(device)
+    img_flops = _estimate_image_flops(m, seq_len)
+    est_tf = (best_tps * img_flops) / 1e12
+    mfu_note = f" · ~{est_tf:.1f} TF ({100.0 * est_tf / peak_tf:.1f}% MFU est.)" if peak_tf else ""
+    print(f"Auto batch_per_gpu selected (seq_len={seq_len}): {best} ({best_tps:.1f} img/s probe{mfu_note})", flush=True)
     return best
 
 
@@ -578,18 +630,16 @@ def train_loop(
         "gpu_name": gpu_name,
         "text_tokens": int(c["text"]["max_tokens"]),
         "dino": digest(c.get("dino", {}), 12),
-        "cycles": t.get("cycles"),
-        "manifest_hash": manifest["manifest_hash"],
         "accum": accum,
     }
     offload_ema = bool(amp and t.get("ema_cpu", False))
+    limit = max(1, rows_per_cycle // (world * accum)) if t.get("cycles") is not None else None
     if (isinstance(choice, dict) and t["batch_per_gpu"] == "auto"
             and all(choice.get(k) == v for k, v in batch_key.items())
             and type(choice.get("batch")) is int and choice["batch"] > 0):
-        batch_size = choice["batch"]
+        batch_size = min(choice["batch"], limit) if limit is not None else choice["batch"]
         offload_ema |= bool(amp and choice.get("offload_ema"))
     else:
-        limit = max(1, rows_per_cycle // (world * accum)) if t.get("cycles") is not None else None
         saved = (_resume_batch(train_dir, manifest["manifest_hash"], world, accum)
                  if t["batch_per_gpu"] == "auto" else None)
         try:
@@ -601,11 +651,11 @@ def train_loop(
             probe = dict(c, train=dict(t, ema_cpu=True))
             batch_size = choose_batch_size(probe, dev, world=world, limit=limit)
     oom_state = read_json(oom_batch_file, {}) or {}
-    if oom_state.get("manifest_hash") == manifest["manifest_hash"]:
+    if oom_state.get("manifest_hash") in (None, manifest["manifest_hash"]):
         saved_bs = oom_state.get("batch_per_gpu")
-        if isinstance(saved_bs, int) and saved_bs > 0 and amp and oom_state.get("offload_ema"):
+        if type(saved_bs) is int and saved_bs > 0 and amp and oom_state.get("offload_ema"):
             offload_ema = True
-        if isinstance(saved_bs, int) and 1 <= saved_bs < batch_size:
+        if type(saved_bs) is int and 1 <= saved_bs < batch_size:
             batch_size = saved_bs
             if main:
                 print(f"Resuming with reduced batch_per_gpu={batch_size} from prior OOM.", flush=True)
@@ -699,7 +749,7 @@ def train_loop(
         recipe = {k:t.get(k) for k in fields} | objective_tags(t)
         recipe["optimizer"] = "muon" if isinstance(optimizer, CombinedOptimizer) else "adamw"
         return {"world":world,"batch":batch_size,"accum":accum,"effective":effective,
-                "oom": (oom_state.get("manifest_hash") == manifest["manifest_hash"]
+                "oom": (oom_state.get("manifest_hash") in (None, manifest["manifest_hash"])
                         and oom_state.get("batch_per_gpu") == batch_size),
                 "recipe":digest(recipe)}
 
@@ -848,8 +898,17 @@ def train_loop(
         net = torch.compile(net, dynamic=True)
     # NN4 only registers fixed timestep frequencies, identical across ranks.
     objective = TrainingObjective(net, distributed=multi)
-    wrapped = DDP(objective, device_ids=[rank] if amp else None, gradient_as_bucket_view=True,
-                  broadcast_buffers=m.get("architecture") != "nn4_umem") if multi else objective
+    ddp_kw: dict[str, Any] = dict(device_ids=[rank] if amp else None, gradient_as_bucket_view=True)
+    sync_bufs = m.get("architecture") != "nn4_umem"
+    try:
+        ddp_params = inspect.signature(DDP.__init__).parameters
+    except (TypeError, ValueError):
+        ddp_params = {}
+    if "forward_sync_buffers" in ddp_params:
+        ddp_kw["forward_sync_buffers"] = sync_bufs
+    else:
+        ddp_kw["broadcast_buffers"] = sync_bufs
+    wrapped = DDP(objective, **ddp_kw) if multi else objective
 
     scaling_factor = _resolve_scaling_factor(c, data_run_dir, manifest)
     scaling_factor_ref[0] = float(scaling_factor)
@@ -908,6 +967,10 @@ def train_loop(
         metrics = {}
     times = {"save":0.0,"evaluation":0.0,"warmup":0.0,"steady":0.0}
     durations = []
+    from collections import deque
+    steady_durs: deque[float] = deque(maxlen=64)
+    img_flops_useful = _estimate_image_flops(m, int(c["text"]["max_tokens"]))
+    peak_tflops_dev = _device_fp16_peak_tflops(dev)
     last_hb = last_disk = last_control = 0.
     last_completed = loaded["scheduler"].get("completed", {})
     if (completed.get("step") or 0) <= step:
@@ -926,6 +989,9 @@ def train_loop(
 
     last_ema_step = step
     ema_interval = int(t.get("ema_update_every", 1))
+    # Avoid every-step PCIe D2H + stream sync storms when EMA is offloaded to CPU RAM.
+    if offload_ema and ema_interval == 1:
+        ema_interval = 8
 
     def _advance_ema(pool=None):
         nonlocal last_ema_step
@@ -1231,6 +1297,7 @@ def train_loop(
                         times["warmup"] += dt
                     else:
                         times["steady"] += dt
+                        steady_durs.append(dt)
                     if c.get("benchmark") or len(durations)<5:
                         durations.append(dt)
                 else:
@@ -1327,6 +1394,16 @@ def train_loop(
                         last_step_start = step
                         start_images = trained_images
                         started = time.monotonic()
+                        # Recompute use_repa_step from restored position before rebuilding the loader
+                        # so rolling back across repa_off_after never leaves read_dino=False.
+                        restored_local = step - dataset_start + 1
+                        restored_horizon = max(1, total_steps - dataset_start)
+                        restored_prog = (
+                            min(1.0, (trained_images + effective) / (total_cycles * rows_per_cycle))
+                            if total_cycles else None
+                        )
+                        restored_frac = restored_prog if restored_prog is not None else restored_local / restored_horizon
+                        use_repa_step = repa_weight > 0 and repa_end > 0 and (max_cycles_mode or restored_frac <= repa_end)
                         # Recreate DataLoader from restored data_pos so shards match checkpoint state.
                         _shutdown_loader(loader)
                         loader, data_iter = _make_loader(data_run_dir, manifest, c, rank, world, data_pos, batch_size, amp, read_dino=use_repa_step)
@@ -1508,15 +1585,21 @@ def train_loop(
                         if kid_improved:
                             best_kid_score = -kid_val
                         if has_val or has_kid:
-                            use_kid = math.isfinite(best_kid_score)
-                            best_score = best_kid_score if use_kid else best_val_score
-                            improved = kid_improved if use_kid else val_improved
-                            if improved or val_improved:
-                                stale_checks = 0
+                            # Keep best.pt and patience responsive between sparse kid_every checks:
+                            # use KID when this check actually ran KID, otherwise use val_loss.
+                            if do_kid and has_kid:
+                                use_kid = True
+                                best_score = best_kid_score
+                                improved = kid_improved
+                            else:
+                                use_kid = False
+                                best_score = best_val_score if math.isfinite(best_val_score) else best_kid_score
+                                improved = val_improved
                             if improved:
+                                stale_checks = 0
                                 save_best = True
                                 best_ema_name = selected_name
-                            elif not val_improved and (not do_kid or has_kid) and (not use_kid or has_kid):
+                            elif (has_kid if use_kid else has_val):
                                 stale_checks += 1
                                 if max_cycles_mode and stale_checks >= patience:
                                     if lr_scale <= 0.25:
@@ -1589,10 +1672,17 @@ def train_loop(
                     _finish_ema()
                     _write_heartbeat(train_dir, rank, step, total_steps, "results")
                     try:
+                        report_val_loss = val_loss
+                        if replay_final and report_val_loss is None and final_stats.get("val_step") == step:
+                            raw_v = final_stats.get("val")
+                            if isinstance(raw_v, (int, float)) and math.isfinite(raw_v):
+                                report_val_loss = float(raw_v)
                         with _ema_for_inference(net, selected_ema, offload_ema) as model:
                             results_doc = evaluator.quality_results(
                                 model, eval_store, data_run_dir, manifest,
-                                step=step, cycle=cycle, val_loss=val_loss, kid_val=kid_val, best_ema=selected_name,
+                                step=step, cycle=cycle, val_loss=report_val_loss, kid_val=kid_val, best_ema=selected_name,
+                                kid_score_active=math.isfinite(best_kid_score),
+                                best_score=(best_score if math.isfinite(best_score) else None),
                                 progress=report_progress,
                             )
                     except InterruptedError:
@@ -1601,6 +1691,14 @@ def train_loop(
                         deferred |= int(Event.REPORT)
                     else:
                         write_json(train_dir / "eval" / "results.json", results_doc)
+                elif main and replay_final and kid_val is not None and math.isfinite(kid_val) and results_doc.get("step") == step:
+                    results_doc = dict(results_doc)
+                    results_doc["kid"] = round(kid_val, 6)
+                    results_doc["score"] = round(-kid_val, 6)
+                    results_doc["score_source"] = "negative_kid"
+                    if math.isfinite(best_score):
+                        results_doc["best_score"] = round(best_score, 6)
+                    write_json(train_dir / "eval" / "results.json", results_doc)
 
                 if run_report or (not stop_now and due & (Event.REQUEST|Event.VALIDATE|Event.PREVIEW|Event.SCORE|Event.KID|Event.SAVE)):
                     late_stop = torch.tensor(int(main and cancelled()), device=dev)
@@ -1633,7 +1731,8 @@ def train_loop(
                         if clip_val is not None:
                             metrics.update(clip_top1_pct=clip_top1, clip_count=len(c["score"]["prompts"]))
                     if do_kid or deferred & Event.KID:
-                        metrics["kid_skip"] = ("deferred" if deferred & Event.KID else
+                        metrics["kid_skip"] = ("budget" if (due & Event.DEFER_KID) else
+                            "deferred" if (deferred & Event.KID) else
                             "insufficient data or evaluator unavailable" if kid_val is None else None)
                         if kid_val is not None:
                             metrics.update(kid_backend=evaluator.kid_backend, kid_count=evaluator.kid_count)
@@ -1645,9 +1744,29 @@ def train_loop(
                     elapsed = max(time.monotonic() - started, 1e-6)
                     ips = (trained_images - start_images) / elapsed
                     data_wait_pct = 100.0 * data_wait_acc / max(step_time_acc, 1e-6)
+                    step_ms_p50 = step_ms_p95 = steady_ips = achieved_tflops = mfu_pct = peak_vram_gb = None
+                    if steady_durs:
+                        sd = sorted(steady_durs)
+                        step_ms_p50 = round(sd[len(sd) // 2] * 1000.0, 2)
+                        step_ms_p95 = round(sd[min(len(sd) - 1, int(0.95 * (len(sd) - 1)))] * 1000.0, 2)
+                        mean_dt = sum(sd) / len(sd)
+                        if mean_dt > 0:
+                            steady_ips = round(effective / mean_dt, 2)
+                            per_gpu_ips = (batch_size * accum) / mean_dt
+                            achieved_tflops = round((per_gpu_ips * img_flops_useful) / 1e12, 2)
+                            if peak_tflops_dev:
+                                mfu_pct = round(100.0 * achieved_tflops / peak_tflops_dev, 1)
+                    if amp and torch.cuda.is_available():
+                        peak_vram_gb = round(torch.cuda.max_memory_allocated(dev) / (2**30), 2)
                     if replay_final:
                         ips = float(metrics.get("images_per_sec") or 0)
                         data_wait_pct = float(metrics.get("data_wait_pct") or 0)
+                        step_ms_p50 = metrics.get("step_ms_p50")
+                        step_ms_p95 = metrics.get("step_ms_p95")
+                        steady_ips = metrics.get("steady_ips")
+                        achieved_tflops = metrics.get("achieved_tflops")
+                        mfu_pct = metrics.get("mfu_pct")
+                        peak_vram_gb = metrics.get("peak_vram_gb")
                     eta_s = None if max_cycles_mode else round(elapsed * max(0, total_steps - step) / max(1, step - last_step_start))
                     metrics.update({
                         "step": step,
@@ -1669,7 +1788,7 @@ def train_loop(
                         "repa_weight": float(repa_weight),
                         "caption_dropout": float(t.get("caption_dropout", 0.1)),
                         "ema_decay": float(t.get("ema_decay", 0.9999)),
-                        "ema_update_every": int(t.get("ema_update_every", 1)),
+                        "ema_update_every": int(ema_interval),
                         "dual_ema": bool(dual_ema),
                         "steps_per_cycle": steps_per_cycle,
                         "best_score": round(best_score, 6) if math.isfinite(best_score) else None,
@@ -1681,6 +1800,12 @@ def train_loop(
                         "grad_norm": norm_item,
                         "lr": lr,
                         "images_per_sec": round(ips, 2),
+                        "steady_ips": steady_ips,
+                        "step_ms_p50": step_ms_p50,
+                        "step_ms_p95": step_ms_p95,
+                        "achieved_tflops": achieved_tflops,
+                        "mfu_pct": mfu_pct,
+                        "peak_vram_gb": peak_vram_gb,
                         "data_wait_pct": round(min(100.0, data_wait_pct), 2),
                         "eta_seconds": eta_s,
                         "eta": ("Open-ended" if eta_s is None else
@@ -1802,7 +1927,10 @@ def launch_ddp(c: dict, data_run_dir: Path, train_dir: Path, *, force: bool = Fa
         # Signal handlers must not interrupt a checkpoint writer or a collective.
         # A shared marker lets rank zero coordinate the pause on every rank.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        (train_dir / "sigterm").touch()
+        try:
+            (train_dir / "sigterm").touch()
+        except OSError:
+            pass
 
     def _on_sigint(*_):
         (train_dir / "user_stop").touch()

@@ -2,7 +2,7 @@
 
 ## Dataset scanning
 
-With `data.scan_workers: auto`, the scanner allows four concurrent readers per available CPU, with a minimum of 8 and a maximum of 32. It uses the Linux CPU quota when available. An explicit positive worker count overrides this setting. Two independent sources can share the pool. Overlapping folders are processed in sequence so complete, read-only Kaggle image indexes can be reused.
+With `data.scan_workers: auto`, the scanner allows twelve concurrent readers per available CPU, with a minimum of 16 and a maximum of 64. It uses the Linux CPU quota when available. An explicit positive worker count overrides this setting. Two independent sources can share the pool. Overlapping folders are processed in sequence so complete, read-only Kaggle image indexes can be reused.
 
 The scanner saves SHA-256 hashes for ordinary image files in the scratch catalog. Preparation can inspect just the headers before the decoding worker checks the full image against the saved hash. Older catalogs still work through the full-read path. Refreshing a dataset builds the new index.
 

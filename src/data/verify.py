@@ -74,7 +74,10 @@ def _verify(c, run_dir, force, progress):
     hashes = reconcile(c, run_dir, coord, existing, progress)
     if existing:
         if seal(run_dir,existing,hashes,c) != existing:
-            raise ValueError("Invalid manifest or validation checksum")
+            raise ValueError(
+                "Invalid manifest or validation checksum "
+                "(if a single-unit repair produced different bytes, delete manifest.json or bump the data revision)."
+            )
         if not force:
             return existing
     done_markers = sorted((run_dir / "units" / "done").glob("*.done"))

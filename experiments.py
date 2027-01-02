@@ -167,7 +167,7 @@ def run_experiment(name: str, base_cfg: dict, data_dir: Path, out_root: Path, st
         cpu = torch.device("cpu")
         text_enc = (TinyTextEncoder if c.get("tiny") else RealTextEncoder)(c, cpu)
         vae = (TinyVAE if c.get("tiny") else RealVAE)(c, cpu)
-        ev = Evaluator(c, text_enc, vae, dev)
+        ev = Evaluator(c, text_enc, vae, dev, scaling_factor=float(manifest["scaling_factor"]))
         prompts = list(c["score"]["prompts"])
         sample = c["sample"]
         variants = {}

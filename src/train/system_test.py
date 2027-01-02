@@ -863,7 +863,12 @@ class _DiagRunner:
                 torch.cuda.synchronize(0); torch.cuda.synchronize(1)
                 peer_gb = round(((5 * p_src.numel() * 4) / max(1e-6, time.perf_counter() - tp)) / 1e9, 2)
                 del p_src, p_dst
-                dual_stress = {"combined_fp16_tflops": dual_tf, "p2p_0to1_gb_s": peer_gb}
+                has_p2p = bool(torch.cuda.can_device_access_peer(0, 1)) if hasattr(torch.cuda, "can_device_access_peer") else False
+                dual_stress = {
+                    "combined_fp16_tflops": dual_tf,
+                    "p2p_0to1_gb_s": peer_gb,
+                    "copy_0to1_mode": "p2p" if has_p2p else "host-staged",
+                }
             except Exception as exc:
                 dual_stress = {"error": f"{type(exc).__name__}: {exc}"}
             finally:
@@ -1161,6 +1166,7 @@ try:
             opt.zero_grad(set_to_none=True)
             torch.cuda.synchronize(r)
             ts = time.perf_counter()
+            loss_finite = torch.ones((), device=dev, dtype=torch.bool)
             for micro in range(2):
                 ctx = wrapped.no_sync() if (use_no_sync and micro == 0) else torch.enable_grad()
                 with ctx:
@@ -1174,10 +1180,11 @@ try:
                             schfr_cal=cal if lt == 'sc_hfr_latent' else None, curriculum_alpha=0.5,
                             self_correct=do_sc, defer_reduce=True,
                             caption_delta_weight={float(self.cfg["train"].get("caption_delta_weight", 0.0))!r})
+                    loss_finite = loss_finite & torch.isfinite(loss.detach())
                     scaler.scale(loss / 2.0).backward()
             scaler.unscale_(opt)
             gn = torch.nn.utils.clip_grad_norm_(wrapped.parameters(), 1.0)
-            skip_t = (~(torch.isfinite(gn) & torch.isfinite(loss))).int()
+            skip_t = (~(torch.isfinite(gn) & loss_finite)).int()
             dist.all_reduce(skip_t, op=dist.ReduceOp.MAX)
             if skip_t.item():
                 skips += 1
@@ -1189,7 +1196,7 @@ try:
                 cal.commit(sync=True)
             torch.cuda.synchronize(r)
             ms_out.append(round((time.perf_counter() - ts) * 1000.0, 2))
-            assert torch.isfinite(loss).item()
+            assert bool(loss_finite.item())
         return ms_out[-1], round(torch.cuda.max_memory_allocated(r) / 2**30, 2), skips
 
     _run_accum(False)  # warmup allocator/cuDNN
@@ -1398,15 +1405,18 @@ finally:
             import torch
             from torch.utils.data import DataLoader, TensorDataset
             workers = [0] if os.name == "nt" else sorted({0, 2, min(4, max(1, (os.cpu_count() or 2)))})
-            ds = TensorDataset(torch.randn(128, 4, 32, 32))
+            shape = (4, 45, 80) if torch.cuda.is_available() else (4, 32, 32)
+            ds = TensorDataset(torch.randn(128, *shape))
             sweep = []
             for nw in workers:
                 if self.cancel.is_set():
                     break
                 self.current_check = f"DataLoader IPC · {nw} workers"
                 self._emit_progress()
-                dl = DataLoader(ds, batch_size=16, num_workers=nw, persistent_workers=False,
-                                timeout=30 if nw else 0)
+                kw = {"persistent_workers": nw > 0, "pin_memory": torch.cuda.is_available()}
+                if nw > 0:
+                    kw["prefetch_factor"] = 2
+                dl = DataLoader(ds, batch_size=16, num_workers=nw, timeout=30 if nw else 0, **kw)
                 td = time.perf_counter()
                 got = sum(int(b[0].size(0)) for b in dl)
                 dt = max(1e-6, time.perf_counter() - td)

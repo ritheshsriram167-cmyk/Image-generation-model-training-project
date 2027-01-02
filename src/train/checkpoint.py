@@ -453,14 +453,24 @@ def _validate_state(state, net, optimizer, scaler):
                 raise ValueError("Invalid Muon optimizer layout")
             if state["step"] and state["scheduler"].get("topology") and set(ids) != set(muon_opt["state"]):
                 raise ValueError("Missing Muon optimizer state")
+            adam_ids = [i for g in opt["adamw"]["param_groups"] for i in g["params"]]
+            if len(set(adam_ids)) != len(adam_ids) or not set(opt["adamw"]["state"]).issubset(adam_ids):
+                raise ValueError("Invalid AdamW optimizer layout")
+            if state["step"] and state["scheduler"].get("topology") and set(adam_ids) != set(opt["adamw"]["state"]):
+                raise ValueError("Missing AdamW optimizer state")
             for g in opt["adamw"]["param_groups"]:
                 if not (0 < g["lr"] < math.inf and 0 < g["eps"] < math.inf and len(g["betas"]) == 2
                         and all(0 <= b < 1 for b in g["betas"]) and 0 <= g["weight_decay"] < math.inf):
                     raise ValueError("Invalid AdamW optimizer hyperparameters")
             for st_entry in opt["adamw"]["state"].values():
+                step_val = st_entry.get("step")
+                if step_val is not None and not (0 <= float(step_val) < math.inf):
+                    raise ValueError("Invalid AdamW step counter")
                 for name in ("exp_avg", "exp_avg_sq"):
                     if name not in st_entry or not torch.isfinite(st_entry[name]).all():
                         raise ValueError("Invalid optimizer moments")
+                if (st_entry["exp_avg_sq"] < 0).any():
+                    raise ValueError("Negative AdamW second moment")
             for g in muon_opt["param_groups"]:
                 if not (0 < g["lr"] < math.inf and 0 <= g["weight_decay"] < math.inf and 0 <= g["momentum"] < 1):
                     raise ValueError("Invalid Muon hyperparameters")

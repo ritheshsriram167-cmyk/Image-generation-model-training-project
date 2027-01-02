@@ -303,6 +303,11 @@ def _supervise(runner, work, cfg, report, devices):
 
     runner.fidelity_advance = advance
     try:
+        from src.train.diagnostic_pool import order_chains_lpt
+        chains = order_chains_lpt(
+            chains,
+            lambda ch: sum(max(1, int(sp.get("height", 360))) ** 2 * max(1, int(sp.get("count", 1))) for sp in ch),
+        )
         plan_groups(work, chains, n_workers)
         runner.log(f"Starting {n_workers} persistent GPU workers on {active_devs}. Shared inputs, {len(chains)} independent groups.")
         runner.current_check = "Starting GPU workers and preparing shared photos"

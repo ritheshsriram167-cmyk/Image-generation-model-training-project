@@ -183,6 +183,15 @@ class _PrefixHashStream:
         return data
 
     def readline(self, size: int = -1) -> bytes:
+        if not self._overflowed:
+            data = self._fp.readline(size)
+            if data:
+                if len(self._buf) + len(data) <= self._prefix_limit:
+                    self._buf.extend(data)
+                    self._pos = len(self._buf)
+                else:
+                    self._overflowed = True
+            return data
         return self._fp.readline(size)
 
     def tell(self) -> int:
@@ -543,10 +552,10 @@ def _recover_units(c, run_dir, summary):
         marker.unlink(missing_ok=True)
         write_json(run_dir / "units/pending" / (uid + ".json"), ledger)
         requeued_any = True
-    if requeued_any:
-        # Invalidate published manifest so verification must re-run after repairs finish.
-        # Keep coordinator.json complete=True so workers drain the repaired units and exit cleanly.
-        (run_dir / "manifest.json").unlink(missing_ok=True)
+    if requeued_any and not (run_dir / "manifest.json").is_file():
+        # Preserve any committed manifest.json whose immutable ledger fingerprint matched:
+        # verify_run() runs reconcile() + seal() after repair, preserving val_items/pairs.json
+        # while still failing closed if repaired bytes diverge.
         (run_dir / "summary.json").unlink(missing_ok=True)
 
 
@@ -644,7 +653,7 @@ def coordinate(
                 while not exhausted or pending_futs or ready_map:
                     if (stop_event and stop_event.is_set()) or (run_dir / "stop").exists():
                         raise InterruptedError("Preparation stopped during listing.")
-                    while not exhausted and len(pending_futs) < max_in_flight and queued_bytes < byte_limit:
+                    while not exhausted and (len(pending_futs) + len(ready_map)) < max_in_flight and queued_bytes < byte_limit:
                         cand = next(stream, None)
                         if cand is None:
                             exhausted = True
@@ -706,12 +715,24 @@ def coordinate(
                     fut.cancel()
                 if stream is not None:
                     stream.close()
-        # Tail-aware splitting so multiple GPUs finish the last images together.
+        # Exponential tail shrinkage (128 -> 64 -> 32) so multiple GPUs drain final images together.
         if buffer:
             check_disk(c, run_dir)
-            chunk_sz = len(buffer) if gpus <= 1 else max(1, min(256, (len(buffer) + gpus - 1) // gpus))
-            for pos in range(0, len(buffer), chunk_sz):
+            pos = 0
+            while pos < len(buffer):
+                rem = len(buffer) - pos
+                if gpus <= 1:
+                    chunk_sz = rem
+                elif rem > 256:
+                    chunk_sz = 128
+                elif rem > 128:
+                    chunk_sz = 64
+                elif rem > 64:
+                    chunk_sz = 32
+                else:
+                    chunk_sz = max(1, (rem + gpus - 1) // gpus)
                 part = buffer[pos : pos + chunk_sz]
+                pos += len(part)
                 unit_id = f"unit-{unit_seq:06d}"
                 unit_seq += 1
                 write_work_unit(run_dir, unit_id, part, is_hf_temp=any(x.get("hf_temp") for x in part))

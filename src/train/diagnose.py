@@ -217,7 +217,7 @@ def run_diagnosis(
             n_train = len(manifest["train_items"])
             step = int(state["step"])
             sched = state.get("scheduler", {})
-            eff = int(sched.get("topology", {}).get("effective", 1))
+            eff = int((sched.get("topology") or {}).get("effective", 1))
             local_steps = step - int(sched.get("dataset_start_step", 0))
             trained = sched.get("trained_images", min(state["data_pos"], local_steps * eff))
             cyc = trained / max(1, n_train)
@@ -398,7 +398,7 @@ def run_diagnosis(
                 for i in range(0, len(ov_rows), bs):
                     z = z_all[i:i + bs]
                     with torch.autocast("cuda", enabled=use_amp, dtype=torch.float16):
-                        total += len(z) * validation_velocity_mse(ov_net, z, h_all[i:i + bs], m_all[i:i + bs], rng=probe)
+                        total += len(z) * validation_velocity_mse(ov_net, z, h_all[i:i + bs], m_all[i:i + bs], rng=probe, time_shift=t_shift)
                 return (total / len(ov_rows)).item()
             finally:
                 ov_net.train(was_train)
